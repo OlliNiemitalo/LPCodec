@@ -1,5 +1,7 @@
 # LPComp
 
+> **Status: Experimental / Work in progress.** The compression method, encoded chunk format, and API are under active development and are not yet frozen. Data encoded with one revision may not decode with another.
+
 LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D shape `(num_rows, num_cols)` (with 1D arrays as `num_cols = 1`, and interleaved multi-channel data as `num_cols = num_channels`). It encodes each chunk into a self-describing, variable-size byte buffer. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 
 ## Compression Method
