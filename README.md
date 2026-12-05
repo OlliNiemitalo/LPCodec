@@ -1,33 +1,32 @@
 # LPComp
 
-LPComp is a lossless 16-bit stereo block codec that compresses a caller-specified number of interleaved stereo sample pairs into a self-describing, variable-size compressed block. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
+LPComp is a lossless multi-channel 16-bit block codec that compresses a caller-specified number of interleaved multi-channel sample tuples into a self-describing, variable-size compressed block. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 
 ## Compression Method
 
-Each input block consists of $N$ interleaved 16-bit signed stereo sample pairs $(L[i], R[i])$ for $0 \le i < N$ ($N \le 2^{32}-1$). Encoding runs in a single pass over the block:
+Each input block consists of $N$ interleaved 16-bit signed $C$-channel sample tuples $s_c[i]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the block:
 
-1. **First-order delta transform**: Both channels are differentiated using wrapping 16-bit two's-complement arithmetic:
-   - $x[0] = L[0]$, $x[i] = (L[i] - L[i-1]) \bmod 2^{16}$ for $i \ge 1$
-   - $y[0] = R[0]$, $y[i] = (R[i] - R[i-1]) \bmod 2^{16}$ for $i \ge 1$
+1. **First-order delta transform**: Each channel $c$ is differentiated using wrapping 16-bit two's-complement arithmetic:
+   - $x_c[0] = s_c[0]$, $x_c[i] = (s_c[i] - s_c[i-1]) \bmod 2^{16}$ for $i \ge 1$
 
-2. **Coupled 2nd-order linear prediction**:
-   - The left channel is predicted from its two previous delta samples:
-     $$\hat{x}[i] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{x1} x[i-1] + c_{x2} x[i-2] + 8}{16} \right\rfloor\right)$$
-   - The right channel is predicted from its two previous delta samples and the current left-channel delta sample:
-     $$\hat{y}[i] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{y1} y[i-1] + c_{y2} y[i-2] + d_0 x[i] + 8}{16} \right\rfloor\right)$$
-   - Correlation sums over $0 \le j < N - 2$ are accumulated in 64-bit integer arithmetic and the resulting $2 \times 2$ and $3 \times 3$ normal equations are solved in `double` precision.
-   - The recursive predictor pairs $(c_{x1}, c_{x2})$ and $(c_{y1}, c_{y2})$ are stabilized by reciprocating any poles outside the unit circle (following [arXiv:2502.12300v1, Appendix A1](https://arxiv.org/html/2502.12300v1#A1)) before quantizing to Q4 fixed-point integers (`COEF_DIVISOR = 16`).
+2. **Chained 2nd-order linear prediction**:
+   - Channel $0$ is predicted independently from its two previous delta samples:
+     $$\hat{x}_0[i] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,0} x_0[i-1] + c_{2,0} x_0[i-2] + 8}{16} \right\rfloor\right)$$
+   - Each subsequent channel $c \ge 1$ is predicted from its two previous delta samples and the current delta sample of channel $c - 1$:
+     $$\hat{x}_c[i] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,c} x_c[i-1] + c_{2,c} x_c[i-2] + d_{0,c} x_{c-1}[i] + 8}{16} \right\rfloor\right)$$
+   - Correlation sums over $0 \le j < N - 2$ are accumulated in 64-bit integer arithmetic and the resulting $2 \times 2$ (channel $0$) and $3 \times 3$ (channels $c \ge 1$) normal equations are solved in `double` precision.
+   - Each recursive predictor pair $(c_{1,c}, c_{2,c})$ is stabilized by reciprocating any poles outside the unit circle (following [arXiv:2502.12300v1, Appendix A1](https://arxiv.org/html/2502.12300v1#A1)) before quantizing to Q4 fixed-point integers (`COEF_DIVISOR = 16`).
 
 3. **Residual entropy coding**:
-   - Wrapping 16-bit residuals $r_x[i] = (x[i] - \hat{x}[i]) \bmod 2^{16}$ and $r_y[i] = (y[i] - \hat{y}[i]) \bmod 2^{16}$ are coded with a signed Exp-Golomb-like code parameterized by a base bit depth $k \in \{7, \dots, 15\}$.
-   - For each channel, the exact bit-optimal $k$ is selected from the block's residual bit-depth histogram.
-   - Warmup values ($x[0], x[1], y[0], y[1]$) are coded with $k = 14$, and biased quantized coefficients ($c_1 - 4$, $c_2 + 8$, $d_0 - 8$) are coded with $k = 3$.
+   - Wrapping 16-bit residuals $r_c[i] = (x_c[i] - \hat{x}_c[i]) \bmod 2^{16}$ are coded with a signed Exp-Golomb-like code parameterized by a base bit depth $k_c \in \{7, \dots, 15\}$.
+   - For each channel, the exact bit-optimal $k_c$ is selected from the block's residual bit-depth histogram.
+   - Warmup values ($x_c[0], x_c[1]$ for each channel) are coded with $k = 14$, and biased quantized coefficients ($c_{1,c} - 4$, $c_{2,c} + 8$, and $d_{0,c} - 8$ for $c \ge 1$) are coded with $k = 3$.
 
-4. **Raw PCM fallback**:
-   - If the linear-prediction encoding is larger than uncompressed 16-bit stereo PCM (or when $N \le 2$), the encoder emits raw 16-bit stereo PCM instead.
-   - This guarantees a strict upper bound on compressed block size of $\lceil (33 + 32N) / 8 \rceil = 5 + 4N$ bytes.
+4. **Raw fallback**:
+   - If the linear-prediction encoding is larger than uncompressed 16-bit samples (or when $C = 0$ or $N \le 2$), the encoder emits raw 16-bit interleaved samples instead.
+   - This guarantees a strict upper bound on compressed block size of $\lceil (65 + 16NC) / 8 \rceil = 9 + 2NC$ bytes.
 
-Decoding reverses the bitstream, prediction, and wrapping delta steps in $O(1)$ working memory without heap allocation.
+Decoding reverses the bitstream, prediction, and wrapping delta steps in $O(C)$ working memory (independent of $N$).
 
 ## Derivation of Bit-Optimal $k$ Selection
 
@@ -57,25 +56,25 @@ Thus $B(k)$ is discretely convex in $k$. Starting from $B(15) = 16M$ and $A_{15}
 
 Bits are packed MSB-first into bytes, with zero-padding in any unused trailing bits of the final byte:
 
-1. `numSampleTuples` (32 bits, unsigned big-endian): number of stereo sample pairs $N$ in the block.
-2. `mode` (1 bit):
+1. `numSampleTuples` (32 bits, unsigned big-endian): number of sample tuples $N$ in the block.
+2. `numChannels` (32 bits, unsigned big-endian): number of channels $C$ per sample tuple.
+3. `mode` (1 bit):
    - `0` (`MODE_LP`):
-     - Warmup samples `x[0]`, `x[1]`, `y[0]`, `y[1]` (Exp-Golomb-like, $k = 14$)
-     - Left residual parameter $k_x \in \{7, \dots, 15\}$ (reverse-unary, 1–8 bits)
-     - Left coefficients `xc1 - 4`, `xc2 + 8` (Exp-Golomb-like, $k = 3$)
-     - Right residual parameter $k_y \in \{7, \dots, 15\}$ (reverse-unary, 1–8 bits)
-     - Right coefficients `yc1 - 4`, `yc2 + 8`, `yd0 - 8` (Exp-Golomb-like, $k = 3$)
-     - For $i = 2, \dots, N-1$: interleaved residuals `xr[i]` ($k = k_x$) and `ydr[i]` ($k = k_y$)
-   - `1` (`MODE_RAW_PCM`):
-     - For $i = 0, \dots, N-1$: raw 16-bit `L[i]` followed by raw 16-bit `R[i]`
+     - For each channel $c = 0, \dots, C-1$: warmup samples `x_c[0]`, `x_c[1]` (Exp-Golomb-like, $k = 14$)
+     - For each channel $c = 0, \dots, C-1$:
+       - Residual parameter $k_c \in \{7, \dots, 15\}$ (reverse-unary, 1–8 bits)
+       - Coefficients `c1_c - 4`, `c2_c + 8` (Exp-Golomb-like, $k = 3$), plus `d0_c - 8` (Exp-Golomb-like, $k = 3$) for $c \ge 1$
+     - For $i = 2, \dots, N-1$: interleaved residuals `r_0[i], ..., r_{C-1}[i]` (each with parameter $k_c$)
+   - `1` (`MODE_RAW`):
+     - For $i = 0, \dots, N-1$ and $c = 0, \dots, C-1$: raw 16-bit `s_c[i]`
 
 ## API
 
 - **C++ (header-only)**: Include `src/lpcomp-core.hpp` (`namespace lpcomp`):
-  - `maxEncodedBytes(numSampleTuples)` — maximum output buffer size in bytes
-  - `decodedNumSampleTuples(input, inputNumBytes, numSampleTuples)` — reads $N$ from a block header
-  - `LPCompEncoder::encode(input, numSampleTuples, output, numBitsWritten = nullptr)` — returns bytes written
-  - `LPCompDecoder::decode(input, inputNumBytes, output, maxNumSampleTuples, numSampleTuplesRead)` — returns `true` on success
+  - `maxEncodedBytes(numSampleTuples, numChannels)` — maximum output buffer size in bytes
+  - `decodedHeader(input, inputNumBytes, numSampleTuples, numChannels)` — reads $(N, C)$ from a block header
+  - `LPCompEncoder::encode(input, numSampleTuples, numChannels, output, numBitsWritten = nullptr)` — returns bytes written
+  - `LPCompDecoder::decode(input, inputNumBytes, output, maxNumSamples, numSampleTuplesRead, numChannelsRead)` — returns `true` on success
 - **C wrapper**: Compile `liblpcomp-encoder.o` and `liblpcomp-decoder.o` and include `src/liblpcomp-encoder.h` and `src/liblpcomp-decoder.h`.
 
 ## Building and Testing
