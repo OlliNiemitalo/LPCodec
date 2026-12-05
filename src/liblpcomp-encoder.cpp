@@ -5,11 +5,11 @@
 
 static lpcomp::LPCompEncoder encoder;
 
-extern "C" size_t lpcomp_max_encoded_bytes(size_t num_sample_tuples, size_t num_channels) {
-  return lpcomp::maxEncodedBytes(num_sample_tuples, num_channels);
+extern "C" size_t lpcomp_max_encoded_bytes(size_t num_rows, size_t num_cols) {
+  return lpcomp::maxEncodedBytes(num_rows, num_cols);
 }
 
-extern "C" size_t lpcomp_encode(const int16_t *input, size_t num_sample_tuples, size_t num_channels,
-                                uint8_t *output, size_t *num_bits_written) {
-  return encoder.encode(input, num_sample_tuples, num_channels, output, num_bits_written);
+extern "C" size_t lpcomp_encode(const int16_t *src, size_t num_rows, size_t num_cols,
+                                uint8_t *dst, size_t *num_bits_written) {
+  return encoder.encode(src, num_rows, num_cols, dst, num_bits_written);
 }

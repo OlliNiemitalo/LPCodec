@@ -183,12 +183,12 @@ static bool testResidualParameterReadWrite() {
 }
 
 static bool verifyRoundTrip(LPCompEncoder &encoder, LPCompDecoder &decoder,
-                            const std::vector<int16_t> &source, size_t numTuples, size_t numChannels,
+                            const std::vector<int16_t> &src, size_t numRows, size_t numCols,
                             const char *label, size_t *outBytes = nullptr) {
-  size_t maxBytes = maxEncodedBytes(numTuples, numChannels);
+  size_t maxBytes = maxEncodedBytes(numRows, numCols);
   std::vector<uint8_t> encoded(maxBytes, 0xAA);
   size_t numBitsWritten = 0;
-  size_t numBytesWritten = encoder.encode(source.data(), numTuples, numChannels, encoded.data(), &numBitsWritten);
+  size_t numBytesWritten = encoder.encode(src.data(), numRows, numCols, encoded.data(), &numBitsWritten);
   if (numBytesWritten > maxBytes) {
     std::printf("FAIL [%s]: numBytesWritten=%zu > maxBytes=%zu\n", label, numBytesWritten, maxBytes);
     return false;
@@ -199,30 +199,30 @@ static bool verifyRoundTrip(LPCompEncoder &encoder, LPCompDecoder &decoder,
     return false;
   }
 
-  size_t headerTuples = 0, headerChannels = 0;
-  if (!decodedHeader(encoded.data(), numBytesWritten, headerTuples, headerChannels) ||
-      headerTuples != numTuples || headerChannels != numChannels) {
+  size_t headerRows = 0, headerCols = 0;
+  if (!decodedShape(encoded.data(), numBytesWritten, headerRows, headerCols) ||
+      headerRows != numRows || headerCols != numCols) {
     std::printf("FAIL [%s]: header=(%zu,%zu) != expected=(%zu,%zu)\n",
-                label, headerTuples, headerChannels, numTuples, numChannels);
+                label, headerRows, headerCols, numRows, numCols);
     return false;
   }
 
-  std::vector<int16_t> decoded(source.size(), 0);
-  size_t numTuplesRead = 0, numChannelsRead = 0;
-  if (!decoder.decode(encoded.data(), numBytesWritten, decoded.data(), decoded.size(), numTuplesRead, numChannelsRead)) {
-    std::printf("FAIL [%s]: decode returned false (numTuples=%zu, numChannels=%zu, numBytes=%zu)\n",
-                label, numTuples, numChannels, numBytesWritten);
+  std::vector<int16_t> dst(src.size(), 0);
+  size_t decodedRows = 0, decodedCols = 0;
+  if (!decoder.decode(encoded.data(), numBytesWritten, dst.data(), dst.size(), decodedRows, decodedCols)) {
+    std::printf("FAIL [%s]: decode returned false (shape=(%zu,%zu), nbytes=%zu)\n",
+                label, numRows, numCols, numBytesWritten);
     return false;
   }
-  if (numTuplesRead != numTuples || numChannelsRead != numChannels) {
+  if (decodedRows != numRows || decodedCols != numCols) {
     std::printf("FAIL [%s]: decoded=(%zu,%zu) != expected=(%zu,%zu)\n",
-                label, numTuplesRead, numChannelsRead, numTuples, numChannels);
+                label, decodedRows, decodedCols, numRows, numCols);
     return false;
   }
-  for (size_t i = 0; i < source.size(); i++) {
-    if (decoded[i] != source[i]) {
-      std::printf("FAIL [%s]: sample mismatch at %zu (ch=%zu): expected=%d, got=%d\n",
-                  label, i, numChannels, source[i], decoded[i]);
+  for (size_t i = 0; i < src.size(); i++) {
+    if (dst[i] != src[i]) {
+      std::printf("FAIL [%s]: element mismatch at %zu (cols=%zu): expected=%d, got=%d\n",
+                  label, i, numCols, src[i], dst[i]);
       return false;
     }
   }
@@ -232,61 +232,61 @@ static bool verifyRoundTrip(LPCompEncoder &encoder, LPCompDecoder &decoder,
   return true;
 }
 
-static bool testBlockSizesAndEdgeCasesForChannels(size_t numChannels) {
+static bool testChunkShapesAndEdgeCasesForCols(size_t numCols) {
   LPCompEncoder encoder;
   LPCompDecoder decoder;
 
-  const size_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 16, 60, 121, 256, 1024, 4096};
-  for (size_t s : sizes) {
-    // 1. Silence (all zeros)
-    std::vector<int16_t> zeros(s * numChannels, 0);
-    if (!verifyRoundTrip(encoder, decoder, zeros, s, numChannels, "zeros")) return false;
+  const size_t rowCounts[] = {0, 1, 2, 3, 4, 5, 7, 16, 60, 121, 256, 1024, 4096};
+  for (size_t numRows : rowCounts) {
+    // 1. All zeros
+    std::vector<int16_t> zeros(numRows * numCols, 0);
+    if (!verifyRoundTrip(encoder, decoder, zeros, numRows, numCols, "zeros")) return false;
 
-    // 2. Constant non-zero per channel
-    std::vector<int16_t> constant(s * numChannels);
-    for (size_t i = 0; i < s; i++) {
-      for (size_t c = 0; c < numChannels; c++) {
-        constant[i * numChannels + c] = (int16_t)(12345 - (int)c * 7777);
+    // 2. Constant non-zero per column
+    std::vector<int16_t> constant(numRows * numCols);
+    for (size_t i = 0; i < numRows; i++) {
+      for (size_t c = 0; c < numCols; c++) {
+        constant[i * numCols + c] = (int16_t)(12345 - (int)c * 7777);
       }
     }
-    if (!verifyRoundTrip(encoder, decoder, constant, s, numChannels, "constant")) return false;
+    if (!verifyRoundTrip(encoder, decoder, constant, numRows, numCols, "constant")) return false;
 
     // 3. Extreme alternating INT16_MIN / INT16_MAX (exercises 16-bit delta wrap-around)
-    std::vector<int16_t> extremes(s * numChannels);
-    for (size_t i = 0; i < s; i++) {
-      for (size_t c = 0; c < numChannels; c++) {
-        extremes[i * numChannels + c] = ((i + c) & 1) ? INT16_MAX : INT16_MIN;
+    std::vector<int16_t> extremes(numRows * numCols);
+    for (size_t i = 0; i < numRows; i++) {
+      for (size_t c = 0; c < numCols; c++) {
+        extremes[i * numCols + c] = ((i + c) & 1) ? INT16_MAX : INT16_MIN;
       }
     }
-    if (!verifyRoundTrip(encoder, decoder, extremes, s, numChannels, "extremes")) return false;
+    if (!verifyRoundTrip(encoder, decoder, extremes, numRows, numCols, "extremes")) return false;
 
     // 4. Incompressible white noise (exercises raw fallback)
-    std::vector<int16_t> noise(s * numChannels);
-    for (size_t i = 0; i < s * numChannels; i++) {
+    std::vector<int16_t> noise(numRows * numCols);
+    for (size_t i = 0; i < numRows * numCols; i++) {
       noise[i] = (int16_t)(std::rand() & 0xffff);
     }
-    if (!verifyRoundTrip(encoder, decoder, noise, s, numChannels, "noise")) return false;
+    if (!verifyRoundTrip(encoder, decoder, noise, numRows, numCols, "noise")) return false;
 
-    // 5. Smooth correlated multi-channel sine wave (each channel c correlates with channel c - 1)
-    std::vector<int16_t> sine(s * numChannels);
-    for (size_t i = 0; i < s; i++) {
+    // 5. Smooth correlated 2D array (each column c correlates with column c - 1)
+    std::vector<int16_t> sine(numRows * numCols);
+    for (size_t i = 0; i < numRows; i++) {
       double t = (double)i;
       double prev = 0.0;
-      for (size_t c = 0; c < numChannels; c++) {
+      for (size_t c = 0; c < numCols; c++) {
         double v = (c == 0)
             ? (16000.0 * std::sin(0.05 * t) + 4000.0 * std::sin(0.17 * t + 0.3))
             : (0.8 * prev + 2000.0 * std::cos(0.05 * t + 0.4 * (double)c));
-        sine[i * numChannels + c] = (int16_t)std::llround(v);
+        sine[i * numCols + c] = (int16_t)std::llround(v);
         prev = v;
       }
     }
     size_t encodedBytes = 0;
-    if (!verifyRoundTrip(encoder, decoder, sine, s, numChannels, "sine", &encodedBytes)) return false;
-    if (numChannels > 0 && s >= 256) {
-      size_t rawBytes = s * numChannels * 2;
+    if (!verifyRoundTrip(encoder, decoder, sine, numRows, numCols, "sine", &encodedBytes)) return false;
+    if (numCols > 0 && numRows >= 256) {
+      size_t rawBytes = numRows * numCols * 2;
       if (encodedBytes >= rawBytes) {
-        std::printf("FAIL [sine]: expected compression for ch=%zu, s=%zu, got %zu >= %zu\n",
-                    numChannels, s, encodedBytes, rawBytes);
+        std::printf("FAIL [sine]: expected compression for shape=(%zu,%zu), got %zu >= %zu\n",
+                    numRows, numCols, encodedBytes, rawBytes);
         return false;
       }
     }
@@ -294,60 +294,60 @@ static bool testBlockSizesAndEdgeCasesForChannels(size_t numChannels) {
   return true;
 }
 
-static bool testBlockSizesAndEdgeCases() {
-  const size_t channelCounts[] = {0, 1, 2, 3, 5};
-  for (size_t c : channelCounts) {
-    if (!testBlockSizesAndEdgeCasesForChannels(c)) {
+static bool testChunkShapesAndEdgeCases() {
+  const size_t colCounts[] = {0, 1, 2, 3, 5};
+  for (size_t c : colCounts) {
+    if (!testChunkShapesAndEdgeCasesForCols(c)) {
       return false;
     }
   }
   return true;
 }
 
-static bool testRandomizedSignals() {
+static bool testRandomizedChunks() {
   LPCompEncoder encoder;
   LPCompDecoder decoder;
-  const size_t blockSizes[] = {3, 4, 15, 60, 121, 512, 2048};
-  const size_t channelCounts[] = {1, 2, 3, 4};
+  const size_t rowCounts[] = {3, 4, 15, 60, 121, 512, 2048};
+  const size_t colCounts[] = {1, 2, 3, 4};
 
   for (int trial = 0; trial < 2000; trial++) {
-    size_t n = blockSizes[trial % (sizeof(blockSizes) / sizeof(blockSizes[0]))];
-    size_t ch = channelCounts[(trial / 7) % (sizeof(channelCounts) / sizeof(channelCounts[0]))];
-    std::vector<double> signal(n * ch, 0.0);
+    size_t numRows = rowCounts[trial % (sizeof(rowCounts) / sizeof(rowCounts[0]))];
+    size_t numCols = colCounts[(trial / 7) % (sizeof(colCounts) / sizeof(colCounts[0]))];
+    std::vector<double> data(numRows * numCols, 0.0);
 
     int numImpulses = std::rand() % 10;
     for (int j = 0; j < numImpulses; j++) {
-      size_t pos = (size_t)std::rand() % n;
-      for (size_t c = 0; c < ch; c++) {
-        signal[pos * ch + c] += std::rand() / (RAND_MAX * 2.0) - 0.5;
+      size_t pos = (size_t)std::rand() % numRows;
+      for (size_t c = 0; c < numCols; c++) {
+        data[pos * numCols + c] += std::rand() / (RAND_MAX * 2.0) - 0.5;
       }
     }
 
     int numSines = std::rand() % 8;
     for (int j = 0; j < numSines; j++) {
       double w = (std::rand() / (double)RAND_MAX) * M_PI;
-      std::vector<double> phases(ch), amps(ch);
-      for (size_t c = 0; c < ch; c++) {
+      std::vector<double> phases(numCols), amps(numCols);
+      for (size_t c = 0; c < numCols; c++) {
         phases[c] = (std::rand() / (double)RAND_MAX) * M_PI;
         amps[c] = std::rand() / (double)RAND_MAX;
       }
-      for (size_t i = 0; i < n; i++) {
-        for (size_t c = 0; c < ch; c++) {
-          signal[i * ch + c] += std::sin(phases[c] + (double)i * w) * amps[c];
+      for (size_t i = 0; i < numRows; i++) {
+        for (size_t c = 0; c < numCols; c++) {
+          data[i * numCols + c] += std::sin(phases[c] + (double)i * w) * amps[c];
         }
       }
     }
 
     double normFactor = std::pow(2.0, (std::rand() % 1600) / 100.0);
-    std::vector<int16_t> source(n * ch);
-    for (size_t i = 0; i < n * ch; i++) {
-      double v = signal[i] * normFactor;
+    std::vector<int16_t> src(numRows * numCols);
+    for (size_t i = 0; i < numRows * numCols; i++) {
+      double v = data[i] * normFactor;
       if (v > 32767.0) v = 32767.0;
       if (v < -32768.0) v = -32768.0;
-      source[i] = (int16_t)v;
+      src[i] = (int16_t)v;
     }
 
-    if (!verifyRoundTrip(encoder, decoder, source, n, ch, "randomized")) {
+    if (!verifyRoundTrip(encoder, decoder, src, numRows, numCols, "randomized")) {
       return false;
     }
   }
@@ -408,56 +408,56 @@ static bool testStabilize2ndOrderPredictor() {
 }
 
 static bool testErrorHandlingAndCWrapper() {
-  const size_t channelCounts[] = {1, 2, 3};
-  const size_t n = 128;
+  const size_t colCounts[] = {1, 2, 3};
+  const size_t numRows = 128;
 
-  for (size_t ch : channelCounts) {
-    std::vector<int16_t> source(n * ch);
-    for (size_t i = 0; i < n; i++) {
-      for (size_t c = 0; c < ch; c++) {
-        source[i * ch + c] = (int16_t)(std::sin(0.1 * (double)i + 0.2 * (double)c) * 10000.0);
+  for (size_t numCols : colCounts) {
+    std::vector<int16_t> src(numRows * numCols);
+    for (size_t i = 0; i < numRows; i++) {
+      for (size_t c = 0; c < numCols; c++) {
+        src[i * numCols + c] = (int16_t)(std::sin(0.1 * (double)i + 0.2 * (double)c) * 10000.0);
       }
     }
 
-    size_t maxBytes = lpcomp_max_encoded_bytes(n, ch);
+    size_t maxBytes = lpcomp_max_encoded_bytes(numRows, numCols);
     std::vector<uint8_t> encoded(maxBytes, 0);
     size_t bits = 0;
-    size_t bytes = lpcomp_encode(source.data(), n, ch, encoded.data(), &bits);
+    size_t nbytes = lpcomp_encode(src.data(), numRows, numCols, encoded.data(), &bits);
 
-    size_t headerCount = 0, headerChannels = 0;
-    if (!lpcomp_decoded_header(encoded.data(), bytes, &headerCount, &headerChannels) ||
-        headerCount != n || headerChannels != ch) {
-      std::printf("FAIL C wrapper header (ch=%zu)\n", ch);
+    size_t headerRows = 0, headerCols = 0;
+    if (!lpcomp_decoded_shape(encoded.data(), nbytes, &headerRows, &headerCols) ||
+        headerRows != numRows || headerCols != numCols) {
+      std::printf("FAIL C wrapper decoded shape (cols=%zu)\n", numCols);
       return false;
     }
 
     // Output buffer too small should fail.
-    std::vector<int16_t> smallOut(n * ch - 1, 0);
-    size_t decodedCount = 0, decodedChannels = 0;
-    if (lpcomp_decode(encoded.data(), bytes, smallOut.data(), smallOut.size(), &decodedCount, &decodedChannels) != 0) {
-      std::printf("FAIL C wrapper should reject too-small output buffer (ch=%zu)\n", ch);
+    std::vector<int16_t> smallDst(numRows * numCols - 1, 0);
+    size_t decodedRows = 0, decodedCols = 0;
+    if (lpcomp_decode(encoded.data(), nbytes, smallDst.data(), smallDst.size(), &decodedRows, &decodedCols) != 0) {
+      std::printf("FAIL C wrapper should reject too-small dst buffer (cols=%zu)\n", numCols);
       return false;
     }
 
     // Truncated input should fail.
-    std::vector<int16_t> out(n * ch, 0);
-    if (lpcomp_decode(encoded.data(), 7, out.data(), out.size(), &decodedCount, &decodedChannels) != 0) {
-      std::printf("FAIL C wrapper should reject 7-byte input (ch=%zu)\n", ch);
+    std::vector<int16_t> dst(numRows * numCols, 0);
+    if (lpcomp_decode(encoded.data(), 7, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
+      std::printf("FAIL C wrapper should reject 7-byte input (cols=%zu)\n", numCols);
       return false;
     }
-    if (bytes > 9 && lpcomp_decode(encoded.data(), bytes / 2, out.data(), out.size(), &decodedCount, &decodedChannels) != 0) {
-      std::printf("FAIL C wrapper should reject truncated input (ch=%zu)\n", ch);
+    if (nbytes > 9 && lpcomp_decode(encoded.data(), nbytes / 2, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
+      std::printf("FAIL C wrapper should reject truncated input (cols=%zu)\n", numCols);
       return false;
     }
 
     // Valid decode should succeed and match exactly.
-    if (lpcomp_decode(encoded.data(), bytes, out.data(), out.size(), &decodedCount, &decodedChannels) != 1 ||
-        decodedCount != n || decodedChannels != ch) {
-      std::printf("FAIL C wrapper valid decode (ch=%zu)\n", ch);
+    if (lpcomp_decode(encoded.data(), nbytes, dst.data(), dst.size(), &decodedRows, &decodedCols) != 1 ||
+        decodedRows != numRows || decodedCols != numCols) {
+      std::printf("FAIL C wrapper valid decode (cols=%zu)\n", numCols);
       return false;
     }
-    if (std::memcmp(source.data(), out.data(), source.size() * sizeof(int16_t)) != 0) {
-      std::printf("FAIL C wrapper round-trip mismatch (ch=%zu)\n", ch);
+    if (std::memcmp(src.data(), dst.data(), src.size() * sizeof(int16_t)) != 0) {
+      std::printf("FAIL C wrapper round-trip mismatch (cols=%zu)\n", numCols);
       return false;
     }
   }
@@ -477,8 +477,8 @@ int main() {
     {"bestExpGolombLikeParameter", testBestExpGolombLikeParameter},
     {"bitStreamReadWrite", testBitStreamReadWrite},
     {"residualParameterReadWrite", testResidualParameterReadWrite},
-    {"blockSizesAndEdgeCases", testBlockSizesAndEdgeCases},
-    {"randomizedSignals", testRandomizedSignals},
+    {"chunkShapesAndEdgeCases", testChunkShapesAndEdgeCases},
+    {"randomizedChunks", testRandomizedChunks},
     {"stabilize2ndOrderPredictor", testStabilize2ndOrderPredictor},
     {"errorHandlingAndCWrapper", testErrorHandlingAndCWrapper},
   };

@@ -1,8 +1,8 @@
-// LPComp lossless multi-channel 16-bit codec core header-only library.
+// LPComp lossless 16-bit 2D/multi-channel chunk codec core header-only library.
 //
 // Derived from MLAC (Copyright 2020 Olli Niemitalo, o@iki.fi).
-// Lossless-only version supporting arbitrary channel counts, caller-specified
-// input block size, and variable compressed block size.
+// Lossless codec for C-contiguous int16 chunks of arbitrary shape (numRows, numCols)
+// with variable compressed size.
 
 #pragma once
 
@@ -33,13 +33,14 @@ const int C2_MAX = 4095;
 const int D0_MIN = -4096;
 const int D0_MAX = 4095;
 
-// Block coding modes (1 bit).
-// MODE_LP: delta + 2nd-order LP on channel 0; for each channel c >= 1, 2nd-order LP + cross-channel term from channel c - 1.
-// MODE_RAW: uncompressed 16-bit interleaved multi-channel sample fallback.
+// Chunk coding modes (1 bit).
+// MODE_LP: delta + 2nd-order LP along axis 0 (rows) for column 0; for each column c >= 1,
+//          2nd-order LP along axis 0 + cross-column term from column c - 1.
+// MODE_RAW: uncompressed C-contiguous int16 element fallback.
 const uint32_t MODE_LP = 0;
 const uint32_t MODE_RAW = 1;
 
-// Header size: 32-bit numSampleTuples + 32-bit numChannels + 1-bit mode.
+// Header size: 32-bit numRows + 32-bit numCols + 1-bit mode.
 const size_t HEADER_NUM_BITS = 32 + 32 + 1;
 
 // Exp-Golomb-like residual parameter encoding for parameters 7..15 (reverse unary).
@@ -51,28 +52,28 @@ const uint32_t bitMasks[17] = {
   0x00ff, 0x01ff, 0x03ff, 0x07ff, 0x0fff, 0x1fff, 0x3fff, 0x7fff, 0xffff
 };
 
-// Maximum number of bytes that encode() can write for a block of numSampleTuples x numChannels 16-bit samples.
-// Guaranteed by the raw 16-bit fallback mode.
-inline size_t maxEncodedBytes(size_t numSampleTuples, size_t numChannels) {
-  return (HEADER_NUM_BITS + numSampleTuples * numChannels * 16 + 7) / 8;
+// Maximum encoded size in bytes for an int16 chunk of shape (numRows, numCols).
+// Guaranteed by the raw uncompressed fallback mode.
+inline size_t maxEncodedBytes(size_t numRows, size_t numCols) {
+  return (HEADER_NUM_BITS + numRows * numCols * 16 + 7) / 8;
 }
 
-// Read the sample tuple count and channel count from a compressed block header.
-// Returns false if inputNumBytes is too small to contain the header.
-inline bool decodedHeader(const uint8_t *input, size_t inputNumBytes, size_t &numSampleTuples, size_t &numChannels) {
-  if (inputNumBytes < 8) {
+// Read the chunk shape (numRows, numCols) from an encoded buffer header.
+// Returns false if srcBytes is too small to contain the header.
+inline bool decodedShape(const uint8_t *src, size_t srcBytes, size_t &numRows, size_t &numCols) {
+  if (srcBytes < 8) {
     return false;
   }
-  uint32_t n = ((uint32_t)input[0] << 24)
-             | ((uint32_t)input[1] << 16)
-             | ((uint32_t)input[2] << 8)
-             | ((uint32_t)input[3]);
-  uint32_t c = ((uint32_t)input[4] << 24)
-             | ((uint32_t)input[5] << 16)
-             | ((uint32_t)input[6] << 8)
-             | ((uint32_t)input[7]);
-  numSampleTuples = (size_t)n;
-  numChannels = (size_t)c;
+  uint32_t rows = ((uint32_t)src[0] << 24)
+                | ((uint32_t)src[1] << 16)
+                | ((uint32_t)src[2] << 8)
+                | ((uint32_t)src[3]);
+  uint32_t cols = ((uint32_t)src[4] << 24)
+                | ((uint32_t)src[5] << 16)
+                | ((uint32_t)src[6] << 8)
+                | ((uint32_t)src[7]);
+  numRows = (size_t)rows;
+  numCols = (size_t)cols;
   return true;
 }
 
@@ -403,45 +404,45 @@ inline int16_t predict(int16_t ym2, int16_t yc2, int16_t ym1, int16_t yc1, int16
   return (int16_t)saturate(result, -0x8000, 0x7fff);
 }
 
-struct ChannelLPParams {
+struct ColumnLPParams {
   int param;
   int16_t c1;
   int16_t c2;
-  int16_t d0; // Unused for channel 0
+  int16_t d0; // Unused for column 0
 };
 
 class LPCompDecoder {
   std::vector<int16_t> dm2;
   std::vector<int16_t> dm1;
-  std::vector<ChannelLPParams> chParams;
+  std::vector<ColumnLPParams> colParams;
 
 public:
-  // Decode a compressed block into interleaved 16-bit multi-channel samples.
+  // Decode an encoded chunk into a C-contiguous int16 buffer of shape (numRows, numCols).
   // Arguments:
-  //   input = pointer to compressed block bytes
-  //   inputNumBytes = size of input buffer in bytes
-  //   output = pointer to output buffer with room for at least maxNumSamples int16_t values
-  //   maxNumSamples = capacity of output buffer in int16_t elements (>= numSampleTuples * numChannels)
-  //   numSampleTuplesRead = receives the number of multi-channel sample tuples decoded
-  //   numChannelsRead = receives the number of channels decoded
+  //   src = pointer to encoded chunk bytes
+  //   srcBytes = size of src buffer in bytes
+  //   dst = pointer to output int16 buffer with room for at least dstCapacity elements
+  //   dstCapacity = capacity of dst in int16 elements (>= numRows * numCols)
+  //   numRows = receives the decoded row count (axis 0)
+  //   numCols = receives the decoded column/channel count (axis 1)
   // Returns:
-  //   true on success, false if input is truncated or output buffer is too small.
-  bool decode(const uint8_t *input, size_t inputNumBytes, int16_t *output, size_t maxNumSamples,
-              size_t &numSampleTuplesRead, size_t &numChannelsRead) {
-    numSampleTuplesRead = 0;
-    numChannelsRead = 0;
-    if (inputNumBytes < 9) {
+  //   true on success, false if src is truncated or dstCapacity is too small.
+  bool decode(const uint8_t *src, size_t srcBytes, int16_t *dst, size_t dstCapacity,
+              size_t &numRows, size_t &numCols) {
+    numRows = 0;
+    numCols = 0;
+    if (srcBytes < 9) {
       return false;
     }
 
-    BitStreamReader reader(input, inputNumBytes);
-    uint32_t numSamples32 = 0;
-    uint32_t numChannels32 = 0;
-    reader.read(numSamples32, 32);
-    reader.read(numChannels32, 32);
-    size_t numSampleTuples = (size_t)numSamples32;
-    size_t numChannels = (size_t)numChannels32;
-    if (numChannels > 0 && numSampleTuples > maxNumSamples / numChannels) {
+    BitStreamReader reader(src, srcBytes);
+    uint32_t numRows32 = 0;
+    uint32_t numCols32 = 0;
+    reader.read(numRows32, 32);
+    reader.read(numCols32, 32);
+    size_t rows = (size_t)numRows32;
+    size_t cols = (size_t)numCols32;
+    if (cols > 0 && rows > dstCapacity / cols) {
       return false;
     }
 
@@ -449,81 +450,81 @@ public:
     reader.read(mode, 1);
 
     if (mode == MODE_RAW) {
-      size_t totalSamples = numSampleTuples * numChannels;
-      size_t remainingBits = inputNumBytes * 8 - reader.numBitsRead;
-      if (totalSamples > remainingBits / 16) {
+      size_t numElements = rows * cols;
+      size_t remainingBits = srcBytes * 8 - reader.numBitsRead;
+      if (numElements > remainingBits / 16) {
         return false;
       }
-      for (size_t i = 0; i < totalSamples; i++) {
+      for (size_t i = 0; i < numElements; i++) {
         uint32_t val = 0;
         reader.read(val, 16);
-        output[i] = (int16_t)(uint16_t)val;
+        dst[i] = (int16_t)(uint16_t)val;
       }
-      numSampleTuplesRead = numSampleTuples;
-      numChannelsRead = numChannels;
+      numRows = rows;
+      numCols = cols;
       return true;
     }
 
-    // MODE_LP requires at least 1 channel and NUM_LP_COEFS warmup sample tuples.
-    if (numChannels == 0 || numSampleTuples < (size_t)NUM_LP_COEFS) {
+    // MODE_LP requires at least 1 column and NUM_LP_COEFS warmup rows.
+    if (cols == 0 || rows < (size_t)NUM_LP_COEFS) {
       return false;
     }
 
-    if (dm2.size() < numChannels) {
-      dm2.resize(numChannels);
-      dm1.resize(numChannels);
-      chParams.resize(numChannels);
+    if (dm2.size() < cols) {
+      dm2.resize(cols);
+      dm1.resize(cols);
+      colParams.resize(cols);
     }
 
-    for (size_t c = 0; c < numChannels; c++) {
+    for (size_t c = 0; c < cols; c++) {
       reader.readExpGolombLike(dm2[c], 14);
       reader.readExpGolombLike(dm1[c], 14);
     }
 
-    for (size_t c = 0; c < numChannels; c++) {
-      reader.readResidualExpGolombLikeParameter(chParams[c].param);
-      reader.readExpGolombLike(chParams[c].c1, C1_EXPGOLOMBLIKE_PARAMETER);
-      chParams[c].c1 = wrappingAdd16(chParams[c].c1, C1_BIAS);
-      reader.readExpGolombLike(chParams[c].c2, C2_EXPGOLOMBLIKE_PARAMETER);
-      chParams[c].c2 = wrappingAdd16(chParams[c].c2, C2_BIAS);
+    for (size_t c = 0; c < cols; c++) {
+      reader.readResidualExpGolombLikeParameter(colParams[c].param);
+      reader.readExpGolombLike(colParams[c].c1, C1_EXPGOLOMBLIKE_PARAMETER);
+      colParams[c].c1 = wrappingAdd16(colParams[c].c1, C1_BIAS);
+      reader.readExpGolombLike(colParams[c].c2, C2_EXPGOLOMBLIKE_PARAMETER);
+      colParams[c].c2 = wrappingAdd16(colParams[c].c2, C2_BIAS);
       if (c > 0) {
-        reader.readExpGolombLike(chParams[c].d0, D0_EXPGOLOMBLIKE_PARAMETER);
-        chParams[c].d0 = wrappingAdd16(chParams[c].d0, D0_BIAS);
+        reader.readExpGolombLike(colParams[c].d0, D0_EXPGOLOMBLIKE_PARAMETER);
+        colParams[c].d0 = wrappingAdd16(colParams[c].d0, D0_BIAS);
       } else {
-        chParams[c].d0 = 0;
+        colParams[c].d0 = 0;
       }
-      if (reader.numBitsRead > inputNumBytes * 8) {
+      if (reader.numBitsRead > srcBytes * 8) {
         return false;
       }
     }
 
-    // Reconstruct warmup samples directly into output.
-    for (size_t c = 0; c < numChannels; c++) {
-      output[c] = dm2[c];
-      output[numChannels + c] = wrappingAdd16(output[c], dm1[c]);
+    // Reconstruct warmup rows directly into dst.
+    for (size_t c = 0; c < cols; c++) {
+      dst[c] = dm2[c];
+      dst[cols + c] = wrappingAdd16(dst[c], dm1[c]);
     }
 
-    for (size_t i = NUM_LP_COEFS; i < numSampleTuples; i++) {
-      int16_t prevChDelta = 0;
-      for (size_t c = 0; c < numChannels; c++) {
+    for (size_t i = NUM_LP_COEFS; i < rows; i++) {
+      int16_t prevColDelta = 0;
+      for (size_t c = 0; c < cols; c++) {
         int16_t res = 0;
-        reader.readExpGolombLike(res, chParams[c].param);
-        if (reader.numBitsRead > inputNumBytes * 8) {
+        reader.readExpGolombLike(res, colParams[c].param);
+        if (reader.numBitsRead > srcBytes * 8) {
           return false;
         }
         int16_t pred = (c == 0)
-            ? predict(dm2[0], chParams[0].c2, dm1[0], chParams[0].c1)
-            : predict(dm2[c], chParams[c].c2, dm1[c], chParams[c].c1, prevChDelta, chParams[c].d0);
+            ? predict(dm2[0], colParams[0].c2, dm1[0], colParams[0].c1)
+            : predict(dm2[c], colParams[c].c2, dm1[c], colParams[c].c1, prevColDelta, colParams[c].d0);
         int16_t delta = wrappingAdd16(pred, res);
-        output[i * numChannels + c] = wrappingAdd16(output[(i - 1) * numChannels + c], delta);
+        dst[i * cols + c] = wrappingAdd16(dst[(i - 1) * cols + c], delta);
         dm2[c] = dm1[c];
         dm1[c] = delta;
-        prevChDelta = delta;
+        prevColDelta = delta;
       }
     }
 
-    numSampleTuplesRead = numSampleTuples;
-    numChannelsRead = numChannels;
+    numRows = rows;
+    numCols = cols;
     return true;
   }
 };
@@ -531,32 +532,33 @@ public:
 class LPCompEncoder {
   std::vector<int16_t> deltas;
   std::vector<int16_t> residuals;
-  std::vector<ChannelLPParams> chParams;
+  std::vector<ColumnLPParams> colParams;
 
 public:
-  // Losslessly encode a block of numSampleTuples interleaved 16-bit multi-channel samples.
-  // Channel 0 is predicted from its own 2 previous delta samples; each channel c >= 1 is
-  // predicted from its own 2 previous delta samples and the current delta sample of channel c - 1.
+  // Losslessly encode a C-contiguous int16 chunk of shape (numRows, numCols).
+  // Column 0 is predicted from its own 2 previous delta values along axis 0; each
+  // column c >= 1 is predicted from its own 2 previous delta values along axis 0
+  // and the current-row delta value of column c - 1.
   // Arguments:
-  //   input = pointer to interleaved 16-bit data containing numSampleTuples * numChannels values
-  //   numSampleTuples = number of sample tuples in this block (must fit in uint32_t)
-  //   numChannels = number of channels per sample tuple (must fit in uint32_t)
-  //   output = pointer to output buffer with capacity at least maxEncodedBytes(numSampleTuples, numChannels)
+  //   src = pointer to C-contiguous int16 array containing numRows * numCols elements
+  //   numRows = chunk length along axis 0 (must fit in uint32_t)
+  //   numCols = chunk width / channel count along axis 1 (must fit in uint32_t)
+  //   dst = pointer to output buffer with capacity at least maxEncodedBytes(numRows, numCols)
   //   numBitsWritten = optional pointer receiving exact number of bits written
   // Returns:
-  //   number of bytes written to output.
-  size_t encode(const int16_t *input, size_t numSampleTuples, size_t numChannels,
-                uint8_t *output, size_t *numBitsWritten = nullptr) {
-    BitStreamWriter writer(output);
-    const size_t totalSamples = numSampleTuples * numChannels;
-    const size_t rawNumBits = HEADER_NUM_BITS + totalSamples * 16;
+  //   number of bytes written to dst.
+  size_t encode(const int16_t *src, size_t numRows, size_t numCols,
+                uint8_t *dst, size_t *numBitsWritten = nullptr) {
+    BitStreamWriter writer(dst);
+    const size_t numElements = numRows * numCols;
+    const size_t rawNumBits = HEADER_NUM_BITS + numElements * 16;
 
-    if (numChannels == 0 || numSampleTuples <= (size_t)NUM_LP_COEFS) {
-      writer.write((uint32_t)numSampleTuples, 32);
-      writer.write((uint32_t)numChannels, 32);
+    if (numCols == 0 || numRows <= (size_t)NUM_LP_COEFS) {
+      writer.write((uint32_t)numRows, 32);
+      writer.write((uint32_t)numCols, 32);
       writer.write(MODE_RAW, 1);
-      for (size_t i = 0; i < totalSamples; i++) {
-        writer.write((uint16_t)input[i], 16);
+      for (size_t i = 0; i < numElements; i++) {
+        writer.write((uint16_t)src[i], 16);
       }
       if (numBitsWritten != nullptr) {
         *numBitsWritten = writer.numBitsWritten;
@@ -564,30 +566,30 @@ public:
       return writer.numBytesWritten();
     }
 
-    if (deltas.size() < totalSamples) {
-      deltas.resize(totalSamples);
-      residuals.resize(totalSamples);
+    if (deltas.size() < numElements) {
+      deltas.resize(numElements);
+      residuals.resize(numElements);
     }
-    if (chParams.size() < numChannels) {
-      chParams.resize(numChannels);
+    if (colParams.size() < numCols) {
+      colParams.resize(numCols);
     }
 
-    // First-order delta transform, stored channel-major for contiguous per-channel access.
-    for (size_t c = 0; c < numChannels; c++) {
-      int16_t *d = &deltas[c * numSampleTuples];
-      d[0] = input[c];
-      for (size_t i = 1; i < numSampleTuples; i++) {
-        d[i] = wrappingSub16(input[i * numChannels + c], input[(i - 1) * numChannels + c]);
+    // First-order delta transform along axis 0, stored column-major for contiguous per-column access.
+    for (size_t c = 0; c < numCols; c++) {
+      int16_t *d = &deltas[c * numRows];
+      d[0] = src[c];
+      for (size_t i = 1; i < numRows; i++) {
+        d[i] = wrappingSub16(src[i * numCols + c], src[(i - 1) * numCols + c]);
       }
     }
 
-    const size_t limit = numSampleTuples - (size_t)NUM_LP_COEFS;
+    const size_t limit = numRows - (size_t)NUM_LP_COEFS;
     size_t lpNumBits = HEADER_NUM_BITS;
     int64_t prev22 = 0;
 
-    for (size_t c = 0; c < numChannels; c++) {
-      const int16_t *d = &deltas[c * numSampleTuples];
-      int16_t *res = &residuals[c * numSampleTuples];
+    for (size_t c = 0; c < numCols; c++) {
+      const int16_t *d = &deltas[c * numRows];
+      int16_t *res = &residuals[c * numRows];
 
       lpNumBits += (size_t)valueToExpGolombLikeNumBits16(d[0], 14);
       lpNumBits += (size_t)valueToExpGolombLikeNumBits16(d[1], 14);
@@ -615,23 +617,23 @@ public:
           c2f = ((double)x0x2 * (double)x1x1 - (double)x0x1 * (double)x1x2) * inv;
         }
         stabilize2ndOrderPredictor(c1f, c2f);
-        chParams[0].c1 = quantizeCoef(c1f, C1_MIN + C1_BIAS, C1_MAX + C1_BIAS);
-        chParams[0].c2 = quantizeCoef(c2f, C2_MIN + C2_BIAS, C2_MAX + C2_BIAS);
-        chParams[0].d0 = 0;
+        colParams[0].c1 = quantizeCoef(c1f, C1_MIN + C1_BIAS, C1_MAX + C1_BIAS);
+        colParams[0].c2 = quantizeCoef(c2f, C2_MIN + C2_BIAS, C2_MAX + C2_BIAS);
+        colParams[0].d0 = 0;
 
         size_t bitDepthCounts[17 - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER] = {};
-        for (size_t i = NUM_LP_COEFS; i < numSampleTuples; i++) {
-          res[i] = wrappingSub16(d[i], predict(d[i - 2], chParams[0].c2, d[i - 1], chParams[0].c1));
+        for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
+          res[i] = wrappingSub16(d[i], predict(d[i - 2], colParams[0].c2, d[i - 1], colParams[0].c1));
           bitDepthCounts[bitDepth16(res[i], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
         }
         size_t resBits = 0;
-        chParams[0].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
-        lpNumBits += (size_t)residualExpGolombLikeParameterEncodingNumBits[chParams[0].param - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]
-                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(chParams[0].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER)
-                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(chParams[0].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER)
+        colParams[0].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
+        lpNumBits += (size_t)residualExpGolombLikeParameterEncodingNumBits[colParams[0].param - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]
+                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[0].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER)
+                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[0].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER)
                    + resBits;
       } else {
-        const int16_t *p = &deltas[(c - 1) * numSampleTuples];
+        const int16_t *p = &deltas[(c - 1) * numRows];
         int64_t y0y0 = 0, y0y1 = 0, y0y2 = 0;
         int64_t p2y2 = 0, y1p2 = 0, y0p2 = 0;
         for (size_t j = 0; j < limit; j++) {
@@ -680,51 +682,51 @@ public:
                - (double)y0y2 * (double)y0p2 * (double)y1y1) * inv;
         }
         stabilize2ndOrderPredictor(c1f, c2f);
-        chParams[c].c1 = quantizeCoef(c1f, C1_MIN + C1_BIAS, C1_MAX + C1_BIAS);
-        chParams[c].c2 = quantizeCoef(c2f, C2_MIN + C2_BIAS, C2_MAX + C2_BIAS);
-        chParams[c].d0 = quantizeCoef(d0f, D0_MIN + D0_BIAS, D0_MAX + D0_BIAS);
+        colParams[c].c1 = quantizeCoef(c1f, C1_MIN + C1_BIAS, C1_MAX + C1_BIAS);
+        colParams[c].c2 = quantizeCoef(c2f, C2_MIN + C2_BIAS, C2_MAX + C2_BIAS);
+        colParams[c].d0 = quantizeCoef(d0f, D0_MIN + D0_BIAS, D0_MAX + D0_BIAS);
 
         size_t bitDepthCounts[17 - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER] = {};
-        for (size_t i = NUM_LP_COEFS; i < numSampleTuples; i++) {
-          res[i] = wrappingSub16(d[i], predict(d[i - 2], chParams[c].c2, d[i - 1], chParams[c].c1, p[i], chParams[c].d0));
+        for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
+          res[i] = wrappingSub16(d[i], predict(d[i - 2], colParams[c].c2, d[i - 1], colParams[c].c1, p[i], colParams[c].d0));
           bitDepthCounts[bitDepth16(res[i], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
         }
         size_t resBits = 0;
-        chParams[c].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
-        lpNumBits += (size_t)residualExpGolombLikeParameterEncodingNumBits[chParams[c].param - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]
-                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(chParams[c].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER)
-                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(chParams[c].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER)
-                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(chParams[c].d0, D0_BIAS), D0_EXPGOLOMBLIKE_PARAMETER)
+        colParams[c].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
+        lpNumBits += (size_t)residualExpGolombLikeParameterEncodingNumBits[colParams[c].param - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]
+                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[c].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER)
+                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[c].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER)
+                   + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[c].d0, D0_BIAS), D0_EXPGOLOMBLIKE_PARAMETER)
                    + resBits;
       }
     }
 
-    writer.write((uint32_t)numSampleTuples, 32);
-    writer.write((uint32_t)numChannels, 32);
+    writer.write((uint32_t)numRows, 32);
+    writer.write((uint32_t)numCols, 32);
 
     if (lpNumBits <= rawNumBits) {
       writer.write(MODE_LP, 1);
-      for (size_t c = 0; c < numChannels; c++) {
-        writer.writeExpGolombLike(deltas[c * numSampleTuples + 0], 14);
-        writer.writeExpGolombLike(deltas[c * numSampleTuples + 1], 14);
+      for (size_t c = 0; c < numCols; c++) {
+        writer.writeExpGolombLike(deltas[c * numRows + 0], 14);
+        writer.writeExpGolombLike(deltas[c * numRows + 1], 14);
       }
-      for (size_t c = 0; c < numChannels; c++) {
-        writer.writeResidualExpGolombLikeParameter(chParams[c].param);
-        writer.writeExpGolombLike(wrappingSub16(chParams[c].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER);
-        writer.writeExpGolombLike(wrappingSub16(chParams[c].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER);
+      for (size_t c = 0; c < numCols; c++) {
+        writer.writeResidualExpGolombLikeParameter(colParams[c].param);
+        writer.writeExpGolombLike(wrappingSub16(colParams[c].c1, C1_BIAS), C1_EXPGOLOMBLIKE_PARAMETER);
+        writer.writeExpGolombLike(wrappingSub16(colParams[c].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER);
         if (c > 0) {
-          writer.writeExpGolombLike(wrappingSub16(chParams[c].d0, D0_BIAS), D0_EXPGOLOMBLIKE_PARAMETER);
+          writer.writeExpGolombLike(wrappingSub16(colParams[c].d0, D0_BIAS), D0_EXPGOLOMBLIKE_PARAMETER);
         }
       }
-      for (size_t i = NUM_LP_COEFS; i < numSampleTuples; i++) {
-        for (size_t c = 0; c < numChannels; c++) {
-          writer.writeExpGolombLike(residuals[c * numSampleTuples + i], chParams[c].param);
+      for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
+        for (size_t c = 0; c < numCols; c++) {
+          writer.writeExpGolombLike(residuals[c * numRows + i], colParams[c].param);
         }
       }
     } else {
       writer.write(MODE_RAW, 1);
-      for (size_t i = 0; i < totalSamples; i++) {
-        writer.write((uint16_t)input[i], 16);
+      for (size_t i = 0; i < numElements; i++) {
+        writer.write((uint16_t)src[i], 16);
       }
     }
 

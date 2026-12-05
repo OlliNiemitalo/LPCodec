@@ -11,20 +11,20 @@ extern "C" {
 #include <stdint.h>
 #endif
 
-// Maximum number of bytes that lpcomp_encode can write for a block of num_sample_tuples x num_channels samples.
-extern size_t lpcomp_max_encoded_bytes(size_t num_sample_tuples, size_t num_channels);
+// Maximum encoded size in bytes for an int16 chunk of shape (num_rows, num_cols).
+extern size_t lpcomp_max_encoded_bytes(size_t num_rows, size_t num_cols);
 
-// Losslessly encode a block of interleaved 16-bit multi-channel samples.
+// Losslessly encode a C-contiguous int16 chunk of shape (num_rows, num_cols).
 // Arguments:
-//   input = pointer to interleaved 16-bit data (num_sample_tuples * num_channels int16_t values)
-//   num_sample_tuples = number of multi-channel sample tuples to encode
-//   num_channels = number of channels per sample tuple
-//   output = pointer to output buffer of at least lpcomp_max_encoded_bytes(num_sample_tuples, num_channels) bytes
+//   src = pointer to C-contiguous int16 array (num_rows * num_cols elements)
+//   num_rows = chunk length along axis 0
+//   num_cols = chunk width / channel count along axis 1
+//   dst = pointer to output buffer of at least lpcomp_max_encoded_bytes(num_rows, num_cols) bytes
 //   num_bits_written = optional pointer receiving exact number of bits written (may be NULL)
 // Returns:
-//   number of bytes written to output.
-extern size_t lpcomp_encode(const int16_t *input, size_t num_sample_tuples, size_t num_channels,
-                            uint8_t *output, size_t *num_bits_written);
+//   number of bytes written to dst.
+extern size_t lpcomp_encode(const int16_t *src, size_t num_rows, size_t num_cols,
+                            uint8_t *dst, size_t *num_bits_written);
 
 #ifdef __cplusplus
 }

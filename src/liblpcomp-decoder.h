@@ -11,24 +11,23 @@ extern "C" {
 #include <stdint.h>
 #endif
 
-// Read the sample tuple count and channel count encoded in a compressed block header.
-// Returns 1 on success, 0 if input_num_bytes is too small.
-extern int lpcomp_decoded_header(const uint8_t *input, size_t input_num_bytes,
-                                 size_t *num_sample_tuples, size_t *num_channels);
+// Read the chunk shape (num_rows, num_cols) from an encoded buffer header.
+// Returns 1 on success, 0 if src_nbytes is too small.
+extern int lpcomp_decoded_shape(const uint8_t *src, size_t src_nbytes,
+                                size_t *num_rows, size_t *num_cols);
 
-// Decode a compressed block into interleaved 16-bit multi-channel samples.
+// Decode an encoded chunk into a C-contiguous int16 buffer.
 // Arguments:
-//   input = pointer to compressed block bytes
-//   input_num_bytes = length of input in bytes
-//   output = pointer to output buffer with room for at least max_num_samples int16_t values
-//   max_num_samples = capacity of output buffer in int16_t elements
-//   num_sample_tuples_read = receives the number of sample tuples decoded (may be NULL)
-//   num_channels_read = receives the number of channels decoded (may be NULL)
+//   src = pointer to encoded chunk bytes
+//   src_nbytes = length of src in bytes
+//   dst = pointer to output int16 buffer with room for at least dst_nelems elements
+//   dst_nelems = capacity of dst in int16 elements
+//   num_rows = receives the decoded row count along axis 0 (may be NULL)
+//   num_cols = receives the decoded column/channel count along axis 1 (may be NULL)
 // Returns:
 //   1 on success, 0 on error (truncated input or output buffer too small).
-extern int lpcomp_decode(const uint8_t *input, size_t input_num_bytes, int16_t *output,
-                         size_t max_num_samples, size_t *num_sample_tuples_read,
-                         size_t *num_channels_read);
+extern int lpcomp_decode(const uint8_t *src, size_t src_nbytes, int16_t *dst,
+                         size_t dst_nelems, size_t *num_rows, size_t *num_cols);
 
 #ifdef __cplusplus
 }
