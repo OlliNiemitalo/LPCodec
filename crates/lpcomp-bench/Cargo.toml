@@ -3,10 +3,12 @@ name = "lpcomp-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Benchmark and ablation harness for LPComp over the 1D-5D sample evaluation suite"
+publish = false
+description = "Benchmark and ablation harness for LPComp (production v1 and LPC0 research lab)"
 
 [dependencies]
 lpcomp = { path = "../lpcomp" }
+lpcomp-lab = { path = "../lpcomp-lab" }
 pco = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

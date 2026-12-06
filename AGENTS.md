@@ -335,3 +335,22 @@ Both Kalman state-space extensions were implemented, bit-exact verified across a
      - `MA1(Q4)`: `2.206x` weighted (**`-0.48%` bytes**) / `2.793x` geomean (`8.1` enc / `87.2` dec MB/s). Zero regressions across all 30 arrays; clearest gains where i.i.d. quantization/thermal noise sits on a smooth field (`hls_s30_fmask_3d` `-8.21%`, `cmip6_ocean_thetao_bitround_4d` `-1.87%`, `aviris_cuprite_3d` `-1.56%`, `openneuro_mri_t1w_3d` `-1.49%`, `openneuro_fmri_bold_4d` `-1.03%`, `goes18_abi_radm_4d` `-0.86%`, `janelia_fibsem_3d` `-0.72%`), negligible on noisy SAR (`sentinel1_rtc_4d` `-0.07%`) and confocal (`cells3d_confocal_4d` `-0.30%`).
      - `MA2(Q4)`: `2.206x` weighted (**`0.00%`** incremental gain over `MA1(Q4)`). `MA1(Q6)`: `2.204x` (slightly worse than `Q4`).
    - **Decision:** Close the Kalman track for `LPC1`. Because the multi-dimensional cascade already exploits neighboring axes and Q4 AR(2) on deltas captures most short-lag spectral roll-off, `-0.48%` total size savings does not justify the `3×` encoder slowdown and extra wire/inner-loop state in `LPC1`. Keep `LPC1` on pure Q4 `AR(2)` + `ZeroReset`, and retain `KalmanMaMode` + `--mode kalman` in `LPC0` / `lpcomp-lab` for reproducibility and tech-report evaluation.
+
+### 8.5 Entropy Coder Ablation (`lpcomp-bench --mode entropy`, 58.1M Residuals Across 30 Datasets)
+
+Evaluated 7 entropy coders and information-theoretic bounds on the **exact** residual groups produced by LPComp across all 30 datasets (162.5 MB) in `crates/lpcomp-lab/src/entropy_eval.rs`:
+
+| Entropy Coder | Weighted Ratio | Geomean Ratio | Bytes vs. `Subexp` | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Teuhola `EG(k)` (zig-zag) | `2.182x` | `2.764x` | `+1.39%` | Strictly worse than `Subexp` on 27/30 datasets |
+| Howard–Vitter `Subexp(k)` | `2.212x` | `2.795x` | `0.00%` | Wins by `2–5%` over Rice on heavy-tailed/spiky arrays (`fmask`, `waveforms`, `rrqpe`, `wb2`) |
+| Bit-depth Canonical Huffman (`DHuff`) | `2.219x` | `2.810x` | `-0.29%` | Includes compact table header; barely beats `Subexp` |
+| `Rice(k)+Esc` (`cap = 32`) | `2.225x` | `2.796x` | `-0.57%` | Wins by `1.5–2.9%` on Gaussian/Laplacian sensor noise (`fMRI`, `MRI`, `EM`, `AVIRIS`, `GOES`, `TESSERA`) |
+| `Golomb(m)+Esc` | `2.231x` | `2.807x` | `-0.85%` | Requires per-symbol integer division `z / m` |
+| **1-bit `Subexp` / `Rice+Esc` hybrid** | **`2.237x`** | **`2.825x`** | **`-1.11%`** | **Table-free, division-free, beats both `Subexp` and `Rice+Esc` on 30/30 datasets** |
+| 1-bit `Subexp` / `Golomb+Esc` hybrid | `2.240x` | `2.829x` | `-1.24%` | Only `-0.13%` over `Subexp`/`Rice+Esc` at division cost |
+| `DepthH0` (tANS-on-depths bound, 0 hdr) | `2.251x` | `2.871x` | `-1.74%` | Zero-overhead theoretical limit of bit-depth + raw-suffix coders |
+
+*(Note: naive plug-in `FullH0` over small float32 groups suffers severe finite-sample bias when $M \ll 2^{24}$; on well-sampled integer datasets such as `janelia_fibsem_3d`, `tessera_embeddings_4d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t1w_3d`, `goes18_abi_radm_4d`, and `cmip6_bitround`, the 1-bit `Subexp`/`Rice+Esc` hybrid sits within `0.07–0.25` bits/sample of theoretical zero-order Shannon entropy $H_0$.)*
+
+- **Decision:** Adopted the **1-bit per-layer `Subexp(k)` / `Rice(k)+Esc` (`RICE_ESCAPE_CAP = 24`) hybrid** in the draft `LPC1` candidate (`crates/lpcomp`, not yet frozen). Verified across all 30 datasets (162.5 MB, 100% bit-exact): lifts `LPC1` to **`2.24x` weighted / `2.83x` geomean** (30/30 equal or better than `LPC0`, zero lookup tables, zero divisions, ~20 lines of Verus-trivial bitvector code) AND lifts single-threaded decode speed from `98.1` $\to$ **`104.1 MB/s`** (`+6%` faster because `read_rice_esc` avoids variable-width sign-bit reconstruction).

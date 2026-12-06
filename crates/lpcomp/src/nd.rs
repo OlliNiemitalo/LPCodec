@@ -1,155 +1,96 @@
+//! Draft `LPC1` candidate multi-dimensional array chunk encoder and decoder (not yet frozen).
+//!
+//! Current `LPC1` candidate constants:
+//! - Magic: `b"LPC1"`
+//! - LP coefficient precision: Q4 (`COEF_SHIFT = 4`, `COEF_DIVISOR = 16`)
+//! - Minimum subexponential parameter: `k_min = 0`
+//! - Gap propagation: `ZeroReset` (zero divisions in predictor inner loops)
+//! - Pure AR(2) + exact 2nd-order difference `(c1 = 16, c2 = 0)`
+//! - Cross-channel gains up to `MAX_CHANNEL_SLICES = 16`
+//! - Delta-coded `FirstAxis` / `LastAxis` per-slice `k` up to `MAX_PER_SLICE_K = 256`
+//! - Per-layer `sparse_zero` and per-subchunk `dominant_bg` masks
+//! - 100% bit-exact, FPU-free decoder (`TotalOrderTzSqueeze` + `DecimalScale` via `soft_ieee_mul_i64`)
+
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dtype::{
     Dtype, NodataValue, checked_num_elements, int_raw_to_signed, int_signed_to_raw,
     read_raw_element, write_raw_element,
 };
 use crate::error::LpcompError;
-use crate::float_map::{
-    FloatEncodingKind, FloatMode, FloatTransformMeta, canonical_nan_bits, float_forward,
-    float_inverse,
-};
-use crate::mask::{MaskCoding, decode_mask, encode_mask};
-use crate::ols::{Ar2Gram, fit_arma2_fibers, fit_cross_gain};
+use crate::float_map::{FloatTransformMeta, canonical_nan_bits, float_forward, float_inverse};
+use crate::mask::{decode_mask, encode_mask};
+use crate::ols::{Ar2Gram, fit_cross_gain};
 use crate::order::{
     DimPlan, OrderStrategy, compute_strides, permute_slice, select_order_greedy_corr,
     unpermute_slice,
 };
 use crate::predictor::{
-    Ar2Coefs, Ar2State, DeltaAr2State, Ma2Coefs, ShadowMode, predict_gain, sanitize_ar2,
-    sanitize_ma2,
+    Ar2Coefs, Ar2State, COEF_DIVISOR, COEF_SHIFT, DeltaAr2State, predict_gain, sanitize_ar2,
 };
 use crate::subexp::{
-    best_signed_subexp_k, k_header_bits, read_signed_subexp, sign_extend, signed_bit_depth,
-    wrap_add, wrap_sub, write_signed_subexp,
+    RICE_ESCAPE_CAP, best_rice_esc_k, best_signed_subexp_k, k_header_bits, read_rice_esc,
+    read_signed_subexp, sign_extend, signed_bit_depth, signed_subexp_len, wrap_add, wrap_sub,
+    write_rice_esc, write_signed_subexp, zigzag_encode,
 };
 
-const MAGIC: [u8; 4] = *b"LPC0";
-const MAX_CHANNEL_SLICES: usize = 16;
-const MAX_PER_SLICE_K: usize = 256;
+pub const MAGIC: [u8; 4] = *b"LPC1";
+pub const MAX_CHANNEL_SLICES: usize = 16;
+pub const MAX_PER_SLICE_K: usize = 256;
 
 const SC_MODE_ALL_NODATA: u64 = 0;
 const SC_MODE_CONSTANT: u64 = 1;
 const SC_MODE_RAW: u64 = 2;
 const SC_MODE_LP: u64 = 3;
 
-/// Policy for applying first-order delta transform on undifferentiated anchor layers.
+/// Encoder effort preset (all presets emit valid `LPC1` decoded by the exact same decoder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeltaPolicy {
-    /// Always differentiate undifferentiated layers once (anchor peel), never re-differentiate residuals.
-    DeltaOnce,
-    /// Never differentiate (pure AR(2) from zero history).
-    NoDelta,
-    /// Choose `use_delta` per undifferentiated pass by minimizing residual bits.
-    Auto,
+pub enum Effort {
+    /// Fast O(n) correlation-based axis ordering (`GreedyCorr`).
+    Fast,
+    /// Default O(n^2) sequential residual greedy axis ordering (`GreedyForward`).
+    Default,
+    /// Exhaustive O(n!) permutation search (`Exhaustive`, up to 6D).
+    Best,
 }
 
-/// Policy for heterogeneous per-slice ("channel") handling on the last effective axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelMode {
-    Off,
-    Auto,
-    Force,
-}
-
-/// Policy for sizing ND sub-chunks when `subchunk_shape` is `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubchunkPolicy {
-    /// Halve the longest axis symmetrically until `prod(sc_shape) <= subchunk_target_elems`.
-    Symmetric,
-    /// Probe strided lag-1 correlations first, shrinking uncorrelated axes toward 1 and keeping
-    /// highly correlated axes longer inside each sub-chunk.
-    CorrelationAware,
-}
-
-/// Steady-state Kalman / ARMA innovation-feedback mode (models observation noise V > 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KalmanMaMode {
-    /// Pure AR(2) (no MA / innovation feedback).
-    Off,
-    /// ARMA(2,1): adds 1 innovation-feedback tap `theta1 * r_{t-1}` (includes exact Local-Level Kalman).
-    Ma1,
-    /// ARMA(2,2): adds 2 innovation-feedback taps `theta1 * r_{t-1} + theta2 * r_{t-2}` (includes Local-Linear-Trend Kalman).
-    Ma2,
-}
-
-impl KalmanMaMode {
-    #[inline]
-    pub const fn order(self) -> usize {
-        match self {
-            Self::Off => 0,
-            Self::Ma1 => 1,
-            Self::Ma2 => 2,
-        }
-    }
-
-    #[inline]
-    pub const fn from_id(id: u64) -> Option<Self> {
-        match id {
-            0 => Some(Self::Off),
-            1 => Some(Self::Ma1),
-            2 => Some(Self::Ma2),
-            _ => None,
-        }
-    }
-}
-
-/// Full encoder configuration for research, ablations, and production evaluation.
+/// Production encoder configuration for `LPC1` (100% bit-exact lossless).
 #[derive(Debug, Clone)]
 pub struct EncodeConfig {
     pub nodata: NodataValue,
-    pub float_mode: FloatMode,
     pub order_strategy: OrderStrategy,
-    /// Explicit sub-chunk shape in original coordinates, or `None` to auto-size to `subchunk_target_elems`.
+    /// Explicit sub-chunk shape in original coordinates, or `None` for correlation-aware auto-sizing.
     pub subchunk_shape: Option<Vec<usize>>,
-    /// Automatic sub-chunk sizing strategy when `subchunk_shape` is `None`.
-    pub subchunk_policy: SubchunkPolicy,
     /// Target element count per ND sub-chunk when `subchunk_shape` is `None`.
     pub subchunk_target_elems: usize,
-    /// Fixed-point shift for LP coefficients (e.g., 4 = Q4, 6 = Q6, 8 = Q8; valid 1..=12).
-    pub coef_shift: u32,
-    /// Minimum subexponential parameter `k` (`0` allows down to 1 bit/sample).
-    pub k_min: u32,
-    /// Gap propagation mode for `nodata`.
-    pub shadow_mode: ShadowMode,
-    /// Steady-state Kalman / ARMA innovation-feedback mode (`Off`, `Ma1`, `Ma2`).
-    pub kalman_ma: KalmanMaMode,
-    /// Mask encoding strategy for partial `nodata`.
-    pub mask_coding: MaskCoding,
-    /// Delta policy along undifferentiated anchor passes.
-    pub delta_policy: DeltaPolicy,
-    /// Per-slice / channel mode on the last effective axis.
-    pub channel_mode: ChannelMode,
-    /// Enable table-free per-layer sparse-zero residual coding (< 1 bit/sample without V2V tables).
-    pub sparse_zero: bool,
-    /// Enable dominant-background sub-chunk pre-masking inside LP mode (eliminates background LP ringing).
-    pub dominant_bg: bool,
-    /// Enable 1-sample gap midpoint interpolation during OLS Gram accumulation.
-    pub ols_interp_1gap: bool,
-    /// Number of representative sub-chunks sampled by `GreedyCorr` / `GreedyForward` / `Exhaustive`.
-    /// Set to `0` to evaluate on ALL sub-chunks.
+    /// Number of representative sub-chunks sampled by automatic axis-order selectors (`0` = all).
     pub order_sample_subchunks: usize,
+    /// Enable bit-exact FPU-free decimal-scale detection on `f32`/`f64` sub-chunks.
+    pub enable_decimal_float: bool,
+}
+
+impl EncodeConfig {
+    pub fn with_effort(effort: Effort) -> Self {
+        let order_strategy = match effort {
+            Effort::Fast => OrderStrategy::GreedyCorr,
+            Effort::Default => OrderStrategy::GreedyForward,
+            Effort::Best => OrderStrategy::Exhaustive,
+        };
+        Self {
+            order_strategy,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for EncodeConfig {
     fn default() -> Self {
         Self {
             nodata: NodataValue::None,
-            float_mode: FloatMode::TotalOrderDecimal,
             order_strategy: OrderStrategy::GreedyForward,
             subchunk_shape: None,
-            subchunk_policy: SubchunkPolicy::CorrelationAware,
             subchunk_target_elems: 16384,
-            coef_shift: 4,
-            k_min: 0,
-            shadow_mode: ShadowMode::ZeroReset,
-            kalman_ma: KalmanMaMode::Off,
-            mask_coding: MaskCoding::Auto,
-            delta_policy: DeltaPolicy::Auto,
-            channel_mode: ChannelMode::Auto,
-            sparse_zero: true,
-            dominant_bg: true,
-            ols_interp_1gap: true,
             order_sample_subchunks: 8,
+            enable_decimal_float: true,
         }
     }
 }
@@ -162,51 +103,7 @@ pub struct DecodedArray {
     pub data: Vec<u8>,
 }
 
-/// Exact bit-budget breakdown across header and payload categories.
-#[derive(Debug, Clone, Default)]
-pub struct BitBreakdown {
-    pub chunk_hdr_bits: usize,
-    pub sc_mode_bits: usize,
-    pub mask_bits: usize,
-    pub bg_meta_bits: usize,
-    pub float_meta_bits: usize,
-    pub pass_hdr_bits: usize,
-    pub corner_bits: usize,
-    pub k_hdr_bits: usize,
-    pub residual_bits: usize,
-    pub raw_bits: usize,
-}
-
-impl BitBreakdown {
-    pub fn add_assign(&mut self, other: &Self) {
-        self.chunk_hdr_bits += other.chunk_hdr_bits;
-        self.sc_mode_bits += other.sc_mode_bits;
-        self.mask_bits += other.mask_bits;
-        self.bg_meta_bits += other.bg_meta_bits;
-        self.float_meta_bits += other.float_meta_bits;
-        self.pass_hdr_bits += other.pass_hdr_bits;
-        self.corner_bits += other.corner_bits;
-        self.k_hdr_bits += other.k_hdr_bits;
-        self.residual_bits += other.residual_bits;
-        self.raw_bits += other.raw_bits;
-    }
-
-    pub fn non_payload_header_bits(&self) -> usize {
-        self.chunk_hdr_bits
-            + self.sc_mode_bits
-            + self.bg_meta_bits
-            + self.float_meta_bits
-            + self.pass_hdr_bits
-            + self.corner_bits
-            + self.k_hdr_bits
-    }
-
-    pub fn total_bits(&self) -> usize {
-        self.non_payload_header_bits() + self.mask_bits + self.residual_bits + self.raw_bits
-    }
-}
-
-/// Summary metadata returned alongside encoded bytes.
+/// Summary metadata returned alongside encoded `LPC1` bytes.
 #[derive(Debug, Clone)]
 pub struct EncodeStats {
     pub chosen_plan: DimPlan,
@@ -216,7 +113,6 @@ pub struct EncodeStats {
     pub mode_constant: usize,
     pub mode_raw: usize,
     pub mode_lp: usize,
-    pub bits: BitBreakdown,
 }
 
 /// Compute a balanced ND sub-chunk shape fitting within `target_elems`.
@@ -225,23 +121,26 @@ pub fn compute_subchunk_shape(shape: &[usize], target_elems: usize) -> Vec<usize
     if sc.is_empty() || target_elems == usize::MAX {
         return sc;
     }
-    let target = target_elems.max(1);
+    let target = target_elems.max(1) as u128;
     loop {
         let mut prod: u128 = 1;
-        for &d in &sc {
-            prod = prod.saturating_mul(d as u128);
+        let mut i = 0;
+        while i < sc.len() {
+            prod = prod.saturating_mul(sc[i] as u128);
+            i += 1;
         }
-        if prod <= target as u128 {
+        if prod <= target {
             break;
         }
-        // Halve the largest dimension (keeping short axes <= 4 intact while larger axes exist).
         let mut best_axis = 0usize;
         let mut best_len = 0usize;
-        for (i, &d) in sc.iter().enumerate() {
-            if d > best_len {
-                best_len = d;
-                best_axis = i;
+        let mut d = 0;
+        while d < sc.len() {
+            if sc[d] > best_len {
+                best_len = sc[d];
+                best_axis = d;
             }
+            d += 1;
         }
         if best_len <= 1 {
             break;
@@ -251,8 +150,7 @@ pub fn compute_subchunk_shape(shape: &[usize], target_elems: usize) -> Vec<usize
     sc
 }
 
-/// Fast strided robust lag-1 correlation probe (median absolute difference ratio) to guide
-/// correlation-aware sub-chunk shaping without being distorted by unmasked clouds or absorption lines.
+/// Robust strided lag-1 correlation probe (60th-percentile / MAD ratio) for sub-chunk shaping.
 fn probe_axis_correlations(
     data: &[u8],
     dtype: Dtype,
@@ -269,7 +167,6 @@ fn probe_axis_correlations(
 
     const MAX_PROBES: usize = 4096;
     let step = (num_elems / MAX_PROBES).max(1);
-
     let mut global_vals: Vec<f64> = Vec::with_capacity(MAX_PROBES.min(num_elems));
     let mut axis_diffs: Vec<Vec<f64>> = (0..ndim)
         .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
@@ -306,16 +203,20 @@ fn probe_axis_correlations(
         if let Some(x) = read_f64(idx) {
             global_vals.push(x);
             let mut rem = idx;
-            for d in 0..ndim {
+            let mut d = 0;
+            while d < ndim {
                 coord[d] = rem / strides[d];
                 rem %= strides[d];
+                d += 1;
             }
-            for d in 0..ndim {
+            let mut d = 0;
+            while d < ndim {
                 if coord[d] + 1 < shape[d]
                     && let Some(y) = read_f64(idx + strides[d])
                 {
                     axis_diffs[d].push((y - x).abs());
                 }
+                d += 1;
             }
         }
         idx += step;
@@ -328,7 +229,6 @@ fn probe_axis_correlations(
     let med = global_vals[global_vals.len() / 2];
     let mut abs_dev: Vec<f64> = global_vals.iter().map(|&v| (v - med).abs()).collect();
     abs_dev.sort_by(|a, b| a.total_cmp(b));
-    // Fall back to IQR/2 if median absolute deviation is zero (e.g. sparse/majority-constant array).
     let mad_global = {
         let m = abs_dev[abs_dev.len() / 2];
         if m > 0.0 {
@@ -348,25 +248,23 @@ fn probe_axis_correlations(
         return vec![1.0; ndim];
     }
 
-    for d in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         let diffs = &mut axis_diffs[d];
         if diffs.len() < 4 {
             rhos[d] = 0.0;
-            continue;
+        } else {
+            diffs.sort_by(|a, b| a.total_cmp(b));
+            let diff_scale = diffs[(diffs.len() * 6) / 10];
+            let ratio = diff_scale / mad_global;
+            rhos[d] = (1.0 - 0.5 * ratio * ratio).clamp(0.0, 1.0);
         }
-        diffs.sort_by(|a, b| a.total_cmp(b));
-        // Use 60th percentile (slightly above median so sparse 50%-zero fields still distinguish axes,
-        // while remaining completely immune to <= 35% bright cloud/outlier transitions).
-        let diff_scale = diffs[(diffs.len() * 6) / 10];
-        let ratio = diff_scale / mad_global;
-        // For Gaussian AR(1): MAD(y - x) / MAD(x) = sqrt(2 * (1 - rho)) => rho = 1 - 0.5 * ratio^2.
-        rhos[d] = (1.0 - 0.5 * ratio * ratio).clamp(0.0, 1.0);
+        d += 1;
     }
     rhos
 }
 
-/// Correlation-aware ND sub-chunk sizing: shrinks uncorrelated axes toward 1 and preserves
-/// highly correlated axes at longer lengths inside the `target_elems` L1 budget.
+/// Correlation-aware ND sub-chunk sizing.
 pub fn compute_subchunk_shape_corr_aware(
     data: &[u8],
     dtype: Dtype,
@@ -386,40 +284,46 @@ pub fn compute_subchunk_shape_corr_aware(
     let strides = compute_strides(shape);
     let rhos = probe_axis_correlations(data, dtype, shape, &strides, nodata);
 
-    // Compute per-axis desired relative length scale from |rho_d|.
     let mut weights = vec![1.0f64; ndim];
-    for d in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         let r = rhos[d].abs();
         if r < 0.15 {
-            // Weakly correlated / noisy axis (e.g. embedding dims): shrink aggressively toward 1.
             weights[d] = 0.05;
         } else {
             let rc = r.clamp(0.15, 0.998);
             weights[d] = (1.0 / (1.0 - rc)).sqrt();
         }
+        d += 1;
     }
 
     let target = target_elems.max(1) as u128;
     let mut sc = shape.to_vec();
     loop {
-        let prod: u128 = sc.iter().map(|&d| d as u128).product();
+        let mut prod: u128 = 1;
+        let mut i = 0;
+        while i < ndim {
+            prod = prod.saturating_mul(sc[i] as u128);
+            i += 1;
+        }
         if prod <= target {
             break;
         }
         let mut best_axis = None;
         let mut best_score = -1.0f64;
-        for d in 0..ndim {
-            if sc[d] <= 1 {
-                continue;
+        let mut d = 0;
+        while d < ndim {
+            if sc[d] > 1 {
+                let mut score = (sc[d] as f64) / weights[d];
+                if shape[d] <= 8 && rhos[d].abs() >= 0.20 {
+                    score *= 0.1;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_axis = Some(d);
+                }
             }
-            let mut score = (sc[d] as f64) / weights[d];
-            if shape[d] <= 8 && rhos[d].abs() >= 0.20 {
-                score *= 0.1;
-            }
-            if score > best_score {
-                best_score = score;
-                best_axis = Some(d);
-            }
+            d += 1;
         }
         let Some(ax) = best_axis else {
             break;
@@ -439,8 +343,8 @@ struct Layer {
 #[derive(Debug, Clone)]
 enum BodyPass {
     Identity,
-    Homogeneous(Ar2Coefs, Ma2Coefs),
-    Channel(Vec<i32>), // length = axis_len - 1, entry c-1 is d0[c]
+    Homogeneous(Ar2Coefs),
+    Channel(Vec<i32>),
 }
 
 #[derive(Debug, Clone)]
@@ -450,357 +354,259 @@ struct PassHeader {
     use_delta: bool,
     body: BodyPass,
     undiff_coefs: Option<Ar2Coefs>,
-    undiff_ma: Ma2Coefs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceKMode {
+    Single,
+    LastAxis,
+    FirstAxis,
+}
+
+#[inline]
+fn shape_product(slice: &[usize]) -> usize {
+    let mut p = 1usize;
+    let mut i = 0;
+    while i < slice.len() {
+        p *= slice[i];
+        i += 1;
+    }
+    p
 }
 
 fn layer_counts(vals: &[i64], valid: &[bool], eff_width: u32) -> ([u64; 65], usize) {
     let mut counts = [0u64; 65];
     let mut n_valid = 0usize;
-    for (&v, &ok) in vals.iter().zip(valid.iter()) {
-        if ok {
-            let d = signed_bit_depth(v).min(eff_width) as usize;
+    let mut i = 0;
+    while i < vals.len() {
+        if valid[i] {
+            let d = signed_bit_depth(vals[i]).min(eff_width) as usize;
             counts[d] += 1;
             n_valid += 1;
         }
+        i += 1;
     }
     (counts, n_valid)
 }
 
-fn coef_bit_cost(coefs: Ar2Coefs, shift: u32) -> u64 {
-    if coefs.c1 == 0 && coefs.c2 == 0 {
+#[inline]
+fn coef_bit_cost(coefs: Ar2Coefs) -> u64 {
+    if coefs.is_zero() {
         return 1;
     }
-    let k = shift.saturating_sub(1);
-    let w1 = shift + 2;
-    let w2 = shift + 1;
+    let k = COEF_SHIFT - 1;
+    let w1 = COEF_SHIFT + 2;
+    let w2 = COEF_SHIFT + 1;
     let d1 = signed_bit_depth(coefs.c1 as i64).min(w1);
     let d2 = signed_bit_depth(coefs.c2 as i64).min(w2);
-    1 + crate::subexp::signed_subexp_len(d1, k, w1) as u64
-        + crate::subexp::signed_subexp_len(d2, k, w2) as u64
+    1 + signed_subexp_len(d1, k, w1) as u64 + signed_subexp_len(d2, k, w2) as u64
 }
 
-fn write_ar2_coefs(writer: &mut BitWriter, coefs: Option<Ar2Coefs>, shift: u32) {
+fn write_ar2_coefs(writer: &mut BitWriter, coefs: Option<Ar2Coefs>) {
     match coefs {
         None => writer.write_bit(false),
-        Some(c) if c.c1 == 0 && c.c2 == 0 => writer.write_bit(false),
+        Some(c) if c.is_zero() => writer.write_bit(false),
         Some(c) => {
             writer.write_bit(true);
-            let k = shift.saturating_sub(1);
-            write_signed_subexp(writer, c.c1 as i64, k, shift + 2);
-            write_signed_subexp(writer, c.c2 as i64, k, shift + 1);
+            let k = COEF_SHIFT - 1;
+            write_signed_subexp(writer, c.c1 as i64, k, COEF_SHIFT + 2);
+            write_signed_subexp(writer, c.c2 as i64, k, COEF_SHIFT + 1);
         }
     }
 }
 
-fn read_ar2_coefs(reader: &mut BitReader<'_>, shift: u32) -> Result<Ar2Coefs, LpcompError> {
+fn read_ar2_coefs(reader: &mut BitReader<'_>) -> Result<Ar2Coefs, LpcompError> {
     if !reader.read_bit()? {
         return Ok(Ar2Coefs::default());
     }
-    let k = shift.saturating_sub(1);
-    let c1 = read_signed_subexp(reader, k, shift + 2)? as i32;
-    let c2 = read_signed_subexp(reader, k, shift + 1)? as i32;
-    Ok(sanitize_ar2(c1, c2, shift))
+    let k = COEF_SHIFT - 1;
+    let c1 = read_signed_subexp(reader, k, COEF_SHIFT + 2)? as i32;
+    let c2 = read_signed_subexp(reader, k, COEF_SHIFT + 1)? as i32;
+    Ok(sanitize_ar2(c1, c2))
 }
 
-fn ma_bit_cost(ma: Ma2Coefs, ma_order: usize, shift: u32) -> u64 {
-    if ma_order == 0 {
-        return 0;
-    }
-    if ma.is_zero() {
-        return 1;
-    }
-    let k = shift.saturating_sub(1);
-    let w1 = shift + 2;
-    let d1 = signed_bit_depth(ma.t1 as i64).min(w1);
-    if ma_order == 1 {
-        1 + crate::subexp::signed_subexp_len(d1, k, w1) as u64
-    } else {
-        let w2 = shift + 1;
-        let d2 = signed_bit_depth(ma.t2 as i64).min(w2);
-        1 + crate::subexp::signed_subexp_len(d1, k, w1) as u64
-            + crate::subexp::signed_subexp_len(d2, k, w2) as u64
-    }
-}
-
-fn write_ma_coefs(writer: &mut BitWriter, ma: Ma2Coefs, ma_order: usize, shift: u32) {
-    if ma_order == 0 {
-        return;
-    }
-    if ma.is_zero() {
-        writer.write_bit(false);
-        return;
-    }
-    writer.write_bit(true);
-    let k = shift.saturating_sub(1);
-    write_signed_subexp(writer, ma.t1 as i64, k, shift + 2);
-    if ma_order >= 2 {
-        write_signed_subexp(writer, ma.t2 as i64, k, shift + 1);
-    }
-}
-
-fn read_ma_coefs(
-    reader: &mut BitReader<'_>,
-    ma_order: usize,
-    shift: u32,
-) -> Result<Ma2Coefs, LpcompError> {
-    if ma_order == 0 || !reader.read_bit()? {
-        return Ok(Ma2Coefs::default());
-    }
-    let k = shift.saturating_sub(1);
-    let t1 = read_signed_subexp(reader, k, shift + 2)? as i32;
-    let t2 = if ma_order >= 2 {
-        read_signed_subexp(reader, k, shift + 1)? as i32
-    } else {
-        0
-    };
-    Ok(sanitize_ma2(t1, t2, shift))
-}
-
-/// Apply forward pure AR(2) / ARMA(2,2) pass in-place on `layer` along axis `p` of `eff_shape`.
-#[allow(clippy::too_many_arguments)]
 fn apply_ar2_forward_layer(
     layer: &mut Layer,
     eff_shape: &[usize],
     p: usize,
     coefs: Ar2Coefs,
-    ma: Ma2Coefs,
-    shift: u32,
     eff_width: u32,
-    shadow: ShadowMode,
 ) {
-    if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
+    if coefs.is_zero() {
         return;
     }
     let axis_len = eff_shape[p];
-    let inner: usize = eff_shape[p + 1..].iter().product();
+    let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
     let outer = layer.vals.len() / block;
-    for o in 0..outer {
+    let mut o = 0;
+    while o < outer {
         let base = o * block;
-        for i in 0..inner {
-            let mut st = Ar2State::with_ma(coefs, ma, shift, eff_width, shadow);
-            for t in 0..axis_len {
+        let mut i = 0;
+        while i < inner {
+            let mut st = Ar2State::new(coefs, eff_width);
+            let mut t = 0;
+            while t < axis_len {
                 let idx = base + t * inner + i;
                 if layer.valid[idx] {
                     layer.vals[idx] = st.encode_valid(layer.vals[idx]);
                 } else {
                     st.on_nodata();
                 }
+                t += 1;
             }
+            i += 1;
         }
+        o += 1;
     }
 }
 
-/// Apply inverse pure AR(2) / ARMA(2,2) pass in-place on `layer` along axis `p` of `eff_shape`.
-#[allow(clippy::too_many_arguments)]
 fn apply_ar2_inverse_layer(
     layer: &mut Layer,
     eff_shape: &[usize],
     p: usize,
     coefs: Ar2Coefs,
-    ma: Ma2Coefs,
-    shift: u32,
     eff_width: u32,
-    shadow: ShadowMode,
 ) {
-    if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
+    if coefs.is_zero() {
         return;
     }
     let axis_len = eff_shape[p];
-    let inner: usize = eff_shape[p + 1..].iter().product();
+    let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
     let outer = layer.vals.len() / block;
-    for o in 0..outer {
+    let mut o = 0;
+    while o < outer {
         let base = o * block;
-        for i in 0..inner {
-            let mut st = Ar2State::with_ma(coefs, ma, shift, eff_width, shadow);
-            for t in 0..axis_len {
+        let mut i = 0;
+        while i < inner {
+            let mut st = Ar2State::new(coefs, eff_width);
+            let mut t = 0;
+            while t < axis_len {
                 let idx = base + t * inner + i;
                 if layer.valid[idx] {
                     layer.vals[idx] = st.decode_valid(layer.vals[idx]);
                 } else {
                     st.on_nodata();
                 }
+                t += 1;
             }
+            i += 1;
         }
+        o += 1;
     }
 }
 
-/// Collect fibers from `layers` along axis `p` for ARMA fitting (capped to keep fitting fast).
-fn collect_body_fibers(
-    layers: &[Layer],
-    eff_shape: &[usize],
-    p: usize,
-) -> Vec<(Vec<i64>, Vec<bool>)> {
-    let axis_len = eff_shape[p];
-    let inner: usize = eff_shape[p + 1..].iter().product();
-    let block = axis_len * inner;
-    let mut fibers = Vec::new();
-    for layer in layers {
-        let outer = layer.vals.len() / block;
-        for o in 0..outer {
-            let base = o * block;
-            for i in 0..inner {
-                let mut fv = Vec::with_capacity(axis_len);
-                let mut fm = Vec::with_capacity(axis_len);
-                for t in 0..axis_len {
-                    let idx = base + t * inner + i;
-                    fv.push(layer.vals[idx]);
-                    fm.push(layer.valid[idx]);
-                }
-                fibers.push((fv, fm));
-            }
-        }
-    }
-    fibers
-}
-
-/// Collect first-order delta fibers from `undiff` along its leading axis for ARMA fitting.
-fn collect_delta_fibers(
-    undiff: &Layer,
-    axis_len: usize,
-    tail_len: usize,
-    eff_width: u32,
-) -> Vec<(Vec<i64>, Vec<bool>)> {
-    let mut fibers = Vec::with_capacity(tail_len);
-    for i in 0..tail_len {
-        let mut dv = Vec::with_capacity(axis_len.saturating_sub(1));
-        let mut dm = Vec::with_capacity(axis_len.saturating_sub(1));
-        let mut prev: Option<(usize, i64)> = None;
-        for t in 0..axis_len {
-            let idx = t * tail_len + i;
-            if undiff.valid[idx] {
-                if let Some((pt, pv)) = prev {
-                    if t == pt + 1 {
-                        dv.push(wrap_sub(undiff.vals[idx], pv, eff_width));
-                        dm.push(true);
-                    } else {
-                        dv.push(0);
-                        dm.push(false);
-                    }
-                }
-                prev = Some((t, undiff.vals[idx]));
-            } else if prev.is_some() {
-                dv.push(0);
-                dm.push(false);
-            }
-        }
-        if dv.len() >= 4 {
-            fibers.push((dv, dm));
-        }
-    }
-    fibers
-}
-
-/// Fit shared pure AR(2) coefficients across all layers along axis `p` of `eff_shape`.
-fn fit_body_ar2(
-    layers: &[Layer],
-    eff_shape: &[usize],
-    p: usize,
-    shift: u32,
-    interp_1gap: bool,
-) -> Ar2Coefs {
+fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize) -> Ar2Coefs {
     let axis_len = eff_shape[p];
     if axis_len < 3 {
         return Ar2Coefs::default();
     }
-    let inner: usize = eff_shape[p + 1..].iter().product();
+    let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
     let mut gram = Ar2Gram::new();
     let mut fvals = vec![0i64; axis_len];
     let mut fvalid = vec![false; axis_len];
-    for layer in layers {
+    let mut li = 0;
+    while li < layers.len() {
+        let layer = &layers[li];
         let outer = layer.vals.len() / block;
-        for o in 0..outer {
+        let mut o = 0;
+        while o < outer {
             let base = o * block;
-            for i in 0..inner {
-                for t in 0..axis_len {
+            let mut i = 0;
+            while i < inner {
+                let mut t = 0;
+                while t < axis_len {
                     let idx = base + t * inner + i;
                     fvals[t] = layer.vals[idx];
                     fvalid[t] = layer.valid[idx];
+                    t += 1;
                 }
-                gram.push_fiber(&fvals, &fvalid, interp_1gap);
+                gram.push_fiber(&fvals, &fvalid, true);
+                i += 1;
             }
+            o += 1;
         }
+        li += 1;
     }
-    gram.solve(shift)
+    gram.solve()
 }
 
-/// Fit per-slice cross-gain `d0[1..C]` on the last axis `p == m - 1` across `layers`.
-fn fit_channel_gains(layers: &[Layer], c_len: usize, shift: u32) -> Vec<i32> {
+fn fit_channel_gains(layers: &[Layer], c_len: usize) -> Vec<i32> {
     let mut gains = vec![0i32; c_len - 1];
     let mut prev_v = Vec::new();
     let mut prev_m = Vec::new();
     let mut cur_v = Vec::new();
     let mut cur_m = Vec::new();
-    for c in 1..c_len {
+    let mut c = 1;
+    while c < c_len {
         prev_v.clear();
         prev_m.clear();
         cur_v.clear();
         cur_m.clear();
-        for layer in layers {
+        let mut li = 0;
+        while li < layers.len() {
+            let layer = &layers[li];
             let outer = layer.vals.len() / c_len;
-            for o in 0..outer {
+            let mut o = 0;
+            while o < outer {
                 let base = o * c_len;
                 prev_v.push(layer.vals[base + c - 1]);
                 prev_m.push(layer.valid[base + c - 1]);
                 cur_v.push(layer.vals[base + c]);
                 cur_m.push(layer.valid[base + c]);
+                o += 1;
             }
+            li += 1;
         }
-        gains[c - 1] = fit_cross_gain(&prev_v, &prev_m, &cur_v, &cur_m, shift);
+        gains[c - 1] = fit_cross_gain(&prev_v, &prev_m, &cur_v, &cur_m);
+        c += 1;
     }
     gains
 }
 
-fn apply_channel_forward_layer(
-    layer: &mut Layer,
-    c_len: usize,
-    gains: &[i32],
-    shift: u32,
-    eff_width: u32,
-) {
+fn apply_channel_forward_layer(layer: &mut Layer, c_len: usize, gains: &[i32], eff_width: u32) {
     let outer = layer.vals.len() / c_len;
-    for o in 0..outer {
+    let mut o = 0;
+    while o < outer {
         let base = o * c_len;
-        for c in (1..c_len).rev() {
+        let mut c = c_len;
+        while c > 1 {
+            c -= 1;
             let g = gains[c - 1];
             if g != 0 && layer.valid[base + c] && layer.valid[base + c - 1] {
-                let pred = predict_gain(layer.vals[base + c - 1], g, shift, eff_width);
+                let pred = predict_gain(layer.vals[base + c - 1], g, eff_width);
                 layer.vals[base + c] = wrap_sub(layer.vals[base + c], pred, eff_width);
             }
         }
+        o += 1;
     }
 }
 
-fn apply_channel_inverse_layer(
-    layer: &mut Layer,
-    c_len: usize,
-    gains: &[i32],
-    shift: u32,
-    eff_width: u32,
-) {
+fn apply_channel_inverse_layer(layer: &mut Layer, c_len: usize, gains: &[i32], eff_width: u32) {
     let outer = layer.vals.len() / c_len;
-    for o in 0..outer {
+    let mut o = 0;
+    while o < outer {
         let base = o * c_len;
-        for c in 1..c_len {
+        let mut c = 1;
+        while c < c_len {
             let g = gains[c - 1];
             if g != 0 && layer.valid[base + c] && layer.valid[base + c - 1] {
-                let pred = predict_gain(layer.vals[base + c - 1], g, shift, eff_width);
+                let pred = predict_gain(layer.vals[base + c - 1], g, eff_width);
                 layer.vals[base + c] = wrap_add(layer.vals[base + c], pred, eff_width);
             }
+            c += 1;
         }
+        o += 1;
     }
 }
 
-/// Fit delta-domain AR(2) coefficients for `undiff` along its leading axis `eff_shape[p]`.
 fn fit_undiff_delta_ar2(
     undiff: &Layer,
     axis_len: usize,
     tail_len: usize,
-    shift: u32,
     eff_width: u32,
-    interp_1gap: bool,
 ) -> Ar2Coefs {
     if axis_len < 4 || axis_len * tail_len < 16 {
         return Ar2Coefs::default();
@@ -808,77 +614,79 @@ fn fit_undiff_delta_ar2(
     let mut gram = Ar2Gram::new();
     let mut fvals = vec![0i64; axis_len];
     let mut fvalid = vec![false; axis_len];
-    for i in 0..tail_len {
-        for t in 0..axis_len {
+    let mut i = 0;
+    while i < tail_len {
+        let mut t = 0;
+        while t < axis_len {
             let idx = t * tail_len + i;
             fvals[t] = undiff.vals[idx];
             fvalid[t] = undiff.valid[idx];
+            t += 1;
         }
-        gram.push_delta_fiber(&fvals, &fvalid, eff_width, interp_1gap);
+        gram.push_delta_fiber(&fvals, &fvalid, eff_width, true);
+        i += 1;
     }
-    gram.solve(shift)
+    gram.solve()
 }
 
-/// Peel `undiff` (leading axis length `axis_len`, inner stride `tail_len`) into
-/// `(next_undiff, body_p)` using Anchor + Delta + ARMA(2,2) / AR(2).
-#[allow(clippy::too_many_arguments)]
 fn peel_undiff_forward(
     undiff: &Layer,
     p: usize,
     axis_len: usize,
     tail_len: usize,
     coefs: Ar2Coefs,
-    ma: Ma2Coefs,
-    shift: u32,
     eff_width: u32,
-    shadow: ShadowMode,
 ) -> (Layer, Layer) {
     let mut next_vals = vec![0i64; tail_len];
     let mut next_valid = vec![false; tail_len];
     let mut body_vals = vec![0i64; axis_len * tail_len];
     let mut body_valid = vec![false; axis_len * tail_len];
 
-    for i in 0..tail_len {
+    let mut i = 0;
+    while i < tail_len {
         let mut first_t = None;
-        for t in 0..axis_len {
+        let mut t = 0;
+        while t < axis_len {
             if undiff.valid[t * tail_len + i] {
                 first_t = Some(t);
                 break;
             }
+            t += 1;
         }
-        let Some(t0) = first_t else {
-            continue;
-        };
-        let anchor = undiff.vals[t0 * tail_len + i];
-        next_vals[i] = anchor;
-        next_valid[i] = true;
-        let mut st = DeltaAr2State::with_ma(anchor, coefs, ma, shift, eff_width, shadow);
-        for t in (t0 + 1)..axis_len {
-            let idx = t * tail_len + i;
-            if undiff.valid[idx] {
-                body_vals[idx] = st.encode_valid(undiff.vals[idx]);
-                body_valid[idx] = true;
-            } else {
-                st.on_nodata();
+        if let Some(t0) = first_t {
+            let anchor = undiff.vals[t0 * tail_len + i];
+            next_vals[i] = anchor;
+            next_valid[i] = true;
+            let mut st = DeltaAr2State::new(anchor, coefs, eff_width);
+            let mut t = t0 + 1;
+            while t < axis_len {
+                let idx = t * tail_len + i;
+                if undiff.valid[idx] {
+                    body_vals[idx] = st.encode_valid(undiff.vals[idx]);
+                    body_valid[idx] = true;
+                } else {
+                    st.on_nodata();
+                }
+                t += 1;
             }
         }
+        i += 1;
     }
 
-    let next_undiff = Layer {
-        start_axis: p + 1,
-        vals: next_vals,
-        valid: next_valid,
-    };
-    let body_p = Layer {
-        start_axis: p,
-        vals: body_vals,
-        valid: body_valid,
-    };
-    (next_undiff, body_p)
+    (
+        Layer {
+            start_axis: p + 1,
+            vals: next_vals,
+            valid: next_valid,
+        },
+        Layer {
+            start_axis: p,
+            vals: body_vals,
+            valid: body_valid,
+        },
+    )
 }
 
-/// Invert `peel_undiff_forward`, reconstructing `prev_undiff` from `(next_undiff, body_p)`
-/// using the known validity mask `prev_valid`.
 #[allow(clippy::too_many_arguments)]
 fn peel_undiff_inverse(
     next_undiff: &Layer,
@@ -888,37 +696,38 @@ fn peel_undiff_inverse(
     axis_len: usize,
     tail_len: usize,
     coefs: Ar2Coefs,
-    ma: Ma2Coefs,
-    shift: u32,
     eff_width: u32,
-    shadow: ShadowMode,
 ) -> Layer {
     let mut prev_vals = vec![0i64; axis_len * tail_len];
-    for i in 0..tail_len {
-        if !next_undiff.valid[i] {
-            continue;
-        }
-        let mut first_t = None;
-        for t in 0..axis_len {
-            if prev_valid[t * tail_len + i] {
-                first_t = Some(t);
-                break;
+    let mut i = 0;
+    while i < tail_len {
+        if next_undiff.valid[i] {
+            let mut first_t = None;
+            let mut t = 0;
+            while t < axis_len {
+                if prev_valid[t * tail_len + i] {
+                    first_t = Some(t);
+                    break;
+                }
+                t += 1;
+            }
+            if let Some(t0) = first_t {
+                let anchor = next_undiff.vals[i];
+                prev_vals[t0 * tail_len + i] = anchor;
+                let mut st = DeltaAr2State::new(anchor, coefs, eff_width);
+                let mut t = t0 + 1;
+                while t < axis_len {
+                    let idx = t * tail_len + i;
+                    if prev_valid[idx] {
+                        prev_vals[idx] = st.decode_valid(body_p.vals[idx]);
+                    } else {
+                        st.on_nodata();
+                    }
+                    t += 1;
+                }
             }
         }
-        let Some(t0) = first_t else {
-            continue;
-        };
-        let anchor = next_undiff.vals[i];
-        prev_vals[t0 * tail_len + i] = anchor;
-        let mut st = DeltaAr2State::with_ma(anchor, coefs, ma, shift, eff_width, shadow);
-        for t in (t0 + 1)..axis_len {
-            let idx = t * tail_len + i;
-            if prev_valid[idx] {
-                prev_vals[idx] = st.decode_valid(body_p.vals[idx]);
-            } else {
-                st.on_nodata();
-            }
-        }
+        i += 1;
     }
     Layer {
         start_axis: p,
@@ -927,130 +736,238 @@ fn peel_undiff_inverse(
     }
 }
 
-/// Bit cost of delta-coding `dk = k_cur - k_prev` for per-slice `k[c]`.
 #[inline]
 fn slice_k_delta_len(dk: i64, k_hdr_bits: u32) -> u64 {
     let w = (k_hdr_bits + 1).max(2);
     let d = signed_bit_depth(dk).min(w);
-    crate::subexp::signed_subexp_len(d, 1.min(w - 1), w) as u64
+    signed_subexp_len(d, 1.min(w - 1), w) as u64
 }
 
-/// Layer residual `k`-grouping mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SliceKMode {
-    Single,
-    LastAxis,
-    FirstAxis,
+/// Evaluate optimal Rice+Esc `(best_k, best_body_bits)` for a strided slice of a layer.
+fn best_rice_esc_strided(
+    vals: &[i64],
+    valid: &[bool],
+    start: usize,
+    stride: usize,
+    count: usize,
+    width: u32,
+    k_hint: u32,
+) -> (u32, u64) {
+    let k_lo = k_hint.saturating_sub(2);
+    let k_hi = (k_hint + 1).min(width - 1);
+    let n_cands = (k_hi - k_lo + 1) as usize;
+    let mut totals = [0u64; 4];
+    let esc_len = RICE_ESCAPE_CAP as u64 + width as u64;
+    let cap = RICE_ESCAPE_CAP as u64;
+
+    let mut step = 0;
+    let mut idx = start;
+    while step < count {
+        if valid[idx] {
+            let z = zigzag_encode(vals[idx]);
+            let mut c = 0;
+            while c < n_cands {
+                let k = k_lo + c as u32;
+                let q = z >> k;
+                totals[c] += if q < cap { q + 1 + k as u64 } else { esc_len };
+                c += 1;
+            }
+        }
+        idx += stride;
+        step += 1;
+    }
+    let mut best_k = k_lo;
+    let mut best_bits = totals[0];
+    let mut c = 1;
+    while c < n_cands {
+        if totals[c] < best_bits {
+            best_bits = totals[c];
+            best_k = k_lo + c as u32;
+        }
+        c += 1;
+    }
+    (best_k, best_bits)
 }
 
-/// Evaluate the bit cost of encoding one layer with single `k`, per-slice `k` on the last axis,
-/// or per-slice `k` on the layer's leading axis (`layer.start_axis`).
+/// Evaluate optimal `(use_rice, slice_mode, ks, total_bits)` for one dense residual layer.
 fn choose_layer_entropy(
     layer: &Layer,
     eff_shape: &[usize],
     eff_width: u32,
-    k_min_eff: u32,
-    allow_per_slice_k: bool,
-) -> (SliceKMode, Vec<u32>, u64) {
-    let k_hdr = k_header_bits(eff_width, k_min_eff);
+) -> (bool, SliceKMode, Vec<u32>, u64) {
+    let k_hdr = k_header_bits(eff_width, 0);
     let (counts, n_valid) = layer_counts(&layer.vals, &layer.valid, eff_width);
     if n_valid == 0 {
-        return (SliceKMode::Single, vec![k_min_eff], 0);
+        return (false, SliceKMode::Single, vec![0], 0);
     }
     let layer_shape = &eff_shape[layer.start_axis..];
     let first_len = layer_shape.first().copied().unwrap_or(1);
     let last_len = layer_shape.last().copied().unwrap_or(1);
-    let can_last = allow_per_slice_k && last_len >= 2 && last_len <= MAX_PER_SLICE_K;
-    let can_first =
-        allow_per_slice_k && layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
-    let mode_hdr_bits: u64 = if can_last && can_first {
-        2
-    } else if can_last || can_first {
-        1
-    } else {
-        0
-    };
+    let can_last = last_len >= 2 && last_len <= MAX_PER_SLICE_K;
+    let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
+    // 1 bit `use_rice` + mode_hdr_bits
+    let mode_hdr_bits: u64 = 1
+        + if can_last && can_first {
+            2
+        } else if can_last || can_first {
+            1
+        } else {
+            0
+        };
 
-    let (single_k, single_body) = best_signed_subexp_k(&counts, eff_width, k_min_eff);
+    let (single_k, single_body) = best_signed_subexp_k(&counts, eff_width, 0);
+    let mut best_rice = false;
     let mut best_mode = SliceKMode::Single;
     let mut best_ks = vec![single_k];
     let mut best_total = mode_hdr_bits + k_hdr as u64 + single_body;
+
+    // Also test Rice+Esc for Single mode.
+    let (rk_single, rbody_single) =
+        best_rice_esc_k(&layer.vals, &layer.valid, eff_width, single_k);
+    let rtotal_single = mode_hdr_bits + k_hdr as u64 + rbody_single;
+    if rtotal_single < best_total {
+        best_rice = true;
+        best_mode = SliceKMode::Single;
+        best_ks = vec![rk_single];
+        best_total = rtotal_single;
+    }
 
     let mut s_counts = [0u64; 65];
 
     if can_last {
         let outer = layer.vals.len() / last_len;
-        let mut slice_ks = vec![k_min_eff; last_len];
-        let mut total = mode_hdr_bits;
-        let mut prev_k: Option<u32> = None;
-        for c in 0..last_len {
+        let mut sub_ks = vec![0u32; last_len];
+        let mut rice_ks = vec![0u32; last_len];
+        let mut sub_total = mode_hdr_bits;
+        let mut rice_total = mode_hdr_bits;
+        let mut prev_sub_k: Option<u32> = None;
+        let mut prev_rice_k: Option<u32> = None;
+        let mut c = 0;
+        while c < last_len {
             s_counts.fill(0);
             let mut s_valid = 0usize;
-            for o in 0..outer {
+            let mut o = 0;
+            while o < outer {
                 let idx = o * last_len + c;
                 if layer.valid[idx] {
                     let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
                     s_counts[d] += 1;
                     s_valid += 1;
                 }
+                o += 1;
             }
             if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
-                slice_ks[c] = kc;
-                let hdr_cost = match prev_k {
+                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, 0);
+                sub_ks[c] = kc;
+                let hdr_cost = match prev_sub_k {
                     None => k_hdr as u64,
                     Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
                 };
-                prev_k = Some(kc);
-                total += hdr_cost + bc;
+                prev_sub_k = Some(kc);
+                sub_total += hdr_cost + bc;
+
+                let (rk, rb) = best_rice_esc_strided(
+                    &layer.vals,
+                    &layer.valid,
+                    c,
+                    last_len,
+                    outer,
+                    eff_width,
+                    kc,
+                );
+                rice_ks[c] = rk;
+                let rhdr_cost = match prev_rice_k {
+                    None => k_hdr as u64,
+                    Some(pk) => slice_k_delta_len(rk as i64 - pk as i64, k_hdr),
+                };
+                prev_rice_k = Some(rk);
+                rice_total += rhdr_cost + rb;
             }
+            c += 1;
         }
-        if total < best_total {
+        if sub_total < best_total {
+            best_rice = false;
             best_mode = SliceKMode::LastAxis;
-            best_ks = slice_ks;
-            best_total = total;
+            best_ks = sub_ks;
+            best_total = sub_total;
+        }
+        if rice_total < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::LastAxis;
+            best_ks = rice_ks;
+            best_total = rice_total;
         }
     }
 
     if can_first {
         let inner = layer.vals.len() / first_len;
-        let mut slice_ks = vec![k_min_eff; first_len];
-        let mut total = mode_hdr_bits;
-        let mut prev_k: Option<u32> = None;
-        for s in 0..first_len {
+        let mut sub_ks = vec![0u32; first_len];
+        let mut rice_ks = vec![0u32; first_len];
+        let mut sub_total = mode_hdr_bits;
+        let mut rice_total = mode_hdr_bits;
+        let mut prev_sub_k: Option<u32> = None;
+        let mut prev_rice_k: Option<u32> = None;
+        let mut s = 0;
+        while s < first_len {
             s_counts.fill(0);
             let mut s_valid = 0usize;
             let base = s * inner;
-            for i in 0..inner {
+            let mut i = 0;
+            while i < inner {
                 let idx = base + i;
                 if layer.valid[idx] {
                     let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
                     s_counts[d] += 1;
                     s_valid += 1;
                 }
+                i += 1;
             }
             if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
-                slice_ks[s] = kc;
-                let hdr_cost = match prev_k {
+                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, 0);
+                sub_ks[s] = kc;
+                let hdr_cost = match prev_sub_k {
                     None => k_hdr as u64,
                     Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
                 };
-                prev_k = Some(kc);
-                total += hdr_cost + bc;
+                prev_sub_k = Some(kc);
+                sub_total += hdr_cost + bc;
+
+                let (rk, rb) = best_rice_esc_strided(
+                    &layer.vals,
+                    &layer.valid,
+                    base,
+                    1,
+                    inner,
+                    eff_width,
+                    kc,
+                );
+                rice_ks[s] = rk;
+                let rhdr_cost = match prev_rice_k {
+                    None => k_hdr as u64,
+                    Some(pk) => slice_k_delta_len(rk as i64 - pk as i64, k_hdr),
+                };
+                prev_rice_k = Some(rk);
+                rice_total += rhdr_cost + rb;
             }
+            s += 1;
         }
-        if total < best_total {
+        if sub_total < best_total {
+            best_rice = false;
             best_mode = SliceKMode::FirstAxis;
-            best_ks = slice_ks;
-            best_total = total;
+            best_ks = sub_ks;
+            best_total = sub_total;
+        }
+        if rice_total < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::FirstAxis;
+            best_ks = rice_ks;
+            best_total = rice_total;
         }
     }
 
-    (best_mode, best_ks, best_total)
+    (best_rice, best_mode, best_ks, best_total)
 }
 
-/// Helper to copy all bits written to `src` into `dst`.
 fn copy_bitwriter(dst: &mut BitWriter, src: BitWriter) {
     let bit_len = src.bit_len();
     let bytes = src.finish();
@@ -1071,34 +988,35 @@ fn copy_bitwriter(dst: &mut BitWriter, src: BitWriter) {
     }
 }
 
-/// Boyer-Moore majority vote over valid elements: returns `Some((bg_raw, bg_count))` if a single
-/// raw bit pattern accounts for strictly more than 50% (and < 100%) of valid elements.
 fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u64, usize)> {
     let mut cand = 0u64;
     let mut vote = 0usize;
     let mut n_valid = 0usize;
-    for (&r, &ok) in raw.iter().zip(valid.iter()) {
-        if !ok {
-            continue;
+    let mut i = 0;
+    while i < raw.len() {
+        if valid[i] {
+            n_valid += 1;
+            if vote == 0 {
+                cand = raw[i];
+                vote = 1;
+            } else if raw[i] == cand {
+                vote += 1;
+            } else {
+                vote -= 1;
+            }
         }
-        n_valid += 1;
-        if vote == 0 {
-            cand = r;
-            vote = 1;
-        } else if r == cand {
-            vote += 1;
-        } else {
-            vote -= 1;
-        }
+        i += 1;
     }
     if n_valid < 32 || vote == 0 {
         return None;
     }
     let mut count = 0usize;
-    for (&r, &ok) in raw.iter().zip(valid.iter()) {
-        if ok && r == cand {
+    let mut j = 0;
+    while j < raw.len() {
+        if valid[j] && raw[j] == cand {
             count += 1;
         }
+        j += 1;
     }
     if count * 2 > n_valid && count < n_valid {
         Some((cand, count))
@@ -1107,8 +1025,6 @@ fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u64, usize)>
     }
 }
 
-/// Encode the LP payload for one sub-chunk (already mapped to `vals`/`valid` in `eff_shape`)
-/// into `writer` (starting after the 2-bit `SC_MODE_LP` flag).
 #[allow(clippy::too_many_arguments)]
 fn encode_subchunk_lp_body(
     writer: &mut BitWriter,
@@ -1123,72 +1039,55 @@ fn encode_subchunk_lp_body(
     nan_payloads: &[u64],
     ulp_errs: &[i64],
     has_nodata: bool,
-    config: &EncodeConfig,
-    bd: &mut BitBreakdown,
+    nodata: NodataValue,
 ) {
     let m = eff_shape.len();
-    let shift = config.coef_shift;
-    let ma_order = config.kalman_ma.order();
-    let k_min_eff = config.k_min.min(eff_width - 1);
-    let k_hdr_bits = k_header_bits(eff_width, k_min_eff);
+    let k_hdr_bits = k_header_bits(eff_width, 0);
 
-    let b0 = writer.bit_len();
     writer.write_bit(has_nodata);
-    bd.sc_mode_bits += writer.bit_len() - b0;
     if has_nodata {
-        let bm = writer.bit_len();
-        encode_mask(writer, nodata_valid, eff_shape, config.mask_coding);
-        bd.mask_bits += writer.bit_len() - bm;
+        encode_mask(writer, nodata_valid, eff_shape);
     }
 
-    if config.dominant_bg {
-        let bbg = writer.bit_len();
-        if let Some(bg) = bg_raw {
-            writer.write_bit(true);
-            writer.write_bits(bg, dtype.bit_width());
-            bd.bg_meta_bits += writer.bit_len() - bbg;
-            let bm = writer.bit_len();
-            encode_mask(writer, &eff_valid, eff_shape, config.mask_coding);
-            bd.mask_bits += writer.bit_len() - bm;
-        } else {
-            writer.write_bit(false);
-            bd.bg_meta_bits += writer.bit_len() - bbg;
-        }
+    if let Some(bg) = bg_raw {
+        writer.write_bit(true);
+        writer.write_bits(bg, dtype.bit_width());
+        encode_mask(writer, &eff_valid, eff_shape);
+    } else {
+        writer.write_bit(false);
     }
 
     if let Some(fmeta) = float_meta {
-        let bf = writer.bit_len();
-        let has_nan_nodata = has_nodata && matches!(config.nodata, NodataValue::FloatNaN);
+        let has_nan_nodata = has_nodata && matches!(nodata, NodataValue::FloatNaN);
         fmeta.write(writer, dtype, has_nan_nodata);
-        bd.float_meta_bits += writer.bit_len() - bf;
         if has_nan_nodata && !fmeta.all_nans_canonical {
-            let br = writer.bit_len();
             let w = dtype.bit_width();
-            for &bits in nan_payloads {
-                writer.write_bits(bits, w);
+            let mut i = 0;
+            while i < nan_payloads.len() {
+                writer.write_bits(nan_payloads[i], w);
+                i += 1;
             }
-            bd.residual_bits += writer.bit_len() - br;
         }
-        if fmeta.kind == FloatEncodingKind::DecimalScale && !fmeta.all_ulp_zero {
+        if fmeta.is_decimal_scale && !fmeta.all_ulp_zero {
             let w = dtype.bit_width();
             let mut ucounts = [0u64; 65];
-            for (&e, &ok) in ulp_errs.iter().zip(eff_valid.iter()) {
-                if ok {
-                    let d = signed_bit_depth(e).min(w) as usize;
+            let mut i = 0;
+            while i < ulp_errs.len() {
+                if eff_valid[i] {
+                    let d = signed_bit_depth(ulp_errs[i]).min(w) as usize;
                     ucounts[d] += 1;
                 }
+                i += 1;
             }
             let (k_ulp, _) = best_signed_subexp_k(&ucounts, w, 0);
-            let bk = writer.bit_len();
             writer.write_bits(k_ulp as u64, k_header_bits(w, 0));
-            bd.k_hdr_bits += writer.bit_len() - bk;
-            let br = writer.bit_len();
-            for (&e, &ok) in ulp_errs.iter().zip(eff_valid.iter()) {
-                if ok {
-                    write_signed_subexp(writer, e, k_ulp, w);
+            let mut j = 0;
+            while j < ulp_errs.len() {
+                if eff_valid[j] {
+                    write_signed_subexp(writer, ulp_errs[j], k_ulp, w);
                 }
+                j += 1;
             }
-            bd.residual_bits += writer.bit_len() - br;
         }
     }
 
@@ -1200,9 +1099,10 @@ fn encode_subchunk_lp_body(
     let mut diff_layers: Vec<Layer> = Vec::new();
     let mut headers: Vec<PassHeader> = Vec::with_capacity(m);
 
-    for p in 0..m {
+    let mut p = 0;
+    while p < m {
         let axis_len = eff_shape[p];
-        let tail_len: usize = eff_shape[p + 1..].iter().product();
+        let tail_len = shape_product(&eff_shape[p + 1..]);
         if axis_len <= 1 {
             if let Some(ref mut u) = undiff {
                 u.start_axis = p + 1;
@@ -1213,147 +1113,76 @@ fn encode_subchunk_lp_body(
                 use_delta: false,
                 body: BodyPass::Identity,
                 undiff_coefs: None,
-                undiff_ma: Ma2Coefs::default(),
             });
+            p += 1;
             continue;
         }
 
-        // Helper to fit homogeneous AR(2) vs steady-state Kalman ARMA(2, ma_order) on `diff_layers`.
-        let fit_best_body_homo = |layers: &[Layer]| -> (Ar2Coefs, Ma2Coefs, Vec<Layer>, u64) {
-            let coefs_ar = fit_body_ar2(layers, eff_shape, p, shift, config.ols_interp_1gap);
-            let mut best_layers = layers.to_vec();
-            for l in &mut best_layers {
-                apply_ar2_forward_layer(
-                    l,
-                    eff_shape,
-                    p,
-                    coefs_ar,
-                    Ma2Coefs::default(),
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
-            }
-            let mut best_ar = coefs_ar;
-            let mut best_ma = Ma2Coefs::default();
-            let mut best_cost: u64 = coef_bit_cost(coefs_ar, shift)
-                + ma_bit_cost(Ma2Coefs::default(), ma_order, shift)
-                + best_layers
-                    .iter()
-                    .map(|l| {
-                        let (cnt, nv) = layer_counts(&l.vals, &l.valid, eff_width);
-                        if nv == 0 {
-                            0
-                        } else {
-                            best_signed_subexp_k(&cnt, eff_width, k_min_eff).1
-                        }
-                    })
-                    .sum::<u64>();
-
-            if ma_order > 0 && axis_len >= 4 {
-                let fibers = collect_body_fibers(layers, eff_shape, p);
-                let (c_arma, ma_arma) = fit_arma2_fibers(&fibers, ma_order, shift);
-                if !ma_arma.is_zero() {
-                    let mut trial = layers.to_vec();
-                    for l in &mut trial {
-                        apply_ar2_forward_layer(
-                            l,
-                            eff_shape,
-                            p,
-                            c_arma,
-                            ma_arma,
-                            shift,
-                            eff_width,
-                            config.shadow_mode,
-                        );
-                    }
-                    let cost: u64 = coef_bit_cost(c_arma, shift)
-                        + ma_bit_cost(ma_arma, ma_order, shift)
-                        + trial
-                            .iter()
-                            .map(|l| {
-                                let (cnt, nv) = layer_counts(&l.vals, &l.valid, eff_width);
-                                if nv == 0 {
-                                    0
-                                } else {
-                                    best_signed_subexp_k(&cnt, eff_width, k_min_eff).1
-                                }
-                            })
-                            .sum::<u64>();
-                    if cost < best_cost {
-                        best_ar = c_arma;
-                        best_ma = ma_arma;
-                        best_layers = trial;
-                        best_cost = cost;
-                    }
-                }
-            }
-            (best_ar, best_ma, best_layers, best_cost)
-        };
-
         // 1. Transform already-differentiated layers along axis p.
-        let can_channel = p + 1 == m
-            && axis_len <= MAX_CHANNEL_SLICES
-            && !diff_layers.is_empty()
-            && !matches!(config.channel_mode, ChannelMode::Off);
-
+        let can_channel = p + 1 == m && axis_len <= MAX_CHANNEL_SLICES && !diff_layers.is_empty();
         let body_pass = if diff_layers.is_empty() {
             BodyPass::Identity
         } else if !can_channel {
-            let (coefs, ma, transformed, _) = fit_best_body_homo(&diff_layers);
-            diff_layers = transformed;
-            if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
+            let coefs = fit_body_ar2(&diff_layers, eff_shape, p);
+            if coefs.is_zero() {
                 BodyPass::Identity
             } else {
-                BodyPass::Homogeneous(coefs, ma)
+                let mut li = 0;
+                while li < diff_layers.len() {
+                    apply_ar2_forward_layer(&mut diff_layers[li], eff_shape, p, coefs, eff_width);
+                    li += 1;
+                }
+                BodyPass::Homogeneous(coefs)
             }
-        } else if matches!(config.channel_mode, ChannelMode::Force) {
-            let gains = fit_channel_gains(&diff_layers, axis_len, shift);
-            for layer in &mut diff_layers {
-                apply_channel_forward_layer(layer, axis_len, &gains, shift, eff_width);
-            }
-            BodyPass::Channel(gains)
         } else {
-            // Auto: compare homogeneous AR(2)/ARMA vs per-slice cross-gain on `diff_layers`.
-            let (coefs_h, ma_h, trial_h, _) = fit_best_body_homo(&diff_layers);
-            let cost_h: u64 = coef_bit_cost(coefs_h, shift)
-                + ma_bit_cost(ma_h, ma_order, shift)
-                + trial_h
-                    .iter()
-                    .map(|l| choose_layer_entropy(l, eff_shape, eff_width, k_min_eff, true).2)
-                    .sum::<u64>();
-
-            let gains = fit_channel_gains(&diff_layers, axis_len, shift);
-            let mut trial_c = diff_layers.clone();
-            for layer in &mut trial_c {
-                apply_channel_forward_layer(layer, axis_len, &gains, shift, eff_width);
+            let coefs_h = fit_body_ar2(&diff_layers, eff_shape, p);
+            let mut trial_h = diff_layers.clone();
+            let mut li = 0;
+            while li < trial_h.len() {
+                apply_ar2_forward_layer(&mut trial_h[li], eff_shape, p, coefs_h, eff_width);
+                li += 1;
             }
-            let gain_hdr: u64 = gains
-                .iter()
-                .map(|&g| {
-                    if g == 0 {
-                        1
-                    } else {
-                        let d = signed_bit_depth(g as i64).min(shift + 3);
-                        1 + crate::subexp::signed_subexp_len(d, shift, shift + 3) as u64
-                    }
-                })
-                .sum();
-            let cost_c: u64 = gain_hdr
-                + trial_c
-                    .iter()
-                    .map(|l| choose_layer_entropy(l, eff_shape, eff_width, k_min_eff, true).2)
-                    .sum::<u64>();
+            let mut cost_h = coef_bit_cost(coefs_h);
+            let mut li = 0;
+            while li < trial_h.len() {
+                cost_h += choose_layer_entropy(&trial_h[li], eff_shape, eff_width).3;
+                li += 1;
+            }
+
+            let gains = fit_channel_gains(&diff_layers, axis_len);
+            let mut trial_c = diff_layers.clone();
+            let mut li = 0;
+            while li < trial_c.len() {
+                apply_channel_forward_layer(&mut trial_c[li], axis_len, &gains, eff_width);
+                li += 1;
+            }
+            let mut cost_c = 0u64;
+            let mut gi = 0;
+            while gi < gains.len() {
+                let g = gains[gi];
+                if g == 0 {
+                    cost_c += 1;
+                } else {
+                    let d = signed_bit_depth(g as i64).min(COEF_SHIFT + 3);
+                    cost_c += 1 + signed_subexp_len(d, COEF_SHIFT, COEF_SHIFT + 3) as u64;
+                }
+                gi += 1;
+            }
+            let mut li = 0;
+            while li < trial_c.len() {
+                cost_c += choose_layer_entropy(&trial_c[li], eff_shape, eff_width).3;
+                li += 1;
+            }
 
             if cost_c < cost_h {
                 diff_layers = trial_c;
                 BodyPass::Channel(gains)
             } else {
                 diff_layers = trial_h;
-                if coefs_h.c1 == 0 && coefs_h.c2 == 0 && ma_h.is_zero() {
+                if coefs_h.is_zero() {
                     BodyPass::Identity
                 } else {
-                    BodyPass::Homogeneous(coefs_h, ma_h)
+                    BodyPass::Homogeneous(coefs_h)
                 }
             }
         };
@@ -1362,186 +1191,91 @@ fn encode_subchunk_lp_body(
         let mut has_undiff_here = false;
         let mut use_delta = false;
         let mut undiff_coefs = None;
-        let mut undiff_ma = Ma2Coefs::default();
 
         if let Some(u) = undiff.take() {
             has_undiff_here = true;
-            // Fit OLS delta-domain AR(2), exact 2nd-order difference (c1 = D, c2 = 0),
-            // and (when kalman_ma != Off) ARMA(2, ma_order) + Local-Level Kalman candidates.
-            let best_delta_coefs = |u_layer: &Layer| -> (Ar2Coefs, Ma2Coefs, Layer, Layer, u64) {
-                let eval_cand = |c: Ar2Coefs, ma: Ma2Coefs| -> (Layer, Layer, u64) {
-                    let (nu, b) = peel_undiff_forward(
-                        u_layer,
-                        p,
-                        axis_len,
-                        tail_len,
-                        c,
-                        ma,
-                        shift,
-                        eff_width,
-                        config.shadow_mode,
-                    );
-                    let (cnt, _) = layer_counts(&b.vals, &b.valid, eff_width);
-                    let bits = coef_bit_cost(c, shift)
-                        + ma_bit_cost(ma, ma_order, shift)
-                        + best_signed_subexp_k(&cnt, eff_width, k_min_eff).1;
-                    (nu, b, bits)
-                };
+            let c_ols = fit_undiff_delta_ar2(&u, axis_len, tail_len, eff_width);
+            let (mut next_u_d, mut body_d) =
+                peel_undiff_forward(&u, p, axis_len, tail_len, c_ols, eff_width);
+            let (cnt_o, _) = layer_counts(&body_d.vals, &body_d.valid, eff_width);
+            let mut c_delta = c_ols;
+            let mut bits_d_total =
+                coef_bit_cost(c_ols) + best_signed_subexp_k(&cnt_o, eff_width, 0).1;
 
-                let c_ols = fit_undiff_delta_ar2(
-                    u_layer,
-                    axis_len,
-                    tail_len,
-                    shift,
-                    eff_width,
-                    config.ols_interp_1gap,
-                );
-                let (mut best_nu, mut best_b, mut best_bits) = eval_cand(c_ols, Ma2Coefs::default());
-                let mut best_c = c_ols;
-                let mut best_ma = Ma2Coefs::default();
-
-                let c_d2 = Ar2Coefs {
-                    c1: 1i32 << shift,
-                    c2: 0,
-                };
-                if axis_len >= 4 && c_ols != c_d2 {
-                    let (nu2, b2, bits2) = eval_cand(c_d2, Ma2Coefs::default());
-                    if bits2 < best_bits {
-                        best_c = c_d2;
-                        best_ma = Ma2Coefs::default();
-                        best_nu = nu2;
-                        best_b = b2;
-                        best_bits = bits2;
-                    }
-                }
-
-                if ma_order > 0 && axis_len >= 4 && axis_len * tail_len >= 16 {
-                    // Candidate 1: Full Hannan-Rissanen + Gauss-Newton ARMA(2, ma_order) on deltas.
-                    let dfibers = collect_delta_fibers(u_layer, axis_len, tail_len, eff_width);
-                    let (c_arma, ma_arma) = fit_arma2_fibers(&dfibers, ma_order, shift);
-                    if !ma_arma.is_zero() {
-                        let (nu_a, b_a, bits_a) = eval_cand(c_arma, ma_arma);
-                        if bits_a < best_bits {
-                            best_c = c_arma;
-                            best_ma = ma_arma;
-                            best_nu = nu_a;
-                            best_b = b_a;
-                            best_bits = bits_a;
-                        }
-                    }
-
-                    // Candidate 2: Exact Local-Level Kalman filter (c1=0, c2=0, t1 = -(1 - K)*D)
-                    // over a coarse grid of steady-state Kalman gains K in {0.125..0.875}.
-                    let d = 1i32 << shift;
-                    for frac_num in [1, 2, 3, 4, 5, 6, 7] {
-                        let t1 = -((d * frac_num) / 8).clamp(1, d - 1);
-                        let ma_ll = Ma2Coefs { t1, t2: 0 };
-                        let (nu_l, b_l, bits_l) = eval_cand(Ar2Coefs::default(), ma_ll);
-                        if bits_l < best_bits {
-                            best_c = Ar2Coefs::default();
-                            best_ma = ma_ll;
-                            best_nu = nu_l;
-                            best_b = b_l;
-                            best_bits = bits_l;
-                        }
-                    }
-                }
-
-                (best_c, best_ma, best_nu, best_b, best_bits)
+            let c_d2 = Ar2Coefs {
+                c1: COEF_DIVISOR,
+                c2: 0,
             };
+            if axis_len >= 4 && c_ols != c_d2 {
+                let (nu2, b2) = peel_undiff_forward(&u, p, axis_len, tail_len, c_d2, eff_width);
+                let (cnt2, _) = layer_counts(&b2.vals, &b2.valid, eff_width);
+                let bits2 = coef_bit_cost(c_d2) + best_signed_subexp_k(&cnt2, eff_width, 0).1;
+                if bits2 < bits_d_total {
+                    c_delta = c_d2;
+                    next_u_d = nu2;
+                    body_d = b2;
+                    bits_d_total = bits2;
+                }
+            }
 
-            let (c_delta, ma_delta, next_u_d, body_d, bits_d_total) =
-                if !matches!(config.delta_policy, DeltaPolicy::NoDelta) {
-                    let res = best_delta_coefs(&u);
-                    (res.0, res.1, Some(res.2), Some(res.3), res.4)
-                } else {
-                    (
-                        Ar2Coefs::default(),
-                        Ma2Coefs::default(),
-                        None,
-                        None,
-                        u64::MAX,
-                    )
-                };
-
-            let choose_delta = match config.delta_policy {
-                DeltaPolicy::DeltaOnce => true,
-                DeltaPolicy::NoDelta => false,
-                DeltaPolicy::Auto => {
-                    let next_u = next_u_d.as_ref().unwrap();
-                    let anchor_valid = next_u.valid.iter().filter(|&&v| v).count() as u64;
-                    let anchor_est = if p + 1 < m {
-                        // Estimate post-differentiation cost of `next_u` along the next axis `p + 1`
-                        // so DC offsets or positive float exponents don't mis-price the anchor face.
-                        let next_axis_len = eff_shape[p + 1];
-                        let next_tail: usize = eff_shape[p + 2..].iter().product();
-                        let mut dcounts = [0u64; 65];
-                        let mut n_anchors_next = 0u64;
-                        for j in 0..next_tail {
-                            let mut prev: Option<i64> = None;
-                            for t in 0..next_axis_len {
-                                let idx = t * next_tail + j;
-                                if next_u.valid[idx] {
-                                    let v = next_u.vals[idx];
-                                    if let Some(pv) = prev {
-                                        let diff = wrap_sub(v, pv, eff_width);
-                                        let d = signed_bit_depth(diff).min(eff_width) as usize;
-                                        dcounts[d] += 1;
-                                    } else {
-                                        n_anchors_next += 1;
-                                    }
-                                    prev = Some(v);
-                                }
+            // Compare Anchor+Delta+AR(2) vs pure AR(2).
+            let mut anchor_valid = 0u64;
+            let mut ai = 0;
+            while ai < next_u_d.valid.len() {
+                if next_u_d.valid[ai] {
+                    anchor_valid += 1;
+                }
+                ai += 1;
+            }
+            let anchor_est = if p + 1 < m {
+                let next_axis_len = eff_shape[p + 1];
+                let next_tail = shape_product(&eff_shape[p + 2..]);
+                let mut dcounts = [0u64; 65];
+                let mut n_anchors_next = 0u64;
+                let mut j = 0;
+                while j < next_tail {
+                    let mut prev: Option<i64> = None;
+                    let mut t = 0;
+                    while t < next_axis_len {
+                        let idx = t * next_tail + j;
+                        if next_u_d.valid[idx] {
+                            let v = next_u_d.vals[idx];
+                            if let Some(pv) = prev {
+                                let diff = wrap_sub(v, pv, eff_width);
+                                let d = signed_bit_depth(diff).min(eff_width) as usize;
+                                dcounts[d] += 1;
+                            } else {
+                                n_anchors_next += 1;
                             }
+                            prev = Some(v);
                         }
-                        let (_, bits_d) = best_signed_subexp_k(&dcounts, eff_width, k_min_eff);
-                        let est = bits_d + n_anchors_next * (eff_width as u64);
-                        est.min(anchor_valid * (eff_width as u64))
-                    } else {
-                        anchor_valid * (eff_width as u64)
-                    };
-                    let cost_delta = bits_d_total + anchor_est;
-
-                    let c_nodelta = fit_body_ar2(
-                        core::slice::from_ref(&u),
-                        eff_shape,
-                        p,
-                        shift,
-                        config.ols_interp_1gap,
-                    );
-                    let mut u_nd = u.clone();
-                    apply_ar2_forward_layer(
-                        &mut u_nd,
-                        eff_shape,
-                        p,
-                        c_nodelta,
-                        Ma2Coefs::default(),
-                        shift,
-                        eff_width,
-                        config.shadow_mode,
-                    );
-                    let (cnt_nd, _) = layer_counts(&u_nd.vals, &u_nd.valid, eff_width);
-                    let (_, bits_nd) = best_signed_subexp_k(&cnt_nd, eff_width, k_min_eff);
-                    let cost_nodelta = coef_bit_cost(c_nodelta, shift)
-                        + ma_bit_cost(Ma2Coefs::default(), ma_order, shift)
-                        + bits_nd;
-
-                    cost_delta <= cost_nodelta
+                        t += 1;
+                    }
+                    j += 1;
                 }
+                let (_, bits_ad) = best_signed_subexp_k(&dcounts, eff_width, 0);
+                (bits_ad + n_anchors_next * (eff_width as u64))
+                    .min(anchor_valid * (eff_width as u64))
+            } else {
+                anchor_valid * (eff_width as u64)
             };
+            let cost_delta = bits_d_total + anchor_est;
 
-            use_delta = choose_delta;
+            let c_nodelta = fit_body_ar2(core::slice::from_ref(&u), eff_shape, p);
+            let mut u_nd = u.clone();
+            apply_ar2_forward_layer(&mut u_nd, eff_shape, p, c_nodelta, eff_width);
+            let (cnt_nd, _) = layer_counts(&u_nd.vals, &u_nd.valid, eff_width);
+            let cost_nodelta =
+                coef_bit_cost(c_nodelta) + best_signed_subexp_k(&cnt_nd, eff_width, 0).1;
+
+            use_delta = cost_delta <= cost_nodelta;
             if use_delta {
                 undiff_coefs = Some(c_delta);
-                undiff_ma = ma_delta;
-                diff_layers.push(body_d.unwrap());
-                undiff = next_u_d;
+                diff_layers.push(body_d);
+                undiff = Some(next_u_d);
             } else {
-                let (c_nd, ma_nd, mut transformed, _) =
-                    fit_best_body_homo(core::slice::from_ref(&u));
-                undiff_coefs = Some(c_nd);
-                undiff_ma = ma_nd;
-                diff_layers.push(transformed.pop().unwrap());
+                undiff_coefs = Some(c_nodelta);
+                diff_layers.push(u_nd);
                 undiff = None;
             }
         }
@@ -1552,150 +1286,144 @@ fn encode_subchunk_lp_body(
             use_delta,
             body: body_pass,
             undiff_coefs,
-            undiff_ma,
         });
+        p += 1;
     }
 
     // Write pass headers.
-    let bp = writer.bit_len();
     let mut had_diff_before = false;
-    for (p, hdr) in headers.iter().enumerate() {
-        if hdr.axis_len <= 1 {
-            continue;
-        }
-        let is_last = p + 1 == m;
-        let can_channel = is_last && hdr.axis_len <= MAX_CHANNEL_SLICES && had_diff_before;
-        if can_channel {
-            let is_ch = matches!(hdr.body, BodyPass::Channel(_));
-            writer.write_bit(is_ch);
-        }
-        if hdr.has_undiff {
-            writer.write_bit(hdr.use_delta);
-        }
-        if had_diff_before {
-            match &hdr.body {
-                BodyPass::Identity => {
-                    writer.write_bit(false);
-                    write_ma_coefs(writer, Ma2Coefs::default(), ma_order, shift);
-                }
-                BodyPass::Homogeneous(c, ma) => {
-                    write_ar2_coefs(writer, Some(*c), shift);
-                    write_ma_coefs(writer, *ma, ma_order, shift);
-                }
-                BodyPass::Channel(gains) => {
-                    for &g in gains {
-                        if g == 0 {
-                            writer.write_bit(false);
-                        } else {
-                            writer.write_bit(true);
-                            write_signed_subexp(writer, g as i64, shift, shift + 3);
+    let mut p = 0;
+    while p < headers.len() {
+        let hdr = &headers[p];
+        if hdr.axis_len > 1 {
+            let can_channel = p + 1 == m && hdr.axis_len <= MAX_CHANNEL_SLICES && had_diff_before;
+            if can_channel {
+                writer.write_bit(matches!(hdr.body, BodyPass::Channel(_)));
+            }
+            if hdr.has_undiff {
+                writer.write_bit(hdr.use_delta);
+            }
+            if had_diff_before {
+                match &hdr.body {
+                    BodyPass::Identity => writer.write_bit(false),
+                    BodyPass::Homogeneous(c) => write_ar2_coefs(writer, Some(*c)),
+                    BodyPass::Channel(gains) => {
+                        let mut gi = 0;
+                        while gi < gains.len() {
+                            let g = gains[gi];
+                            if g == 0 {
+                                writer.write_bit(false);
+                            } else {
+                                writer.write_bit(true);
+                                write_signed_subexp(writer, g as i64, COEF_SHIFT, COEF_SHIFT + 3);
+                            }
+                            gi += 1;
                         }
                     }
                 }
             }
+            if hdr.has_undiff {
+                write_ar2_coefs(writer, hdr.undiff_coefs);
+                had_diff_before = true;
+            }
         }
-        if hdr.has_undiff {
-            write_ar2_coefs(writer, hdr.undiff_coefs, shift);
-            write_ma_coefs(writer, hdr.undiff_ma, ma_order, shift);
-            had_diff_before = true;
-        }
+        p += 1;
     }
-    bd.pass_hdr_bits += writer.bit_len() - bp;
 
     // Write corner scalar U_m if present and valid.
     if let Some(ref u) = undiff
         && !u.vals.is_empty()
         && u.valid[0]
     {
-        let bc = writer.bit_len();
         writer.write_bits(u.vals[0] as u64, eff_width);
-        bd.corner_bits += writer.bit_len() - bc;
     }
 
     // Write residuals for every layer in diff_layers.
-    let allow_per_slice_k = !matches!(config.channel_mode, ChannelMode::Off);
     let k_delta_w = (k_hdr_bits + 1).max(2);
     let k_delta_param = 1.min(k_delta_w - 1);
-
-    for layer in &diff_layers {
-        let any_valid = layer.valid.iter().any(|&v| v);
-        if !any_valid {
+    let mut li = 0;
+    while li < diff_layers.len() {
+        let layer = &diff_layers[li];
+        let mut n_valid = 0usize;
+        let mut n_zero = 0usize;
+        let mut vi = 0;
+        while vi < layer.vals.len() {
+            if layer.valid[vi] {
+                n_valid += 1;
+                if layer.vals[vi] == 0 {
+                    n_zero += 1;
+                }
+            }
+            vi += 1;
+        }
+        if n_valid == 0 {
+            li += 1;
             continue;
         }
+
         let layer_shape = &eff_shape[layer.start_axis..];
         let first_len = layer_shape.first().copied().unwrap_or(1);
         let last_len = layer_shape.last().copied().unwrap_or(1);
-        let can_last = allow_per_slice_k && last_len >= 2 && last_len <= MAX_PER_SLICE_K;
-        let can_first = allow_per_slice_k
-            && layer_shape.len() >= 2
-            && first_len >= 2
-            && first_len <= MAX_PER_SLICE_K;
+        let can_last = last_len >= 2 && last_len <= MAX_PER_SLICE_K;
+        let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
+        let (use_rice, slice_mode, ks, dense_bits) =
+            choose_layer_entropy(layer, eff_shape, eff_width);
 
-        let (slice_mode, ks, dense_bits) =
-            choose_layer_entropy(layer, eff_shape, eff_width, k_min_eff, allow_per_slice_k);
-
-        if config.sparse_zero {
-            let mut n_valid = 0usize;
-            let mut n_zero = 0usize;
-            for (&v, &ok) in layer.vals.iter().zip(layer.valid.iter()) {
-                if ok {
-                    n_valid += 1;
-                    if v == 0 {
-                        n_zero += 1;
-                    }
-                }
-            }
-            if n_zero == n_valid {
-                // Entire layer is exact zero residuals: 2 bits total!
-                writer.write_bit(true);
-                writer.write_bit(true);
-                bd.k_hdr_bits += 2;
-                continue;
-            }
-            if n_zero * 2 > n_valid && n_valid >= 16 {
-                let nz_mask: Vec<bool> = layer
-                    .vals
-                    .iter()
-                    .zip(layer.valid.iter())
-                    .map(|(&v, &ok)| ok && v != 0)
-                    .collect();
-                let mut nz_counts = [0u64; 65];
-                for (&v, &is_nz) in layer.vals.iter().zip(nz_mask.iter()) {
-                    if is_nz {
-                        let enc_v = if v > 0 { v - 1 } else { v };
-                        let d = signed_bit_depth(enc_v).min(eff_width) as usize;
-                        nz_counts[d] += 1;
-                    }
-                }
-                let (k_nz, nz_body_bits) = best_signed_subexp_k(&nz_counts, eff_width, k_min_eff);
-                let mut mask_trial = BitWriter::new();
-                encode_mask(&mut mask_trial, &nz_mask, layer_shape, config.mask_coding);
-                let sparse_bits =
-                    2u64 + mask_trial.bit_len() as u64 + k_hdr_bits as u64 + nz_body_bits;
-                if sparse_bits < 1u64 + dense_bits {
-                    writer.write_bit(true);
-                    writer.write_bit(false);
-                    bd.k_hdr_bits += 2;
-                    let bm = writer.bit_len();
-                    copy_bitwriter(writer, mask_trial);
-                    bd.mask_bits += writer.bit_len() - bm;
-                    let bk = writer.bit_len();
-                    writer.write_bits((k_nz - k_min_eff) as u64, k_hdr_bits);
-                    bd.k_hdr_bits += writer.bit_len() - bk;
-                    let br = writer.bit_len();
-                    for (&v, &is_nz) in layer.vals.iter().zip(nz_mask.iter()) {
-                        if is_nz {
-                            let enc_v = if v > 0 { v - 1 } else { v };
-                            write_signed_subexp(writer, enc_v, k_nz, eff_width);
-                        }
-                    }
-                    bd.residual_bits += writer.bit_len() - br;
-                    continue;
-                }
-            }
-            writer.write_bit(false);
-            bd.k_hdr_bits += 1;
+        if n_zero == n_valid {
+            writer.write_bit(true);
+            writer.write_bit(true);
+            li += 1;
+            continue;
         }
+        let mut emitted_sparse = false;
+        if n_zero * 2 > n_valid && n_valid >= 16 {
+            let mut nz_mask = vec![false; layer.vals.len()];
+            let mut nz_counts = [0u64; 65];
+            let mut i = 0;
+            while i < layer.vals.len() {
+                if layer.valid[i] && layer.vals[i] != 0 {
+                    nz_mask[i] = true;
+                    let enc_v = if layer.vals[i] > 0 {
+                        layer.vals[i] - 1
+                    } else {
+                        layer.vals[i]
+                    };
+                    let d = signed_bit_depth(enc_v).min(eff_width) as usize;
+                    nz_counts[d] += 1;
+                }
+                i += 1;
+            }
+            let (k_nz, nz_body_bits) = best_signed_subexp_k(&nz_counts, eff_width, 0);
+            let mut mask_trial = BitWriter::new();
+            encode_mask(&mut mask_trial, &nz_mask, layer_shape);
+            let sparse_bits =
+                2u64 + mask_trial.bit_len() as u64 + k_hdr_bits as u64 + nz_body_bits;
+            if sparse_bits < 1u64 + dense_bits {
+                writer.write_bit(true);
+                writer.write_bit(false);
+                copy_bitwriter(writer, mask_trial);
+                writer.write_bits(k_nz as u64, k_hdr_bits);
+                let mut i = 0;
+                while i < layer.vals.len() {
+                    if nz_mask[i] {
+                        let enc_v = if layer.vals[i] > 0 {
+                            layer.vals[i] - 1
+                        } else {
+                            layer.vals[i]
+                        };
+                        write_signed_subexp(writer, enc_v, k_nz, eff_width);
+                    }
+                    i += 1;
+                }
+                emitted_sparse = true;
+            }
+        }
+        if emitted_sparse {
+            li += 1;
+            continue;
+        }
+        writer.write_bit(false);
+        writer.write_bit(use_rice);
 
         if can_last && can_first {
             let code = match slice_mode {
@@ -1704,120 +1432,123 @@ fn encode_subchunk_lp_body(
                 SliceKMode::FirstAxis => 2u64,
             };
             writer.write_bits(code, 2);
-            bd.k_hdr_bits += 2;
         } else if can_last || can_first {
             writer.write_bit(slice_mode != SliceKMode::Single);
-            bd.k_hdr_bits += 1;
         }
 
         match slice_mode {
             SliceKMode::LastAxis => {
                 let outer = layer.vals.len() / last_len;
                 let mut prev_k: Option<u32> = None;
-                for c in 0..last_len {
+                let mut c = 0;
+                while c < last_len {
                     let mut s_has_valid = false;
-                    for o in 0..outer {
+                    let mut o = 0;
+                    while o < outer {
                         if layer.valid[o * last_len + c] {
                             s_has_valid = true;
                             break;
                         }
+                        o += 1;
                     }
-                    if !s_has_valid {
-                        continue;
-                    }
-                    let kc = ks[c];
-                    let bk = writer.bit_len();
-                    match prev_k {
-                        None => writer.write_bits((kc - k_min_eff) as u64, k_hdr_bits),
-                        Some(pk) => write_signed_subexp(
-                            writer,
-                            kc as i64 - pk as i64,
-                            k_delta_param,
-                            k_delta_w,
-                        ),
-                    }
-                    prev_k = Some(kc);
-                    bd.k_hdr_bits += writer.bit_len() - bk;
-                    let br = writer.bit_len();
-                    for o in 0..outer {
-                        let idx = o * last_len + c;
-                        if layer.valid[idx] {
-                            write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                    if s_has_valid {
+                        let kc = ks[c];
+                        match prev_k {
+                            None => writer.write_bits(kc as u64, k_hdr_bits),
+                            Some(pk) => write_signed_subexp(
+                                writer,
+                                kc as i64 - pk as i64,
+                                k_delta_param,
+                                k_delta_w,
+                            ),
+                        }
+                        prev_k = Some(kc);
+                        let mut o = 0;
+                        while o < outer {
+                            let idx = o * last_len + c;
+                            if layer.valid[idx] {
+                                if use_rice {
+                                    write_rice_esc(writer, layer.vals[idx], kc, eff_width);
+                                } else {
+                                    write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                                }
+                            }
+                            o += 1;
                         }
                     }
-                    bd.residual_bits += writer.bit_len() - br;
+                    c += 1;
                 }
             }
             SliceKMode::FirstAxis => {
                 let inner = layer.vals.len() / first_len;
                 let mut prev_k: Option<u32> = None;
-                for s in 0..first_len {
+                let mut s = 0;
+                while s < first_len {
                     let base = s * inner;
                     let mut s_has_valid = false;
-                    for i in 0..inner {
+                    let mut i = 0;
+                    while i < inner {
                         if layer.valid[base + i] {
                             s_has_valid = true;
                             break;
                         }
+                        i += 1;
                     }
-                    if !s_has_valid {
-                        continue;
-                    }
-                    let kc = ks[s];
-                    let bk = writer.bit_len();
-                    match prev_k {
-                        None => writer.write_bits((kc - k_min_eff) as u64, k_hdr_bits),
-                        Some(pk) => write_signed_subexp(
-                            writer,
-                            kc as i64 - pk as i64,
-                            k_delta_param,
-                            k_delta_w,
-                        ),
-                    }
-                    prev_k = Some(kc);
-                    bd.k_hdr_bits += writer.bit_len() - bk;
-                    let br = writer.bit_len();
-                    for i in 0..inner {
-                        let idx = base + i;
-                        if layer.valid[idx] {
-                            write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                    if s_has_valid {
+                        let kc = ks[s];
+                        match prev_k {
+                            None => writer.write_bits(kc as u64, k_hdr_bits),
+                            Some(pk) => write_signed_subexp(
+                                writer,
+                                kc as i64 - pk as i64,
+                                k_delta_param,
+                                k_delta_w,
+                            ),
+                        }
+                        prev_k = Some(kc);
+                        let mut i = 0;
+                        while i < inner {
+                            let idx = base + i;
+                            if layer.valid[idx] {
+                                if use_rice {
+                                    write_rice_esc(writer, layer.vals[idx], kc, eff_width);
+                                } else {
+                                    write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                                }
+                            }
+                            i += 1;
                         }
                     }
-                    bd.residual_bits += writer.bit_len() - br;
+                    s += 1;
                 }
             }
             SliceKMode::Single => {
                 let k = ks[0];
-                let bk = writer.bit_len();
-                writer.write_bits((k - k_min_eff) as u64, k_hdr_bits);
-                bd.k_hdr_bits += writer.bit_len() - bk;
-                let br = writer.bit_len();
-                for (&v, &ok) in layer.vals.iter().zip(layer.valid.iter()) {
-                    if ok {
-                        write_signed_subexp(writer, v, k, eff_width);
+                writer.write_bits(k as u64, k_hdr_bits);
+                let mut i = 0;
+                while i < layer.vals.len() {
+                    if layer.valid[i] {
+                        if use_rice {
+                            write_rice_esc(writer, layer.vals[i], k, eff_width);
+                        } else {
+                            write_signed_subexp(writer, layer.vals[i], k, eff_width);
+                        }
                     }
+                    i += 1;
                 }
-                bd.residual_bits += writer.bit_len() - br;
             }
         }
+        li += 1;
     }
 }
 
-/// Decode one LP sub-chunk body, returning raw little-endian element bits in `eff_shape` order.
-#[allow(clippy::too_many_arguments)]
+/// 100% FPU-free `LPC1` LP sub-chunk decoder.
 fn decode_subchunk_lp_body(
     reader: &mut BitReader<'_>,
     eff_shape: &[usize],
     n: usize,
     dtype: Dtype,
     nodata: NodataValue,
-    shift: u32,
-    k_min: u32,
-    shadow: ShadowMode,
-    ma_order: usize,
-    allow_per_slice_k: bool,
-    allow_sparse_zero: bool,
-    allow_dominant_bg: bool,
 ) -> Result<Vec<u64>, LpcompError> {
     let m = eff_shape.len();
     let has_nodata = reader.read_bit()?;
@@ -1827,15 +1558,17 @@ fn decode_subchunk_lp_body(
         vec![true; n]
     };
 
-    let (bg_raw, valid) = if allow_dominant_bg && reader.read_bit()? {
+    let (bg_raw, valid) = if reader.read_bit()? {
         let bg = reader.read_bits(dtype.bit_width())?;
         let fg_mask = decode_mask(reader, n, eff_shape)?;
-        for (&fg, &nd_v) in fg_mask.iter().zip(nodata_valid.iter()) {
-            if fg && !nd_v {
+        let mut i = 0;
+        while i < n {
+            if fg_mask[i] && !nodata_valid[i] {
                 return Err(LpcompError::InvalidHeader(
                     "foreground mask set on nodata element",
                 ));
             }
+            i += 1;
         }
         (Some(bg), fg_mask)
     } else {
@@ -1847,25 +1580,36 @@ fn decode_subchunk_lp_body(
         let fmeta = FloatTransformMeta::read(reader, dtype, has_nan_nodata)?;
         let mut payloads = Vec::new();
         if has_nan_nodata && !fmeta.all_nans_canonical {
-            let n_invalid = nodata_valid.iter().filter(|&&v| !v).count();
+            let mut n_invalid = 0usize;
+            let mut i = 0;
+            while i < n {
+                if !nodata_valid[i] {
+                    n_invalid += 1;
+                }
+                i += 1;
+            }
             let w = dtype.bit_width();
             payloads.reserve(n_invalid);
-            for _ in 0..n_invalid {
+            let mut j = 0;
+            while j < n_invalid {
                 payloads.push(reader.read_bits(w)?);
+                j += 1;
             }
         }
         let mut uerrs = Vec::new();
-        if fmeta.kind == FloatEncodingKind::DecimalScale && !fmeta.all_ulp_zero {
+        if fmeta.is_decimal_scale && !fmeta.all_ulp_zero {
             let w = dtype.bit_width();
             let k_ulp = reader.read_bits(k_header_bits(w, 0))? as u32;
             if k_ulp >= w {
                 return Err(LpcompError::InvalidHeader("ulp k out of range"));
             }
             uerrs.resize(n, 0);
-            for i in 0..n {
+            let mut i = 0;
+            while i < n {
                 if valid[i] {
                     uerrs[i] = read_signed_subexp(reader, k_ulp, w)?;
                 }
+                i += 1;
             }
         }
         (fmeta.eff_width, Some(fmeta), payloads, uerrs)
@@ -1873,18 +1617,18 @@ fn decode_subchunk_lp_body(
         (dtype.bit_width(), None, Vec::new(), Vec::new())
     };
 
-    let k_min_eff = k_min.min(eff_width - 1);
-    let k_hdr_bits = k_header_bits(eff_width, k_min_eff);
+    let k_hdr_bits = k_header_bits(eff_width, 0);
 
-    // 1. Read pass headers and reconstruct deterministic layer validity masks.
+    // 1. Read pass headers and deterministically derive layer validity masks.
     let mut headers = Vec::with_capacity(m);
     let mut cur_undiff_valid: Option<Vec<bool>> = Some(valid.clone());
     let mut saved_undiff_valids: Vec<Option<Vec<bool>>> = Vec::with_capacity(m);
     let mut diff_layers: Vec<Layer> = Vec::new();
 
-    for p in 0..m {
+    let mut p = 0;
+    while p < m {
         let axis_len = eff_shape[p];
-        let tail_len: usize = eff_shape[p + 1..].iter().product();
+        let tail_len = shape_product(&eff_shape[p + 1..]);
         if axis_len <= 1 {
             saved_undiff_valids.push(None);
             headers.push(PassHeader {
@@ -1893,70 +1637,74 @@ fn decode_subchunk_lp_body(
                 use_delta: false,
                 body: BodyPass::Identity,
                 undiff_coefs: None,
-                undiff_ma: Ma2Coefs::default(),
             });
+            p += 1;
             continue;
         }
 
-        let is_last = p + 1 == m;
         let had_diff_before = !diff_layers.is_empty();
-        let can_channel = is_last && axis_len <= MAX_CHANNEL_SLICES && had_diff_before;
+        let can_channel = p + 1 == m && axis_len <= MAX_CHANNEL_SLICES && had_diff_before;
         let is_ch = if can_channel { reader.read_bit()? } else { false };
-
         let has_undiff = cur_undiff_valid.is_some();
         let use_delta = if has_undiff { reader.read_bit()? } else { false };
 
         let body = if had_diff_before {
             if is_ch {
                 let mut gains = vec![0i32; axis_len - 1];
-                for g in &mut gains {
+                let mut gi = 0;
+                while gi < gains.len() {
                     if reader.read_bit()? {
-                        *g = read_signed_subexp(reader, shift, shift + 3)? as i32;
+                        gains[gi] =
+                            read_signed_subexp(reader, COEF_SHIFT, COEF_SHIFT + 3)? as i32;
                     }
+                    gi += 1;
                 }
                 BodyPass::Channel(gains)
             } else {
-                let c = read_ar2_coefs(reader, shift)?;
-                let ma = read_ma_coefs(reader, ma_order, shift)?;
-                if c.c1 == 0 && c.c2 == 0 && ma.is_zero() {
+                let c = read_ar2_coefs(reader)?;
+                if c.is_zero() {
                     BodyPass::Identity
                 } else {
-                    BodyPass::Homogeneous(c, ma)
+                    BodyPass::Homogeneous(c)
                 }
             }
         } else {
             BodyPass::Identity
         };
 
-        let (undiff_coefs, undiff_ma) = if has_undiff {
-            let c = read_ar2_coefs(reader, shift)?;
-            let ma = read_ma_coefs(reader, ma_order, shift)?;
-            (Some(c), ma)
+        let undiff_coefs = if has_undiff {
+            Some(read_ar2_coefs(reader)?)
         } else {
-            (None, Ma2Coefs::default())
+            None
         };
 
         if let Some(u_valid) = cur_undiff_valid.take() {
             if use_delta {
                 let mut next_valid = vec![false; tail_len];
                 let mut body_valid = vec![false; axis_len * tail_len];
-                for i in 0..tail_len {
+                let mut i = 0;
+                while i < tail_len {
                     let mut first_t = None;
-                    for t in 0..axis_len {
+                    let mut t = 0;
+                    while t < axis_len {
                         if u_valid[t * tail_len + i] {
                             first_t = Some(t);
                             break;
                         }
+                        t += 1;
                     }
                     if let Some(t0) = first_t {
                         next_valid[i] = true;
-                        for t in (t0 + 1)..axis_len {
+                        let mut t = t0 + 1;
+                        while t < axis_len {
                             let idx = t * tail_len + i;
                             if u_valid[idx] {
                                 body_valid[idx] = true;
                             }
+                            t += 1;
                         }
                     }
+                    i += 1;
                 }
                 saved_undiff_valids.push(Some(u_valid));
                 diff_layers.push(Layer {
@@ -1967,9 +1715,10 @@ fn decode_subchunk_lp_body(
                 cur_undiff_valid = Some(next_valid);
             } else {
                 saved_undiff_valids.push(None);
+                let len = u_valid.len();
                 diff_layers.push(Layer {
                     start_axis: p,
-                    vals: vec![0i64; u_valid.len()],
+                    vals: vec![0i64; len],
                     valid: u_valid,
                 });
                 cur_undiff_valid = None;
@@ -1984,11 +1733,11 @@ fn decode_subchunk_lp_body(
             use_delta,
             body,
             undiff_coefs,
-            undiff_ma,
         });
+        p += 1;
     }
 
-    // 2. Read scalar corner U_m if present and valid.
+    // 2. Read scalar corner U_m.
     let mut undiff: Option<Layer> = if let Some(u_valid) = cur_undiff_valid {
         let mut vals = vec![0i64; u_valid.len()];
         if !u_valid.is_empty() && u_valid[0] {
@@ -2004,7 +1753,7 @@ fn decode_subchunk_lp_body(
         None
     };
 
-    // 3. Read residuals for every layer in diff_layers.
+    // 3. Read residuals for every non-empty layer.
     let k_delta_w = (k_hdr_bits + 1).max(2);
     let k_delta_param = 1.min(k_delta_w - 1);
     let max_signed = if eff_width == 64 {
@@ -2012,31 +1761,42 @@ fn decode_subchunk_lp_body(
     } else {
         (1i64 << (eff_width - 1)) - 1
     };
-    for layer in &mut diff_layers {
-        let any_valid = layer.valid.iter().any(|&v| v);
+
+    let mut li = 0;
+    while li < diff_layers.len() {
+        let layer = &mut diff_layers[li];
+        let mut any_valid = false;
+        let mut vi = 0;
+        while vi < layer.valid.len() {
+            if layer.valid[vi] {
+                any_valid = true;
+                break;
+            }
+            vi += 1;
+        }
         if !any_valid {
+            li += 1;
             continue;
         }
+
         let layer_shape = &eff_shape[layer.start_axis..];
         let first_len = layer_shape.first().copied().unwrap_or(1);
         let last_len = layer_shape.last().copied().unwrap_or(1);
-        let can_last = allow_per_slice_k && last_len >= 2 && last_len <= MAX_PER_SLICE_K;
-        let can_first = allow_per_slice_k
-            && layer_shape.len() >= 2
-            && first_len >= 2
-            && first_len <= MAX_PER_SLICE_K;
+        let can_last = last_len >= 2 && last_len <= MAX_PER_SLICE_K;
+        let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
 
-        if allow_sparse_zero && reader.read_bit()? {
-            let all_zero = reader.read_bit()?;
-            if all_zero {
+        if reader.read_bit()? {
+            if reader.read_bit()? {
+                li += 1;
                 continue;
             }
             let nz_mask = decode_mask(reader, layer.vals.len(), layer_shape)?;
-            let k_nz = k_min_eff + reader.read_bits(k_hdr_bits)? as u32;
+            let k_nz = reader.read_bits(k_hdr_bits)? as u32;
             if k_nz >= eff_width {
                 return Err(LpcompError::InvalidHeader("sparse layer k out of range"));
             }
-            for i in 0..layer.vals.len() {
+            let mut i = 0;
+            while i < layer.vals.len() {
                 if nz_mask[i] {
                     if !layer.valid[i] {
                         return Err(LpcompError::InvalidHeader(
@@ -2049,10 +1809,13 @@ fn decode_subchunk_lp_body(
                     }
                     layer.vals[i] = if u >= 0 { u + 1 } else { u };
                 }
+                i += 1;
             }
+            li += 1;
             continue;
         }
 
+        let use_rice = reader.read_bit()?;
         let slice_mode = if can_last && can_first {
             match reader.read_bits(2)? {
                 0 => SliceKMode::Single,
@@ -2080,109 +1843,136 @@ fn decode_subchunk_lp_body(
             SliceKMode::LastAxis => {
                 let outer = layer.vals.len() / last_len;
                 let mut prev_k: Option<u32> = None;
-                for c in 0..last_len {
+                let mut c = 0;
+                while c < last_len {
                     let mut s_has_valid = false;
-                    for o in 0..outer {
+                    let mut o = 0;
+                    while o < outer {
                         if layer.valid[o * last_len + c] {
                             s_has_valid = true;
                             break;
                         }
+                        o += 1;
                     }
-                    if !s_has_valid {
-                        continue;
-                    }
-                    let kc = match prev_k {
-                        None => k_min_eff + reader.read_bits(k_hdr_bits)? as u32,
-                        Some(pk) => {
-                            let dk = read_signed_subexp(reader, k_delta_param, k_delta_w)?;
-                            let next_k = pk as i64 + dk;
-                            if next_k < k_min_eff as i64 || next_k >= eff_width as i64 {
-                                return Err(LpcompError::InvalidHeader(
-                                    "delta slice k out of range",
-                                ));
+                    if s_has_valid {
+                        let kc = match prev_k {
+                            None => reader.read_bits(k_hdr_bits)? as u32,
+                            Some(pk) => {
+                                let dk = read_signed_subexp(reader, k_delta_param, k_delta_w)?;
+                                let next_k = pk as i64 + dk;
+                                if next_k < 0 || next_k >= eff_width as i64 {
+                                    return Err(LpcompError::InvalidHeader(
+                                        "delta slice k out of range",
+                                    ));
+                                }
+                                next_k as u32
                             }
-                            next_k as u32
+                        };
+                        if kc >= eff_width {
+                            return Err(LpcompError::InvalidHeader("slice k out of range"));
                         }
-                    };
-                    if kc >= eff_width {
-                        return Err(LpcompError::InvalidHeader("slice k out of range"));
-                    }
-                    prev_k = Some(kc);
-                    for o in 0..outer {
-                        let idx = o * last_len + c;
-                        if layer.valid[idx] {
-                            layer.vals[idx] = read_signed_subexp(reader, kc, eff_width)?;
+                        prev_k = Some(kc);
+                        let mut o = 0;
+                        while o < outer {
+                            let idx = o * last_len + c;
+                            if layer.valid[idx] {
+                                layer.vals[idx] = if use_rice {
+                                    read_rice_esc(reader, kc, eff_width)?
+                                } else {
+                                    read_signed_subexp(reader, kc, eff_width)?
+                                };
+                            }
+                            o += 1;
                         }
                     }
+                    c += 1;
                 }
             }
             SliceKMode::FirstAxis => {
                 let inner = layer.vals.len() / first_len;
                 let mut prev_k: Option<u32> = None;
-                for s in 0..first_len {
+                let mut s = 0;
+                while s < first_len {
                     let base = s * inner;
                     let mut s_has_valid = false;
-                    for i in 0..inner {
+                    let mut i = 0;
+                    while i < inner {
                         if layer.valid[base + i] {
                             s_has_valid = true;
                             break;
                         }
+                        i += 1;
                     }
-                    if !s_has_valid {
-                        continue;
-                    }
-                    let kc = match prev_k {
-                        None => k_min_eff + reader.read_bits(k_hdr_bits)? as u32,
-                        Some(pk) => {
-                            let dk = read_signed_subexp(reader, k_delta_param, k_delta_w)?;
-                            let next_k = pk as i64 + dk;
-                            if next_k < k_min_eff as i64 || next_k >= eff_width as i64 {
-                                return Err(LpcompError::InvalidHeader(
-                                    "delta first-axis slice k out of range",
-                                ));
+                    if s_has_valid {
+                        let kc = match prev_k {
+                            None => reader.read_bits(k_hdr_bits)? as u32,
+                            Some(pk) => {
+                                let dk = read_signed_subexp(reader, k_delta_param, k_delta_w)?;
+                                let next_k = pk as i64 + dk;
+                                if next_k < 0 || next_k >= eff_width as i64 {
+                                    return Err(LpcompError::InvalidHeader(
+                                        "delta first-axis slice k out of range",
+                                    ));
+                                }
+                                next_k as u32
                             }
-                            next_k as u32
+                        };
+                        if kc >= eff_width {
+                            return Err(LpcompError::InvalidHeader(
+                                "first-axis slice k out of range",
+                            ));
                         }
-                    };
-                    if kc >= eff_width {
-                        return Err(LpcompError::InvalidHeader("first-axis slice k out of range"));
-                    }
-                    prev_k = Some(kc);
-                    for i in 0..inner {
-                        let idx = base + i;
-                        if layer.valid[idx] {
-                            layer.vals[idx] = read_signed_subexp(reader, kc, eff_width)?;
+                        prev_k = Some(kc);
+                        let mut i = 0;
+                        while i < inner {
+                            let idx = base + i;
+                            if layer.valid[idx] {
+                                layer.vals[idx] = if use_rice {
+                                    read_rice_esc(reader, kc, eff_width)?
+                                } else {
+                                    read_signed_subexp(reader, kc, eff_width)?
+                                };
+                            }
+                            i += 1;
                         }
                     }
+                    s += 1;
                 }
             }
             SliceKMode::Single => {
-                let k = k_min_eff + reader.read_bits(k_hdr_bits)? as u32;
+                let k = reader.read_bits(k_hdr_bits)? as u32;
                 if k >= eff_width {
                     return Err(LpcompError::InvalidHeader("layer k out of range"));
                 }
-                for i in 0..layer.vals.len() {
+                let mut i = 0;
+                while i < layer.vals.len() {
                     if layer.valid[i] {
-                        layer.vals[i] = read_signed_subexp(reader, k, eff_width)?;
+                        layer.vals[i] = if use_rice {
+                            read_rice_esc(reader, k, eff_width)?
+                        } else {
+                            read_signed_subexp(reader, k, eff_width)?
+                        };
                     }
+                    i += 1;
                 }
             }
         }
+        li += 1;
     }
 
-    // 4. Invert cascade passes p = m-1 down to 0.
-    for p in (0..m).rev() {
+    // 4. Invert cascade passes p = m - 1 down to 0.
+    let mut p = m;
+    while p > 0 {
+        p -= 1;
         let hdr = &headers[p];
         let axis_len = hdr.axis_len;
-        let tail_len: usize = eff_shape[p + 1..].iter().product();
+        let tail_len = shape_product(&eff_shape[p + 1..]);
         if axis_len <= 1 {
             if let Some(ref mut u) = undiff {
                 u.start_axis = p;
             }
             continue;
         }
-
-        // First reconstruct undiff at pass p (popping its body_p from diff_layers).
         if hdr.has_undiff {
             let body_p = diff_layers
                 .pop()
@@ -2196,66 +1986,38 @@ fn decode_subchunk_lp_body(
                     .take()
                     .ok_or(LpcompError::InvalidHeader("missing saved valid mask"))?;
                 undiff = Some(peel_undiff_inverse(
-                    &next_u,
-                    &body_p,
-                    prev_valid,
-                    p,
-                    axis_len,
-                    tail_len,
-                    coefs,
-                    hdr.undiff_ma,
-                    shift,
-                    eff_width,
-                    shadow,
+                    &next_u, &body_p, prev_valid, p, axis_len, tail_len, coefs, eff_width,
                 ));
             } else {
                 let mut u = body_p;
-                apply_ar2_inverse_layer(
-                    &mut u,
-                    eff_shape,
-                    p,
-                    coefs,
-                    hdr.undiff_ma,
-                    shift,
-                    eff_width,
-                    shadow,
-                );
+                apply_ar2_inverse_layer(&mut u, eff_shape, p, coefs, eff_width);
                 undiff = Some(u);
             }
         }
-
-        // Second invert body transform on all remaining diff_layers.
         match &hdr.body {
             BodyPass::Identity => {}
-            BodyPass::Homogeneous(c, ma) => {
-                for layer in &mut diff_layers {
-                    apply_ar2_inverse_layer(
-                        layer,
-                        eff_shape,
-                        p,
-                        *c,
-                        *ma,
-                        shift,
-                        eff_width,
-                        shadow,
-                    );
+            BodyPass::Homogeneous(c) => {
+                let mut li = 0;
+                while li < diff_layers.len() {
+                    apply_ar2_inverse_layer(&mut diff_layers[li], eff_shape, p, *c, eff_width);
+                    li += 1;
                 }
             }
             BodyPass::Channel(gains) => {
-                for layer in &mut diff_layers {
-                    apply_channel_inverse_layer(layer, axis_len, gains, shift, eff_width);
+                let mut li = 0;
+                while li < diff_layers.len() {
+                    apply_channel_inverse_layer(&mut diff_layers[li], axis_len, gains, eff_width);
+                    li += 1;
                 }
             }
         }
     }
 
-    let reconstructed = undiff
-        .ok_or(LpcompError::InvalidHeader("no output layer reconstructed"))?;
-    debug_assert_eq!(reconstructed.vals.len(), n);
+    let reconstructed =
+        undiff.ok_or(LpcompError::InvalidHeader("no output layer reconstructed"))?;
 
-    let mut out = if let Some(fmeta) = float_meta {
-        if bg_raw.is_some() {
-            // Reconstruct foreground float values (nodata handled below using nodata_valid & nan_payloads).
+    if let Some(fmeta) = float_meta {
+        if let Some(bg) = bg_raw {
             let fg_vals = float_inverse(
                 &reconstructed.vals,
                 &valid,
@@ -2271,13 +2033,16 @@ fn decode_subchunk_lp_body(
                 NodataValue::FloatNaN => canonical,
                 NodataValue::None => 0,
             };
-            let bg = bg_raw.unwrap();
             let mut full = Vec::with_capacity(n);
             let mut ni = 0usize;
-            for i in 0..n {
+            let mut i = 0;
+            while i < n {
                 if !nodata_valid[i] {
                     if matches!(nodata, NodataValue::FloatNaN) && !fmeta.all_nans_canonical {
-                        full.push(*nan_payloads.get(ni).ok_or(LpcompError::TruncatedInput)?);
+                        if ni >= nan_payloads.len() {
+                            return Err(LpcompError::TruncatedInput);
+                        }
+                        full.push(nan_payloads[ni]);
                         ni += 1;
                     } else {
                         full.push(default_nd);
@@ -2287,8 +2052,9 @@ fn decode_subchunk_lp_body(
                 } else {
                     full.push(fg_vals[i]);
                 }
+                i += 1;
             }
-            full
+            Ok(full)
         } else {
             float_inverse(
                 &reconstructed.vals,
@@ -2298,7 +2064,7 @@ fn decode_subchunk_lp_body(
                 fmeta,
                 &nan_payloads,
                 &ulp_errs,
-            )?
+            )
         }
     } else {
         let nodata_bits = match nodata {
@@ -2306,7 +2072,8 @@ fn decode_subchunk_lp_body(
             _ => 0,
         };
         let mut out = Vec::with_capacity(n);
-        for i in 0..n {
+        let mut i = 0;
+        while i < n {
             if !nodata_valid[i] {
                 out.push(nodata_bits);
             } else if !valid[i] {
@@ -2314,14 +2081,12 @@ fn decode_subchunk_lp_body(
             } else {
                 out.push(int_signed_to_raw(dtype, reconstructed.vals[i]));
             }
+            i += 1;
         }
-        out
-    };
-    let _ = &mut out;
-    Ok(out)
+        Ok(out)
+    }
 }
 
-/// Extract a sub-chunk's raw elements from the full array into a C-contiguous Vec<u64>.
 fn extract_subchunk_raw(
     data: &[u8],
     dtype: Dtype,
@@ -2331,20 +2096,24 @@ fn extract_subchunk_raw(
     sc_shape: &[usize],
 ) -> Vec<u64> {
     let ndim = full_shape.len();
-    let n: usize = sc_shape.iter().product();
+    let n = shape_product(sc_shape);
     let mut out = Vec::with_capacity(n);
     if n == 0 {
         return out;
     }
     let mut coord = vec![0usize; ndim];
-    let mut base_off = 0usize;
-    for d in 0..ndim {
-        base_off += origin[d] * full_strides[d];
+    let mut cur_off = 0usize;
+    let mut d = 0;
+    while d < ndim {
+        cur_off += origin[d] * full_strides[d];
+        d += 1;
     }
-    let mut cur_off = base_off;
-    for _ in 0..n {
+    let mut k = 0;
+    while k < n {
         out.push(read_raw_element(data, dtype, cur_off));
-        for d in (0..ndim).rev() {
+        let mut d = ndim;
+        while d > 0 {
+            d -= 1;
             coord[d] += 1;
             cur_off += full_strides[d];
             if coord[d] < sc_shape[d] {
@@ -2353,11 +2122,11 @@ fn extract_subchunk_raw(
             cur_off -= coord[d] * full_strides[d];
             coord[d] = 0;
         }
+        k += 1;
     }
     out
 }
 
-/// Write a sub-chunk's raw elements back into the full output array buffer.
 fn scatter_subchunk_raw(
     dst: &mut [u8],
     dtype: Dtype,
@@ -2374,12 +2143,17 @@ fn scatter_subchunk_raw(
     }
     let mut coord = vec![0usize; ndim];
     let mut cur_off = 0usize;
-    for d in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         cur_off += origin[d] * full_strides[d];
+        d += 1;
     }
-    for &elem in raw {
-        write_raw_element(dst, dtype, cur_off, elem);
-        for d in (0..ndim).rev() {
+    let mut k = 0;
+    while k < n {
+        write_raw_element(dst, dtype, cur_off, raw[k]);
+        let mut d = ndim;
+        while d > 0 {
+            d -= 1;
             coord[d] += 1;
             cur_off += full_strides[d];
             if coord[d] < sc_shape[d] {
@@ -2388,10 +2162,10 @@ fn scatter_subchunk_raw(
             cur_off -= coord[d] * full_strides[d];
             coord[d] = 0;
         }
+        k += 1;
     }
 }
 
-/// Lazy ND sub-chunk tile stepper (avoids eager O(num_tiles) heap allocation on untrusted headers).
 struct SubchunkGrid<'a> {
     full_shape: &'a [usize],
     sc_shape: Vec<usize>,
@@ -2417,7 +2191,8 @@ impl<'a> SubchunkGrid<'a> {
         let mut clamped_sc = Vec::with_capacity(ndim);
         let mut grid = Vec::with_capacity(ndim);
         let mut total_tiles = 1usize;
-        for d in 0..ndim {
+        let mut d = 0;
+        while d < ndim {
             let f = full_shape[d];
             if f == 0 {
                 return Ok(Self {
@@ -2436,6 +2211,7 @@ impl<'a> SubchunkGrid<'a> {
             total_tiles = total_tiles
                 .checked_mul(g)
                 .ok_or(LpcompError::InvalidHeader("subchunk grid overflow"))?;
+            d += 1;
         }
         Ok(Self {
             full_shape,
@@ -2455,7 +2231,9 @@ impl<'a> SubchunkGrid<'a> {
         let ndim = self.full_shape.len();
         let mut origin = vec![0usize; ndim];
         let mut clipped = vec![0usize; ndim];
-        for d in (0..ndim).rev() {
+        let mut d = ndim;
+        while d > 0 {
+            d -= 1;
             let g = self.grid[d];
             let c = flat_idx % g;
             flat_idx /= g;
@@ -2471,14 +2249,18 @@ impl<'a> SubchunkGrid<'a> {
             return false;
         }
         let ndim = self.full_shape.len();
-        for d in 0..ndim {
+        let mut d = 0;
+        while d < ndim {
             let o = self.gcoord[d] * self.sc_shape[d];
             origin[d] = o;
             clipped[d] = (self.full_shape[d] - o).min(self.sc_shape[d]);
+            d += 1;
         }
         self.emitted += 1;
         if self.emitted < self.total_tiles {
-            for d in (0..ndim).rev() {
+            let mut d = ndim;
+            while d > 0 {
+                d -= 1;
                 self.gcoord[d] += 1;
                 if self.gcoord[d] < self.grid[d] {
                     break;
@@ -2490,13 +2272,12 @@ impl<'a> SubchunkGrid<'a> {
     }
 }
 
-/// Prepare a sub-chunk's `(vals, valid, eff_width, float_meta, nan_payloads, ulp_errs)` in order.
 #[allow(clippy::type_complexity)]
 fn map_subchunk_values(
     raw: &[u64],
     dtype: Dtype,
     nodata: NodataValue,
-    float_mode: FloatMode,
+    enable_decimal: bool,
 ) -> (
     Vec<i64>,
     Vec<bool>,
@@ -2505,27 +2286,32 @@ fn map_subchunk_values(
     Vec<u64>,
     Vec<i64>,
 ) {
-    let valid: Vec<bool> = raw
-        .iter()
-        .map(|&r| !nodata.is_nodata_raw(dtype, r))
-        .collect();
+    let mut valid = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        valid.push(!nodata.is_nodata_raw(dtype, raw[i]));
+        i += 1;
+    }
     if dtype.is_float() {
         let (meta, vals, nan_payloads, ulp_errs) =
-            float_forward(raw, &valid, dtype, nodata, float_mode);
+            float_forward(raw, &valid, dtype, nodata, enable_decimal);
         let eff_width = meta.eff_width;
         (vals, valid, eff_width, Some(meta), nan_payloads, ulp_errs)
     } else {
-        let vals: Vec<i64> = raw
-            .iter()
-            .zip(valid.iter())
-            .map(|(&r, &ok)| if ok { int_raw_to_signed(dtype, r) } else { 0 })
-            .collect();
+        let mut vals = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            vals.push(if valid[i] {
+                int_raw_to_signed(dtype, raw[i])
+            } else {
+                0
+            });
+            i += 1;
+        }
         (vals, valid, dtype.bit_width(), None, Vec::new(), Vec::new())
     }
 }
 
-/// Encode one sub-chunk under `plan` into `writer`, returning which mode won (`0..=3`).
-#[allow(clippy::too_many_arguments)]
 fn encode_one_subchunk(
     writer: &mut BitWriter,
     raw_orig: &[u64],
@@ -2533,20 +2319,30 @@ fn encode_one_subchunk(
     plan: &DimPlan,
     dtype: Dtype,
     config: &EncodeConfig,
-    bd: &mut BitBreakdown,
 ) -> u64 {
     let n = raw_orig.len();
     let eff_shape = plan.effective_shape(sc_shape);
     let raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
 
     let (vals, valid, eff_width, float_meta, nan_payloads, ulp_errs) =
-        map_subchunk_values(&raw_perm, dtype, config.nodata, config.float_mode);
+        map_subchunk_values(&raw_perm, dtype, config.nodata, config.enable_decimal_float);
 
-    let num_valid = valid.iter().filter(|&&v| v).count();
+    let mut num_valid = 0usize;
+    let mut first_valid_idx = 0usize;
+    let mut i = 0;
+    while i < n {
+        if valid[i] {
+            if num_valid == 0 {
+                first_valid_idx = i;
+            }
+            num_valid += 1;
+        }
+        i += 1;
+    }
     let has_nodata = num_valid < n;
     let raw_bits_cost = 2 + 7 + (n * dtype.byte_width() * 8);
 
-    // 1. ALL_NODATA mode.
+    // 1. ALL_NODATA shortcut.
     if num_valid == 0 {
         let mut trial = BitWriter::new();
         trial.write_bits(SC_MODE_ALL_NODATA, 2);
@@ -2561,48 +2357,29 @@ fn encode_one_subchunk(
             }
         }
         if trial.bit_len() <= raw_bits_cost {
-            let b0 = writer.bit_len();
-            writer.write_bits(SC_MODE_ALL_NODATA, 2);
-            if matches!(config.nodata, NodataValue::FloatNaN) && dtype.is_float() {
-                let all_canon = nan_payloads.is_empty();
-                writer.write_bit(all_canon);
-                if !all_canon {
-                    let w = dtype.bit_width();
-                    for &b in &nan_payloads {
-                        writer.write_bits(b, w);
-                    }
-                }
-            }
-            bd.sc_mode_bits += writer.bit_len() - b0;
+            copy_bitwriter(writer, trial);
             return SC_MODE_ALL_NODATA;
         }
     }
 
-    // 2. CONSTANT mode (checked on post-mapped valid values so flat BitRound/UniformQuant blocks qualify too).
+    // 2. CONSTANT shortcut.
     if num_valid > 0 {
-        let first_idx = valid.iter().position(|&v| v).unwrap();
-        let first_val = vals[first_idx];
-        let is_const = vals
-            .iter()
-            .zip(valid.iter())
-            .all(|(&v, &ok)| !ok || v == first_val);
+        let first_raw = raw_perm[first_valid_idx];
+        let mut is_const = true;
+        let mut i = 0;
+        while i < n {
+            if valid[i] && raw_perm[i] != first_raw {
+                is_const = false;
+                break;
+            }
+            i += 1;
+        }
         if is_const {
-            let const_raw = if let Some(fmeta) = float_meta {
-                if config.float_mode.is_bit_exact() {
-                    raw_perm[first_idx]
-                } else {
-                    float_inverse(&[first_val], &[true], dtype, config.nodata, fmeta, &[], &[])
-                        .map(|v| v[0])
-                        .unwrap_or(raw_perm[first_idx])
-                }
-            } else {
-                raw_perm[first_idx]
-            };
             let mut trial = BitWriter::new();
             trial.write_bits(SC_MODE_CONSTANT, 2);
             trial.write_bit(has_nodata);
             if has_nodata {
-                encode_mask(&mut trial, &valid, &eff_shape, config.mask_coding);
+                encode_mask(&mut trial, &valid, &eff_shape);
             }
             if dtype.is_float() && has_nodata && matches!(config.nodata, NodataValue::FloatNaN) {
                 let all_canon = nan_payloads.is_empty();
@@ -2614,43 +2391,16 @@ fn encode_one_subchunk(
                     }
                 }
             }
-            trial.write_bits(const_raw, dtype.bit_width());
+            trial.write_bits(first_raw, dtype.bit_width());
             if trial.bit_len() <= raw_bits_cost {
-                writer.write_bits(SC_MODE_CONSTANT, 2);
-                writer.write_bit(has_nodata);
-                bd.sc_mode_bits += 3;
-                if has_nodata {
-                    let bm = writer.bit_len();
-                    encode_mask(writer, &valid, &eff_shape, config.mask_coding);
-                    bd.mask_bits += writer.bit_len() - bm;
-                }
-                if dtype.is_float()
-                    && has_nodata
-                    && matches!(config.nodata, NodataValue::FloatNaN)
-                {
-                    let all_canon = nan_payloads.is_empty();
-                    writer.write_bit(all_canon);
-                    bd.float_meta_bits += 1;
-                    if !all_canon {
-                        let w = dtype.bit_width();
-                        for &b in &nan_payloads {
-                            writer.write_bits(b, w);
-                        }
-                        bd.residual_bits += nan_payloads.len() * (w as usize);
-                    }
-                }
-                writer.write_bits(const_raw, dtype.bit_width());
-                bd.corner_bits += dtype.bit_width() as usize;
+                copy_bitwriter(writer, trial);
                 return SC_MODE_CONSTANT;
             }
         }
     }
 
     // 3. LP mode (plus optional dominant-background pre-masked LP) vs RAW fallback.
-    // Note: for bounded-error float modes (`BitRound`/`UniformQuant`), always emit LP if smaller
-    // than raw, otherwise fall back to raw (which is exact, hence also satisfies error bound 0!).
     let mut best_lp = BitWriter::with_capacity_bytes(n * dtype.byte_width() + 32);
-    let mut best_bd = BitBreakdown::default();
     encode_subchunk_lp_body(
         &mut best_lp,
         vals,
@@ -2664,35 +2414,39 @@ fn encode_one_subchunk(
         &nan_payloads,
         &ulp_errs,
         has_nodata,
-        config,
-        &mut best_bd,
+        config.nodata,
     );
 
-    if config.dominant_bg
-        && (config.float_mode.is_bit_exact() || !dtype.is_float())
-        && let Some((bg_raw, _bg_cnt)) = find_dominant_background(&raw_perm, &valid)
-    {
-        let fg_valid: Vec<bool> = raw_perm
-            .iter()
-            .zip(valid.iter())
-            .map(|(&r, &ok)| ok && r != bg_raw)
-            .collect();
+    if let Some((bg_raw, _)) = find_dominant_background(&raw_perm, &valid) {
+        let mut fg_valid = vec![false; n];
+        let mut i = 0;
+        while i < n {
+            fg_valid[i] = valid[i] && raw_perm[i] != bg_raw;
+            i += 1;
+        }
         let (fg_vals, fg_eff_w, fg_fmeta, fg_ulps) = if dtype.is_float() {
-            let (mut fm, fv, _, fu) =
-                float_forward(&raw_perm, &fg_valid, dtype, NodataValue::None, config.float_mode);
+            let (mut fm, fv, _, fu) = float_forward(
+                &raw_perm,
+                &fg_valid,
+                dtype,
+                NodataValue::None,
+                config.enable_decimal_float,
+            );
             fm.all_nans_canonical = float_meta.map_or(true, |m| m.all_nans_canonical);
             let ew = fm.eff_width;
             (fv, ew, Some(fm), fu)
         } else {
-            let fv: Vec<i64> = raw_perm
-                .iter()
-                .zip(fg_valid.iter())
-                .map(|(&r, &ok)| if ok { int_raw_to_signed(dtype, r) } else { 0 })
-                .collect();
+            let mut fv = vec![0i64; n];
+            let mut i = 0;
+            while i < n {
+                if fg_valid[i] {
+                    fv[i] = int_raw_to_signed(dtype, raw_perm[i]);
+                }
+                i += 1;
+            }
             (fv, dtype.bit_width(), None, Vec::new())
         };
         let mut bg_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
-        let mut bg_bd = BitBreakdown::default();
         encode_subchunk_lp_body(
             &mut bg_trial,
             fg_vals,
@@ -2706,37 +2460,31 @@ fn encode_one_subchunk(
             &nan_payloads,
             &fg_ulps,
             has_nodata,
-            config,
-            &mut bg_bd,
+            config.nodata,
         );
         if bg_trial.bit_len() < best_lp.bit_len() {
             best_lp = bg_trial;
-            best_bd = bg_bd;
         }
     }
 
-    let lp_bits = 2 + best_lp.bit_len();
-    if lp_bits <= raw_bits_cost {
+    if 2 + best_lp.bit_len() <= raw_bits_cost {
         writer.write_bits(SC_MODE_LP, 2);
-        bd.sc_mode_bits += 2;
-        bd.add_assign(&best_bd);
         copy_bitwriter(writer, best_lp);
         SC_MODE_LP
     } else {
-        let b0 = writer.bit_len();
         writer.write_bits(SC_MODE_RAW, 2);
         let bw = dtype.byte_width();
         let mut raw_bytes = vec![0u8; n * bw];
-        for (i, &r) in raw_orig.iter().enumerate() {
-            write_raw_element(&mut raw_bytes, dtype, i, r);
+        let mut i = 0;
+        while i < n {
+            write_raw_element(&mut raw_bytes, dtype, i, raw_orig[i]);
+            i += 1;
         }
         writer.write_aligned_bytes(&raw_bytes);
-        bd.raw_bits += writer.bit_len() - b0;
         SC_MODE_RAW
     }
 }
 
-/// Select representative sub-chunk indices evenly spaced across `tiles`.
 fn select_sample_tile_indices(num_tiles: usize, max_samples: usize) -> Vec<usize> {
     if num_tiles == 0 {
         return vec![];
@@ -2745,36 +2493,31 @@ fn select_sample_tile_indices(num_tiles: usize, max_samples: usize) -> Vec<usize
         return (0..num_tiles).collect();
     }
     let mut out = Vec::with_capacity(max_samples);
-    for i in 0..max_samples {
+    let mut i = 0;
+    while i < max_samples {
         let idx = (i * num_tiles + num_tiles / 2) / max_samples;
         if out.last().copied() != Some(idx) {
             out.push(idx);
         }
+        i += 1;
     }
     out
 }
 
-/// Apply one forward pass along arbitrary axis `a` of an `n`-D tensor `(vals, valid, shape)`,
-/// returning `(next_undiff, body_layer)` (both in their respective shapes).
-/// Used exclusively by `select_order_greedy_forward` to evaluate candidate next axes in O(n^2).
 fn greedy_step_pass(
     undiff: &Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
     diff_layers: &[(Vec<i64>, Vec<bool>, Vec<usize>)],
     chosen_so_far: usize,
     rem_axis_idx: usize,
     eff_width: u32,
-    config: &EncodeConfig,
 ) -> (
     Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
     Vec<(Vec<i64>, Vec<bool>, Vec<usize>)>,
     u64,
 ) {
-    let shift = config.coef_shift;
-    let k_min_eff = config.k_min.min(eff_width - 1);
     let mut new_diffs = Vec::with_capacity(diff_layers.len() + 1);
     let mut extra_bits = 0u64;
 
-    // 1. Transform all existing diff_layers along axis `chosen_so_far + rem_axis_idx`.
     let axis_in_diff = chosen_so_far + rem_axis_idx;
     if !diff_layers.is_empty() {
         let mut gram = Ar2Gram::new();
@@ -2783,7 +2526,7 @@ fn greedy_step_pass(
             if axis_len < 3 {
                 continue;
             }
-            let inner: usize = shape[axis_in_diff + 1..].iter().product();
+            let inner = shape_product(&shape[axis_in_diff + 1..]);
             let block = axis_len * inner;
             let outer = vals.len() / block;
             let mut fv = vec![0i64; axis_len];
@@ -2796,23 +2539,23 @@ fn greedy_step_pass(
                         fv[t] = vals[idx];
                         fm[t] = valid[idx];
                     }
-                    gram.push_fiber(&fv, &fm, config.ols_interp_1gap);
+                    gram.push_fiber(&fv, &fm, true);
                 }
             }
         }
-        let coefs = gram.solve(shift);
-        extra_bits += coef_bit_cost(coefs, shift);
+        let coefs = gram.solve();
+        extra_bits += coef_bit_cost(coefs);
         for (vals, valid, shape) in diff_layers {
             let mut v = vals.clone();
             let axis_len = shape[axis_in_diff];
-            if axis_len >= 2 && (coefs.c1 != 0 || coefs.c2 != 0) {
-                let inner: usize = shape[axis_in_diff + 1..].iter().product();
+            if axis_len >= 2 && !coefs.is_zero() {
+                let inner = shape_product(&shape[axis_in_diff + 1..]);
                 let block = axis_len * inner;
                 let outer = v.len() / block;
                 for o in 0..outer {
                     let base = o * block;
                     for i in 0..inner {
-                        let mut st = Ar2State::new(coefs, shift, eff_width, config.shadow_mode);
+                        let mut st = Ar2State::new(coefs, eff_width);
                         for t in 0..axis_len {
                             let idx = base + t * inner + i;
                             if valid[idx] {
@@ -2824,7 +2567,6 @@ fn greedy_step_pass(
                     }
                 }
             }
-            // Permute `axis_in_diff` into slot `chosen_so_far` so remaining axes stay aligned!
             let mut perm: Vec<usize> = (0..shape.len()).collect();
             let ax = perm.remove(axis_in_diff);
             perm.insert(chosen_so_far, ax);
@@ -2835,7 +2577,6 @@ fn greedy_step_pass(
         }
     }
 
-    // 2. Transform `undiff` along axis `rem_axis_idx` (peeling it into `next_undiff` + `body_p`).
     let mut next_undiff = None;
     if let Some((u_vals, u_valid, u_shape)) = undiff {
         let axis_len = u_shape[rem_axis_idx];
@@ -2845,7 +2586,7 @@ fn greedy_step_pass(
         let p_vals = permute_slice(u_vals, u_shape, &perm);
         let p_valid = permute_slice(u_valid, u_shape, &perm);
         let p_shape: Vec<usize> = perm.iter().map(|&d| u_shape[d]).collect();
-        let tail_len: usize = p_shape[1..].iter().product();
+        let tail_len = shape_product(&p_shape[1..]);
 
         if axis_len <= 1 {
             next_undiff = Some((p_vals, p_valid, p_shape[1..].to_vec()));
@@ -2855,84 +2596,34 @@ fn greedy_step_pass(
                 vals: p_vals,
                 valid: p_valid,
             };
-            let use_delta = !matches!(config.delta_policy, DeltaPolicy::NoDelta);
-            if use_delta {
-                let coefs = fit_undiff_delta_ar2(
-                    &layer_u,
-                    axis_len,
-                    tail_len,
-                    shift,
-                    eff_width,
-                    config.ols_interp_1gap,
-                );
-                extra_bits += coef_bit_cost(coefs, shift);
-                let (nu, body_p) = peel_undiff_forward(
-                    &layer_u,
-                    0,
-                    axis_len,
-                    tail_len,
-                    coefs,
-                    Ma2Coefs::default(),
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
-                // Pad body_p shape to match diff_layers' coordinate system (`chosen_so_far` leading dims of 1).
-                let mut full_b_shape = vec![1usize; chosen_so_far];
-                full_b_shape.extend_from_slice(&p_shape);
-                new_diffs.push((body_p.vals, body_p.valid, full_b_shape));
-                next_undiff = Some((nu.vals, nu.valid, p_shape[1..].to_vec()));
-            } else {
-                let coefs = fit_body_ar2(
-                    core::slice::from_ref(&layer_u),
-                    &p_shape,
-                    0,
-                    shift,
-                    config.ols_interp_1gap,
-                );
-                extra_bits += coef_bit_cost(coefs, shift);
-                let mut body_p = layer_u;
-                apply_ar2_forward_layer(
-                    &mut body_p,
-                    &p_shape,
-                    0,
-                    coefs,
-                    Ma2Coefs::default(),
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
-                let mut full_b_shape = vec![1usize; chosen_so_far];
-                full_b_shape.extend_from_slice(&p_shape);
-                new_diffs.push((body_p.vals, body_p.valid, full_b_shape));
-                next_undiff = None;
-            }
+            let coefs = fit_undiff_delta_ar2(&layer_u, axis_len, tail_len, eff_width);
+            extra_bits += coef_bit_cost(coefs);
+            let (nu, body_p) =
+                peel_undiff_forward(&layer_u, 0, axis_len, tail_len, coefs, eff_width);
+            let mut full_b_shape = vec![1usize; chosen_so_far];
+            full_b_shape.extend_from_slice(&p_shape);
+            new_diffs.push((body_p.vals, body_p.valid, full_b_shape));
+            next_undiff = Some((nu.vals, nu.valid, p_shape[1..].to_vec()));
         }
     }
 
-    // Estimate total bit cost across all diff_layers + remaining undiff.
     let mut est_bits = extra_bits;
     for (vals, valid, _) in &new_diffs {
         let (cnt, nv) = layer_counts(vals, valid, eff_width);
         if nv > 0 {
-            est_bits += best_signed_subexp_k(&cnt, eff_width, k_min_eff).1;
+            est_bits += best_signed_subexp_k(&cnt, eff_width, 0).1;
         }
     }
     if let Some((vals, valid, _)) = &next_undiff {
         let (cnt, nv) = layer_counts(vals, valid, eff_width);
         if nv > 0 {
-            est_bits += best_signed_subexp_k(&cnt, eff_width, k_min_eff).1;
+            est_bits += best_signed_subexp_k(&cnt, eff_width, 0).1;
         }
     }
 
     (next_undiff, new_diffs, est_bits)
 }
 
-/// O(n^2) sequential residual greedy axis-order selector.
-///
-/// Uses single-axis greedy steps for steps `0..ndim-2`, then evaluates the final 2 remaining axes
-/// in both orders with the exact sub-chunk encoder so trailing channel-mode, per-slice `k[c]`, and
-/// mask XOR-stride interactions are captured exactly.
 fn select_order_greedy_forward(
     raw_samples: &[(Vec<u64>, Vec<usize>)],
     mapped_samples: &[(Vec<i64>, Vec<bool>, Vec<usize>, u32)],
@@ -2946,8 +2637,6 @@ fn select_order_greedy_forward(
 
     let mut remaining: Vec<usize> = (0..ndim).collect();
     let mut chosen: Vec<usize> = Vec::with_capacity(ndim);
-
-    // Maintain working cascade state per sampled sub-chunk.
     let mut states: Vec<(
         Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
         Vec<(Vec<i64>, Vec<bool>, Vec<usize>)>,
@@ -2963,7 +2652,6 @@ fn select_order_greedy_forward(
             break;
         }
         if remaining.len() == 2 {
-            // Exact evaluation of the 2 remaining orders (a, b) vs (b, a).
             let mut p1 = chosen.clone();
             p1.push(remaining[0]);
             p1.push(remaining[1]);
@@ -2982,11 +2670,10 @@ fn select_order_greedy_forward(
             let mut bits2 = 0usize;
             for (raw, sc_shape) in raw_samples {
                 let mut w1 = BitWriter::new();
-                let mut tmp = BitBreakdown::default();
-                encode_one_subchunk(&mut w1, raw, sc_shape, &plan1, dtype, config, &mut tmp);
+                encode_one_subchunk(&mut w1, raw, sc_shape, &plan1, dtype, config);
                 bits1 += w1.bit_len();
                 let mut w2 = BitWriter::new();
-                encode_one_subchunk(&mut w2, raw, sc_shape, &plan2, dtype, config, &mut tmp);
+                encode_one_subchunk(&mut w2, raw, sc_shape, &plan2, dtype, config);
                 bits2 += w2.bit_len();
             }
             return if bits2 < bits1 { plan2 } else { plan1 };
@@ -3000,7 +2687,7 @@ fn select_order_greedy_forward(
             let mut total_cost = 0u64;
             let mut trial_states = Vec::with_capacity(states.len());
             for (u, diffs, w) in &states {
-                let (nu, nd, cost) = greedy_step_pass(u, diffs, step, ci, *w, config);
+                let (nu, nd, cost) = greedy_step_pass(u, diffs, step, ci, *w);
                 total_cost = total_cost.saturating_add(cost);
                 trial_states.push((nu, nd, *w));
             }
@@ -3023,7 +2710,6 @@ fn select_order_greedy_forward(
     }
 }
 
-/// O(n!) exhaustive permutation selector over sampled sub-chunks.
 fn select_order_exhaustive(
     raw_samples: &[(Vec<u64>, Vec<usize>)],
     ndim: usize,
@@ -3038,7 +2724,7 @@ fn select_order_exhaustive(
             .iter()
             .map(|(r, s)| {
                 let (v, m, w, _, _, _) =
-                    map_subchunk_values(r, dtype, config.nodata, config.float_mode);
+                    map_subchunk_values(r, dtype, config.nodata, config.enable_decimal_float);
                 (v, m, s.clone(), w)
             })
             .collect();
@@ -3051,10 +2737,9 @@ fn select_order_exhaustive(
 
     for plan in perms {
         let mut total_bits = 0usize;
-        let mut tmp = BitBreakdown::default();
         for (raw, sc_shape) in raw_samples {
             let mut w = BitWriter::new();
-            encode_one_subchunk(&mut w, raw, sc_shape, &plan, dtype, config, &mut tmp);
+            encode_one_subchunk(&mut w, raw, sc_shape, &plan, dtype, config);
             total_bits += w.bit_len();
         }
         if total_bits < best_bits {
@@ -3065,16 +2750,15 @@ fn select_order_exhaustive(
     best_plan
 }
 
-/// Encode an arbitrary ND C-contiguous little-endian byte buffer into a self-describing LPComp chunk.
+/// Encode an arbitrary ND C-contiguous little-endian array into a self-describing `LPC1` chunk.
+///
+/// Always 100% bit-exact lossless (`decode_array(&encode_array(x)) == Ok(x)`).
 pub fn encode_array(
     data: &[u8],
     dtype: Dtype,
     shape: &[usize],
     config: &EncodeConfig,
 ) -> Result<(Vec<u8>, EncodeStats), LpcompError> {
-    if !(1..=12).contains(&config.coef_shift) {
-        return Err(LpcompError::InvalidConfig("coef_shift must be in 1..=12"));
-    }
     if shape.len() > 15 {
         return Err(LpcompError::InvalidConfig("ndim must be <= 15"));
     }
@@ -3092,21 +2776,18 @@ pub fn encode_array(
     let ndim = shape.len();
     let sc_shape = match &config.subchunk_shape {
         Some(s) => {
-            if s.len() != ndim || (num_elems > 0 && s.iter().any(|&d| d == 0)) {
+            if s.len() != ndim || (num_elems > 0 && s.contains(&0)) {
                 return Err(LpcompError::InvalidConfig("invalid explicit subchunk_shape"));
             }
             s.clone()
         }
-        None => match config.subchunk_policy {
-            SubchunkPolicy::Symmetric => compute_subchunk_shape(shape, config.subchunk_target_elems),
-            SubchunkPolicy::CorrelationAware => compute_subchunk_shape_corr_aware(
-                data,
-                dtype,
-                shape,
-                config.nodata,
-                config.subchunk_target_elems,
-            ),
-        },
+        None => compute_subchunk_shape_corr_aware(
+            data,
+            dtype,
+            shape,
+            config.nodata,
+            config.subchunk_target_elems,
+        ),
     };
 
     let full_strides = if num_elems > 0 {
@@ -3116,7 +2797,6 @@ pub fn encode_array(
     };
     let mut grid = SubchunkGrid::new(shape, &sc_shape)?;
 
-    // Choose DimPlan according to OrderStrategy.
     let chosen_plan = if num_elems == 0 {
         match &config.order_strategy {
             OrderStrategy::Fixed(p) => {
@@ -3139,8 +2819,12 @@ pub fn encode_array(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, _, _, _, _) =
-                        map_subchunk_values(&raw, dtype, config.nodata, config.float_mode);
+                    let (vals, valid, _, _, _, _) = map_subchunk_values(
+                        &raw,
+                        dtype,
+                        config.nodata,
+                        config.enable_decimal_float,
+                    );
                     if valid.iter().any(|&v| v) {
                         samples.push((vals, valid, clipped));
                     }
@@ -3156,8 +2840,12 @@ pub fn encode_array(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, eff_w, _, _, _) =
-                        map_subchunk_values(&raw, dtype, config.nodata, config.float_mode);
+                    let (vals, valid, eff_w, _, _, _) = map_subchunk_values(
+                        &raw,
+                        dtype,
+                        config.nodata,
+                        config.enable_decimal_float,
+                    );
                     if valid.iter().any(|&v| v) {
                         raw_samples.push((raw, clipped.clone()));
                         mapped_samples.push((vals, valid, clipped, eff_w));
@@ -3182,7 +2870,6 @@ pub fn encode_array(
     chosen_plan.validate(ndim)?;
 
     let mut writer = BitWriter::with_capacity_bytes(data.len() / 2 + 64);
-    // Write chunk header.
     writer.write_aligned_bytes(&MAGIC);
     writer.write_bits(dtype.to_id() as u64, 4);
     writer.write_bits(ndim as u64, 4);
@@ -3194,27 +2881,26 @@ pub fn encode_array(
         }
         NodataValue::FloatNaN => writer.write_bits(2, 2),
     }
-    writer.write_bits((config.coef_shift - 1) as u64, 4);
-    writer.write_bits(config.k_min.min(63) as u64, 6);
-    writer.write_bits(config.shadow_mode.to_id(), 2);
-    writer.write_bits(config.kalman_ma.order() as u64, 2);
-    let allow_per_slice_k = !matches!(config.channel_mode, ChannelMode::Off);
-    writer.write_bit(allow_per_slice_k);
-    writer.write_bit(config.sparse_zero);
-    writer.write_bit(config.dominant_bg);
-
-    for &d in shape {
-        writer.write_bits(d as u64, 32);
+    let mut d = 0;
+    while d < ndim {
+        writer.write_bits(shape[d] as u64, 32);
+        d += 1;
     }
-    for &s in &sc_shape {
-        writer.write_bits(s as u64, 32);
+    let mut d = 0;
+    while d < ndim {
+        writer.write_bits(sc_shape[d] as u64, 32);
+        d += 1;
     }
-    for &p in &chosen_plan.perm {
-        writer.write_bits(p as u64, 4);
+    let mut d = 0;
+    while d < ndim {
+        writer.write_bits(chosen_plan.perm[d] as u64, 4);
+        d += 1;
     }
     writer.write_bits(chosen_plan.groups.len() as u64, 4);
-    for &g in &chosen_plan.groups {
-        writer.write_bits(g as u64, 4);
+    let mut gi = 0;
+    while gi < chosen_plan.groups.len() {
+        writer.write_bits(chosen_plan.groups[gi] as u64, 4);
+        gi += 1;
     }
 
     let mut stats = EncodeStats {
@@ -3225,10 +2911,6 @@ pub fn encode_array(
         mode_constant: 0,
         mode_raw: 0,
         mode_lp: 0,
-        bits: BitBreakdown {
-            chunk_hdr_bits: writer.bit_len(),
-            ..BitBreakdown::default()
-        },
     };
 
     if num_elems == 0 {
@@ -3239,15 +2921,7 @@ pub fn encode_array(
     let mut clipped = vec![0usize; ndim];
     while grid.next_tile(&mut origin, &mut clipped) {
         let raw = extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-        let mode = encode_one_subchunk(
-            &mut writer,
-            &raw,
-            &clipped,
-            &chosen_plan,
-            dtype,
-            config,
-            &mut stats.bits,
-        );
+        let mode = encode_one_subchunk(&mut writer, &raw, &clipped, &chosen_plan, dtype, config);
         match mode {
             SC_MODE_ALL_NODATA => stats.mode_all_nodata += 1,
             SC_MODE_CONSTANT => stats.mode_constant += 1,
@@ -3260,7 +2934,9 @@ pub fn encode_array(
     Ok((writer.finish(), stats))
 }
 
-/// Decode an LPComp-encoded chunk buffer, enforcing `max_elements` before allocating output memory.
+/// Decode an `LPC1` chunk buffer, enforcing `max_elements` before allocating output memory.
+///
+/// 100% FPU-free and panic-free on arbitrary untrusted byte slices.
 pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray, LpcompError> {
     let mut reader = BitReader::new(encoded);
     let magic = reader.read_aligned_bytes(4)?;
@@ -3278,22 +2954,12 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
         2 => NodataValue::FloatNaN,
         _ => return Err(LpcompError::InvalidHeader("invalid nodata kind")),
     };
-    let coef_shift = (reader.read_bits(4)? as u32) + 1;
-    if !(1..=12).contains(&coef_shift) {
-        return Err(LpcompError::InvalidHeader("invalid coef_shift"));
-    }
-    let k_min = reader.read_bits(6)? as u32;
-    let shadow_mode = ShadowMode::from_id(reader.read_bits(2)?)
-        .ok_or(LpcompError::InvalidHeader("invalid shadow mode"))?;
-    let kalman_ma = KalmanMaMode::from_id(reader.read_bits(2)?)
-        .ok_or(LpcompError::InvalidHeader("invalid kalman_ma mode"))?;
-    let allow_per_slice_k = reader.read_bit()?;
-    let allow_sparse_zero = reader.read_bit()?;
-    let allow_dominant_bg = reader.read_bit()?;
 
     let mut shape = Vec::with_capacity(ndim);
-    for _ in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         shape.push(reader.read_bits(32)? as usize);
+        d += 1;
     }
     let num_elems = checked_num_elements(&shape)?;
     if num_elems > max_elements {
@@ -3304,24 +2970,31 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     }
 
     let mut sc_shape = Vec::with_capacity(ndim);
-    for _ in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         let s = reader.read_bits(32)? as usize;
-        if s == 0 && !shape.contains(&0) {
+        if s == 0 && num_elems > 0 {
             return Err(LpcompError::InvalidHeader("zero subchunk dimension"));
         }
         sc_shape.push(s);
+        d += 1;
     }
 
     let mut perm = Vec::with_capacity(ndim);
-    for _ in 0..ndim {
+    let mut d = 0;
+    while d < ndim {
         perm.push(reader.read_bits(4)? as usize);
+        d += 1;
     }
     let num_groups = reader.read_bits(4)? as usize;
     let mut groups = Vec::with_capacity(num_groups);
-    for _ in 0..num_groups {
+    let mut gi = 0;
+    while gi < num_groups {
         groups.push(reader.read_bits(4)? as usize);
+        gi += 1;
     }
-    let plan = DimPlan::new(perm, groups).map_err(|_| LpcompError::InvalidHeader("invalid dim plan"))?;
+    let plan =
+        DimPlan::new(perm, groups).map_err(|_| LpcompError::InvalidHeader("invalid dim plan"))?;
 
     if num_elems == 0 {
         return Ok(DecodedArray {
@@ -3347,7 +3020,7 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     let mut origin = vec![0usize; ndim];
     let mut clipped = vec![0usize; ndim];
     while grid.next_tile(&mut origin, &mut clipped) {
-        let n: usize = clipped.iter().product();
+        let n = shape_product(&clipped);
         let eff_shape = plan.effective_shape(&clipped);
         let sc_mode = reader.read_bits(2)?;
 
@@ -3360,8 +3033,10 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                     } else {
                         let w = dtype.bit_width();
                         let mut perm_raw = Vec::with_capacity(n);
-                        for _ in 0..n {
+                        let mut i = 0;
+                        while i < n {
                             perm_raw.push(reader.read_bits(w)?);
+                            i += 1;
                         }
                         unpermute_slice(&perm_raw, &clipped, &plan.perm)
                     }
@@ -3381,19 +3056,29 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                 if dtype.is_float() && has_nodata && matches!(nodata, NodataValue::FloatNaN) {
                     all_canon = reader.read_bit()?;
                     if !all_canon {
-                        let n_inv = valid.iter().filter(|&&v| !v).count();
+                        let mut n_inv = 0usize;
+                        let mut i = 0;
+                        while i < n {
+                            if !valid[i] {
+                                n_inv += 1;
+                            }
+                            i += 1;
+                        }
                         let w = dtype.bit_width();
                         nan_payloads.reserve(n_inv);
-                        for _ in 0..n_inv {
+                        let mut j = 0;
+                        while j < n_inv {
                             nan_payloads.push(reader.read_bits(w)?);
+                            j += 1;
                         }
                     }
                 }
                 let val_raw = reader.read_bits(dtype.bit_width())?;
                 let mut perm_raw = Vec::with_capacity(n);
                 let mut ni = 0usize;
-                for &ok in &valid {
-                    if ok {
+                let mut i = 0;
+                while i < n {
+                    if valid[i] {
                         perm_raw.push(val_raw);
                     } else if !all_canon {
                         perm_raw.push(nan_payloads[ni]);
@@ -3401,6 +3086,7 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                     } else {
                         perm_raw.push(default_nodata_bits);
                     }
+                    i += 1;
                 }
                 unpermute_slice(&perm_raw, &clipped, &plan.perm)
             }
@@ -3408,26 +3094,15 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                 let bw = dtype.byte_width();
                 let slice = reader.read_aligned_bytes(n * bw)?;
                 let mut orig = Vec::with_capacity(n);
-                for i in 0..n {
+                let mut i = 0;
+                while i < n {
                     orig.push(read_raw_element(slice, dtype, i));
+                    i += 1;
                 }
                 orig
             }
             SC_MODE_LP => {
-                let perm_raw = decode_subchunk_lp_body(
-                    &mut reader,
-                    &eff_shape,
-                    n,
-                    dtype,
-                    nodata,
-                    coef_shift,
-                    k_min,
-                    shadow_mode,
-                    kalman_ma.order(),
-                    allow_per_slice_k,
-                    allow_sparse_zero,
-                    allow_dominant_bg,
-                )?;
+                let perm_raw = decode_subchunk_lp_body(&mut reader, &eff_shape, n, dtype, nodata)?;
                 unpermute_slice(&perm_raw, &clipped, &plan.perm)
             }
             _ => return Err(LpcompError::InvalidHeader("invalid subchunk mode")),

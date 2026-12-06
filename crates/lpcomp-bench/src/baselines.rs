@@ -1,4 +1,4 @@
-use lpcomp::Dtype;
+use lpcomp_lab::Dtype;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]

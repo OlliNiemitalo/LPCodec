@@ -97,11 +97,16 @@ name = "lpcomp-bench"
 version = "0.1.0"
 dependencies = [
  "lpcomp",
+ "lpcomp-lab",
  "pco",
  "serde",
  "serde_json",
  "zstd",
 ]
+
+[[package]]
+name = "lpcomp-lab"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

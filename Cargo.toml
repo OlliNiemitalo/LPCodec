@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lpcomp",
+    "crates/lpcomp-lab",
     "crates/lpcomp-bench",
 ]
 

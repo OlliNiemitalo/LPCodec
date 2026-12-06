@@ -2,7 +2,7 @@ mod baselines;
 mod npy;
 
 use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
-use lpcomp::{
+use lpcomp_lab::{
     ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, KalmanMaMode, MaskCoding,
     NodataValue, OrderStrategy, ShadowMode, SubchunkPolicy, decode_array, encode_array,
 };
@@ -123,7 +123,7 @@ fn run_lpcomp_verified(
     dtype: Dtype,
     shape: &[usize],
     cfg: &EncodeConfig,
-) -> (usize, f64, f64, lpcomp::EncodeStats) {
+) -> (usize, f64, f64, lpcomp_lab::EncodeStats) {
     let t0 = Instant::now();
     let (enc, stats) = encode_array(data, dtype, shape, cfg).expect("lpcomp encode failed");
     let enc_s = t0.elapsed().as_secs_f64();
@@ -776,6 +776,177 @@ fn run_kalman_ablation(datasets: &[LoadedDataset]) {
     );
 }
 
+fn to_prod_dtype(d: Dtype) -> lpcomp::Dtype {
+    lpcomp::Dtype::from_id(d.to_id()).expect("matching dtype id")
+}
+
+fn to_prod_nodata(nd: NodataValue) -> lpcomp::NodataValue {
+    match nd {
+        NodataValue::None => lpcomp::NodataValue::None,
+        NodataValue::Bits(b) => lpcomp::NodataValue::Bits(b),
+        NodataValue::FloatNaN => lpcomp::NodataValue::FloatNaN,
+    }
+}
+
+fn run_prod_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    effort: lpcomp::Effort,
+) -> (usize, f64, f64, lpcomp::EncodeStats) {
+    let pd = to_prod_dtype(dtype);
+    let mut cfg = lpcomp::EncodeConfig::with_effort(effort);
+    cfg.nodata = to_prod_nodata(nodata);
+    let t0 = Instant::now();
+    let (enc, stats) = lpcomp::encode_array(data, pd, shape, &cfg).expect("LPC1 encode failed");
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let n_elems: usize = shape.iter().product();
+    let t1 = Instant::now();
+    let dec = lpcomp::decode_array(&enc, n_elems).expect("LPC1 decode failed");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    assert_eq!(dec.dtype, pd);
+    assert_eq!(dec.shape, shape);
+    assert_eq!(dec.data, data, "LPC1 BIT-EXACT ROUNDTRIP FAILURE!");
+    (enc.len(), enc_s, dec_s, stats)
+}
+
+fn run_prod(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== PRODUCTION LPC1 (`lpcomp`) vs LPC0 (`lpcomp-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "Dataset",
+        "Dtype",
+        "Raw KB",
+        "Zstd3",
+        "BShf+Z",
+        "Pco8",
+        "LPC0",
+        "LPC1",
+        "b/el",
+        "EncMBs",
+        "DecMBs",
+        "Plan"
+    );
+    println!("{}", "-".repeat(126));
+
+    let mut sum_raw = 0usize;
+    let mut sum_zstd = 0usize;
+    let mut sum_bshf = 0usize;
+    let mut sum_pco_raw = 0usize;
+    let mut sum_pco = 0usize;
+    let mut sum_lpc0 = 0usize;
+    let mut sum_lpc1 = 0usize;
+    let mut enc1_s = 0.0f64;
+    let mut dec1_s = 0.0f64;
+    let mut geo_zstd = 0.0f64;
+    let mut geo_bshf = 0.0f64;
+    let mut geo_pco = 0.0f64;
+    let mut pco_cnt = 0usize;
+    let mut geo_lpc0 = 0.0f64;
+    let mut geo_lpc1 = 0.0f64;
+
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+        let n_elems = raw_len / ds.arr.dtype.byte_width();
+        let bw = ds.arr.dtype.byte_width();
+
+        let r_zstd = bench_zstd_raw(&ds.arr.data, 3);
+        let r_bshf = bench_zstd_byte_shuffle(&ds.arr.data, bw, 3);
+        let r_pco = bench_pco(&ds.arr.data, ds.arr.dtype, 8);
+
+        let cfg0 = base_config(ds.nodata);
+        let (b0, _, _, _) = run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg0);
+
+        let (b1, e1, d1, st1) = run_prod_verified(
+            &ds.arr.data,
+            ds.arr.dtype,
+            &ds.arr.shape,
+            ds.nodata,
+            lpcomp::Effort::Default,
+        );
+
+        let rz = ratio(raw_len, r_zstd.bytes);
+        let rb = ratio(raw_len, r_bshf.bytes);
+        let r0 = ratio(raw_len, b0);
+        let r1 = ratio(raw_len, b1);
+        let bpe = (b1 as f64 * 8.0) / (n_elems as f64);
+
+        let pco_str = if let Some(ref p) = r_pco {
+            let rp = ratio(raw_len, p.bytes);
+            sum_pco_raw += raw_len;
+            sum_pco += p.bytes;
+            geo_pco += rp.ln();
+            pco_cnt += 1;
+            format!("{rp:5.2}x")
+        } else {
+            "   n/a".into()
+        };
+
+        sum_raw += raw_len;
+        sum_zstd += r_zstd.bytes;
+        sum_bshf += r_bshf.bytes;
+        sum_lpc0 += b0;
+        sum_lpc1 += b1;
+        enc1_s += e1;
+        dec1_s += d1;
+
+        geo_zstd += rz.ln();
+        geo_bshf += rb.ln();
+        geo_lpc0 += r0.ln();
+        geo_lpc1 += r1.ln();
+
+        println!(
+            "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>6} | {:>6.2}x {:>6.2}x {:>6.2} {:>6.1} {:>6.1} {:12}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            raw_len as f64 / 1024.0,
+            rz,
+            rb,
+            pco_str,
+            r0,
+            r1,
+            bpe,
+            (raw_len as f64 / 1e6) / e1.max(1e-9),
+            (raw_len as f64 / 1e6) / d1.max(1e-9),
+            st1.chosen_plan.label(),
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    println!("{}", "-".repeat(126));
+    println!(
+        "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>6.2}x {:>6.2}x {:>6} {:>6.1} {:>6.1}",
+        "TOTAL (weighted)",
+        "",
+        sum_raw as f64 / 1024.0,
+        ratio(sum_raw, sum_zstd),
+        ratio(sum_raw, sum_bshf),
+        ratio(sum_pco_raw, sum_pco),
+        ratio(sum_raw, sum_lpc0),
+        ratio(sum_raw, sum_lpc1),
+        "",
+        (sum_raw as f64 / 1e6) / enc1_s.max(1e-9),
+        (sum_raw as f64 / 1e6) / dec1_s.max(1e-9),
+    );
+    println!(
+        "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>6.2}x {:>6.2}x",
+        "GEOMEAN ratio",
+        "",
+        "",
+        (geo_zstd / n).exp(),
+        (geo_bshf / n).exp(),
+        if pco_cnt > 0 {
+            (geo_pco / pco_cnt as f64).exp()
+        } else {
+            0.0
+        },
+        (geo_lpc0 / n).exp(),
+        (geo_lpc1 / n).exp(),
+    );
+}
+
 fn run_header_audit(datasets: &[LoadedDataset]) {
     for &sc_target in &[16384usize, 4096usize] {
         println!(
@@ -797,7 +968,7 @@ fn run_header_audit(datasets: &[LoadedDataset]) {
         );
         println!("{}", "-".repeat(114));
 
-        let mut tot = lpcomp::BitBreakdown::default();
+        let mut tot = lpcomp_lab::BitBreakdown::default();
         for ds in datasets {
             let mut cfg = base_config(ds.nodata);
             cfg.subchunk_target_elems = sc_target;
@@ -842,6 +1013,176 @@ fn run_header_audit(datasets: &[LoadedDataset]) {
     }
 }
 
+fn run_entropy_ablation(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== ENTROPY CODER ABLATION (exact LPComp residuals across {} datasets) ===",
+        datasets.len()
+    );
+    println!(
+        "{:28} {:7} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>7}",
+        "Dataset",
+        "Dtype",
+        "Subexp",
+        "EG(k)",
+        "RiceE",
+        "GolmE",
+        "Sb/Rc",
+        "Sb/Gl",
+        "DHuff",
+        "DepH0",
+        "FulH0",
+        "Sub-H0"
+    );
+    println!("{}", "-".repeat(124));
+
+    let mut tot_raw = 0u64;
+    let mut tot_other = 0u64;
+    let mut tot_ent = lpcomp_lab::EntropyTotals::default();
+
+    let mut geo_sub = 0.0f64;
+    let mut geo_eg = 0.0f64;
+    let mut geo_rice = 0.0f64;
+    let mut geo_gol = 0.0f64;
+    let mut geo_sr = 0.0f64;
+    let mut geo_sg = 0.0f64;
+    let mut geo_dh = 0.0f64;
+    let mut geo_dh0 = 0.0f64;
+    let mut geo_fh0 = 0.0f64;
+
+    for ds in datasets {
+        let cfg = base_config(ds.nodata);
+        let (enc_bytes, ent) =
+            lpcomp_lab::evaluate_entropy_coders(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                .expect("entropy eval failed");
+        let raw_bits = (ds.arr.data.len() as u64) * 8;
+        let total_sub_bits = (enc_bytes as u64) * 8;
+        // Non-residual bits (headers, masks, corners, raw fallback) held constant across coders.
+        let other_bits = total_sub_bits.saturating_sub(ent.subexp_bits);
+
+        let r_of = |res_bits: f64| -> f64 {
+            let tot = (other_bits as f64) + res_bits;
+            if tot <= 0.0 {
+                0.0
+            } else {
+                (raw_bits as f64) / tot
+            }
+        };
+
+        let r_sub = r_of(ent.subexp_bits as f64);
+        let r_eg = r_of(ent.eg_bits as f64);
+        let r_rice = r_of(ent.rice_esc_bits as f64);
+        let r_gol = r_of(ent.golomb_esc_bits as f64);
+        let r_sr = r_of(ent.hybrid_subexp_rice_bits as f64);
+        let r_sg = r_of(ent.hybrid_subexp_golomb_bits as f64);
+        let r_dh = r_of(ent.depth_huff_total_bits as f64);
+        let r_dh0 = r_of(ent.depth_h0_bits);
+        let r_fh0 = r_of(ent.full_h0_bits);
+
+        let gap_bpe = if ent.num_symbols > 0 {
+            ((ent.subexp_bits as f64) - ent.full_h0_bits) / (ent.num_symbols as f64)
+        } else {
+            0.0
+        };
+
+        tot_raw += raw_bits;
+        tot_other += other_bits;
+        tot_ent.add_assign(&ent);
+
+        geo_sub += r_sub.ln();
+        geo_eg += r_eg.ln();
+        geo_rice += r_rice.ln();
+        geo_gol += r_gol.ln();
+        geo_sr += r_sr.ln();
+        geo_sg += r_sg.ln();
+        geo_dh += r_dh.ln();
+        geo_dh0 += r_dh0.ln();
+        geo_fh0 += r_fh0.ln();
+
+        println!(
+            "{:28} {:7} | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x | {:>+6.3}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            r_sub,
+            r_eg,
+            r_rice,
+            r_gol,
+            r_sr,
+            r_sg,
+            r_dh,
+            r_dh0,
+            r_fh0,
+            gap_bpe,
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    let w_of = |res_bits: f64| -> f64 { (tot_raw as f64) / ((tot_other as f64) + res_bits) };
+    let base_tot = (tot_other + tot_ent.subexp_bits) as f64;
+    let pct_vs_sub = |res_bits: f64| -> f64 { (((tot_other as f64) + res_bits) / base_tot - 1.0) * 100.0 };
+    let syms = tot_ent.num_symbols.max(1) as f64;
+
+    println!("{}", "-".repeat(124));
+    println!(
+        "{:28} {:7} | {:>5.3}x {:>5.3}x {:>5.3}x {:>5.3}x | {:>5.3}x {:>5.3}x {:>5.3}x | {:>5.3}x {:>5.3}x | {:>+6.3}",
+        "TOTAL (weighted)",
+        "",
+        w_of(tot_ent.subexp_bits as f64),
+        w_of(tot_ent.eg_bits as f64),
+        w_of(tot_ent.rice_esc_bits as f64),
+        w_of(tot_ent.golomb_esc_bits as f64),
+        w_of(tot_ent.hybrid_subexp_rice_bits as f64),
+        w_of(tot_ent.hybrid_subexp_golomb_bits as f64),
+        w_of(tot_ent.depth_huff_total_bits as f64),
+        w_of(tot_ent.depth_h0_bits),
+        w_of(tot_ent.full_h0_bits),
+        ((tot_ent.subexp_bits as f64) - tot_ent.full_h0_bits) / syms,
+    );
+    println!(
+        "{:28} {:7} | {:>5.3}x {:>5.3}x {:>5.3}x {:>5.3}x | {:>5.3}x {:>5.3}x {:>5.3}x | {:>5.3}x {:>5.3}x |",
+        "GEOMEAN ratio",
+        "",
+        (geo_sub / n).exp(),
+        (geo_eg / n).exp(),
+        (geo_rice / n).exp(),
+        (geo_gol / n).exp(),
+        (geo_sr / n).exp(),
+        (geo_sg / n).exp(),
+        (geo_dh / n).exp(),
+        (geo_dh0 / n).exp(),
+        (geo_fh0 / n).exp(),
+    );
+    println!(
+        "{:28} {:7} | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% |",
+        "Total bytes vs Subexp",
+        "",
+        0.0,
+        pct_vs_sub(tot_ent.eg_bits as f64),
+        pct_vs_sub(tot_ent.rice_esc_bits as f64),
+        pct_vs_sub(tot_ent.golomb_esc_bits as f64),
+        pct_vs_sub(tot_ent.hybrid_subexp_rice_bits as f64),
+        pct_vs_sub(tot_ent.hybrid_subexp_golomb_bits as f64),
+        pct_vs_sub(tot_ent.depth_huff_total_bits as f64),
+        pct_vs_sub(tot_ent.depth_h0_bits),
+        pct_vs_sub(tot_ent.full_h0_bits),
+    );
+    println!(
+        "\nCoded symbols: {} across {} groups | Mean bits/sym above FullH0: Subexp {:+.3}, EG {:+.3}, Rice+Esc {:+.3}, Golomb+Esc {:+.3}, DepthHuff {:+.3}, DepthH0 {:+.3}",
+        tot_ent.num_symbols,
+        tot_ent.num_groups,
+        ((tot_ent.subexp_bits as f64) - tot_ent.full_h0_bits) / syms,
+        ((tot_ent.eg_bits as f64) - tot_ent.full_h0_bits) / syms,
+        ((tot_ent.rice_esc_bits as f64) - tot_ent.full_h0_bits) / syms,
+        ((tot_ent.golomb_esc_bits as f64) - tot_ent.full_h0_bits) / syms,
+        ((tot_ent.depth_huff_total_bits as f64) - tot_ent.full_h0_bits) / syms,
+        (tot_ent.depth_h0_bits - tot_ent.full_h0_bits) / syms,
+    );
+    println!(
+        "Uncapped Rice(k) total ratio: {:.3}x ({:+.2}% vs Subexp; demonstrates heavy-tail blowup without escape)",
+        w_of(tot_ent.rice_uncapped_bits as f64),
+        pct_vs_sub(tot_ent.rice_uncapped_bits as f64),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -874,7 +1215,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcomp-bench [--mode all|baselines|order|flatten|ablations] [--only substr,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcomp-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers] [--only substr,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -911,12 +1252,14 @@ fn main() {
     }
 
     match mode.as_str() {
+        "prod" => run_prod(&datasets),
         "baselines" => run_baselines(&datasets),
         "order" => run_order_ablation(&datasets),
         "flatten" => run_flatten_ablation(&datasets),
         "ablations" => run_format_ablations(&datasets),
         "kalman" => run_kalman_ablation(&datasets),
         "headers" => run_header_audit(&datasets),
+        "entropy" => run_entropy_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

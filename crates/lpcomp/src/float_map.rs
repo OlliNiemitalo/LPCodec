@@ -1,39 +1,13 @@
+//! Bit-exact, FPU-free floating-point mapping for `LPC1`.
+//!
+//! Decoder (`float_inverse`) uses **zero hardware floating-point instructions**, relying solely
+//! on pure integer `totalOrder` bijections, trailing-zero shifts, exponent squeezing, and
+//! `soft_ieee_mul_i64` (exact integer IEEE 754 round-to-nearest-even).
+
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dtype::{Dtype, NodataValue};
 use crate::error::LpcompError;
 use crate::subexp::{wrap_add, wrap_sub};
-
-/// Floating-point encoding mode.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum FloatMode {
-    /// Raw IEEE 754 `totalOrder` sign-magnitude -> two's complement bijection (bit-exact).
-    TotalOrder,
-    /// `TotalOrder` + strip common trailing zero mantissa bits `tz` (bit-exact).
-    TotalOrderTz,
-    /// `TotalOrder` + `tz` stripping + `E_min` dead-zone exponent squeeze (bit-exact).
-    TotalOrderTzSqueeze,
-    /// `TotalOrderTzSqueeze` plus automatic FPU-free bit-exact decimal/scale-factor decomposition
-    /// (`q * scale_bits + ulp_err`, falling back seamlessly to `TotalOrderTzSqueeze`).
-    TotalOrderDecimal,
-    /// Relative bounded-error: round mantissa to `keepbits` significant bits (nearest-even),
-    /// then encode bit-exactly with `TotalOrderTzSqueeze`.
-    BitRound { keepbits: u32 },
-    /// Uniform absolute bounded-error: quantize finite values to `round(x / step)` as integers
-    /// (lossless up to +/- step/2). Falls back to `TotalOrderTzSqueeze` if values exceed range.
-    UniformQuant { step: f64 },
-}
-
-impl FloatMode {
-    pub const fn is_bit_exact(self) -> bool {
-        matches!(
-            self,
-            Self::TotalOrder
-                | Self::TotalOrderTz
-                | Self::TotalOrderTzSqueeze
-                | Self::TotalOrderDecimal
-        )
-    }
-}
 
 /// Pure-integer IEEE 754 `totalOrder` sign-magnitude -> signed two's-complement bijection.
 #[inline]
@@ -61,8 +35,6 @@ pub fn total_order_decode(val: i64, width: u32) -> u64 {
 
 /// Pure-integer (zero FPU) IEEE 754 round-to-nearest-even product `(q as f{32,64}) * scale`
 /// where `scale_bits` is a positive normal finite IEEE 754 float of type `dtype`.
-///
-/// Matches hardware IEEE 754 multiplication bit-for-bit across all platforms.
 pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
     let w = dtype.bit_width();
     let m = mantissa_bits(dtype);
@@ -70,10 +42,7 @@ pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
     let exp_mask = (1u64 << eb) - 1;
     let s_exp = ((scale_bits >> m) & exp_mask) as i32;
     let s_sign = (scale_bits >> (w - 1)) & 1;
-    if q == 0 {
-        return 0; // +0.0
-    }
-    if s_exp <= 0 || s_exp >= exp_mask as i32 {
+    if q == 0 || s_exp <= 0 || s_exp >= exp_mask as i32 {
         return 0;
     }
     let out_sign = (if q < 0 { 1u64 } else { 0u64 }) ^ s_sign;
@@ -81,7 +50,6 @@ pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
     let s_mant = scale_bits & ((1u64 << m) - 1);
     let m_s = ((1u64 << m) | s_mant) as u128;
 
-    // Exact product significand: aq >= 1 and m_s >= 2^m => prod >= 2^m, top >= m.
     let prod = aq * m_s;
     let top = 127 - (prod.leading_zeros() as i32);
     let sh = (top - (m as i32)) as u32;
@@ -134,87 +102,29 @@ const fn exp_bits(dtype: Dtype) -> u32 {
     }
 }
 
-/// Round an IEEE 754 float's mantissa to `keepbits` bits (round-to-nearest-even),
-/// preserving `NaN`, `±Inf`, and `±0.0` exactly.
-#[inline]
-pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
-    let m = mantissa_bits(dtype);
-    let e_bits = exp_bits(dtype);
-    if keepbits >= m {
-        return raw;
-    }
-    let exp_mask = (1u64 << e_bits) - 1;
-    let exp = (raw >> m) & exp_mask;
-    // Preserve NaN, Inf, and zero/subnormals cleanly.
-    if exp == exp_mask || (raw & ((1u64 << (dtype.bit_width() - 1)) - 1)) == 0 {
-        return raw;
-    }
-    let drop = m - keepbits;
-    let half = 1u64 << (drop - 1);
-    let mask = !((1u64 << drop) - 1);
-    let lsb = (raw >> drop) & 1;
-    // Round-to-nearest-even: add half - 1 + lsb, then clear dropped bits.
-    let rounded = raw.wrapping_add(half - 1 + lsb) & mask;
-    // Clamp finite overflow back to maximum rounded finite bit pattern (never promote finite -> Inf).
-    let rounded_exp = (rounded >> m) & exp_mask;
-    if rounded_exp == exp_mask {
-        let sign = raw & (1u64 << (dtype.bit_width() - 1));
-        let max_mant = ((1u64 << m) - 1) & mask;
-        return sign | ((exp_mask - 1) << m) | max_mant;
-    }
-    rounded
-}
-
-/// Sub-chunk float encoding kind stored in header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FloatEncodingKind {
-    /// Bit-exact `totalOrder` + `tz` stripping + `E_min` squeeze.
-    TotalOrderTzSqueeze,
-    /// Uniform absolute quantization (`q * step`).
-    UniformQuant,
-    /// Bit-exact FPU-free decimal/scale-factor decomposition (`soft_ieee_mul(q, scale_bits) + ulp_err`).
-    DecimalScale,
-}
-
-/// Metadata stored in a sub-chunk header for float mapping.
+/// Bit-exact `LPC1` sub-chunk float metadata (1-bit kind selector: `TotalOrderTzSqueeze` vs `DecimalScale`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatTransformMeta {
-    pub kind: FloatEncodingKind,
-    /// Number of stripped trailing zero mantissa bits (`0..=M`).
+    pub is_decimal_scale: bool,
     pub tz: u32,
-    /// Minimum non-zero biased exponent squeezed out (`0` means no squeeze; `>= 1` squeezes `[0, e_min)`).
     pub e_min: u32,
-    /// Effective bit width of the integer stream fed to LPComp (`W - tz` or `q_width`).
     pub eff_width: u32,
-    /// Whether all `NaN` nodata entries have canonical quiet-NaN bit patterns.
     pub all_nans_canonical: bool,
-    /// Scale bits (`f32`/`f64` raw bits for `DecimalScale`, `f64` bits for `UniformQuant`).
     pub scale_bits: u64,
-    /// For `DecimalScale`: true when every valid element has `ulp_err == 0` (0 ULP stream bits).
     pub all_ulp_zero: bool,
 }
 
 impl FloatTransformMeta {
     pub fn write(&self, writer: &mut BitWriter, dtype: Dtype, has_nodata_nan: bool) {
-        match self.kind {
-            FloatEncodingKind::TotalOrderTzSqueeze => {
-                writer.write_bits(0, 2);
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
-                let e_bits = exp_bits(dtype);
-                writer.write_bits(self.tz as u64, tz_bits);
-                writer.write_bits(self.e_min as u64, e_bits);
-            }
-            FloatEncodingKind::UniformQuant => {
-                writer.write_bits(1, 2);
-                writer.write_bits(self.scale_bits, 64);
-                writer.write_bits((self.eff_width - 1) as u64, 6);
-            }
-            FloatEncodingKind::DecimalScale => {
-                writer.write_bits(2, 2);
-                writer.write_bits(self.scale_bits, dtype.bit_width());
-                writer.write_bits((self.eff_width - 1) as u64, 6);
-                writer.write_bit(self.all_ulp_zero);
-            }
+        writer.write_bit(self.is_decimal_scale);
+        if self.is_decimal_scale {
+            writer.write_bits(self.scale_bits, dtype.bit_width());
+            writer.write_bits((self.eff_width - 1) as u64, 6);
+            writer.write_bit(self.all_ulp_zero);
+        } else {
+            let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+            writer.write_bits(self.tz as u64, tz_bits);
+            writer.write_bits(self.e_min as u64, exp_bits(dtype));
         }
         if has_nodata_nan {
             writer.write_bit(self.all_nans_canonical);
@@ -226,57 +136,23 @@ impl FloatTransformMeta {
         dtype: Dtype,
         has_nodata_nan: bool,
     ) -> Result<Self, LpcompError> {
-        let kind_id = reader.read_bits(2)?;
-        let (kind, tz, e_min, eff_width, scale_bits, all_ulp_zero) = match kind_id {
-            0 => {
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
-                let e_bits = exp_bits(dtype);
-                let tz = reader.read_bits(tz_bits)? as u32;
-                if tz > mantissa_bits(dtype) {
-                    return Err(LpcompError::InvalidHeader("tz exceeds mantissa width"));
-                }
-                let e_min = reader.read_bits(e_bits)? as u32;
-                (
-                    FloatEncodingKind::TotalOrderTzSqueeze,
-                    tz,
-                    e_min,
-                    dtype.bit_width() - tz,
-                    0,
-                    true,
-                )
+        let is_decimal_scale = reader.read_bit()?;
+        let (tz, e_min, eff_width, scale_bits, all_ulp_zero) = if is_decimal_scale {
+            let scale_bits = reader.read_bits(dtype.bit_width())?;
+            let eff_width = (reader.read_bits(6)? as u32) + 1;
+            if eff_width > 64 {
+                return Err(LpcompError::InvalidHeader("invalid decimal q width"));
             }
-            1 => {
-                let scale_bits = reader.read_bits(64)?;
-                let eff_width = (reader.read_bits(6)? as u32) + 1;
-                if eff_width > 64 {
-                    return Err(LpcompError::InvalidHeader("invalid quantized width"));
-                }
-                (
-                    FloatEncodingKind::UniformQuant,
-                    0,
-                    0,
-                    eff_width,
-                    scale_bits,
-                    true,
-                )
+            let all_ulp_zero = reader.read_bit()?;
+            (0, 0, eff_width, scale_bits, all_ulp_zero)
+        } else {
+            let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+            let tz = reader.read_bits(tz_bits)? as u32;
+            if tz > mantissa_bits(dtype) {
+                return Err(LpcompError::InvalidHeader("tz exceeds mantissa width"));
             }
-            2 => {
-                let scale_bits = reader.read_bits(dtype.bit_width())?;
-                let eff_width = (reader.read_bits(6)? as u32) + 1;
-                if eff_width > 64 {
-                    return Err(LpcompError::InvalidHeader("invalid decimal q width"));
-                }
-                let all_ulp_zero = reader.read_bit()?;
-                (
-                    FloatEncodingKind::DecimalScale,
-                    0,
-                    0,
-                    eff_width,
-                    scale_bits,
-                    all_ulp_zero,
-                )
-            }
-            _ => return Err(LpcompError::InvalidHeader("invalid float encoding kind")),
+            let e_min = reader.read_bits(exp_bits(dtype))? as u32;
+            (tz, e_min, dtype.bit_width() - tz, 0, true)
         };
         let all_nans_canonical = if has_nodata_nan {
             reader.read_bit()?
@@ -284,7 +160,7 @@ impl FloatTransformMeta {
             true
         };
         Ok(Self {
-            kind,
+            is_decimal_scale,
             tz,
             e_min,
             eff_width,
@@ -295,12 +171,12 @@ impl FloatTransformMeta {
     }
 }
 
-/// Detect whether valid float values in a sub-chunk sit tightly on a decimal/linear lattice
-/// `soft_ieee_mul_i64(q, scale_bits, dtype)` (100% bit-exact via optional ULP error residuals).
+/// Isolated encoder heuristic to detect decimal/linear float scales (`q * scale_bits`).
 fn detect_decimal_scale(
     raw_vals: &[u64],
     valid: &[bool],
     dtype: Dtype,
+    tz_eff_w: u32,
 ) -> Option<(u64, Vec<i64>, Vec<i64>, u32, bool)> {
     const CANDIDATES_F64: &[f64] = &[
         1e-4, 1e-3, 1e-2, 1e-1, 1e-5, 1e-6, 1e-7, 1e-8, 5e-4, 5e-3, 5e-2, 5e-1, 2e-4, 2e-3, 2e-2,
@@ -311,66 +187,51 @@ fn detect_decimal_scale(
     let eb = exp_bits(dtype);
     let exp_mask = (1u64 << eb) - 1;
 
-    // Collect up to 64 evenly spaced valid finite non-zero samples for fast probing.
-    let mut probe_raw = Vec::with_capacity(64);
     let mut n_valid = 0usize;
     let mut n_nonzero = 0usize;
-    for (&r, &ok) in raw_vals.iter().zip(valid.iter()) {
-        if !ok {
-            continue;
+    let mag_mask = (1u64 << (w - 1)) - 1;
+    let mut i = 0;
+    while i < raw_vals.len() {
+        if valid[i] {
+            n_valid += 1;
+            if (raw_vals[i] & mag_mask) != 0 {
+                n_nonzero += 1;
+            }
         }
-        n_valid += 1;
-        let mag = r & ((1u64 << (w - 1)) - 1);
-        if mag != 0 {
-            n_nonzero += 1;
-        }
+        i += 1;
     }
     if n_valid < 16 || n_nonzero < 4 {
         return None;
     }
+
     let step = (n_valid / 64).max(1);
+    let mut probe_raw = Vec::with_capacity(64);
     let mut seen = 0usize;
-    for (&r, &ok) in raw_vals.iter().zip(valid.iter()) {
-        if !ok {
-            continue;
+    let mut i = 0;
+    while i < raw_vals.len() {
+        if valid[i] {
+            if seen.is_multiple_of(step) && probe_raw.len() < 64 {
+                probe_raw.push(raw_vals[i]);
+            }
+            seen += 1;
         }
-        if seen % step == 0 && probe_raw.len() < 64 {
-            probe_raw.push(r);
-        }
-        seen += 1;
+        i += 1;
     }
 
-    // Also include smallest positive difference among adjacent probe values as a dynamic candidate.
-    let mut cands: Vec<u64> = Vec::with_capacity(CANDIDATES_F64.len() + 2);
-    for &c in CANDIDATES_F64 {
-        let bits = match dtype {
+    let mut best_cand: Option<(u64, u32, u32)> = None;
+    let mut ci = 0;
+    while ci < CANDIDATES_F64.len() {
+        let c = CANDIDATES_F64[ci];
+        ci += 1;
+        let sbits = match dtype {
             Dtype::F32 => (c as f32).to_bits() as u64,
             Dtype::F64 => c.to_bits(),
-            _ => 0,
+            _ => continue,
         };
-        let se = (bits >> m) & exp_mask;
-        if se > 0 && se < exp_mask {
-            cands.push(bits);
+        let se = (sbits >> m) & exp_mask;
+        if se == 0 || se >= exp_mask {
+            continue;
         }
-    }
-
-    // Compute common trailing zeros `tz` so DecimalScale only activates if it beats `TotalOrderTz`.
-    let mag_mask = (1u64 << (w - 1)) - 1;
-    let mut or_mag = 0u64;
-    for (&r, &ok) in raw_vals.iter().zip(valid.iter()) {
-        if ok {
-            or_mag |= r & mag_mask;
-        }
-    }
-    let tz = if or_mag == 0 {
-        m
-    } else {
-        or_mag.trailing_zeros().min(m)
-    };
-    let tz_eff_w = w - tz;
-
-    let mut best_cand: Option<(u64, u32, u32)> = None; // (scale_bits, exact_hits, q_bits)
-    for &sbits in &cands {
         let scale = match dtype {
             Dtype::F32 => f32::from_bits(sbits as u32) as f64,
             Dtype::F64 => f64::from_bits(sbits),
@@ -379,7 +240,10 @@ fn detect_decimal_scale(
         let mut exact_hits = 0u32;
         let mut near_hits = 0u32;
         let mut max_abs_q = 0u64;
-        for &r in &probe_raw {
+        let mut pi = 0;
+        while pi < probe_raw.len() {
+            let r = probe_raw[pi];
+            pi += 1;
             let x = match dtype {
                 Dtype::F32 => f32::from_bits(r as u32) as f64,
                 Dtype::F64 => f64::from_bits(r),
@@ -409,16 +273,13 @@ fn detect_decimal_scale(
         } else {
             66 - max_abs_q.leading_zeros()
         };
-        // Require >= 90% EXACT 0-ULP hits (prevents false triggers when scale <= float ULP)
-        // AND meaningful bit-width reduction over `TotalOrderTz` (`w - tz`).
         if (exact_hits as usize) * 10 >= probe_raw.len() * 9
             && (near_hits as usize) * 20 >= probe_raw.len() * 19
             && q_bits + 6 < tz_eff_w
+            && best_cand
+                .is_none_or(|(_, bh, bq)| exact_hits > bh || (exact_hits == bh && q_bits < bq))
         {
-            if best_cand.is_none_or(|(_, bh, bq)| exact_hits > bh || (exact_hits == bh && q_bits < bq))
-            {
-                best_cand = Some((sbits, exact_hits, q_bits));
-            }
+            best_cand = Some((sbits, exact_hits, q_bits));
         }
     }
 
@@ -435,44 +296,43 @@ fn detect_decimal_scale(
     let mut max_abs_q = 0u64;
     let mut ulp_bad = 0usize;
 
-    for (i, (&r, &ok)) in raw_vals.iter().zip(valid.iter()).enumerate() {
-        if !ok {
-            continue;
-        }
-        let x = match dtype {
-            Dtype::F32 => f32::from_bits(r as u32) as f64,
-            Dtype::F64 => f64::from_bits(r),
-            _ => 0.0,
-        };
-        let q = if x.is_finite() {
-            let qf = (x / scale).round();
-            if qf.is_finite() && qf.abs() <= (1u64 << 44) as f64 {
-                qf as i64
+    let mut idx = 0;
+    while idx < raw_vals.len() {
+        if valid[idx] {
+            let r = raw_vals[idx];
+            let x = match dtype {
+                Dtype::F32 => f32::from_bits(r as u32) as f64,
+                Dtype::F64 => f64::from_bits(r),
+                _ => 0.0,
+            };
+            let q = if x.is_finite() {
+                let qf = (x / scale).round();
+                if qf.is_finite() && qf.abs() <= (1u64 << 44) as f64 {
+                    qf as i64
+                } else {
+                    0
+                }
             } else {
                 0
-            }
-        } else {
-            0
-        };
-        qvals[i] = q;
-        max_abs_q = max_abs_q.max(q.unsigned_abs());
-        let hat = soft_ieee_mul_i64(q, scale_bits, dtype);
-        let err = wrap_sub(total_order_encode(r, w), total_order_encode(hat, w), w);
-        ulp_errs[i] = err;
-        if err != 0 {
-            all_ulp_zero = false;
-            if err.unsigned_abs() > 2 {
-                ulp_bad += 1;
+            };
+            qvals[idx] = q;
+            max_abs_q = max_abs_q.max(q.unsigned_abs());
+            let hat = soft_ieee_mul_i64(q, scale_bits, dtype);
+            let err = wrap_sub(total_order_encode(r, w), total_order_encode(hat, w), w);
+            ulp_errs[idx] = err;
+            if err != 0 {
+                all_ulp_zero = false;
+                if err.unsigned_abs() > 2 {
+                    ulp_bad += 1;
+                }
             }
         }
+        idx += 1;
     }
 
-    // Abort decimal scale if too many full-block elements deviate significantly,
-    // or if `q_width + ulp overhead` doesn't beat `TotalOrderTz`.
     if ulp_bad * 20 > n_valid {
         return None;
     }
-
     let q_width = if max_abs_q == 0 {
         8
     } else {
@@ -488,17 +348,13 @@ fn detect_decimal_scale(
     Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero))
 }
 
-/// Forward float -> signed integer mapping for a sub-chunk.
-///
-/// Produces `(meta, mapped_signed_values, non_canonical_nan_bits, ulp_errors)`.
-/// `ulp_errors` is non-empty only when `meta.kind == DecimalScale && !meta.all_ulp_zero`.
-/// Invalid positions in `mapped_signed_values` are filled with 0.
+/// Bit-exact forward float -> signed integer mapping for an `LPC1` sub-chunk.
 pub fn float_forward(
     raw_vals: &[u64],
     valid: &[bool],
     dtype: Dtype,
     nodata: NodataValue,
-    mode: FloatMode,
+    enable_decimal: bool,
 ) -> (FloatTransformMeta, Vec<i64>, Vec<u64>, Vec<i64>) {
     let w = dtype.bit_width();
     let m = mantissa_bits(dtype);
@@ -507,32 +363,61 @@ pub fn float_forward(
     let exp_mask = (1u64 << e_bits) - 1;
     let canonical = canonical_nan_bits(dtype);
 
-    // Check NaN canonicality when nodata == FloatNaN.
     let mut all_nans_canonical = true;
     let mut nan_payloads = Vec::new();
     if matches!(nodata, NodataValue::FloatNaN) {
-        for (&raw, &is_v) in raw_vals.iter().zip(valid.iter()) {
-            if !is_v && raw != canonical {
+        let mut i = 0;
+        while i < raw_vals.len() {
+            if !valid[i] && raw_vals[i] != canonical {
                 all_nans_canonical = false;
                 break;
             }
+            i += 1;
         }
         if !all_nans_canonical {
-            for (&raw, &is_v) in raw_vals.iter().zip(valid.iter()) {
-                if !is_v {
-                    nan_payloads.push(raw);
+            let mut j = 0;
+            while j < raw_vals.len() {
+                if !valid[j] {
+                    nan_payloads.push(raw_vals[j]);
                 }
+                j += 1;
             }
         }
     }
 
-    // Optional bit-exact FPU-free decimal-scale decomposition.
-    if matches!(mode, FloatMode::TotalOrderDecimal)
+    let mut or_mag = 0u64;
+    let mut min_nonzero_exp = u32::MAX;
+    let mut has_subnormal = false;
+    let mut i = 0;
+    while i < raw_vals.len() {
+        if valid[i] {
+            let mag = raw_vals[i] & mag_mask;
+            or_mag |= mag;
+            if mag != 0 {
+                let e = ((mag >> m) & exp_mask) as u32;
+                if e == 0 {
+                    has_subnormal = true;
+                } else if e < min_nonzero_exp {
+                    min_nonzero_exp = e;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let tz = if or_mag == 0 {
+        m
+    } else {
+        or_mag.trailing_zeros().min(m)
+    };
+    let tz_eff_w = w - tz;
+
+    if enable_decimal
         && let Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero)) =
-            detect_decimal_scale(raw_vals, valid, dtype)
+            detect_decimal_scale(raw_vals, valid, dtype, tz_eff_w)
     {
         let meta = FloatTransformMeta {
-            kind: FloatEncodingKind::DecimalScale,
+            is_decimal_scale: true,
             tz: 0,
             e_min: 0,
             eff_width: q_width,
@@ -543,107 +428,11 @@ pub fn float_forward(
         return (meta, qvals, nan_payloads, ulp_errs);
     }
 
-    // Optional uniform quantization mode.
-    if let FloatMode::UniformQuant { step } = mode
-        && step > 0.0
-        && step.is_finite()
-    {
-        let mut qvals = vec![0i64; raw_vals.len()];
-        let mut ok = true;
-        let mut max_abs: u64 = 0;
-        for (i, (&raw, &is_v)) in raw_vals.iter().zip(valid.iter()).enumerate() {
-            if !is_v {
-                continue;
-            }
-            let x = match dtype {
-                Dtype::F32 => f32::from_bits(raw as u32) as f64,
-                Dtype::F64 => f64::from_bits(raw),
-                _ => 0.0,
-            };
-            if !x.is_finite() {
-                ok = false;
-                break;
-            }
-            let qf = (x / step).round();
-            if !qf.is_finite() || qf < -(1i64 << 60) as f64 || qf > (1i64 << 60) as f64 {
-                ok = false;
-                break;
-            }
-            let qi = qf as i64;
-            qvals[i] = qi;
-            max_abs = max_abs.max(qi.unsigned_abs());
-        }
-        if ok {
-            let eff_width = if max_abs == 0 {
-                8
-            } else {
-                (65 - max_abs.leading_zeros()).clamp(8, 64)
-            };
-            let meta = FloatTransformMeta {
-                kind: FloatEncodingKind::UniformQuant,
-                tz: 0,
-                e_min: 0,
-                eff_width,
-                all_nans_canonical,
-                scale_bits: step.to_bits(),
-                all_ulp_zero: true,
-            };
-            return (meta, qvals, nan_payloads, Vec::new());
-        }
-    }
-
-    // Determine effective raw bits (applying BitRound if requested).
-    let keepbits = match mode {
-        FloatMode::BitRound { keepbits } => Some(keepbits),
-        _ => None,
-    };
-    let use_tz = !matches!(mode, FloatMode::TotalOrder);
-    let use_squeeze = matches!(
-        mode,
-        FloatMode::TotalOrderTzSqueeze
-            | FloatMode::TotalOrderDecimal
-            | FloatMode::BitRound { .. }
-            | FloatMode::UniformQuant { .. }
-    );
-
-    let mut or_mag = 0u64;
-    let mut min_nonzero_exp = u32::MAX;
-    let mut has_subnormal = false;
-
-    for (&raw0, &is_v) in raw_vals.iter().zip(valid.iter()) {
-        if !is_v {
-            continue;
-        }
-        let raw = match keepbits {
-            Some(kb) => bitround_raw(dtype, raw0, kb),
-            None => raw0,
-        };
-        let mag = raw & mag_mask;
-        or_mag |= mag;
-        if mag != 0 {
-            let e = ((mag >> m) & exp_mask) as u32;
-            if e == 0 {
-                has_subnormal = true;
-            } else if e < min_nonzero_exp {
-                min_nonzero_exp = e;
-            }
-        }
-    }
-
-    let tz = if !use_tz {
-        0
-    } else if or_mag == 0 {
-        m
-    } else {
-        or_mag.trailing_zeros().min(m)
-    };
-    let e_min = if !use_squeeze || has_subnormal || min_nonzero_exp == u32::MAX || min_nonzero_exp == 0 {
+    let e_min = if has_subnormal || min_nonzero_exp == u32::MAX || min_nonzero_exp == 0 {
         0
     } else {
         min_nonzero_exp
     };
-
-    let eff_width = w - tz;
     let m_eff = m - tz;
     let offset_s = if e_min > 0 {
         (u64::from(e_min) << m_eff) - 1
@@ -652,33 +441,27 @@ pub fn float_forward(
     };
 
     let mut mapped = vec![0i64; raw_vals.len()];
-    for (i, (&raw0, &is_v)) in raw_vals.iter().zip(valid.iter()).enumerate() {
-        if !is_v {
-            continue;
+    let mut k = 0;
+    while k < raw_vals.len() {
+        if valid[k] {
+            let raw = raw_vals[k];
+            let sign = (raw >> (w - 1)) & 1;
+            let mag_s = (raw & mag_mask) >> tz;
+            let mag_sq = if mag_s == 0 { 0 } else { mag_s - offset_s };
+            mapped[k] = if sign == 0 {
+                mag_sq as i64
+            } else {
+                !(mag_sq as i64)
+            };
         }
-        let raw = match keepbits {
-            Some(kb) => bitround_raw(dtype, raw0, kb),
-            None => raw0,
-        };
-        let sign = (raw >> (w - 1)) & 1;
-        let mag_s = (raw & mag_mask) >> tz;
-        let mag_sq = if mag_s == 0 {
-            0
-        } else {
-            mag_s - offset_s
-        };
-        mapped[i] = if sign == 0 {
-            mag_sq as i64
-        } else {
-            !(mag_sq as i64)
-        };
+        k += 1;
     }
 
     let meta = FloatTransformMeta {
-        kind: FloatEncodingKind::TotalOrderTzSqueeze,
+        is_decimal_scale: false,
         tz,
         e_min,
-        eff_width,
+        eff_width: tz_eff_w,
         all_nans_canonical,
         scale_bits: 0,
         all_ulp_zero: true,
@@ -686,7 +469,7 @@ pub fn float_forward(
     (meta, mapped, nan_payloads, Vec::new())
 }
 
-/// Inverse signed integer -> raw IEEE 754 bits mapping for a sub-chunk.
+/// 100% FPU-free bit-exact inverse signed integer -> raw IEEE 754 bits mapping.
 pub fn float_inverse(
     mapped: &[i64],
     valid: &[bool],
@@ -705,62 +488,38 @@ pub fn float_inverse(
         NodataValue::None => 0,
     };
 
-    let mut out = vec![0u64; mapped.len()];
+    let n = mapped.len();
+    let mut out = vec![0u64; n];
     let mut nan_idx = 0usize;
 
-    match meta.kind {
-        FloatEncodingKind::DecimalScale => {
-            for (i, (&q, &is_v)) in mapped.iter().zip(valid.iter()).enumerate() {
-                if !is_v {
-                    out[i] = if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical
-                    {
-                        let b = *nan_payloads
-                            .get(nan_idx)
-                            .ok_or(LpcompError::TruncatedInput)?;
-                        nan_idx += 1;
-                        b
-                    } else {
-                        nodata_bits
-                    };
+    if meta.is_decimal_scale {
+        let mut i = 0;
+        while i < n {
+            if !valid[i] {
+                if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
+                    if nan_idx >= nan_payloads.len() {
+                        return Err(LpcompError::TruncatedInput);
+                    }
+                    out[i] = nan_payloads[nan_idx];
+                    nan_idx += 1;
                 } else {
-                    let hat = soft_ieee_mul_i64(q, meta.scale_bits, dtype);
-                    out[i] = if meta.all_ulp_zero {
-                        hat
-                    } else {
-                        let err = *ulp_errs.get(i).ok_or(LpcompError::TruncatedInput)?;
-                        let ord = wrap_add(total_order_encode(hat, w), err, w);
-                        total_order_decode(ord, w)
-                    };
+                    out[i] = nodata_bits;
+                }
+            } else {
+                let hat = soft_ieee_mul_i64(mapped[i], meta.scale_bits, dtype);
+                if meta.all_ulp_zero {
+                    out[i] = hat;
+                } else {
+                    if i >= ulp_errs.len() {
+                        return Err(LpcompError::TruncatedInput);
+                    }
+                    let ord = wrap_add(total_order_encode(hat, w), ulp_errs[i], w);
+                    out[i] = total_order_decode(ord, w);
                 }
             }
-            return Ok(out);
+            i += 1;
         }
-        FloatEncodingKind::UniformQuant => {
-            let step = f64::from_bits(meta.scale_bits);
-            for (i, (&val, &is_v)) in mapped.iter().zip(valid.iter()).enumerate() {
-                if !is_v {
-                    out[i] = if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical
-                    {
-                        let b = *nan_payloads
-                            .get(nan_idx)
-                            .ok_or(LpcompError::TruncatedInput)?;
-                        nan_idx += 1;
-                        b
-                    } else {
-                        nodata_bits
-                    };
-                } else {
-                    let x = (val as f64) * step;
-                    out[i] = match dtype {
-                        Dtype::F32 => (x as f32).to_bits() as u64,
-                        Dtype::F64 => x.to_bits(),
-                        _ => 0,
-                    };
-                }
-            }
-            return Ok(out);
-        }
-        FloatEncodingKind::TotalOrderTzSqueeze => {}
+        return Ok(out);
     }
 
     let m_eff = m - meta.tz;
@@ -771,36 +530,39 @@ pub fn float_inverse(
     };
     let mag_s_limit = 1u64 << (meta.eff_width - 1);
 
-    for (i, (&val, &is_v)) in mapped.iter().zip(valid.iter()).enumerate() {
-        if !is_v {
-            out[i] = if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
-                let b = *nan_payloads
-                    .get(nan_idx)
-                    .ok_or(LpcompError::TruncatedInput)?;
+    let mut i = 0;
+    while i < n {
+        if !valid[i] {
+            if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
+                if nan_idx >= nan_payloads.len() {
+                    return Err(LpcompError::TruncatedInput);
+                }
+                out[i] = nan_payloads[nan_idx];
                 nan_idx += 1;
-                b
             } else {
-                nodata_bits
+                out[i] = nodata_bits;
+            }
+        } else {
+            let val = mapped[i];
+            let (sign, mag_sq) = if val >= 0 {
+                (0u64, val as u64)
+            } else {
+                (1u64, (!val) as u64)
             };
-            continue;
+            let mag_s = if mag_sq == 0 {
+                0
+            } else {
+                mag_sq.wrapping_add(offset_s)
+            };
+            if mag_s >= mag_s_limit {
+                return Err(LpcompError::InvalidHeader(
+                    "float magnitude overflow on decode",
+                ));
+            }
+            let mag = mag_s << meta.tz;
+            out[i] = (sign << (w - 1)) | mag;
         }
-        let (sign, mag_sq) = if val >= 0 {
-            (0u64, val as u64)
-        } else {
-            (1u64, (!val) as u64)
-        };
-        let mag_s = if mag_sq == 0 {
-            0
-        } else {
-            mag_sq.wrapping_add(offset_s)
-        };
-        if mag_s >= mag_s_limit {
-            return Err(LpcompError::InvalidHeader(
-                "float magnitude overflow on decode",
-            ));
-        }
-        let mag = mag_s << meta.tz;
-        out[i] = (sign << (w - 1)) | mag;
+        i += 1;
     }
 
     Ok(out)

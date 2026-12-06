@@ -3,6 +3,6 @@ name = "lpcomp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Experimental multi-dimensional lossless/bounded-error linear-predictive array chunk codec"
+description = "Lossless multi-dimensional linear-predictive array chunk codec (LPC1)"
 
 [dependencies]

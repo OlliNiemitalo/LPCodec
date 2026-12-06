@@ -214,3 +214,121 @@ pub fn k_header_bits(width: u32, k_min: u32) -> u32 {
         32 - (range - 1).leading_zeros()
     }
 }
+
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPC1`).
+pub const RICE_ESCAPE_CAP: u32 = 24;
+
+/// Bijective signed -> unsigned zig-zag map on `W`-bit sign-extended `i64` (`1 <= W <= 64`):
+/// `0->0, -1->1, 1->2, -2->3, ..., -2^(W-1) -> 2^W - 1`.
+#[inline]
+pub const fn zigzag_encode(x: i64) -> u64 {
+    ((x << 1) ^ (x >> 63)) as u64
+}
+
+/// Inverse of `zigzag_encode`.
+#[inline]
+pub const fn zigzag_decode(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ (-((z & 1) as i64))
+}
+
+/// Encode a `width`-bit signed integer with escape-bounded Golomb-Rice (`k in 0..width`).
+///
+/// If quotient `q = z >> k < RICE_ESCAPE_CAP`, emits `q` ones + `0` + `k` LSBs of `z`.
+/// Otherwise emits truncated `RICE_ESCAPE_CAP` ones (no terminating `0`) + raw `width` bits of `z`.
+#[inline]
+pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    let z = zigzag_encode(value);
+    let q = z >> k;
+    if q < RICE_ESCAPE_CAP as u64 {
+        let q32 = q as u32;
+        if q32 > 0 {
+            writer.write_ones(q32);
+        }
+        writer.write_bit(false);
+        writer.write_bits(z, k);
+    } else {
+        writer.write_ones(RICE_ESCAPE_CAP);
+        writer.write_bits(z, width);
+    }
+}
+
+/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
+#[inline]
+pub fn read_rice_esc(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> Result<i64, LpcompError> {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
+    let z = if u < RICE_ESCAPE_CAP {
+        let rem = reader.read_bits(k)?;
+        let z = ((u as u64) << k) | rem;
+        if width < 64 && z >= (1u64 << width) {
+            return Err(LpcompError::InvalidHeader("rice value exceeds width"));
+        }
+        z
+    } else {
+        reader.read_bits(width)?
+    };
+    Ok(zigzag_decode(z))
+}
+
+/// Exact bit length of `write_rice_esc(value, k, width)`.
+#[inline]
+pub const fn rice_esc_len(value: i64, k: u32, width: u32) -> u64 {
+    let q = zigzag_encode(value) >> k;
+    if q < RICE_ESCAPE_CAP as u64 {
+        q + 1 + k as u64
+    } else {
+        RICE_ESCAPE_CAP as u64 + width as u64
+    }
+}
+
+/// Fast near-optimal Rice parameter search centered around `k_hint` (`k_subexp`).
+///
+/// Evaluates `k` in `[k_hint.saturating_sub(2)..=(k_hint + 1).min(width - 1)]` in a single pass
+/// over `vals` (at most 4 shift-add accumulators, zero heap allocations).
+pub fn best_rice_esc_k(
+    vals: &[i64],
+    valid: &[bool],
+    width: u32,
+    k_hint: u32,
+) -> (u32, u64) {
+    let k_lo = k_hint.saturating_sub(2);
+    let k_hi = (k_hint + 1).min(width - 1);
+    let n_cands = (k_hi - k_lo + 1) as usize;
+    let mut totals = [0u64; 4];
+    let esc_len = RICE_ESCAPE_CAP as u64 + width as u64;
+    let cap = RICE_ESCAPE_CAP as u64;
+
+    let mut i = 0;
+    while i < vals.len() {
+        if valid[i] {
+            let z = zigzag_encode(vals[i]);
+            let mut c = 0;
+            while c < n_cands {
+                let k = k_lo + c as u32;
+                let q = z >> k;
+                totals[c] += if q < cap { q + 1 + k as u64 } else { esc_len };
+                c += 1;
+            }
+        }
+        i += 1;
+    }
+
+    let mut best_k = k_lo;
+    let mut best_bits = totals[0];
+    let mut c = 1;
+    while c < n_cands {
+        if totals[c] < best_bits {
+            best_bits = totals[c];
+            best_k = k_lo + c as u32;
+        }
+        c += 1;
+    }
+    (best_k, best_bits)
+}

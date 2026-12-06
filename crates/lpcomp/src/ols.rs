@@ -1,10 +1,10 @@
-//! Isolated floating-point OLS parameter estimation oracle.
+//! Isolated floating-point OLS parameter estimation oracle for `LPC1`.
 //!
-//! All functions in this module are pure encoder heuristics whose outputs are passed through
+//! All functions in this module are pure encoder heuristics whose outputs pass through
 //! deterministic integer sanitizers (`sanitize_ar2` / clamping) before affecting the bitstream.
 //! In Verus verification, this module sits behind `#[verifier::external_body]`.
 
-use crate::predictor::{Ar2Coefs, Ma2Coefs, sanitize_ar2, sanitize_ma2};
+use crate::predictor::{Ar2Coefs, COEF_DIVISOR, sanitize_ar2};
 
 /// Complete-tuple Gram accumulator for 2nd-order linear prediction `y[t] ≈ c1*y[t-1] + c2*y[t-2]`.
 #[derive(Debug, Clone, Default)]
@@ -123,12 +123,11 @@ impl Ar2Gram {
         self.count
     }
 
-    /// Solve stabilized AR(2) coefficients and quantize + clamp strictly inside the stability triangle.
-    pub fn solve(&self, shift: u32) -> Ar2Coefs {
+    /// Solve stabilized Q4 AR(2) coefficients and clamp inside the discrete stability triangle.
+    pub fn solve(&self) -> Ar2Coefs {
         if self.count < 2 {
             return Ar2Coefs::default();
         }
-        // Tiny relative ridge prevents blowup on collinear or near-zero inputs.
         let trace = self.g11 + self.g22;
         if !(trace > 0.0) || !trace.is_finite() {
             return Ar2Coefs::default();
@@ -155,10 +154,10 @@ impl Ar2Gram {
 
         stabilize_ar2_f64(&mut c1, &mut c2);
 
-        let scale = (1u32 << shift) as f64;
+        let scale = COEF_DIVISOR as f64;
         let q1 = quantize_i32(c1 * scale);
         let q2 = quantize_i32(c2 * scale);
-        sanitize_ar2(q1, q2, shift)
+        sanitize_ar2(q1, q2)
     }
 }
 
@@ -211,18 +210,19 @@ fn quantize_i32(v: f64) -> i32 {
     }
 }
 
-/// Fit 1-tap cross-slice gain `cur ≈ (d0 / 2^shift) * prev` over jointly valid pairs.
+/// Fit 1-tap Q4 cross-slice gain `cur ≈ (d0 / 16) * prev` over jointly valid pairs.
 pub fn fit_cross_gain(
     prev: &[i64],
     prev_valid: &[bool],
     cur: &[i64],
     cur_valid: &[bool],
-    shift: u32,
 ) -> i32 {
     let mut xx = 0.0f64;
     let mut xy = 0.0f64;
     let mut cnt = 0u64;
-    for i in 0..prev.len().min(cur.len()) {
+    let n = prev.len().min(cur.len());
+    let mut i = 0;
+    while i < n {
         if prev_valid[i] && cur_valid[i] {
             let x = prev[i] as f64;
             let y = cur[i] as f64;
@@ -230,323 +230,12 @@ pub fn fit_cross_gain(
             xy += x * y;
             cnt += 1;
         }
+        i += 1;
     }
     if cnt < 2 || !(xx > 0.0) || !xx.is_finite() {
         return 0;
     }
-    let scale = (1u32 << shift) as f64;
-    let max_g = (1i32 << (shift + 2)) - 1; // up to +/- 4x gain
+    let scale = COEF_DIVISOR as f64;
+    let max_g = (COEF_DIVISOR * 4) - 1; // +/- 63 (up to +/- 4x gain)
     quantize_i32((xy / xx) * scale).clamp(-max_g, max_g)
-}
-
-/// Solve a small symmetric positive-definite linear system `A x = b` (`dim <= 4`) with ridge.
-fn solve_spd<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N], dim: usize) -> [f64; N] {
-    let mut trace = 0.0f64;
-    for i in 0..dim {
-        trace += a[i][i].abs();
-    }
-    if !(trace > 0.0) || !trace.is_finite() {
-        return [0.0; N];
-    }
-    let ridge = trace * 1e-6 + 1e-9;
-    for i in 0..dim {
-        a[i][i] += ridge;
-    }
-    // Gaussian elimination with partial pivoting.
-    for k in 0..dim {
-        let mut piv = k;
-        let mut best = a[k][k].abs();
-        for i in (k + 1)..dim {
-            if a[i][k].abs() > best {
-                best = a[i][k].abs();
-                piv = i;
-            }
-        }
-        if best < 1e-18 || !best.is_finite() {
-            return [0.0; N];
-        }
-        if piv != k {
-            a.swap(k, piv);
-            b.swap(k, piv);
-        }
-        let inv = 1.0 / a[k][k];
-        for i in (k + 1)..dim {
-            let f = a[i][k] * inv;
-            for j in k..dim {
-                a[i][j] -= f * a[k][j];
-            }
-            b[i] -= f * b[k];
-        }
-    }
-    let mut x = [0.0; N];
-    for i in (0..dim).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..dim {
-            s -= a[i][j] * x[j];
-        }
-        x[i] = s / a[i][i];
-        if !x[i].is_finite() {
-            return [0.0; N];
-        }
-    }
-    x
-}
-
-/// Stabilize an MA(2) polynomial `1 + t1 z^-1 + t2 z^-2` strictly inside the invertibility
-/// triangle (slightly shrunk by `0.95` during continuous iterations for clean convergence).
-fn stabilize_ma2_f64(t1: &mut f64, t2: &mut f64, ma_order: usize) {
-    if ma_order == 1 {
-        *t2 = 0.0;
-        *t1 = if t1.is_finite() {
-            t1.clamp(-0.95, 0.95)
-        } else {
-            0.0
-        };
-        return;
-    }
-    let mut c1 = -(*t1);
-    let mut c2 = -(*t2);
-    stabilize_ar2_f64(&mut c1, &mut c2);
-    // Shrink poles slightly inside unit circle so IIR innovation filter stays well-damped.
-    let rho = 0.96;
-    *t1 = -(c1 * rho);
-    *t2 = -(c2 * rho * rho);
-}
-
-/// Fit steady-state Kalman / ARMA(2, `ma_order`) (`ma_order` in `1..=2`) over a slice of 1D fibers
-/// (each fiber is `(values, valid)` of arbitrary length) using Hannan–Rissanen (AR(8) proxy via
-/// Levinson–Durbin) followed by damped Gauss–Newton innovation refinement.
-///
-/// Also supports fixed-AR Local-Linear-Trend Kalman (`fixed_ar = Some((c1, c2))`) or free AR(2).
-pub fn fit_arma2_fibers(
-    fibers: &[(Vec<i64>, Vec<bool>)],
-    ma_order: usize,
-    shift: u32,
-) -> (Ar2Coefs, Ma2Coefs) {
-    debug_assert!(ma_order == 1 || ma_order == 2);
-    const P_LONG: usize = 8;
-
-    // 1. Accumulate unbiased lag 0..=8 autocovariances over contiguous valid pairs.
-    let mut acf = [0.0f64; P_LONG + 1];
-    let mut acnt = [0u64; P_LONG + 1];
-    for (vals, valid) in fibers {
-        let n = vals.len();
-        for t in 0..n {
-            if !valid[t] {
-                continue;
-            }
-            let xt = vals[t] as f64;
-            acf[0] += xt * xt;
-            acnt[0] += 1;
-            let max_lag = P_LONG.min(t);
-            for lag in 1..=max_lag {
-                if !valid[t - lag] {
-                    break;
-                }
-                acf[lag] += xt * (vals[t - lag] as f64);
-                acnt[lag] += 1;
-            }
-        }
-    }
-    if acnt[0] < 16 || !(acf[0] > 0.0) || !acf[0].is_finite() {
-        return (Ar2Coefs::default(), Ma2Coefs::default());
-    }
-    let r0 = acf[0] / (acnt[0] as f64);
-    let mut r = [0.0f64; P_LONG + 1];
-    r[0] = r0 * (1.0 + 1e-6);
-    for lag in 1..=P_LONG {
-        if acnt[lag] > 0 {
-            // Biased tapering (`acnt[0]` denominator) guarantees Toeplitz PSD!
-            r[lag] = acf[lag] / (acnt[0] as f64);
-        }
-    }
-
-    // Levinson–Durbin recursion for AR(P_LONG) innovation proxy.
-    let mut ar_long = [0.0f64; P_LONG];
-    let mut err = r[0];
-    for m in 0..P_LONG {
-        let mut acc = r[m + 1];
-        for j in 0..m {
-            acc -= ar_long[j] * r[m - j];
-        }
-        if err <= 1e-18 {
-            break;
-        }
-        let k = (acc / err).clamp(-0.98, 0.98);
-        let prev = ar_long;
-        ar_long[m] = k;
-        for j in 0..m {
-            ar_long[j] = prev[j] - k * prev[m - 1 - j];
-        }
-        err *= 1.0 - k * k;
-    }
-
-    // 2. Hannan–Rissanen Stage 2: compute AR(8) proxy innovations and solve 3x3 / 4x4 OLS.
-    let dim = 2 + ma_order;
-    let mut g = [[0.0f64; 4]; 4];
-    let mut rhs = [0.0f64; 4];
-    let mut hr_cnt = 0u64;
-    for (vals, valid) in fibers {
-        let n = vals.len();
-        if n < 4 {
-            continue;
-        }
-        let mut e = vec![0.0f64; n];
-        let mut run = 0usize;
-        for t in 0..n {
-            if !valid[t] {
-                run = 0;
-                continue;
-            }
-            let xt = vals[t] as f64;
-            let mut pred = 0.0f64;
-            let p_use = run.min(P_LONG);
-            for lag in 0..p_use {
-                pred += ar_long[lag] * (vals[t - 1 - lag] as f64);
-            }
-            e[t] = xt - pred;
-            if run >= 2 {
-                let u = [
-                    vals[t - 1] as f64,
-                    vals[t - 2] as f64,
-                    e[t - 1],
-                    e[t - 2],
-                ];
-                for i in 0..dim {
-                    rhs[i] += u[i] * xt;
-                    for j in 0..dim {
-                        g[i][j] += u[i] * u[j];
-                    }
-                }
-                hr_cnt += 1;
-            }
-            run += 1;
-        }
-    }
-    if hr_cnt < 8 {
-        return (Ar2Coefs::default(), Ma2Coefs::default());
-    }
-
-    let sol = solve_spd(g, rhs, dim);
-    let mut c1 = sol[0];
-    let mut c2 = sol[1];
-    let mut t1 = sol[2];
-    let mut t2 = if ma_order == 2 { sol[3] } else { 0.0 };
-    stabilize_ar2_f64(&mut c1, &mut c2);
-    stabilize_ma2_f64(&mut t1, &mut t2, ma_order);
-
-    // Helper to evaluate exact recursive SSE of `(c1, c2, t1, t2)`.
-    let eval_sse = |c1: f64, c2: f64, t1: f64, t2: f64| -> f64 {
-        let mut sse = 0.0f64;
-        for (vals, valid) in fibers {
-            let mut x1 = 0.0f64;
-            let mut x2 = 0.0f64;
-            let mut r1 = 0.0f64;
-            let mut r2 = 0.0f64;
-            for (&vi, &ok) in vals.iter().zip(valid.iter()) {
-                if !ok {
-                    x1 = 0.0;
-                    x2 = 0.0;
-                    r1 = 0.0;
-                    r2 = 0.0;
-                    continue;
-                }
-                let x = vi as f64;
-                let res = x - (c1 * x1 + c2 * x2 + t1 * r1 + t2 * r2);
-                sse += res * res;
-                x2 = x1;
-                x1 = x;
-                r2 = r1;
-                r1 = res;
-            }
-        }
-        sse
-    };
-
-    let mut best_params = (c1, c2, t1, t2);
-    let mut best_sse = eval_sse(c1, c2, t1, t2);
-
-    // 3. Exact Gauss–Newton refinement (3 iterations) using MA-filtered sensitivities:
-    //    `d(res_t)/d(c_k) = -xf[t-k]`, `d(res_t)/d(t_k) = -rf[t-k]` where
-    //    `xf[t] = x[t] - t1*xf[t-1] - t2*xf[t-2]`, `rf[t] = r[t] - t1*rf[t-1] - t2*rf[t-2]`.
-    for _ in 0..3 {
-        let (cc1, cc2, ct1, ct2) = best_params;
-        let mut jtj = [[0.0f64; 4]; 4];
-        let mut jtr = [0.0f64; 4];
-        for (vals, valid) in fibers {
-            let (mut x1, mut x2, mut r1, mut r2) = (0.0, 0.0, 0.0, 0.0);
-            let (mut xf1, mut xf2, mut rf1, mut rf2) = (0.0, 0.0, 0.0, 0.0);
-            for (&vi, &ok) in vals.iter().zip(valid.iter()) {
-                if !ok {
-                    x1 = 0.0;
-                    x2 = 0.0;
-                    r1 = 0.0;
-                    r2 = 0.0;
-                    xf1 = 0.0;
-                    xf2 = 0.0;
-                    rf1 = 0.0;
-                    rf2 = 0.0;
-                    continue;
-                }
-                let x = vi as f64;
-                let res = x - (cc1 * x1 + cc2 * x2 + ct1 * r1 + ct2 * r2);
-                let jac = [xf1, xf2, rf1, rf2];
-                for i in 0..dim {
-                    jtr[i] += jac[i] * res;
-                    for j in 0..dim {
-                        jtj[i][j] += jac[i] * jac[j];
-                    }
-                }
-                let xf0 = x - ct1 * xf1 - ct2 * xf2;
-                let rf0 = res - ct1 * rf1 - ct2 * rf2;
-                x2 = x1;
-                x1 = x;
-                r2 = r1;
-                r1 = res;
-                xf2 = xf1;
-                xf1 = xf0;
-                rf2 = rf1;
-                rf1 = rf0;
-            }
-        }
-        let step = solve_spd(jtj, jtr, dim);
-        // Backtracking line search (1.0, 0.5, 0.25).
-        let mut improved = false;
-        for &alpha in &[1.0f64, 0.5, 0.25] {
-            let mut nc1 = cc1 + alpha * step[0];
-            let mut nc2 = cc2 + alpha * step[1];
-            let mut nt1 = ct1 + alpha * step[2];
-            let mut nt2 = if ma_order == 2 {
-                ct2 + alpha * step[3]
-            } else {
-                0.0
-            };
-            stabilize_ar2_f64(&mut nc1, &mut nc2);
-            stabilize_ma2_f64(&mut nt1, &mut nt2, ma_order);
-            let nsse = eval_sse(nc1, nc2, nt1, nt2);
-            if nsse < best_sse * (1.0 - 1e-5) {
-                best_sse = nsse;
-                best_params = (nc1, nc2, nt1, nt2);
-                improved = true;
-                break;
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-
-    let (fc1, fc2, ft1, ft2) = best_params;
-    let scale = (1u32 << shift) as f64;
-    let ar = sanitize_ar2(quantize_i32(fc1 * scale), quantize_i32(fc2 * scale), shift);
-    let ma = sanitize_ma2(
-        quantize_i32(ft1 * scale),
-        if ma_order == 2 {
-            quantize_i32(ft2 * scale)
-        } else {
-            0
-        },
-        shift,
-    );
-    (ar, ma)
 }
