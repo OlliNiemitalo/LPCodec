@@ -9,12 +9,15 @@ use crate::float_map::{
     float_inverse,
 };
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
-use crate::ols::{Ar2Gram, fit_cross_gain};
+use crate::ols::{Ar2Gram, fit_arma2_fibers, fit_cross_gain};
 use crate::order::{
     DimPlan, OrderStrategy, compute_strides, permute_slice, select_order_greedy_corr,
     unpermute_slice,
 };
-use crate::predictor::{Ar2Coefs, Ar2State, DeltaAr2State, ShadowMode, predict_gain, sanitize_ar2};
+use crate::predictor::{
+    Ar2Coefs, Ar2State, DeltaAr2State, Ma2Coefs, ShadowMode, predict_gain, sanitize_ar2,
+    sanitize_ma2,
+};
 use crate::subexp::{
     best_signed_subexp_k, k_header_bits, read_signed_subexp, sign_extend, signed_bit_depth,
     wrap_add, wrap_sub, write_signed_subexp,
@@ -57,6 +60,38 @@ pub enum SubchunkPolicy {
     CorrelationAware,
 }
 
+/// Steady-state Kalman / ARMA innovation-feedback mode (models observation noise V > 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KalmanMaMode {
+    /// Pure AR(2) (no MA / innovation feedback).
+    Off,
+    /// ARMA(2,1): adds 1 innovation-feedback tap `theta1 * r_{t-1}` (includes exact Local-Level Kalman).
+    Ma1,
+    /// ARMA(2,2): adds 2 innovation-feedback taps `theta1 * r_{t-1} + theta2 * r_{t-2}` (includes Local-Linear-Trend Kalman).
+    Ma2,
+}
+
+impl KalmanMaMode {
+    #[inline]
+    pub const fn order(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Ma1 => 1,
+            Self::Ma2 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn from_id(id: u64) -> Option<Self> {
+        match id {
+            0 => Some(Self::Off),
+            1 => Some(Self::Ma1),
+            2 => Some(Self::Ma2),
+            _ => None,
+        }
+    }
+}
+
 /// Full encoder configuration for research, ablations, and production evaluation.
 #[derive(Debug, Clone)]
 pub struct EncodeConfig {
@@ -75,6 +110,8 @@ pub struct EncodeConfig {
     pub k_min: u32,
     /// Gap propagation mode for `nodata`.
     pub shadow_mode: ShadowMode,
+    /// Steady-state Kalman / ARMA innovation-feedback mode (`Off`, `Ma1`, `Ma2`).
+    pub kalman_ma: KalmanMaMode,
     /// Mask encoding strategy for partial `nodata`.
     pub mask_coding: MaskCoding,
     /// Delta policy along undifferentiated anchor passes.
@@ -104,6 +141,7 @@ impl Default for EncodeConfig {
             coef_shift: 4,
             k_min: 0,
             shadow_mode: ShadowMode::ZeroReset,
+            kalman_ma: KalmanMaMode::Off,
             mask_coding: MaskCoding::Auto,
             delta_policy: DeltaPolicy::Auto,
             channel_mode: ChannelMode::Auto,
@@ -343,7 +381,7 @@ struct Layer {
 #[derive(Debug, Clone)]
 enum BodyPass {
     Identity,
-    Homogeneous(Ar2Coefs),
+    Homogeneous(Ar2Coefs, Ma2Coefs),
     Channel(Vec<i32>), // length = axis_len - 1, entry c-1 is d0[c]
 }
 
@@ -354,6 +392,7 @@ struct PassHeader {
     use_delta: bool,
     body: BodyPass,
     undiff_coefs: Option<Ar2Coefs>,
+    undiff_ma: Ma2Coefs,
 }
 
 fn layer_counts(vals: &[i64], valid: &[bool], eff_width: u32) -> ([u64; 65], usize) {
@@ -405,17 +444,73 @@ fn read_ar2_coefs(reader: &mut BitReader<'_>, shift: u32) -> Result<Ar2Coefs, Lp
     Ok(sanitize_ar2(c1, c2, shift))
 }
 
-/// Apply forward pure AR(2) pass in-place on `layer` along axis `p` of `eff_shape`.
+fn ma_bit_cost(ma: Ma2Coefs, ma_order: usize, shift: u32) -> u64 {
+    if ma_order == 0 {
+        return 0;
+    }
+    if ma.is_zero() {
+        return 1;
+    }
+    let k = shift.saturating_sub(1);
+    let w1 = shift + 2;
+    let d1 = signed_bit_depth(ma.t1 as i64).min(w1);
+    if ma_order == 1 {
+        1 + crate::subexp::signed_subexp_len(d1, k, w1) as u64
+    } else {
+        let w2 = shift + 1;
+        let d2 = signed_bit_depth(ma.t2 as i64).min(w2);
+        1 + crate::subexp::signed_subexp_len(d1, k, w1) as u64
+            + crate::subexp::signed_subexp_len(d2, k, w2) as u64
+    }
+}
+
+fn write_ma_coefs(writer: &mut BitWriter, ma: Ma2Coefs, ma_order: usize, shift: u32) {
+    if ma_order == 0 {
+        return;
+    }
+    if ma.is_zero() {
+        writer.write_bit(false);
+        return;
+    }
+    writer.write_bit(true);
+    let k = shift.saturating_sub(1);
+    write_signed_subexp(writer, ma.t1 as i64, k, shift + 2);
+    if ma_order >= 2 {
+        write_signed_subexp(writer, ma.t2 as i64, k, shift + 1);
+    }
+}
+
+fn read_ma_coefs(
+    reader: &mut BitReader<'_>,
+    ma_order: usize,
+    shift: u32,
+) -> Result<Ma2Coefs, LpcompError> {
+    if ma_order == 0 || !reader.read_bit()? {
+        return Ok(Ma2Coefs::default());
+    }
+    let k = shift.saturating_sub(1);
+    let t1 = read_signed_subexp(reader, k, shift + 2)? as i32;
+    let t2 = if ma_order >= 2 {
+        read_signed_subexp(reader, k, shift + 1)? as i32
+    } else {
+        0
+    };
+    Ok(sanitize_ma2(t1, t2, shift))
+}
+
+/// Apply forward pure AR(2) / ARMA(2,2) pass in-place on `layer` along axis `p` of `eff_shape`.
+#[allow(clippy::too_many_arguments)]
 fn apply_ar2_forward_layer(
     layer: &mut Layer,
     eff_shape: &[usize],
     p: usize,
     coefs: Ar2Coefs,
+    ma: Ma2Coefs,
     shift: u32,
     eff_width: u32,
     shadow: ShadowMode,
 ) {
-    if coefs.c1 == 0 && coefs.c2 == 0 {
+    if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
         return;
     }
     let axis_len = eff_shape[p];
@@ -425,7 +520,7 @@ fn apply_ar2_forward_layer(
     for o in 0..outer {
         let base = o * block;
         for i in 0..inner {
-            let mut st = Ar2State::new(coefs, shift, eff_width, shadow);
+            let mut st = Ar2State::with_ma(coefs, ma, shift, eff_width, shadow);
             for t in 0..axis_len {
                 let idx = base + t * inner + i;
                 if layer.valid[idx] {
@@ -438,17 +533,19 @@ fn apply_ar2_forward_layer(
     }
 }
 
-/// Apply inverse pure AR(2) pass in-place on `layer` along axis `p` of `eff_shape`.
+/// Apply inverse pure AR(2) / ARMA(2,2) pass in-place on `layer` along axis `p` of `eff_shape`.
+#[allow(clippy::too_many_arguments)]
 fn apply_ar2_inverse_layer(
     layer: &mut Layer,
     eff_shape: &[usize],
     p: usize,
     coefs: Ar2Coefs,
+    ma: Ma2Coefs,
     shift: u32,
     eff_width: u32,
     shadow: ShadowMode,
 ) {
-    if coefs.c1 == 0 && coefs.c2 == 0 {
+    if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
         return;
     }
     let axis_len = eff_shape[p];
@@ -458,7 +555,7 @@ fn apply_ar2_inverse_layer(
     for o in 0..outer {
         let base = o * block;
         for i in 0..inner {
-            let mut st = Ar2State::new(coefs, shift, eff_width, shadow);
+            let mut st = Ar2State::with_ma(coefs, ma, shift, eff_width, shadow);
             for t in 0..axis_len {
                 let idx = base + t * inner + i;
                 if layer.valid[idx] {
@@ -469,6 +566,72 @@ fn apply_ar2_inverse_layer(
             }
         }
     }
+}
+
+/// Collect fibers from `layers` along axis `p` for ARMA fitting (capped to keep fitting fast).
+fn collect_body_fibers(
+    layers: &[Layer],
+    eff_shape: &[usize],
+    p: usize,
+) -> Vec<(Vec<i64>, Vec<bool>)> {
+    let axis_len = eff_shape[p];
+    let inner: usize = eff_shape[p + 1..].iter().product();
+    let block = axis_len * inner;
+    let mut fibers = Vec::new();
+    for layer in layers {
+        let outer = layer.vals.len() / block;
+        for o in 0..outer {
+            let base = o * block;
+            for i in 0..inner {
+                let mut fv = Vec::with_capacity(axis_len);
+                let mut fm = Vec::with_capacity(axis_len);
+                for t in 0..axis_len {
+                    let idx = base + t * inner + i;
+                    fv.push(layer.vals[idx]);
+                    fm.push(layer.valid[idx]);
+                }
+                fibers.push((fv, fm));
+            }
+        }
+    }
+    fibers
+}
+
+/// Collect first-order delta fibers from `undiff` along its leading axis for ARMA fitting.
+fn collect_delta_fibers(
+    undiff: &Layer,
+    axis_len: usize,
+    tail_len: usize,
+    eff_width: u32,
+) -> Vec<(Vec<i64>, Vec<bool>)> {
+    let mut fibers = Vec::with_capacity(tail_len);
+    for i in 0..tail_len {
+        let mut dv = Vec::with_capacity(axis_len.saturating_sub(1));
+        let mut dm = Vec::with_capacity(axis_len.saturating_sub(1));
+        let mut prev: Option<(usize, i64)> = None;
+        for t in 0..axis_len {
+            let idx = t * tail_len + i;
+            if undiff.valid[idx] {
+                if let Some((pt, pv)) = prev {
+                    if t == pt + 1 {
+                        dv.push(wrap_sub(undiff.vals[idx], pv, eff_width));
+                        dm.push(true);
+                    } else {
+                        dv.push(0);
+                        dm.push(false);
+                    }
+                }
+                prev = Some((t, undiff.vals[idx]));
+            } else if prev.is_some() {
+                dv.push(0);
+                dm.push(false);
+            }
+        }
+        if dv.len() >= 4 {
+            fibers.push((dv, dm));
+        }
+    }
+    fibers
 }
 
 /// Fit shared pure AR(2) coefficients across all layers along axis `p` of `eff_shape`.
@@ -599,13 +762,15 @@ fn fit_undiff_delta_ar2(
 }
 
 /// Peel `undiff` (leading axis length `axis_len`, inner stride `tail_len`) into
-/// `(next_undiff, body_p)` using Anchor + Delta + AR(2).
+/// `(next_undiff, body_p)` using Anchor + Delta + ARMA(2,2) / AR(2).
+#[allow(clippy::too_many_arguments)]
 fn peel_undiff_forward(
     undiff: &Layer,
     p: usize,
     axis_len: usize,
     tail_len: usize,
     coefs: Ar2Coefs,
+    ma: Ma2Coefs,
     shift: u32,
     eff_width: u32,
     shadow: ShadowMode,
@@ -629,7 +794,7 @@ fn peel_undiff_forward(
         let anchor = undiff.vals[t0 * tail_len + i];
         next_vals[i] = anchor;
         next_valid[i] = true;
-        let mut st = DeltaAr2State::new(anchor, coefs, shift, eff_width, shadow);
+        let mut st = DeltaAr2State::with_ma(anchor, coefs, ma, shift, eff_width, shadow);
         for t in (t0 + 1)..axis_len {
             let idx = t * tail_len + i;
             if undiff.valid[idx] {
@@ -656,6 +821,7 @@ fn peel_undiff_forward(
 
 /// Invert `peel_undiff_forward`, reconstructing `prev_undiff` from `(next_undiff, body_p)`
 /// using the known validity mask `prev_valid`.
+#[allow(clippy::too_many_arguments)]
 fn peel_undiff_inverse(
     next_undiff: &Layer,
     body_p: &Layer,
@@ -664,6 +830,7 @@ fn peel_undiff_inverse(
     axis_len: usize,
     tail_len: usize,
     coefs: Ar2Coefs,
+    ma: Ma2Coefs,
     shift: u32,
     eff_width: u32,
     shadow: ShadowMode,
@@ -685,7 +852,7 @@ fn peel_undiff_inverse(
         };
         let anchor = next_undiff.vals[i];
         prev_vals[t0 * tail_len + i] = anchor;
-        let mut st = DeltaAr2State::new(anchor, coefs, shift, eff_width, shadow);
+        let mut st = DeltaAr2State::with_ma(anchor, coefs, ma, shift, eff_width, shadow);
         for t in (t0 + 1)..axis_len {
             let idx = t * tail_len + i;
             if prev_valid[idx] {
@@ -828,6 +995,7 @@ fn encode_subchunk_lp_body(
 ) {
     let m = eff_shape.len();
     let shift = config.coef_shift;
+    let ma_order = config.kalman_ma.order();
     let k_min_eff = config.k_min.min(eff_width - 1);
     let k_hdr_bits = k_header_bits(eff_width, k_min_eff);
 
@@ -895,9 +1063,83 @@ fn encode_subchunk_lp_body(
                 use_delta: false,
                 body: BodyPass::Identity,
                 undiff_coefs: None,
+                undiff_ma: Ma2Coefs::default(),
             });
             continue;
         }
+
+        // Helper to fit homogeneous AR(2) vs steady-state Kalman ARMA(2, ma_order) on `diff_layers`.
+        let fit_best_body_homo = |layers: &[Layer]| -> (Ar2Coefs, Ma2Coefs, Vec<Layer>, u64) {
+            let coefs_ar = fit_body_ar2(layers, eff_shape, p, shift, config.ols_interp_1gap);
+            let mut best_layers = layers.to_vec();
+            for l in &mut best_layers {
+                apply_ar2_forward_layer(
+                    l,
+                    eff_shape,
+                    p,
+                    coefs_ar,
+                    Ma2Coefs::default(),
+                    shift,
+                    eff_width,
+                    config.shadow_mode,
+                );
+            }
+            let mut best_ar = coefs_ar;
+            let mut best_ma = Ma2Coefs::default();
+            let mut best_cost: u64 = coef_bit_cost(coefs_ar, shift)
+                + ma_bit_cost(Ma2Coefs::default(), ma_order, shift)
+                + best_layers
+                    .iter()
+                    .map(|l| {
+                        let (cnt, nv) = layer_counts(&l.vals, &l.valid, eff_width);
+                        if nv == 0 {
+                            0
+                        } else {
+                            best_signed_subexp_k(&cnt, eff_width, k_min_eff).1
+                        }
+                    })
+                    .sum::<u64>();
+
+            if ma_order > 0 && axis_len >= 4 {
+                let fibers = collect_body_fibers(layers, eff_shape, p);
+                let (c_arma, ma_arma) = fit_arma2_fibers(&fibers, ma_order, shift);
+                if !ma_arma.is_zero() {
+                    let mut trial = layers.to_vec();
+                    for l in &mut trial {
+                        apply_ar2_forward_layer(
+                            l,
+                            eff_shape,
+                            p,
+                            c_arma,
+                            ma_arma,
+                            shift,
+                            eff_width,
+                            config.shadow_mode,
+                        );
+                    }
+                    let cost: u64 = coef_bit_cost(c_arma, shift)
+                        + ma_bit_cost(ma_arma, ma_order, shift)
+                        + trial
+                            .iter()
+                            .map(|l| {
+                                let (cnt, nv) = layer_counts(&l.vals, &l.valid, eff_width);
+                                if nv == 0 {
+                                    0
+                                } else {
+                                    best_signed_subexp_k(&cnt, eff_width, k_min_eff).1
+                                }
+                            })
+                            .sum::<u64>();
+                    if cost < best_cost {
+                        best_ar = c_arma;
+                        best_ma = ma_arma;
+                        best_layers = trial;
+                        best_cost = cost;
+                    }
+                }
+            }
+            (best_ar, best_ma, best_layers, best_cost)
+        };
 
         // 1. Transform already-differentiated layers along axis p.
         let can_channel = p + 1 == m
@@ -908,22 +1150,12 @@ fn encode_subchunk_lp_body(
         let body_pass = if diff_layers.is_empty() {
             BodyPass::Identity
         } else if !can_channel {
-            let coefs = fit_body_ar2(&diff_layers, eff_shape, p, shift, config.ols_interp_1gap);
-            if coefs.c1 == 0 && coefs.c2 == 0 {
+            let (coefs, ma, transformed, _) = fit_best_body_homo(&diff_layers);
+            diff_layers = transformed;
+            if coefs.c1 == 0 && coefs.c2 == 0 && ma.is_zero() {
                 BodyPass::Identity
             } else {
-                for layer in &mut diff_layers {
-                    apply_ar2_forward_layer(
-                        layer,
-                        eff_shape,
-                        p,
-                        coefs,
-                        shift,
-                        eff_width,
-                        config.shadow_mode,
-                    );
-                }
-                BodyPass::Homogeneous(coefs)
+                BodyPass::Homogeneous(coefs, ma)
             }
         } else if matches!(config.channel_mode, ChannelMode::Force) {
             let gains = fit_channel_gains(&diff_layers, axis_len, shift);
@@ -932,21 +1164,10 @@ fn encode_subchunk_lp_body(
             }
             BodyPass::Channel(gains)
         } else {
-            // Auto: compare homogeneous AR(2) vs per-slice cross-gain on `diff_layers`.
-            let coefs_h = fit_body_ar2(&diff_layers, eff_shape, p, shift, config.ols_interp_1gap);
-            let mut trial_h = diff_layers.clone();
-            for layer in &mut trial_h {
-                apply_ar2_forward_layer(
-                    layer,
-                    eff_shape,
-                    p,
-                    coefs_h,
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
-            }
+            // Auto: compare homogeneous AR(2)/ARMA vs per-slice cross-gain on `diff_layers`.
+            let (coefs_h, ma_h, trial_h, _) = fit_best_body_homo(&diff_layers);
             let cost_h: u64 = coef_bit_cost(coefs_h, shift)
+                + ma_bit_cost(ma_h, ma_order, shift)
                 + trial_h
                     .iter()
                     .map(|l| choose_layer_entropy(l, axis_len, eff_width, k_min_eff, true).2)
@@ -979,10 +1200,10 @@ fn encode_subchunk_lp_body(
                 BodyPass::Channel(gains)
             } else {
                 diff_layers = trial_h;
-                if coefs_h.c1 == 0 && coefs_h.c2 == 0 {
+                if coefs_h.c1 == 0 && coefs_h.c2 == 0 && ma_h.is_zero() {
                     BodyPass::Identity
                 } else {
-                    BodyPass::Homogeneous(coefs_h)
+                    BodyPass::Homogeneous(coefs_h, ma_h)
                 }
             }
         };
@@ -991,12 +1212,32 @@ fn encode_subchunk_lp_body(
         let mut has_undiff_here = false;
         let mut use_delta = false;
         let mut undiff_coefs = None;
+        let mut undiff_ma = Ma2Coefs::default();
 
         if let Some(u) = undiff.take() {
             has_undiff_here = true;
-            // Fit OLS delta-domain AR(2) AND test exact 2nd-order difference (c1 = D, c2 = 0),
-            // picking whichever gives lower actual subexponential bit cost (robust to jump outliers).
-            let best_delta_coefs = |u_layer: &Layer| -> (Ar2Coefs, Layer, Layer, u64) {
+            // Fit OLS delta-domain AR(2), exact 2nd-order difference (c1 = D, c2 = 0),
+            // and (when kalman_ma != Off) ARMA(2, ma_order) + Local-Level Kalman candidates.
+            let best_delta_coefs = |u_layer: &Layer| -> (Ar2Coefs, Ma2Coefs, Layer, Layer, u64) {
+                let eval_cand = |c: Ar2Coefs, ma: Ma2Coefs| -> (Layer, Layer, u64) {
+                    let (nu, b) = peel_undiff_forward(
+                        u_layer,
+                        p,
+                        axis_len,
+                        tail_len,
+                        c,
+                        ma,
+                        shift,
+                        eff_width,
+                        config.shadow_mode,
+                    );
+                    let (cnt, _) = layer_counts(&b.vals, &b.valid, eff_width);
+                    let bits = coef_bit_cost(c, shift)
+                        + ma_bit_cost(ma, ma_order, shift)
+                        + best_signed_subexp_k(&cnt, eff_width, k_min_eff).1;
+                    (nu, b, bits)
+                };
+
                 let c_ols = fit_undiff_delta_ar2(
                     u_layer,
                     axis_len,
@@ -1005,51 +1246,73 @@ fn encode_subchunk_lp_body(
                     eff_width,
                     config.ols_interp_1gap,
                 );
-                let (nu_ols, b_ols) = peel_undiff_forward(
-                    u_layer,
-                    p,
-                    axis_len,
-                    tail_len,
-                    c_ols,
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
-                let (cnt_o, _) = layer_counts(&b_ols.vals, &b_ols.valid, eff_width);
-                let bits_o = coef_bit_cost(c_ols, shift)
-                    + best_signed_subexp_k(&cnt_o, eff_width, k_min_eff).1;
+                let (mut best_nu, mut best_b, mut best_bits) = eval_cand(c_ols, Ma2Coefs::default());
+                let mut best_c = c_ols;
+                let mut best_ma = Ma2Coefs::default();
 
                 let c_d2 = Ar2Coefs {
                     c1: 1i32 << shift,
                     c2: 0,
                 };
                 if axis_len >= 4 && c_ols != c_d2 {
-                    let (nu_d2, b_d2) = peel_undiff_forward(
-                        u_layer,
-                        p,
-                        axis_len,
-                        tail_len,
-                        c_d2,
-                        shift,
-                        eff_width,
-                        config.shadow_mode,
-                    );
-                    let (cnt_2, _) = layer_counts(&b_d2.vals, &b_d2.valid, eff_width);
-                    let bits_2 = coef_bit_cost(c_d2, shift)
-                        + best_signed_subexp_k(&cnt_2, eff_width, k_min_eff).1;
-                    if bits_2 < bits_o {
-                        return (c_d2, nu_d2, b_d2, bits_2);
+                    let (nu2, b2, bits2) = eval_cand(c_d2, Ma2Coefs::default());
+                    if bits2 < best_bits {
+                        best_c = c_d2;
+                        best_ma = Ma2Coefs::default();
+                        best_nu = nu2;
+                        best_b = b2;
+                        best_bits = bits2;
                     }
                 }
-                (c_ols, nu_ols, b_ols, bits_o)
+
+                if ma_order > 0 && axis_len >= 4 && axis_len * tail_len >= 16 {
+                    // Candidate 1: Full Hannan-Rissanen + Gauss-Newton ARMA(2, ma_order) on deltas.
+                    let dfibers = collect_delta_fibers(u_layer, axis_len, tail_len, eff_width);
+                    let (c_arma, ma_arma) = fit_arma2_fibers(&dfibers, ma_order, shift);
+                    if !ma_arma.is_zero() {
+                        let (nu_a, b_a, bits_a) = eval_cand(c_arma, ma_arma);
+                        if bits_a < best_bits {
+                            best_c = c_arma;
+                            best_ma = ma_arma;
+                            best_nu = nu_a;
+                            best_b = b_a;
+                            best_bits = bits_a;
+                        }
+                    }
+
+                    // Candidate 2: Exact Local-Level Kalman filter (c1=0, c2=0, t1 = -(1 - K)*D)
+                    // over a coarse grid of steady-state Kalman gains K in {0.125..0.875}.
+                    let d = 1i32 << shift;
+                    for frac_num in [1, 2, 3, 4, 5, 6, 7] {
+                        let t1 = -((d * frac_num) / 8).clamp(1, d - 1);
+                        let ma_ll = Ma2Coefs { t1, t2: 0 };
+                        let (nu_l, b_l, bits_l) = eval_cand(Ar2Coefs::default(), ma_ll);
+                        if bits_l < best_bits {
+                            best_c = Ar2Coefs::default();
+                            best_ma = ma_ll;
+                            best_nu = nu_l;
+                            best_b = b_l;
+                            best_bits = bits_l;
+                        }
+                    }
+                }
+
+                (best_c, best_ma, best_nu, best_b, best_bits)
             };
 
-            let (c_delta, next_u_d, body_d, bits_d_total) = if !matches!(config.delta_policy, DeltaPolicy::NoDelta) {
-                let res = best_delta_coefs(&u);
-                (res.0, Some(res.1), Some(res.2), res.3)
-            } else {
-                (Ar2Coefs::default(), None, None, u64::MAX)
-            };
+            let (c_delta, ma_delta, next_u_d, body_d, bits_d_total) =
+                if !matches!(config.delta_policy, DeltaPolicy::NoDelta) {
+                    let res = best_delta_coefs(&u);
+                    (res.0, res.1, Some(res.2), Some(res.3), res.4)
+                } else {
+                    (
+                        Ar2Coefs::default(),
+                        Ma2Coefs::default(),
+                        None,
+                        None,
+                        u64::MAX,
+                    )
+                };
 
             let choose_delta = match config.delta_policy {
                 DeltaPolicy::DeltaOnce => true,
@@ -1102,13 +1365,16 @@ fn encode_subchunk_lp_body(
                         eff_shape,
                         p,
                         c_nodelta,
+                        Ma2Coefs::default(),
                         shift,
                         eff_width,
                         config.shadow_mode,
                     );
                     let (cnt_nd, _) = layer_counts(&u_nd.vals, &u_nd.valid, eff_width);
                     let (_, bits_nd) = best_signed_subexp_k(&cnt_nd, eff_width, k_min_eff);
-                    let cost_nodelta = coef_bit_cost(c_nodelta, shift) + bits_nd;
+                    let cost_nodelta = coef_bit_cost(c_nodelta, shift)
+                        + ma_bit_cost(Ma2Coefs::default(), ma_order, shift)
+                        + bits_nd;
 
                     cost_delta <= cost_nodelta
                 }
@@ -1117,28 +1383,15 @@ fn encode_subchunk_lp_body(
             use_delta = choose_delta;
             if use_delta {
                 undiff_coefs = Some(c_delta);
+                undiff_ma = ma_delta;
                 diff_layers.push(body_d.unwrap());
                 undiff = next_u_d;
             } else {
-                let c_nd = fit_body_ar2(
-                    core::slice::from_ref(&u),
-                    eff_shape,
-                    p,
-                    shift,
-                    config.ols_interp_1gap,
-                );
-                let mut body_p = u;
-                apply_ar2_forward_layer(
-                    &mut body_p,
-                    eff_shape,
-                    p,
-                    c_nd,
-                    shift,
-                    eff_width,
-                    config.shadow_mode,
-                );
+                let (c_nd, ma_nd, mut transformed, _) =
+                    fit_best_body_homo(core::slice::from_ref(&u));
                 undiff_coefs = Some(c_nd);
-                diff_layers.push(body_p);
+                undiff_ma = ma_nd;
+                diff_layers.push(transformed.pop().unwrap());
                 undiff = None;
             }
         }
@@ -1149,6 +1402,7 @@ fn encode_subchunk_lp_body(
             use_delta,
             body: body_pass,
             undiff_coefs,
+            undiff_ma,
         });
     }
 
@@ -1169,8 +1423,14 @@ fn encode_subchunk_lp_body(
         }
         if had_diff_before {
             match &hdr.body {
-                BodyPass::Identity => writer.write_bit(false),
-                BodyPass::Homogeneous(c) => write_ar2_coefs(writer, Some(*c), shift),
+                BodyPass::Identity => {
+                    writer.write_bit(false);
+                    write_ma_coefs(writer, Ma2Coefs::default(), ma_order, shift);
+                }
+                BodyPass::Homogeneous(c, ma) => {
+                    write_ar2_coefs(writer, Some(*c), shift);
+                    write_ma_coefs(writer, *ma, ma_order, shift);
+                }
                 BodyPass::Channel(gains) => {
                     for &g in gains {
                         if g == 0 {
@@ -1185,6 +1445,7 @@ fn encode_subchunk_lp_body(
         }
         if hdr.has_undiff {
             write_ar2_coefs(writer, hdr.undiff_coefs, shift);
+            write_ma_coefs(writer, hdr.undiff_ma, ma_order, shift);
             had_diff_before = true;
         }
     }
@@ -1314,6 +1575,7 @@ fn decode_subchunk_lp_body(
     shift: u32,
     k_min: u32,
     shadow: ShadowMode,
+    ma_order: usize,
     allow_per_slice_k: bool,
     allow_sparse_zero: bool,
     allow_dominant_bg: bool,
@@ -1392,6 +1654,7 @@ fn decode_subchunk_lp_body(
                 use_delta: false,
                 body: BodyPass::Identity,
                 undiff_coefs: None,
+                undiff_ma: Ma2Coefs::default(),
             });
             continue;
         }
@@ -1415,20 +1678,23 @@ fn decode_subchunk_lp_body(
                 BodyPass::Channel(gains)
             } else {
                 let c = read_ar2_coefs(reader, shift)?;
-                if c.c1 == 0 && c.c2 == 0 {
+                let ma = read_ma_coefs(reader, ma_order, shift)?;
+                if c.c1 == 0 && c.c2 == 0 && ma.is_zero() {
                     BodyPass::Identity
                 } else {
-                    BodyPass::Homogeneous(c)
+                    BodyPass::Homogeneous(c, ma)
                 }
             }
         } else {
             BodyPass::Identity
         };
 
-        let undiff_coefs = if has_undiff {
-            Some(read_ar2_coefs(reader, shift)?)
+        let (undiff_coefs, undiff_ma) = if has_undiff {
+            let c = read_ar2_coefs(reader, shift)?;
+            let ma = read_ma_coefs(reader, ma_order, shift)?;
+            (Some(c), ma)
         } else {
-            None
+            (None, Ma2Coefs::default())
         };
 
         if let Some(u_valid) = cur_undiff_valid.take() {
@@ -1479,6 +1745,7 @@ fn decode_subchunk_lp_body(
             use_delta,
             body,
             undiff_coefs,
+            undiff_ma,
         });
     }
 
@@ -1609,13 +1876,23 @@ fn decode_subchunk_lp_body(
                     axis_len,
                     tail_len,
                     coefs,
+                    hdr.undiff_ma,
                     shift,
                     eff_width,
                     shadow,
                 ));
             } else {
                 let mut u = body_p;
-                apply_ar2_inverse_layer(&mut u, eff_shape, p, coefs, shift, eff_width, shadow);
+                apply_ar2_inverse_layer(
+                    &mut u,
+                    eff_shape,
+                    p,
+                    coefs,
+                    hdr.undiff_ma,
+                    shift,
+                    eff_width,
+                    shadow,
+                );
                 undiff = Some(u);
             }
         }
@@ -1623,9 +1900,18 @@ fn decode_subchunk_lp_body(
         // Second invert body transform on all remaining diff_layers.
         match &hdr.body {
             BodyPass::Identity => {}
-            BodyPass::Homogeneous(c) => {
+            BodyPass::Homogeneous(c, ma) => {
                 for layer in &mut diff_layers {
-                    apply_ar2_inverse_layer(layer, eff_shape, p, *c, shift, eff_width, shadow);
+                    apply_ar2_inverse_layer(
+                        layer,
+                        eff_shape,
+                        p,
+                        *c,
+                        *ma,
+                        shift,
+                        eff_width,
+                        shadow,
+                    );
                 }
             }
             BodyPass::Channel(gains) => {
@@ -2241,6 +2527,7 @@ fn greedy_step_pass(
                     axis_len,
                     tail_len,
                     coefs,
+                    Ma2Coefs::default(),
                     shift,
                     eff_width,
                     config.shadow_mode,
@@ -2265,6 +2552,7 @@ fn greedy_step_pass(
                     &p_shape,
                     0,
                     coefs,
+                    Ma2Coefs::default(),
                     shift,
                     eff_width,
                     config.shadow_mode,
@@ -2562,6 +2850,7 @@ pub fn encode_array(
     writer.write_bits((config.coef_shift - 1) as u64, 4);
     writer.write_bits(config.k_min.min(63) as u64, 6);
     writer.write_bits(config.shadow_mode.to_id(), 2);
+    writer.write_bits(config.kalman_ma.order() as u64, 2);
     let allow_per_slice_k = !matches!(config.channel_mode, ChannelMode::Off);
     writer.write_bit(allow_per_slice_k);
     writer.write_bit(config.sparse_zero);
@@ -2637,6 +2926,8 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     let k_min = reader.read_bits(6)? as u32;
     let shadow_mode = ShadowMode::from_id(reader.read_bits(2)?)
         .ok_or(LpcompError::InvalidHeader("invalid shadow mode"))?;
+    let kalman_ma = KalmanMaMode::from_id(reader.read_bits(2)?)
+        .ok_or(LpcompError::InvalidHeader("invalid kalman_ma mode"))?;
     let allow_per_slice_k = reader.read_bit()?;
     let allow_sparse_zero = reader.read_bit()?;
     let allow_dominant_bg = reader.read_bit()?;
@@ -2773,6 +3064,7 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                     coef_shift,
                     k_min,
                     shadow_mode,
+                    kalman_ma.order(),
                     allow_per_slice_k,
                     allow_sparse_zero,
                     allow_dominant_bg,

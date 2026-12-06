@@ -3,8 +3,8 @@ mod npy;
 
 use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
 use lpcomp::{
-    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, MaskCoding, NodataValue,
-    OrderStrategy, ShadowMode, SubchunkPolicy, decode_array, encode_array,
+    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, KalmanMaMode, MaskCoding,
+    NodataValue, OrderStrategy, ShadowMode, SubchunkPolicy, decode_array, encode_array,
 };
 use npy::{NpyArray, read_npy};
 use serde::Deserialize;
@@ -652,6 +652,130 @@ fn run_format_ablations(datasets: &[LoadedDataset]) {
     }
 }
 
+fn run_kalman_ablation(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== STEADY-STATE KALMAN / ARMA(2,q) ABLATION (AR(2) vs MA(1) vs MA(2), Q4 & Q6) ==="
+    );
+    println!(
+        "{:32} {:7} | {:>7} | {:>7} {:>7} | {:>7} {:>7} | {:>7} {:>7}",
+        "Dataset", "Dtype", "AR2(Q4)", "MA1(Q4)", "delta%", "MA2(Q4)", "delta%", "MA1(Q6)", "delta%"
+    );
+    println!("{}", "-".repeat(106));
+
+    let mut tot_raw = 0usize;
+    let mut tot_ar = 0usize;
+    let mut tot_m1 = 0usize;
+    let mut tot_m2 = 0usize;
+    let mut tot_m1_q6 = 0usize;
+    let mut geo_ar = 0.0f64;
+    let mut geo_m1 = 0.0f64;
+    let mut geo_m2 = 0.0f64;
+    let mut geo_m1_q6 = 0.0f64;
+    let mut enc_ar_s = 0.0f64;
+    let mut dec_ar_s = 0.0f64;
+    let mut enc_m1_s = 0.0f64;
+    let mut dec_m1_s = 0.0f64;
+    let mut enc_m2_s = 0.0f64;
+    let mut dec_m2_s = 0.0f64;
+
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+
+        let mut cfg_ar = base_config(ds.nodata);
+        cfg_ar.kalman_ma = KalmanMaMode::Off;
+        let (b_ar, ea, da, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg_ar);
+
+        let mut cfg_m1 = base_config(ds.nodata);
+        cfg_m1.kalman_ma = KalmanMaMode::Ma1;
+        let (b_m1, e1, d1, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg_m1);
+
+        let mut cfg_m2 = base_config(ds.nodata);
+        cfg_m2.kalman_ma = KalmanMaMode::Ma2;
+        let (b_m2, e2, d2, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg_m2);
+
+        let mut cfg_m1_q6 = base_config(ds.nodata);
+        cfg_m1_q6.kalman_ma = KalmanMaMode::Ma1;
+        cfg_m1_q6.coef_shift = 6;
+        let (b_m1_q6, _, _, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg_m1_q6);
+
+        tot_raw += raw_len;
+        tot_ar += b_ar;
+        tot_m1 += b_m1;
+        tot_m2 += b_m2;
+        tot_m1_q6 += b_m1_q6;
+        enc_ar_s += ea;
+        dec_ar_s += da;
+        enc_m1_s += e1;
+        dec_m1_s += d1;
+        enc_m2_s += e2;
+        dec_m2_s += d2;
+
+        let rar = ratio(raw_len, b_ar);
+        let rm1 = ratio(raw_len, b_m1);
+        let rm2 = ratio(raw_len, b_m2);
+        let rm1_6 = ratio(raw_len, b_m1_q6);
+        geo_ar += rar.ln();
+        geo_m1 += rm1.ln();
+        geo_m2 += rm2.ln();
+        geo_m1_q6 += rm1_6.ln();
+
+        let p1 = ((b_m1 as f64) / (b_ar as f64) - 1.0) * 100.0;
+        let p2 = ((b_m2 as f64) / (b_ar as f64) - 1.0) * 100.0;
+        let p1_6 = ((b_m1_q6 as f64) / (b_ar as f64) - 1.0) * 100.0;
+
+        println!(
+            "{:32} {:7} | {:>6.2}x | {:>6.2}x {:>+6.2}% | {:>6.2}x {:>+6.2}% | {:>6.2}x {:>+6.2}%",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            rar,
+            rm1,
+            p1,
+            rm2,
+            p2,
+            rm1_6,
+            p1_6,
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    println!("{}", "-".repeat(106));
+    println!(
+        "{:32} {:7} | {:>6.3}x | {:>6.3}x {:>+6.2}% | {:>6.3}x {:>+6.2}% | {:>6.3}x {:>+6.2}%",
+        "TOTAL (weighted)",
+        "",
+        ratio(tot_raw, tot_ar),
+        ratio(tot_raw, tot_m1),
+        ((tot_m1 as f64) / (tot_ar as f64) - 1.0) * 100.0,
+        ratio(tot_raw, tot_m2),
+        ((tot_m2 as f64) / (tot_ar as f64) - 1.0) * 100.0,
+        ratio(tot_raw, tot_m1_q6),
+        ((tot_m1_q6 as f64) / (tot_ar as f64) - 1.0) * 100.0,
+    );
+    println!(
+        "{:32} {:7} | {:>6.3}x | {:>6.3}x         | {:>6.3}x         | {:>6.3}x",
+        "GEOMEAN ratio",
+        "",
+        (geo_ar / n).exp(),
+        (geo_m1 / n).exp(),
+        (geo_m2 / n).exp(),
+        (geo_m1_q6 / n).exp(),
+    );
+    let mb = tot_raw as f64 / 1e6;
+    println!(
+        "Throughput MB/s: AR2={:.1} enc / {:.1} dec | MA1={:.1} enc / {:.1} dec | MA2={:.1} enc / {:.1} dec",
+        mb / enc_ar_s.max(1e-9),
+        mb / dec_ar_s.max(1e-9),
+        mb / enc_m1_s.max(1e-9),
+        mb / dec_m1_s.max(1e-9),
+        mb / enc_m2_s.max(1e-9),
+        mb / dec_m2_s.max(1e-9),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -725,6 +849,7 @@ fn main() {
         "order" => run_order_ablation(&datasets),
         "flatten" => run_flatten_ablation(&datasets),
         "ablations" => run_format_ablations(&datasets),
+        "kalman" => run_kalman_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

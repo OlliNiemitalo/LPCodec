@@ -140,6 +140,7 @@ cargo run --release -p lpcomp-bench -- --mode baselines
 cargo run --release -p lpcomp-bench -- --mode order
 cargo run --release -p lpcomp-bench -- --mode flatten
 cargo run --release -p lpcomp-bench -- --mode ablations
+cargo run --release -p lpcomp-bench -- --mode kalman
 ```
 
 ### Legacy C++ 2D `int16` Baseline

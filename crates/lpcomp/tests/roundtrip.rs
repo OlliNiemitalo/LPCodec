@@ -4,8 +4,8 @@ use lpcomp::subexp::{
     signed_subexp_len, write_signed_subexp, write_unsigned_subexp,
 };
 use lpcomp::{
-    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, LpcompError, MaskCoding,
-    NodataValue, OrderStrategy, ShadowMode, decode_array, encode_array,
+    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, KalmanMaMode, LpcompError,
+    MaskCoding, NodataValue, OrderStrategy, ShadowMode, decode_array, encode_array,
 };
 
 struct Rng(u64);
@@ -451,6 +451,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w.write_bits(5, 4); // coef_shift = 6
     w.write_bits(0, 6); // k_min = 0
     w.write_bits(0, 2); // shadow_mode
+    w.write_bits(0, 2); // kalman_ma
     w.write_bit(false);
     w.write_bit(false);
     w.write_bit(false);
@@ -482,6 +483,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w2.write_bits(0, 2);
     w2.write_bits(3, 4);
     w2.write_bits(0, 6);
+    w2.write_bits(0, 2);
     w2.write_bits(0, 2);
     w2.write_bit(false);
     w2.write_bit(false);
@@ -565,4 +567,50 @@ fn soft_ieee_mul_matches_hardware_and_decimal_float_bit_exact() {
     let (enc, _) = encode_array(&raw, Dtype::F64, &shape, &cfg).unwrap();
     let dec = decode_array(&enc, n).unwrap();
     assert_eq!(dec.data, raw, "TotalOrderDecimal bit-exact roundtrip mismatch");
+}
+
+#[test]
+fn steady_state_kalman_arma_beats_ar2_on_noisy_random_walk() {
+    // Classic Local-Level state-space process: x_t = x_{t-1} + w_t (std ~5), y_t = x_t + v_t (std ~60).
+    // Steady-state Kalman filter (IMA(1,1)) significantly outperforms pure AR(2) on deltas.
+    let n = 4096usize;
+    let mut rng = Rng::new(0x55aa_1234_9988);
+    let mut rand_tri = |scale: i64| -> i64 {
+        let a = (rng.next_u64() % (2 * scale as u64 + 1)) as i64 - scale;
+        let b = (rng.next_u64() % (2 * scale as u64 + 1)) as i64 - scale;
+        (a + b) / 2
+    };
+    let mut x = 1000i64;
+    let mut raw = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        x += rand_tri(8);
+        let y = (x + rand_tri(120)).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        raw.extend_from_slice(&y.to_le_bytes());
+    }
+
+    let cfg_ar = EncodeConfig {
+        kalman_ma: KalmanMaMode::Off,
+        ..EncodeConfig::default()
+    };
+    let (enc_ar, _) = encode_array(&raw, Dtype::I16, &[n], &cfg_ar).unwrap();
+    assert_eq!(decode_array(&enc_ar, n).unwrap().data, raw);
+
+    for mode in [KalmanMaMode::Ma1, KalmanMaMode::Ma2] {
+        let cfg_k = EncodeConfig {
+            kalman_ma: mode,
+            ..EncodeConfig::default()
+        };
+        let (enc_k, _) = encode_array(&raw, Dtype::I16, &[n], &cfg_k).unwrap();
+        assert_eq!(
+            decode_array(&enc_k, n).unwrap().data,
+            raw,
+            "Kalman {mode:?} roundtrip failed"
+        );
+        assert!(
+            enc_k.len() < enc_ar.len(),
+            "expected Kalman {mode:?} ({}) < AR(2) ({}) on noisy random walk",
+            enc_k.len(),
+            enc_ar.len()
+        );
+    }
 }
