@@ -1,8 +1,9 @@
-//! Bit-exact, FPU-free floating-point mapping for `LPCodec1`.
+//! Bit-exact, FPU-free floating-point mapping for `LPCodecD` (draft).
 //!
 //! Decoder (`float_inverse`) uses **zero hardware floating-point instructions**, relying solely
 //! on pure integer `totalOrder` bijections, trailing-zero shifts, exponent squeezing, and
-//! `soft_ieee_mul_i64` (exact integer IEEE 754 round-to-nearest-even).
+//! `soft_ieee_mul_i64` (exact integer IEEE 754 round-to-nearest-even) across `F16`, `BF16`,
+//! `F32`, and `F64`.
 
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dtype::{Dtype, NodataValue};
@@ -78,8 +79,10 @@ pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
 #[inline]
 pub const fn canonical_nan_bits(dtype: Dtype) -> u64 {
     match dtype {
-        Dtype::F32 => f32::NAN.to_bits() as u64,
-        Dtype::F64 => f64::NAN.to_bits(),
+        Dtype::F16 => 0x7E00,
+        Dtype::BF16 => 0x7FC0,
+        Dtype::F32 => 0x7FC0_0000,
+        Dtype::F64 => 0x7FF8_0000_0000_0000,
         _ => 0,
     }
 }
@@ -87,6 +90,8 @@ pub const fn canonical_nan_bits(dtype: Dtype) -> u64 {
 #[inline]
 const fn mantissa_bits(dtype: Dtype) -> u32 {
     match dtype {
+        Dtype::F16 => 10,
+        Dtype::BF16 => 7,
         Dtype::F32 => 23,
         Dtype::F64 => 52,
         _ => 0,
@@ -96,13 +101,26 @@ const fn mantissa_bits(dtype: Dtype) -> u32 {
 #[inline]
 const fn exp_bits(dtype: Dtype) -> u32 {
     match dtype {
+        Dtype::F16 => 5,
+        Dtype::BF16 => 8,
         Dtype::F32 => 8,
         Dtype::F64 => 11,
         _ => 0,
     }
 }
 
-/// Bit-exact `LPCodec1` sub-chunk float metadata (1-bit kind selector: `TotalOrderTzSqueeze` vs `DecimalScale`).
+#[inline]
+const fn tz_header_bits(dtype: Dtype) -> u32 {
+    match dtype {
+        Dtype::F16 => 4,  // 0..=10
+        Dtype::BF16 => 3, // 0..=7
+        Dtype::F32 => 5,  // 0..=23
+        Dtype::F64 => 6,  // 0..=52
+        _ => 0,
+    }
+}
+
+/// Bit-exact `LPCodecD` sub-chunk float metadata (1-bit kind selector: `TotalOrderTzSqueeze` vs `DecimalScale`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatTransformMeta {
     pub is_decimal_scale: bool,
@@ -122,8 +140,7 @@ impl FloatTransformMeta {
             writer.write_bits((self.eff_width - 1) as u64, 6);
             writer.write_bit(self.all_ulp_zero);
         } else {
-            let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
-            writer.write_bits(self.tz as u64, tz_bits);
+            writer.write_bits(self.tz as u64, tz_header_bits(dtype));
             writer.write_bits(self.e_min as u64, exp_bits(dtype));
         }
         if has_nodata_nan {
@@ -146,8 +163,7 @@ impl FloatTransformMeta {
             let all_ulp_zero = reader.read_bit()?;
             (0, 0, eff_width, scale_bits, all_ulp_zero)
         } else {
-            let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
-            let tz = reader.read_bits(tz_bits)? as u32;
+            let tz = reader.read_bits(tz_header_bits(dtype))? as u32;
             if tz > mantissa_bits(dtype) {
                 return Err(LpcodecError::InvalidHeader("tz exceeds mantissa width"));
             }
@@ -348,7 +364,7 @@ fn detect_decimal_scale(
     Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero))
 }
 
-/// Bit-exact forward float -> signed integer mapping for an `LPCodec1` sub-chunk.
+/// Bit-exact forward float -> signed integer mapping for an `LPCodecD` sub-chunk.
 pub fn float_forward(
     raw_vals: &[u64],
     valid: &[bool],

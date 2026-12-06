@@ -5,41 +5,41 @@
 LPCodec is a linear-predictive array chunk codec targeting multidimensional scientific, remote-sensing, and medical datasets (such as Zarr chunks). Each array chunk is compressed into a self-describing, variable-size byte buffer with a strict uncompressed fallback bound. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 
 The repository contains:
-- **[crates/lpcodec](crates/lpcodec)** — zero-dependency, FPU-free Rust codec implementing the draft **`LPCodec1`** candidate bitstream ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), not yet frozen) across arbitrary $n$-D shapes, integer (`i8`–`u64`) and bit-exact floating-point (`f32`, `f64`) dtypes, `NaN`/`nodata` masks, effort presets (`Fast` / `Default` / `Best`), and optional outer bounded-error helpers (`bitround_buffer`, `uniform_quantize_to_i64`);
+- **[crates/lpcodec](crates/lpcodec)** — zero-dependency, FPU-free Rust codec implementing the working draft **`LPCodecD`** bitstream ([docs/lpcodec_draft_spec.md](docs/lpcodec_draft_spec.md), intentionally pre-freeze; will be promoted to `LPCodec1` only after formal verification and `numcodecs`/Zarr v3 integration settle) across arbitrary $n$-D shapes, integer (`i8`–`u64`) and bit-exact floating-point (`f16`, `bf16`, `f32`, `f64`) dtypes, `NaN`/`nodata` masks, byte-aligned independent sub-chunks with length directory, effort presets (`Fast` / `Default` / `Best`), and optional outer bounded-error helpers (`bitround_buffer`, `uniform_quantize_to_i64`);
 - **[crates/lpcodec-lab](crates/lpcodec-lab)** — `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine (preserved outside `lpcodec`'s TCB for reproducible ablations and further experiments);
-- **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D evaluation suite (`--mode prod` for `LPCodec1` candidate vs. `LPCodec0` & external baselines, plus `--mode order|flatten|ablations|kalman|headers|entropy`);
+- **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D development suite (`--mode prod` for `LPCodecD` vs. `LPCodec0` & external baselines, plus `--mode order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts`);
 - **[src/](src)** — frozen 2D `int16` C++/C prototype baseline.
 
 ## Roadmap
 
 - ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction (frozen baseline)
-- ✅ Curated 1D–5D evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
+- ✅ Curated 1D–5D development evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
 - ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcodec](crates/lpcodec)), ablation crate ([crates/lpcodec-lab](crates/lpcodec-lab)), and benchmark/ablation CLI ([crates/lpcodec-bench](crates/lpcodec-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
-- ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust, in progress)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream (currently `2.24x` weighted / `2.83x` geomean, `104.1 MB/s` single-threaded decode across all 30 datasets; baseline archived in [docs/experiments/lpcodec0_pre_freeze.md](docs/experiments/lpcodec0_pre_freeze.md)):
-  - Correlation-aware ND sub-chunking, recursive anchor-peeling cascade, greedy (`GreedyCorr`/`GreedyForward`) & exhaustive dimension-order selection, flattened-dimension ablations, cross-channel gains, and delta-coded `FirstAxis`/`LastAxis` per-slice $k$
-  - Arbitrary-width integers (`i8`–`u64`) and bit-exact FPU-free floating-point (`f32`/`f64`: `totalOrder` + `tz` + $E_{\min}$ squeeze + `soft_ieee_mul_i64` decimal scale), plus outer `BitRound` / uniform $\Delta$ helpers
+- ✅ **Algorithmic research, ND generalization & draft format (`LPCodecD`)**: Prototyped, ablated, and tuned format-level design choices across all 30 development datasets (`2.24x` weighted / `2.83x` geomean, `26.5` enc / `106.0 MB/s` single-threaded decode; `2.33x` / `2.82x` on the 27 Pcodec-shared datasets; archived in [docs/experiments/lpcodec0_pre_freeze.md](docs/experiments/lpcodec0_pre_freeze.md) and [docs/images/pareto/](docs/images/pareto)):
+  - Correlation-aware ND sub-chunking with byte-aligned sub-chunks and compact sub-chunk byte-length directory, recursive anchor-peeling cascade, greedy (`GreedyCorr`/`GreedyForward`) & exhaustive dimension-order selection, flattened-dimension ablations, cross-channel gains, and delta-coded `FirstAxis`/`LastAxis` per-slice $k$
+  - Arbitrary-width integers (`i8`–`u64`) and bit-exact FPU-free floating-point (`f16`/`bf16`/`f32`/`f64`: `totalOrder` + `tz` + $E_{\min}$ squeeze + `soft_ieee_mul_i64` decimal scale), plus outer `BitRound` / uniform $\Delta$ helpers
   - `NaN`/`nodata` mask coding (`Raw`/`RLC`/`XOR-RLC`), `ZeroReset` vs. Kalman gap/ARMA(2,$q$) ablations, and table-free sparse-zero & dominant-background modes
-  - Entropy coding ablations (`Subexp(k)`, `EG(k)`, `Rice(k)+Esc`, `Golomb(m)+Esc`, `DepthHuff`, `DepthH0` bound) and 1-bit `Subexp`/`Rice+Esc` hybrid, plus remaining pre-freeze research directions
-- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Once research converges, freeze `LPCodec1` ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md)), formalize `spec.rs` in Verus, and prove lossless round-trip reversibility (`decode(encode(x)) == x`), strict `SC_MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
-- ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution via `par::run`, effort presets) while keeping all Verus proofs green
-- ⬜ **Zarr integration & GitHub Releases**: Package `lpcodec` and `lpcodec-zarrs` ([zarrs](https://github.com/zarrs/zarrs) Zarr v3 / numcodecs), plus tagged GitHub Releases with Verus-gated CI, prebuilt CLI/C-ABI artifacts, checksums, and corpus benchmark summaries
+  - Entropy coding ablations (`Subexp(k)`, `EG(k)`, `Rice(k)+Esc`, `Golomb(m)+Esc`, `DepthHuff`, `DepthH0` bound, pair coding, and partitioned-$k$ `TileK`), adopting the 1-bit `Subexp`/`Rice+Esc16` hybrid with exact single-pass `(exponent, 3-bit mantissa)` `DualEntropyHist`
+- ⬜ **Formal verification (Verus) & `numcodecs`/Zarr v3 integration (before freezing `LPCodec1`)**: Formalize `spec.rs` in Verus (`decode(encode(x)) == Ok(x)`, exact `SC_MODE_RAW` size bounds, untrusted-input safety), integrate with `zarrs`/Zarr v3 & `numcodecs` (including refining how accuracy / bounded-error settings are expressed for Zarr use cases), and only then freeze the bitstream as **`LPCodec1`**
+- ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution via `par::run`, Zarr partial chunk reads via the sub-chunk directory) while keeping all Verus proofs green
+- ⬜ **Final held-out report evaluation & GitHub Releases**: Compare frozen `LPCodec1` against **Zstd**, **Blosc Zstd (byte/bit shuffle)**, **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out example datasets from publications/repositories for those codecs (never tuned against during development), and ship Verus-gated GitHub Releases with prebuilt CLI/C-ABI artifacts, checksums, and benchmark summaries
 
 ## Compression Method
 
-### Multi-Dimensional Rust Codec (`crates/lpcodec`, experimental `LPCodec0`)
+### Multi-Dimensional Rust Codec (`crates/lpcodec`, draft `LPCodecD`)
 
-1. **L1-sized ND sub-chunking & axis ordering**:
-   - Each array chunk is partitioned into smaller ND rectangular sub-chunks using correlation-aware sizing (keeping smooth axes longer and shrinking uncorrelated axes toward `1`) so predictor parameters, validity masks, and entropy parameters adapt locally while staying cache-resident and independently decodable.
+1. **Byte-aligned L1-sized ND sub-chunking & axis ordering**:
+   - Each array chunk is partitioned into independent, byte-aligned ND rectangular sub-chunks (targeting `16,384` elements via correlation-aware sizing) indexed by a compact `u16`/`u32` sub-chunk byte-length directory when `num_subchunks > 1`, enabling parallel encode/decode, Zarr partial chunk reads, and local parameter adaptivity.
    - Sub-chunks traverse axes in a configurable or automatically selected permutation (`GreedyCorr`, `GreedyForward`, or `Exhaustive`), ranking smooth spatial/temporal/spectral axes ahead of short or uncorrelated axes.
 2. **`NaN` / `nodata` separation, dominant-background pre-masking & float mapping**:
    - All-`nodata` and constant sub-chunks short-circuit into compact headers; partial `nodata` masks and optional dominant-background (`>50%` majority value) masks are coded with adaptive raw bits, run-length coding, or stride-XOR run-length coding.
-   - Valid values are mapped deterministically into signed integers (including `uW` sign-bit shift, bit-exact IEEE 754 `totalOrder` + trailing-zero stripping + exponent dead-zone squeeze, and FPU-free bit-exact decimal-scale decomposition `soft_ieee_mul(q, scale_bits) + ulp_err` for `f32`/`f64`, plus optional bounded-error `BitRound` or uniform $\Delta$ pre-quantization).
+   - Valid values are mapped deterministically into signed integers (including `uW` sign-bit shift, bit-exact IEEE 754 `totalOrder` + trailing-zero stripping + exponent dead-zone squeeze, and FPU-free bit-exact decimal-scale decomposition `soft_ieee_mul(q, scale_bits) + ulp_err` across `f16`/`bf16`/`f32`/`f64`, with optional bounded-error helpers kept outside the bit-exact core).
 3. **Sequential dimension cascade**:
    - Undifferentiated anchor slices are peeled once per fiber using **Anchor + wrapping first-order delta + stabilized Q4 2nd-order LP** (including exact 2nd-order difference support), recursively compressing faces and edges down to a single scalar corner.
-   - Already-differentiated residual layers pass through causal 1D **AR(2)** predictors (or per-slice cross-channel gains on short trailing axes) fitted via complete-tuple ordinary least squares (OLS) and clamped inside the discrete fixed-point stability triangle.
-4. **Bounded signed subexponential entropy coding, sparse-zero mode & raw fallback**:
-   - Valid residuals are coded with a bounded, signed two's-complement variant of **Howard & Vitter's subexponential code** (*Fast Progressive Lossless Image Compression*, IS&T/SPIE Vol. 2186, 1994, Section 4, Table 2) with exact convex optimization of parameter $k \in \{k_{\min}, \dots, W - 1\}$, plus table-free per-layer sparse-zero mask coding for sub-1-bit/sample layers.
-   - Any sub-chunk whose compressed representation exceeds raw element storage falls back to uncompressed `SC_MODE_RAW`.
+   - Already-differentiated residual layers pass through causal 1D **AR(2)** predictors (or per-slice cross-channel gains on short trailing axes) fitted via complete-tuple ordinary least squares (OLS) and clamped inside the discrete fixed-point stability triangle, using division-free `ZeroReset` across `nodata` gaps.
+4. **1-bit `Subexp(k)` / `Rice(k)+Esc16` hybrid entropy coding, sparse-zero mode & exact raw fallback**:
+   - Each dense layer selects between a bounded signed two's-complement **Howard & Vitter subexponential code** (*Fast Progressive Lossless Image Compression*, IS&T/SPIE Vol. 2186, 1994, Section 4, Table 2) and an escape-bounded signed **Golomb–Rice code** (`RICE_ESCAPE_CAP = 16 = 2^4`) using a single-pass `(exponent, 3-bit mantissa)` histogram (`DualEntropyHist`) that yields exact global optimal $k \in \{0, \dots, W - 1\}$ for *both* coders in $O(W)$ with zero second scan, alongside delta-coded `FirstAxis`/`LastAxis` per-slice $k$ and table-free sparse-zero mask coding.
+   - Any sub-chunk whose encoded byte length exceeds uncompressed storage (`1 + N * (W/8)` bytes) falls back to `SC_MODE_RAW`.
 
 ### Legacy 2D `int16` C++ Baseline (`src/`)
 
@@ -136,8 +136,9 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 # Run unit and round-trip tests
 cargo test --workspace
 
-# Build and run production LPCodec1 benchmarks and LPCodec0 research ablations over ./tmp/sample_data/
+# Build and run draft LPCodecD benchmarks and LPCodec0 research ablations over ./tmp/sample_data/
 cargo run --release -p lpcodec-bench -- --mode prod
+cargo run --release -p lpcodec-bench -- --mode efforts
 cargo run --release -p lpcodec-bench -- --mode baselines
 cargo run --release -p lpcodec-bench -- --mode order
 cargo run --release -p lpcodec-bench -- --mode flatten
@@ -145,6 +146,9 @@ cargo run --release -p lpcodec-bench -- --mode ablations
 cargo run --release -p lpcodec-bench -- --mode kalman
 cargo run --release -p lpcodec-bench -- --mode headers
 cargo run --release -p lpcodec-bench -- --mode entropy
+cargo run --release -p lpcodec-bench -- --mode pairs
+cargo run --release -p lpcodec-bench -- --mode partition
+cargo run --release -p lpcodec-bench -- --mode pareto
 ```
 
 ### Legacy C++ 2D `int16` Baseline
@@ -164,9 +168,11 @@ To preserve reproducible compression research and ablations without bloating the
   - `crates/lpcodec-bench` (`publish = false`) benchmarks both production `lpcodec` and `lpcodec-lab` against external baselines, with key results archived under `docs/experiments/`.
   - `crates/lpcodec-zarrs` (`publish = true`) provides the thin `zarrs` adapter, and optional `lpcodec-cli` / `lpcodec-capi` crates produce prebuilt binaries and C-ABI libraries for tagged GitHub Releases (gated on tests + `cargo verus verify`, with `SHA256SUMS.txt` and corpus benchmark summaries in release notes).
 
-## Evaluation Sample Data
+## Evaluation Sample Data & Final Benchmark Protocol
 
-To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer and floating-point dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
+To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer and floating-point dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public **development** datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
+
+> **Final Held-Out Report Evaluation (Do Not Tune During Development):** At report-writing time (after `LPCodec1` is frozen), we will conduct a final held-out evaluation comparing `LPCodec` against **Zstd**, **Blosc Zstd** (with byte/bit shuffle), **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, using example datasets drawn from publications and repositories for those codecs. **Do not optimize or tune LPCodec for those held-out datasets during research and development** — keep them strictly unseen until final evaluation.
 
 Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 30 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation).
 

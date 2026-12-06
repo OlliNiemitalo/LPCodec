@@ -362,4 +362,25 @@ Evaluated 7 entropy coders and information-theoretic bounds on the **exact** res
    - Adjacent-pair mutual information (`Q2D_Joint - Q1D_H0 = -0.91%`, Miller–Madow bias-corrected) reflects local variance clustering rather than marginal discretization.
 2. **Partitioned-$k$ / ND `TileK(64)` (`--mode partition`, `--mode pareto`, `docs/images/pareto/*.png`):**
    - Evaluated 1D flat `BlockK` (`-0.16%`), slice-nested `BlockK` (`-0.30%`), and ND spatial sub-sub-tiles `TileK(64)` (`-0.45%` weighted, `2.237x -> 2.246x`, `2.826x -> 2.848x`, up to `-4.2%` on patchy scenes like `jason3_waveforms_2d` and `goes18_abi_rrqpe_3d`) alongside an end-to-end 32-point Pareto sweep ([pareto_results.json](./docs/experiments/pareto_results.json), [scripts/plot_pareto.py](./scripts/plot_pareto.py)).
-   - **Decision:** Dropped `TileK(64)` from draft `LPCodec1` (retained in `lpcodec-lab` `--mode partition` and Pareto archive for tech-report comparison). Keeping `LPCodec1` on `Single`/`FirstAxis`/`LastAxis` preserves strictly contiguous inner decode loops, faster single-threaded throughput (`28.3` enc / `104.8` dec MB/s at `Fast`, `25.8` enc / `105.7` dec MB/s at `Default`, `15.8` enc / `105.7` dec MB/s at `Best`), and a smaller Verus proof surface.
+   - **Decision:** Dropped `TileK(64)` from draft `LPCodecD` (retained in `lpcodec-lab` `--mode partition` and Pareto archive for tech-report comparison). Keeping `LPCodecD` on `Single`/`FirstAxis`/`LastAxis` preserves strictly contiguous inner decode loops, faster single-threaded throughput (`28.3` enc / `104.8` dec MB/s at `Fast`, `25.8` enc / `105.7` dec MB/s at `Default`, `15.8` enc / `105.7` dec MB/s at `Best`), and a smaller Verus proof surface.
+
+### 8.7 Draft Format Naming (`LPCodecD`), Byte-Aligned Sub-Chunk Directory & `F16`/`BF16`
+
+- **Draft naming (`b"LPCodecD"`):** The working unfrozen format in `crates/lpcodec` and [docs/lpcodec_draft_spec.md](./docs/lpcodec_draft_spec.md) is intentionally named **`LPCodecD` (draft)** rather than `LPCodec1` until Verus formal verification and `numcodecs`/Zarr v3 integration (including Zarr-oriented accuracy / bounded-error settings) settle without further wire adjustments.
+- **Byte-aligned sub-chunks & compact length directory (`num_subchunks > 1`):** Each sub-chunk is now encoded as an isolated byte-aligned slice indexed by a `u16`/`u32` LE length directory (1-bit `sc_len_u32` flag in chunk header; 0 directory bytes when `num_subchunks == 1`), with exact byte-level `SC_MODE_RAW` fallback (`<= 1 + N * (W/8)` bytes). Overhead is `< 0.01%` while single-threaded throughput actually rose to **`26.5` enc / `106.0` dec MB/s** (`2.24x` wgt / `2.83x` geo), unlocking multithreaded `par::run`, Zarr `decode_partial`, and modular Verus `spec_decode_subchunk`.
+- **`F16` (`dtype_id = 10`) & `BF16` (`dtype_id = 11`):** Pure-integer, FPU-free decoder support added across `dtype.rs`, `float_map.rs`, and `quant.rs`, exhaustively verified 100% bit-exact across **all 65,536 `F16` and all 65,536 `BF16` bit patterns** (`f16_and_bf16_exhaustive_all_65536_bit_patterns_and_directory_safety`).
+
+---
+
+## 9. Final Held-Out Evaluation Protocol (Strict Anti-Overfitting Rule)
+
+At report-writing time (after `LPCodec1` is frozen), the final evaluation will compare `LPCodec` against:
+- **Zstd**
+- **Blosc Zstd** (with byte/bit shuffle)
+- **PCodec**
+- **FLAC**
+- **CCSDS 123.0-B-2 Hybrid Entropy Coder**
+
+using **example datasets drawn from publications and repositories for those codecs**.
+
+**Strict development rule for all agents:** **Do NOT fetch, inspect, benchmark, tune, or optimize `LPCodec` for those held-out publication/repository datasets during research and development.** All development tuning must stay strictly on the curated development corpus in [scripts/download_samples.py](./scripts/download_samples.py) so the final report comparison remains an unbiased held-out evaluation.

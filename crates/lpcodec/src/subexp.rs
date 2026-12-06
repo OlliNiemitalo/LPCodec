@@ -215,7 +215,7 @@ pub fn k_header_bits(width: u32, k_min: u32) -> u32 {
     }
 }
 
-/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodec1`).
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD`).
 ///
 /// Using `cap = 16 = 2^4` enables **100% bit-exact** single-pass Rice `k`-selection for all
 /// `k in 0..W` from a compact `(exponent, 3-bit mantissa)` histogram (`<= 496` bins for 64-bit,

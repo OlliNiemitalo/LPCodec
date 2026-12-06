@@ -1,14 +1,14 @@
-# `LPCodec1` Candidate Bitstream Specification (Draft — Not Yet Frozen)
+# `LPCodecD` Bitstream Specification (Draft — Subject to Change)
 
-> **Status: Draft / Subject to change.** `LPCodec1` is the current v1 candidate specification under active pre-freeze evaluation and is not yet frozen.
+> **Status: Draft / Not yet frozen.** `LPCodecD` is the current working draft bitstream under active development and verification. It is intentionally **not** named `LPCodec1` yet because Verus formal verification and `numcodecs` / Zarr v3 integration (including how accuracy/bounded-error settings are expressed for Zarr use cases) may still motivate adjustments before freezing `LPCodec1`.
 
-`LPCodec1` is a self-describing, bit-exact, FPU-free lossless multi-dimensional array chunk format. All multi-bit fields are packed **LSB-first** into bytes (with zero-padding in unused MSBs of the final byte or before byte-aligned raw payloads).
+`LPCodecD` is a self-describing, bit-exact, FPU-free lossless multi-dimensional array chunk format. All multi-bit fields are packed **LSB-first** into bytes (with zero-padding in unused MSBs at byte alignment).
 
 ## 1. Fixed Format Constants
 
 | Constant | Value | Meaning |
 | :--- | :--- | :--- |
-| `MAGIC` | `b"LPCodec1"` (`0x4c 0x50 0x43 0x6f 0x64 0x65 0x63 0x31`) | 8-byte format identifier |
+| `MAGIC` | `b"LPCodecD"` (`0x4c 0x50 0x43 0x6f 0x64 0x65 0x63 0x44`) | 8-byte draft format identifier (will become `b"LPCodec1"` at v1 freeze) |
 | `COEF_SHIFT` | `4` (`COEF_DIVISOR = 16`) | Q4 fixed-point LP coefficient denominator |
 | `K_MIN` | `0` | Minimum bounded signed/unsigned subexponential parameter |
 | `MAX_CHANNEL_SLICES` | `16` | Maximum trailing axis length for per-slice cross-channel gains `d0[c]` |
@@ -17,15 +17,18 @@
 | `RUN_WIDTH` | `32` | Maximum run-length bit width in mask RLC |
 | Gap reset policy | `ZeroReset` | Reset lag history `(d1, d2)` / `(x1, x2)` to `(0, 0)` across `nodata` |
 
-## 2. Chunk Header
+## 2. Chunk Header & Sub-Chunk Directory
 
-1. `magic` (8 aligned bytes): `b"LPCodec1"`.
-2. `dtype_id` (4 bits): `0=I8, 1=U8, 2=I16, 3=U16, 4=I32, 5=U32, 6=I64, 7=U64, 8=F32, 9=F64` (word width $W \in \{8, 16, 32, 64\}$).
+1. `magic` (8 aligned bytes): `b"LPCodecD"`.
+2. `dtype_id` (4 bits):
+   - `0=I8, 1=U8, 2=I16, 3=U16, 4=I32, 5=U32, 6=I64, 7=U64` (integers)
+   - `8=F32, 9=F64, 10=F16 (binary16), 11=BF16 (bfloat16)` (bit-exact IEEE floats)
+   - Word width $W \in \{8, 16, 32, 64\}$; `12..=15` reserved.
 3. `ndim` (4 bits): number of dimensions $n \in \{0, \dots, 15\}$.
 4. `nodata_kind` (2 bits):
    - `0`: `None`
    - `1`: `Bits` followed by $W$ bits (`nodata_bits`)
-   - `2`: `FloatNaN` (any IEEE 754 `NaN` for `F32`/`F64`)
+   - `2`: `FloatNaN` (any IEEE 754 `NaN`; valid only when `dtype` is a float dtype)
 5. `shape[0..n]`: $n$ unsigned 32-bit axis lengths. (Decoder checks `checked_num_elements(shape) <= max_elements` before allocating output.)
 6. `sc_shape[0..n]`: $n$ unsigned 32-bit sub-chunk tile lengths (non-zero whenever `num_elems > 0`; clamped per axis to `1..=shape[d]`).
 7. `perm[0..n]`: $n$ 4-bit axis indices forming a valid permutation of `0..n`.
@@ -33,9 +36,16 @@
 
 If `num_elems == 0`, decoding terminates immediately with an empty buffer.
 
+Otherwise, let `num_subchunks` be the total tile count $\prod_d \lceil \text{shape}[d] / \min(\text{sc\_shape}[d], \text{shape}[d]) \rceil$:
+9. If `num_subchunks > 1`: `sc_len_u32` (1 bit: `0` = little-endian `u16` byte lengths, `1` = little-endian `u32` byte lengths).
+10. **Byte alignment**: zero-pad `0..7` bits to the next byte boundary.
+11. **Sub-chunk byte-length directory** (present iff `num_subchunks > 1`): `num_subchunks` little-endian `u16` (`2` bytes each) or `u32` (`4` bytes each) byte lengths `sc_len[0..num_subchunks]`. Every entry must be `> 0`, and $\sum \text{sc\_len}[i]$ must fit within the remaining input bytes (validated before allocating output memory).
+
+This framing makes every sub-chunk an independently addressable byte slice, enabling parallel multithreaded encode/decode (`par::run`), Zarr v3 partial chunk reads (`decode_partial`), exact byte-level `SC_MODE_RAW` size bounds, and modular per-subchunk Verus verification.
+
 ## 3. Sub-Chunk Framing
 
-Sub-chunks are visited in row-major ND tile order with clipped tile shape `clipped[d] = min(sc_shape[d], shape[d] - origin[d])`, permuted by `perm` and grouped by `groups` into effective shape `eff_shape = [L_0, ..., L_{m-1}]` with $N = \prod L_p$ elements.
+Sub-chunks are stored sequentially as independent byte-aligned slices (`sc_len[i]` bytes each when `num_subchunks > 1`, or the remainder of the buffer when `num_subchunks == 1`), visited in row-major ND tile order with clipped tile shape `clipped[d] = min(sc_shape[d], shape[d] - origin[d])`, permuted by `perm` and grouped by `groups` into effective shape `eff_shape = [L_0, ..., L_{m-1}]` with $N = \prod L_p$ elements.
 
 Each sub-chunk begins with a 2-bit `sc_mode`:
 
@@ -45,7 +55,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
   - `has_nodata` (1 bit); if `1`, boolean validity mask (`decode_mask`, length $N$, shape `eff_shape`).
   - If float, `has_nodata`, and `nodata == FloatNaN`: `all_nans_canonical` (1 bit) + optional raw $W$-bit payloads for invalid positions.
   - `val_raw` ($W$ bits): exact raw little-endian bits of every valid element.
-- **`2` (`SC_MODE_RAW`)**: Byte-aligned uncompressed raw elements ($N \cdot (W/8)$ bytes) in unpermuted sub-chunk raster order.
+- **`2` (`SC_MODE_RAW`)**: 1 mode/alignment byte (`0x02`) followed by $N \cdot (W/8)$ uncompressed raw little-endian bytes in unpermuted sub-chunk raster order (exact upper bound `1 + N * (W/8)` bytes per sub-chunk).
 - **`3` (`SC_MODE_LP`)**: Predictive ND cascade sub-chunk (Section 4).
 
 ## 4. `SC_MODE_LP` Body
@@ -53,9 +63,9 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
 1. **Validity & dominant-background masks**:
    - `has_nodata` (1 bit); if `1`, `nodata_valid = decode_mask(N, eff_shape)`, else all `true`.
    - `has_bg` (1 bit); if `1`, `bg_raw` ($W$ bits) followed by foreground mask `valid = decode_mask(N, eff_shape)` (must satisfy `valid[i] => nodata_valid[i]`). Otherwise `valid = nodata_valid`.
-2. **Float transform metadata (only when `dtype` is `F32` or `F64`)**:
+2. **Float transform metadata (only when `dtype` is `F16`, `BF16`, `F32`, or `F64`)**:
    - `is_decimal_scale` (1 bit):
-     - `0` (`TotalOrderTzSqueeze`): `tz` (5 bits for `F32`, 6 bits for `F64`, $\le M$), `e_min` (8 bits for `F32`, 11 bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$.
+     - `0` (`TotalOrderTzSqueeze`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, $\le M$), `e_min` (`5` bits for `F16`, `8` bits for `BF16`/`F32`, `11` bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$.
      - `1` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit).
    - If `has_nodata && nodata == FloatNaN`: `all_nans_canonical` (1 bit); if `0`, raw $W$-bit payloads for each `!nodata_valid[i]`.
    - If `is_decimal_scale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.

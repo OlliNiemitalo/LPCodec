@@ -233,4 +233,18 @@ impl<'a> BitReader<'a> {
         self.bits_read = end * 8;
         Ok(&self.data[start..end])
     }
+
+    /// Align to the next byte boundary (discarding 0..7 padding bits) and return the byte offset.
+    pub fn align_to_byte_offset(&mut self) -> Result<usize, LpcodecError> {
+        let rem = (self.bits_read & 7) as u32;
+        if rem != 0 {
+            let pad = 8 - rem;
+            let _ = self.read_bits(pad)?;
+        }
+        let off = self.bits_read / 8;
+        self.byte_pos = off;
+        self.acc = 0;
+        self.nacc = 0;
+        Ok(off)
+    }
 }

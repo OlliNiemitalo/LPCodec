@@ -3,6 +3,6 @@ name = "lpcodec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lossless multi-dimensional linear-predictive array chunk codec (LPCodec1)"
+description = "Lossless multi-dimensional linear-predictive array chunk codec (draft LPCodecD)"
 
 [dependencies]

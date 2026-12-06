@@ -64,9 +64,9 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
         ("byteshuf_zstd9", "ByteShuf+Zstd-9", "#0284c7", "^", 65, (-95, -4), (8, -4)),
         ("pco0", "Pcodec-0", "#f59e0b", "D", 70, (-62, 6), (-64, 6)),
         ("pco8", "Pcodec-8", "#d97706", "D", 90, (9, 4), (-64, 9)),
-        ("ladder_0_min", "LPCodec1 Minimal", "#9ca3af", "o", 65, (8, -12), (9, -4)),
-        ("effort_fast", "LPCodec1 Fast (no TileK)", "#10b981", "o", 85, (10, -10), (14, -14)),
-        ("ladder_7_tilek", "LPCodec1 Default (+TileK)", "#047857", "*", 190, (-12, 13), (12, 8)),
+        ("ladder_0_min", "LPCodecD Minimal", "#9ca3af", "o", 65, (8, -12), (9, -4)),
+        ("effort_fast", "LPCodecD Fast (no TileK)", "#10b981", "o", 85, (10, -10), (14, -14)),
+        ("ladder_7_tilek", "LPCodecD Default (+TileK)", "#047857", "*", 190, (-12, 13), (12, 8)),
         ("alt_kalman_ma1", "LPCodec0 Kalman MA1", "#ef4444", "X", 85, (8, -16), (-62, -18)),
     ]
 
@@ -423,7 +423,7 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 6.8), dpi=180, sharey=True)
     fig.suptitle(
-        "Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodec1 Default, 30 Datasets, 162.5 MB)",
+        "Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodecD Default, 30 Datasets, 162.5 MB)",
         fontsize=13.5,
         fontweight="bold",
         y=0.98,

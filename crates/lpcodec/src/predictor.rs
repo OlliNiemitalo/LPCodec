@@ -1,6 +1,6 @@
 use crate::subexp::{wrap_add, wrap_sub};
 
-/// Fixed-point shift for LP coefficients in the `LPCodec1` candidate: Q4 (`COEF_DIVISOR = 16`).
+/// Fixed-point shift for LP coefficients in draft `LPCodecD`: Q4 (`COEF_DIVISOR = 16`).
 pub const COEF_SHIFT: u32 = 4;
 pub const COEF_DIVISOR: i32 = 1 << COEF_SHIFT;
 pub const COEF_HALF: i128 = 1i128 << (COEF_SHIFT - 1);

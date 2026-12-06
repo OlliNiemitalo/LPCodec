@@ -799,23 +799,23 @@ fn run_prod_verified(
     let mut cfg = lpcodec::EncodeConfig::with_effort(effort);
     cfg.nodata = to_prod_nodata(nodata);
     let t0 = Instant::now();
-    let (enc, stats) = lpcodec::encode_array(data, pd, shape, &cfg).expect("LPCodec1 encode failed");
+    let (enc, stats) = lpcodec::encode_array(data, pd, shape, &cfg).expect("LPCodecD encode failed");
     let enc_s = t0.elapsed().as_secs_f64();
 
     let n_elems: usize = shape.iter().product();
     let t1 = Instant::now();
-    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodec1 decode failed");
+    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodecD decode failed");
     let dec_s = t1.elapsed().as_secs_f64();
 
     assert_eq!(dec.dtype, pd);
     assert_eq!(dec.shape, shape);
-    assert_eq!(dec.data, data, "LPCodec1 BIT-EXACT ROUNDTRIP FAILURE!");
+    assert_eq!(dec.data, data, "LPCodecD BIT-EXACT ROUNDTRIP FAILURE!");
     (enc.len(), enc_s, dec_s, stats)
 }
 
 fn run_prod(datasets: &[LoadedDataset]) {
     println!(
-        "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "\n=== PRODUCTION LPCodecD (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
         "Dataset",
         "Dtype",
         "Raw KB",
@@ -823,7 +823,7 @@ fn run_prod(datasets: &[LoadedDataset]) {
         "BShf+Z",
         "Pco8",
         "LPCodec0",
-        "LPCodec1",
+        "LPCodecD",
         "b/el",
         "EncMBs",
         "DecMBs",
@@ -1261,13 +1261,13 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
         }
     }
 
-    // Part 2: All 30 real datasets (exact residual groups from LPCodec0/LPCodec1).
+    // Part 2: All 30 real datasets (exact residual groups from LPCodec0/LPCodecD).
     println!("\n=== PART 2: PAIR-CODING & 1D/2D ENTROPY DECOMPOSITION ON REAL CORPUS ===");
     println!(
         "{:26} {:7} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} | {:>5} {:>5} | {:>6} {:>6}",
         "Dataset",
         "Dtype",
-        "LPCodec1",
+        "LPCodecD",
         "+PHlf",
         "+PSum",
         "+PMrt",
@@ -1296,7 +1296,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
 
         let r_of = |res_bits: f64| -> f64 { (raw_bits as f64) / ((other_bits as f64) + res_bits) };
         let lpcodec1_tot = (other_bits + pt.lpcodec1_hybrid_bits) as f64;
-        // Pure marginal discretization gain (Q2D_IndepHuff vs LPCodec1) and pure pairwise dependence (Q2D_Joint_MM vs Q1D_H0).
+        // Pure marginal discretization gain (Q2D_IndepHuff vs LPCodecD) and pure pairwise dependence (Q2D_Joint_MM vs Q1D_H0).
         let disc_pct = (((other_bits as f64) + pt.q2d_indep_huff_bits as f64) / lpcodec1_tot - 1.0) * 100.0;
         let dep_pct = ((pt.q2d_joint_h0_mm_bits - pt.q1d_h0_bits) / lpcodec1_tot) * 100.0;
 
@@ -1344,7 +1344,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
     );
     println!(
         "{:26} {:7} | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% |",
-        "Bytes vs LPCodec1 (Sub/Rice16)",
+        "Bytes vs LPCodecD (Sub/Rice16)",
         "",
         0.0,
         pct_vs_lpcodec1(tot.hybrid_pair_half_bits as f64),
@@ -1361,7 +1361,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
         tot.num_symbols, tot.num_groups
     );
     println!(
-        "  1. Table-free pair codes vs LPCodec1: PairHalfRice {:+.4} b/s, PairSumRice {:+.4} b/s, PairMorton {:+.4} b/s",
+        "  1. Table-free pair codes vs LPCodecD: PairHalfRice {:+.4} b/s, PairSumRice {:+.4} b/s, PairMorton {:+.4} b/s",
         (tot.hybrid_pair_half_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
         (tot.hybrid_pair_sum_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
         (tot.hybrid_pair_morton_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
@@ -1392,7 +1392,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
         "{:26} {:7} | {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>6}",
         "Dataset",
         "Dtype",
-        "LPCodec1",
+        "LPCodecD",
         "B64",
         "B128",
         "B256",
@@ -1499,7 +1499,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
     );
     println!(
         "{:26} {:7} | {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}%",
-        "Bytes vs LPCodec1",
+        "Bytes vs LPCodecD",
         "",
         0.0,
         pct(tot.fixed_block_bits[1]),
@@ -1513,7 +1513,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
         pct(tot.best_block_or_tile_bits),
     );
     println!(
-        "Fixed-B bytes vs LPCodec1: B32 {:+.2}%, B64 {:+.2}%, B128 {:+.2}%, B256 {:+.2}%, B512 {:+.2}%, B1024 {:+.2}% | TilePerCoder {:+.2}% | Best(Slc+B/Tile) {:.3}x (geo {:.3}x)",
+        "Fixed-B bytes vs LPCodecD: B32 {:+.2}%, B64 {:+.2}%, B128 {:+.2}%, B256 {:+.2}%, B512 {:+.2}%, B1024 {:+.2}% | TilePerCoder {:+.2}% | Best(Slc+B/Tile) {:.3}x (geo {:.3}x)",
         pct(tot.fixed_block_bits[0]),
         pct(tot.fixed_block_bits[1]),
         pct(tot.fixed_block_bits[2]),
@@ -1530,8 +1530,8 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
     println!(
         "{:>10} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8}",
         "sc_target",
-        "LPCodec1 Wgt",
-        "LPCodec1 Geo",
+        "LPCodecD Wgt",
+        "LPCodecD Geo",
         "BAuto W",
         "BAuto G",
         "Slc+B W",
@@ -1653,7 +1653,7 @@ fn eval_pareto_lpcodec1(
         let t1 = Instant::now();
         let dec = lpcodec::decode_array(&enc, 100_000_000).expect("lpcodec1 dec");
         let ds_t = t1.elapsed().as_secs_f64();
-        assert_eq!(dec.data, ds.arr.data, "LPCodec1 mismatch on {}", ds.meta.name);
+        assert_eq!(dec.data, ds.arr.data, "LPCodecD mismatch on {}", ds.meta.name);
 
         let raw_len = ds.arr.data.len();
         let r = ratio(raw_len, enc.len());
@@ -1933,7 +1933,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         bench_pco(&ds.arr.data, ds.arr.dtype, 8)
     }));
 
-    // 2. Cumulative LPCodec1 feature ladder (all emitting valid LPCodec1 decoded by the same decoder!).
+    // 2. Cumulative LPCodecD feature ladder (all emitting valid LPCodecD decoded by the same decoder!).
     points.push(eval_pareto_lpcodec1(
         "ladder_0_min",
         "0. Minimal (C-ord, Subexp)",
@@ -2029,7 +2029,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     // 3. Effort presets.
     points.push(eval_pareto_lpcodec1(
         "effort_fast",
-        "LPCodec1 Fast (GreedyCorr)",
+        "LPCodecD Fast (GreedyCorr)",
         "effort",
         datasets,
         |c, _| {
@@ -2038,7 +2038,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     ));
     points.push(eval_pareto_lpcodec1(
         "effort_best",
-        "LPCodec1 Best (Exhaustive)",
+        "LPCodecD Best (Exhaustive)",
         "effort",
         datasets,
         |c, _| {
@@ -2046,7 +2046,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         },
     ));
 
-    // 4. Leave-one-out feature ablations from LPCodec1 Default.
+    // 4. Leave-one-out feature ablations from LPCodecD Default.
     points.push(eval_pareto_lpcodec1(
         "loo_no_order",
         "LOO: -AutoOrder (C-order)",
@@ -2094,7 +2094,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     for &sc in &[4096usize, 8192, 32768, 65536] {
         points.push(eval_pareto_lpcodec1(
             &format!("sc_{sc}"),
-            &format!("LPCodec1 sc={sc}"),
+            &format!("LPCodecD sc={sc}"),
             "subchunk",
             datasets,
             move |c, _| c.subchunk_target_elems = sc,

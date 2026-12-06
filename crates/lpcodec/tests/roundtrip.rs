@@ -402,3 +402,85 @@ fn flattenings_edge_shapes_and_untrusted_safety() {
         let _ = decode_array(&bad, 4096);
     }
 }
+
+#[test]
+fn f16_and_bf16_exhaustive_all_65536_bit_patterns_and_directory_safety() {
+    // Every single 16-bit IEEE 754 binary16 and bfloat16 bit pattern (all 65,536 values:
+    // normals, subnormals, ±0, ±Inf, and all quiet/signaling/payload NaNs) round-trips bit-exact!
+    let mut all16 = Vec::with_capacity(65536 * 2);
+    for bits in 0u16..=u16::MAX {
+        all16.extend_from_slice(&bits.to_le_bytes());
+    }
+    let shape = [256usize, 256usize];
+    for dtype in [Dtype::F16, Dtype::BF16] {
+        for nodata in [NodataValue::None, NodataValue::FloatNaN] {
+            let cfg = EncodeConfig {
+                nodata,
+                subchunk_target_elems: 4096, // exercises multi-subchunk directory (16 sub-chunks)
+                ..EncodeConfig::default()
+            };
+            let (enc, st) = encode_array(&all16, dtype, &shape, &cfg).unwrap();
+            assert_eq!(st.num_subchunks, 16);
+            let dec = decode_array(&enc, 65536).unwrap();
+            assert_eq!(dec.dtype, dtype);
+            assert_eq!(dec.shape, shape);
+            assert_eq!(dec.data, all16);
+        }
+
+        // Smooth physical 2D field in F16 / BF16 compresses well AND bitround works.
+        let mut smooth = Vec::with_capacity(64 * 64 * 2);
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = 270.0 + 0.1 * (y as f64) + 0.05 * (x as f64);
+                let b = if dtype == Dtype::F16 {
+                    lpcodec::dtype::f64_to_f16_bits(v)
+                } else {
+                    lpcodec::dtype::f64_to_bf16_bits(v)
+                };
+                smooth.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        let (enc_s, _) = encode_array(&smooth, dtype, &[64, 64], &EncodeConfig::default()).unwrap();
+        assert_eq!(decode_array(&enc_s, 4096).unwrap().data, smooth);
+        assert!(enc_s.len() * 3 < smooth.len());
+
+        let br = bitround_buffer(&smooth, dtype, 4).unwrap();
+        let (enc_br, _) = encode_array(&br, dtype, &[64, 64], &EncodeConfig::default()).unwrap();
+        assert_eq!(decode_array(&enc_br, 4096).unwrap().data, br);
+        assert!(enc_br.len() <= enc_s.len());
+    }
+
+    // Crafted multi-subchunk header with zero-length directory entry must fail cleanly (no panic).
+    let mut bad_dir = BitWriter::new();
+    bad_dir.write_aligned_bytes(&MAGIC);
+    bad_dir.write_bits(Dtype::U8.to_id() as u64, 4);
+    bad_dir.write_bits(1, 4);
+    bad_dir.write_bits(0, 2);
+    bad_dir.write_bits(8, 32); // shape = [8]
+    bad_dir.write_bits(4, 32); // sc_shape = [4] -> 2 sub-chunks
+    bad_dir.write_bits(0, 4);
+    bad_dir.write_bits(1, 4);
+    bad_dir.write_bits(1, 4);
+    bad_dir.write_bit(false); // u16 directory
+    let mut raw = bad_dir.finish();
+    raw.extend_from_slice(&0u16.to_le_bytes());
+    raw.extend_from_slice(&5u16.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 8]);
+    assert!(matches!(
+        decode_array(&raw, 64),
+        Err(LpcodecError::InvalidHeader(_))
+    ));
+
+    // FloatNaN nodata on an integer dtype must be rejected.
+    let mut bad_nd = BitWriter::new();
+    bad_nd.write_aligned_bytes(&MAGIC);
+    bad_nd.write_bits(Dtype::I16.to_id() as u64, 4);
+    bad_nd.write_bits(1, 4);
+    bad_nd.write_bits(2, 2); // FloatNaN on I16!
+    bad_nd.write_bits(4, 32);
+    assert!(matches!(
+        decode_array(&bad_nd.finish(), 64),
+        Err(LpcodecError::InvalidHeader(_))
+    ));
+}
+

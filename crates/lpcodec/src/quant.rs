@@ -1,14 +1,19 @@
 //! Optional outer bounded-error floating-point pre-/post-quantizers.
 //!
-//! Kept outside the verified bit-exact `LPCodec1` core so `encode_array` / `decode_array` remain
+//! Kept outside the verified bit-exact `LPCodecD` core so `encode_array` / `decode_array` remain
 //! 100% FPU-free and bit-exact (`decode(encode(x)) == x`) on all inputs.
 
-use crate::dtype::{Dtype, NodataValue, read_raw_element, write_raw_element};
+use crate::dtype::{
+    Dtype, NodataValue, bf16_bits_to_f64, f16_bits_to_f64, f64_to_bf16_bits, f64_to_f16_bits,
+    read_raw_element, write_raw_element,
+};
 use crate::error::LpcodecError;
 
 #[inline]
 const fn mantissa_bits(dtype: Dtype) -> u32 {
     match dtype {
+        Dtype::F16 => 10,
+        Dtype::BF16 => 7,
         Dtype::F32 => 23,
         Dtype::F64 => 52,
         _ => 0,
@@ -18,6 +23,8 @@ const fn mantissa_bits(dtype: Dtype) -> u32 {
 #[inline]
 const fn exp_bits(dtype: Dtype) -> u32 {
     match dtype {
+        Dtype::F16 => 5,
+        Dtype::BF16 => 8,
         Dtype::F32 => 8,
         Dtype::F64 => 11,
         _ => 0,
@@ -56,7 +63,7 @@ pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
 /// Pre-round a C-contiguous `f32`/`f64` byte buffer to `keepbits` mantissa bits for relative
 /// bounded-error compression (`|x_hat - x| <= 2^(-keepbits-1) |x|`).
 ///
-/// Feed the returned buffer directly into `encode_array`; `LPCodec1`'s trailing-zero stripping (`tz`)
+/// Feed the returned buffer directly into `encode_array`; `LPCodecD`'s trailing-zero stripping (`tz`)
 /// automatically eliminates the zeroed mantissa bits with zero format overhead.
 pub fn bitround_buffer(data: &[u8], dtype: Dtype, keepbits: u32) -> Result<Vec<u8>, LpcodecError> {
     if !dtype.is_float() {
@@ -110,6 +117,8 @@ pub fn uniform_quantize_to_i64(
             i64::MIN
         } else {
             let x = match dtype {
+                Dtype::F16 => f16_bits_to_f64(raw as u16),
+                Dtype::BF16 => bf16_bits_to_f64(raw as u16),
                 Dtype::F32 => f32::from_bits(raw as u32) as f64,
                 Dtype::F64 => f64::from_bits(raw),
                 _ => 0.0,
@@ -168,6 +177,8 @@ pub fn uniform_dequantize_from_i64(
         } else {
             let x = (q as f64) * step;
             match dtype {
+                Dtype::F16 => f64_to_f16_bits(x) as u64,
+                Dtype::BF16 => f64_to_bf16_bits(x) as u64,
                 Dtype::F32 => (x as f32).to_bits() as u64,
                 Dtype::F64 => x.to_bits(),
                 _ => 0,
