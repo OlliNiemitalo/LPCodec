@@ -776,6 +776,72 @@ fn run_kalman_ablation(datasets: &[LoadedDataset]) {
     );
 }
 
+fn run_header_audit(datasets: &[LoadedDataset]) {
+    for &sc_target in &[16384usize, 4096usize] {
+        println!(
+            "\n=== HEADER BIT-BUDGET AUDIT (subchunk_target_elems = {sc_target}) ==="
+        );
+        println!(
+            "{:30} {:>5} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6}",
+            "Dataset",
+            "SCs",
+            "Chunk",
+            "Mode",
+            "Float",
+            "Pass",
+            "Crnr",
+            "KHdr",
+            "HdrKB",
+            "Hdr%",
+            "Mask%"
+        );
+        println!("{}", "-".repeat(114));
+
+        let mut tot = lpcomp::BitBreakdown::default();
+        for ds in datasets {
+            let mut cfg = base_config(ds.nodata);
+            cfg.subchunk_target_elems = sc_target;
+            let (_, _, _, stats) =
+                run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+            let b = &stats.bits;
+            tot.add_assign(b);
+            let total = b.total_bits().max(1) as f64;
+            let hdr_bits = b.non_payload_header_bits();
+            println!(
+                "{:30} {:>5} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6.2} | {:>5.2}% {:>5.2}%",
+                ds.meta.name,
+                stats.num_subchunks,
+                b.chunk_hdr_bits / 8,
+                (b.sc_mode_bits + b.bg_meta_bits) / 8,
+                b.float_meta_bits / 8,
+                b.pass_hdr_bits / 8,
+                b.corner_bits / 8,
+                b.k_hdr_bits / 8,
+                hdr_bits as f64 / 8192.0,
+                hdr_bits as f64 * 100.0 / total,
+                b.mask_bits as f64 * 100.0 / total,
+            );
+        }
+        let total = tot.total_bits().max(1) as f64;
+        let hdr_bits = tot.non_payload_header_bits();
+        println!("{}", "-".repeat(114));
+        println!(
+            "{:30} {:>5} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6.2} | {:>5.2}% {:>5.2}%",
+            "TOTAL (bytes in cols)",
+            "",
+            tot.chunk_hdr_bits / 8,
+            (tot.sc_mode_bits + tot.bg_meta_bits) / 8,
+            tot.float_meta_bits / 8,
+            tot.pass_hdr_bits / 8,
+            tot.corner_bits / 8,
+            tot.k_hdr_bits / 8,
+            hdr_bits as f64 / 8192.0,
+            hdr_bits as f64 * 100.0 / total,
+            tot.mask_bits as f64 * 100.0 / total,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -850,6 +916,7 @@ fn main() {
         "flatten" => run_flatten_ablation(&datasets),
         "ablations" => run_format_ablations(&datasets),
         "kalman" => run_kalman_ablation(&datasets),
+        "headers" => run_header_audit(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

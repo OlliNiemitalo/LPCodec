@@ -282,7 +282,7 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 
 ## 8. Audit & Empirical Findings on the `LPC0` Rust Prototype
 
-Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162.5 MB, 1D–5D, 100% bit-exact verified) progressed from `2.10x` weighted / `2.51x` geomean to **`2.20x` weighted / `2.77x` geomean** (vs. `1.93x` / `2.36x` for Pcodec level 8, `1.76x` / `2.09x` for ByteShuffle+Zstd3, `1.67x` / `1.93x` for 8 KiB MSB BitShuffle+Zstd3, and `1.52x` / `1.85x` for raw Zstd3; single-threaded `27.9` MB/s encode, `91.1` MB/s decode).
+Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162.5 MB, 1D–5D, 100% bit-exact verified) progressed from `2.10x` weighted / `2.51x` geomean to **`2.21x` weighted / `2.79x` geomean** (vs. `1.93x` / `2.36x` for Pcodec level 8, `1.76x` / `2.09x` for ByteShuffle+Zstd3, `1.67x` / `1.93x` for 8 KiB MSB BitShuffle+Zstd3, and `1.52x` / `1.85x` for raw Zstd3; single-threaded `24.4` MB/s encode, `93.4` MB/s decode; full tables archived in [docs/experiments/lpc0_pre_freeze.md](./docs/experiments/lpc0_pre_freeze.md)).
 
 ### 8.1 Bugs, Untrusted-Input Safety & Verus-Readiness Gaps
 
@@ -301,16 +301,18 @@ Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162
    - Implemented pure-integer `float_map::soft_ieee_mul_i64` (exact IEEE 754 round-to-nearest-even in `u64`/`u128`, verified bit-for-bit against hardware `f32`/`f64` across 64,016 test pairs) with `totalOrder` ULP residual coding (0 ULP bits when `all_ulp_zero = true`).
    - **Critical detection guard:** Require `>= 90%` exact `0`-ULP probe hits and strict width reduction vs. `TotalOrderTz` (`q_bits + 6 < w - tz`); without this, coarse `f32` ULPs (`~1.2e-7` near `1.0`) or `BitRound`-groomed floats (`tz = 12`) false-trigger `DecimalScale` and pay extra ULP bits.
    - **Result:** Lifts `noaa_ssh_sla_3d` (`float64`, `1e-4` scale) from `1.32x` $\to$ **`7.71x`** (+30% over Pcodec-8's `5.92x`, 100% bit-exact, zero FPU) with zero regression on non-decimal float arrays (`cmip6_ocean_thetao_bitround_4d` `11.05x`, `tessera_scales_3d` `1.43x`, `cris_fs_lwir_4d` `1.69x`).
-2. **Correlation-aware sub-chunk shaping (`SubchunkPolicy::CorrelationAware`) — ✅ implemented & validated:**
-   - Fast strided lag-1 Pearson probe (`probe_axis_correlations`) shrinks uncorrelated axes ($\lvert\rho_d\rvert < 0.15$) toward `1` while keeping high-$\rho$ axes longer and protecting short correlated channel axes ($\le 8$, $\lvert\rho_d\rvert \ge 0.20$).
-   - **Result:** Lifts `openneuro_fmri_bold_4d` (14.5 MB) from `2.60x` $\to$ **`2.77x`** (capturing the global 2D flattening gain inside Full 4D) and improves corpus geomean from `2.724x` (`Symmetric`) to `2.762x` (`CorrelationAware`).
+2. **Robust correlation-aware sub-chunk shaping (`SubchunkPolicy::CorrelationAware`) — ✅ implemented & validated:**
+   - Replaced Pearson `probe_axis_correlations` with a robust 60th-percentile / MAD lag-1 ratio estimator ($\hat{\rho}_d = 1 - \frac{1}{2}(\Delta_{0.6}/\text{MAD})^2$) immune to unmasked cloud dates and sharp absorption lines, shrinking uncorrelated axes ($\lvert\rho_d\rvert < 0.15$) toward `1` while keeping high-$\rho$ axes longer and protecting short correlated channel axes ($\le 8$, $\lvert\rho_d\rvert \ge 0.20$).
+   - **Result:** Lifts `openneuro_fmri_bold_4d` (14.5 MB) `2.60x` $\to$ **`2.77x`**, `cris_fs_lwir_4d` `1.69x` $\to$ **`1.73x`**, `goes18_abi_radm_4d` `3.23x` $\to$ **`3.30x`**, and `cloudnet_lidar_beta_2d` `5.33x` $\to$ **`5.46x`**.
 3. **Table-free sparse-zero & dominant-background coding (`sparse_zero`, `dominant_bg`) — ✅ implemented & validated:**
    - Per-layer `sparse_zero` reuses `mask.rs` (`Rlc` / `XorRlc`) + `best_signed_subexp_k` + bijective `v > 0 -> v - 1` shift (plus a 2-bit all-zero layer shortcut); sub-chunk `dominant_bg` uses $O(n)$, $O(1)$-memory Boyer-Moore majority vote to pre-mask $>50\%$ background values before LP, preventing LP ringing across `0 -> core` boundaries.
-   - **Result:** Lifts `goes18_abi_rrqpe_3d` (`69%` exact `0`) from `2.29x` $\to$ **`3.58x`** (beating ByteShuffle+Zstd `3.46x` and Pcodec-8 `3.56x`) and `hls_s30_fmask_3d` from `4.91x` $\to$ **`10.13x`** (`0.79` bits/element — breaking the 1 bit/sample floor without V2V tables).
-4. **Remaining pre-freeze opportunities:**
-   - *Heterogeneous axis placement & per-slice $k$ (`jason3_waveforms_2d`, `sentinel2_l2a_4d`, `hls_s30_sits_4d`):* Extending per-slice `k` beyond `axis_len <= 16` (or banded `k` along range gates for `jason3_waveforms_2d` `2.06x` vs. Pco8 `2.40x`) and modeling `ChannelMode` earlier in `greedy_step_pass`.
-   - *Automated flattening selection:* Extending `OrderStrategy` to optionally fold weakly correlated geometric axes when beneficial (e.g., `cris_fs_lwir_4d` `1.75x` under `([0*1*2], 3)`).
-5. **Benchmark harness fidelity (`lpcomp-bench/src/baselines.rs`) — ✅ fixed:**
+   - **Result:** Lifts `goes18_abi_rrqpe_3d` (`69%` exact `0`) from `2.29x` $\to$ **`3.63x`** (beating ByteShuffle+Zstd `3.46x` and Pcodec-8 `3.56x`) and `hls_s30_fmask_3d` from `4.91x` $\to$ **`10.25x`** (`0.78` bits/element — breaking the 1 bit/sample floor without V2V tables).
+4. **Extended delta-coded per-slice $k$ (`FirstAxis` & `LastAxis`, `MAX_PER_SLICE_K = 256`) — ✅ implemented & validated:**
+   - Allowing per-slice `k[c]` on either the layer's trailing axis (`LastAxis`) or leading axis (`FirstAxis`) up to 256 slices — with `k[c] - k[c - 1]` delta-coded via `subexp(k = 1)` — captures heterogeneous variance along spectral/vertical/range-gate axes placed first by `GreedyForward` without inflating header overhead.
+   - **Result:** Lifts `tropomi_co_ak_3d` `2.65x` $\to$ **`2.76x`**, `aviris_cuprite_3d` `2.23x` $\to$ **`2.30x`**, `jason3_waveforms_2d` `2.06x` $\to$ **`2.14x`**, and `sentinel2_l2a_4d` `1.92x` $\to$ **`1.94x`**.
+5. **Header entropy-coding audit (`lpcomp-bench --mode headers`) — ✅ verified tight:**
+   - Across all 30 datasets (162.5 MB uncompressed, ~71.7 MB compressed), **all non-payload headers combined total `101.85 KB` (`0.14%` of compressed size)** at `sc = 16384` (Chunk `1.1 KB`, Mode/Bg `3.0 KB`, Float `3.5 KB`, Corner `10.7 KB`, delta-coded `KHdr` `41.8 KB`, subexp `Pass` coefs `44.0 KB`), and only `0.46%` even at `4×` smaller `sc = 4096`. Further header entropy coding (e.g., varint chunk shapes or biased Q4 tables) would save $< 0.03\%$ while complicating `spec.rs` and Verus proofs; the main `LPC1` header simplification is simply dropping `LPC0`'s 17 research-flag bits.
+6. **Benchmark harness fidelity (`lpcomp-bench/src/baselines.rs`) — ✅ fixed:**
    - Updated `bit_shuffle` to standard Blosc/Zarr 8 KiB-blocked MSB-first bitplanes and added round-trip-verified `bit_unshuffle` to decode timing.
 
 ### 8.3 Pre-Freeze Simplifications Confirmed by Ablation Data
