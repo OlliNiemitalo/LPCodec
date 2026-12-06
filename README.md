@@ -6,11 +6,17 @@ LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D
 
 ## Roadmap
 
-- ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction
-- ⬜ Generalize the compression method to multi-dimensional integer and floating-point (lossless up to rounding) dtypes, including `NaN`/nodata handling
-- ⬜ Port the codec to Rust
-- ⬜ Formally verify lossless reversibility (`decode(encode(x)) == x`)
-- ⬜ Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs)
+- ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction (frozen baseline)
+- ✅ Curated 1D–5D evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
+- ⬜ **Rust workspace & benchmark harness**: Bootstrap the Rust crate (Verus-friendly structure with isolated OLS/heuristic oracles) and benchmark compression ratio and throughput across the evaluation corpus against existing Zarr/scientific baselines (e.g., Zstd + shuffle/bitshuffle, Blosc2, pcodec)
+- ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream:
+  - ND sub-chunking and sequential dimension cascade (axis ordering, delta-once vs. per-axis delta, homogeneous vs. per-slice/channel modes)
+  - Arbitrary-width integers (`i8`–`u64`) and floating-point (`f32`/`f64`) — both bit-exact lossless (`to_bits()` reversible) and optional bounded-error modes (`keepbits` / uniform $\Delta$ quantization)
+  - `NaN`/`nodata` mask coding, latent shadow-state prediction across gaps, and missing-data-safe OLS fitting
+  - Entropy coding and predictor precision (`k_min = 0`, coefficient Q-precision, constant/all-nodata block modes, bit-packing order)
+- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Lock down a minimal decompressor specification (`spec.rs`) and formally verify the reference Rust implementation for lossless round-trip reversibility (`decode(encode(x)) == x`), strict `MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
+- ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution, parameter-fitting refinements) while keeping all Verus proofs green
+- ⬜ **Zarr integration**: Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs)
 
 ## Compression Method
 
