@@ -68,19 +68,26 @@ Decoding reverses the bitstream, prediction, and cumulative delta sum in $O(C)$ 
 
 ## Derivation of Bit-Optimal $k$ Selection
 
-Let $M = N - 3$ be the number of residuals in a column, and let $b \in \{k_{\min}, \dots, 16\}$ with $k_{\min} = 7$ be each residual's clamped signed bit depth (the smallest $b \ge k_{\min}$ such that the residual lies in $[-2^{b-1}, 2^{b-1}-1]$). Let $n_b$ be the histogram count of residuals with clamped bit depth $b$, so $\sum_{b=k_{\min}}^{16} n_b = M$.
+Let $M$ be the number of residuals in a coded group (e.g., a layer, slice, or column) at effective signed word width $W \in \{1, \dots, 64\}$, and let $k_{\min} \in \{0, \dots, W - 1\}$ be the minimum allowed subexponential parameter ($W = 16, k_{\min} = 7$ in the legacy C++ baseline; $k_{\min} = 0$ in the Rust codec). Define each residual's exact signed two's-complement bit depth $b \in \{0, \dots, W\}$ by:
+- $b = 0 \iff r = 0$,
+- $b = 1 \iff r = -1$,
+- for $b \ge 2$, the smallest $b \le W$ such that $r \in [-2^{b-1}, 2^{b-1} - 1]$ (computed directly via leading-zero count in `lpcomp::subexp::signed_bit_depth`).
 
-For a base parameter $k \in \{k_{\min}, \dots, 15\}$, the Exp-Golomb-like code length $\ell(b, k)$ of a residual of bit depth $b$ is:
+Let $n_b$ be the histogram count of residuals with bit depth $b$, so $\sum_{b=0}^{W} n_b = M$. (Clamping $b$ below by $k_{\min}$ during histogramming, as in the legacy C++ baseline, is strictly equivalent because the downward recurrence below stops at $k = k_{\min}$; keeping unclamped counts $n_0, \dots, n_W$ lets one histogram evaluate any $k_{\min}$ and lets sparse-zero modes omit $n_0$ without re-scanning.)
 
-$$\ell(b, k) = \begin{cases} k + 1, & b \le k, \\ 2b - k, & k < b < 16, \\ 31 - k, & b = 16, \end{cases}$$
+For a base parameter $k \in \{k_{\min}, \dots, W - 1\}$, the bounded signed subexponential code length $\ell(b, k)$ of a residual of bit depth $b$ is:
 
-where the $b = 16$ case omits the terminating `0` bit of the unary prefix because 16 is the maximum bit depth. In particular, at $k = 15$, $\ell(b, 15) = 16$ for all $b$, giving total residual bits $B(15) = 16M$.
+$$\ell(b, k) = \begin{cases} k + 1, & b \le k, \\ 2b - k, & k < b < W, \\ 2W - k - 1, & b = W, \end{cases}$$
 
-Stepping $k$ down by $1$ (from $k$ to $k - 1$, for $k \in \{k_{\min} + 1, \dots, 15\}$) changes the code length of each symbol by:
+where the $b = W$ case omits the terminating `0` bit of the unary prefix because $W$ is the maximum bit depth. In particular, at $k = W - 1$, $\ell(b, W - 1) = W$ for all $b$, giving total residual bits $B(W - 1) = W M$.
 
-$$\ell(b, k - 1) - \ell(b, k) = \begin{cases} -1, & b < k, \\ 0, & b = k, \\ +1, & b > k. \end{cases}$$
+Stepping $k$ down by $1$ (from $k$ to $k - 1$, for $k \in \{k_{\min} + 1, \dots, W - 1\}$) changes the code length of each symbol by:
 
-Define the upper tail count $A_k = \sum_{b=k+1}^{16} n_b$ (the number of residuals with bit depth strictly greater than $k$), so $A_{k-1} = A_k + n_k$ and the number of residuals with $b < k$ is $M - A_{k-1}$. Summing the length change over all $M$ residuals yields the recurrence:
+$$\ell(b, k - 1) - \ell(b, k) = \begin{cases} -1, & b < k, \\ 0, & b = k, \\ +1, & b > k, \end{cases}$$
+
+which holds unchanged down to $k = 1 \to 0$ (since $\ell(0, 0) = 1$, $\ell(1, 0) = 2$, and $\ell(0, 1) = \ell(1, 1) = 2$).
+
+Define the upper tail count $A_k = \sum_{b=k+1}^{W} n_b$ (the number of residuals with bit depth strictly greater than $k$), so $A_{k-1} = A_k + n_k$ and the number of residuals with $b < k$ is $M - A_{k-1}$. Summing the length change over all $M$ residuals yields the recurrence:
 
 $$B(k - 1) - B(k) = A_k - (M - A_{k-1}) = A_k + A_{k-1} - M.$$
 
@@ -88,7 +95,9 @@ Because $n_b \ge 0$, the tail counts $A_k$ are monotonically non-decreasing as $
 
 $$\Delta(k - 1) - \Delta(k) = A_{k-2} - A_k = n_{k-1} + n_k \ge 0.$$
 
-Thus $B(k)$ is discretely convex in $k$. Starting from $B(15) = 16M$ and $A_{15} = n_{16}$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(16 - k_{\min})$ additions without multiplications (implemented in `bestExpGolombLikeParameter16`, and generalized to word width $W \in [1, 64]$ and $k_{\min} = 0$ in `lpcomp::subexp::best_signed_subexp_k`).
+Thus $B(k)$ is discretely convex in $k$. Starting from $B(W - 1) = W M$ and $A_{W - 1} = n_W$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(W - k_{\min})$ additions without multiplications (implemented for general $W \in \{1, \dots, 64\}$ and $k_{\min} \ge 0$ in `lpcomp::subexp::best_signed_subexp_k` — and reused for unsigned run-length $k_{\text{run}}$ in `lpcomp::mask` — with the legacy $W = 16, k_{\min} = 7$ specialization in `bestExpGolombLikeParameter16`).
+
+Because the Rust codec stores $k \in \{k_{\min}, \dots, W - 1\}$ in a fixed $\lceil \log_2(W - k_{\min}) \rceil$ header bits (`k_header_bits`) independent of $k$, minimizing $B(k)$ minimizes exact **total** bits (header + residuals) with zero discrepancy, whereas the legacy C++ baseline's reverse-unary $k_c$ header (`1..8` bits) varied by $1$ bit per step and was excluded from the residual-only objective.
 
 ## Encoded Chunk Format (Legacy 2D `int16` Baseline)
 
