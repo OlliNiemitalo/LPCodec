@@ -1,0 +1,332 @@
+# LPComp Evaluation Corpus: Visual Tour of the 30 Sample Datasets
+
+This document provides a visual reference for every array in LPComp's 1D–5D evaluation corpus (30 arrays, ~155 MB uncompressed, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
+
+Each figure is designed so readers can directly inspect the underlying data geometry — spatial/spectral/temporal structure, `nodata`/`NaN` masks, exact-zero sparsity, trends, cycles, outliers, and directional correlation — without artificial highlighting:
+
+- **Left & middle panels**: Representative slices, cross-sections, 1D traces, spectra, or bit-plane occupancies. Missing (`nodata`/`NaN`) samples are left blank (white in 2D images, broken lines in 1D traces).
+- **Right panel (top)**: Valid-value distribution (clipped to the 0.5–99.5th percentiles for readability; log-scaled where spanning multiple decades), with `nodata`, exact-zero, and float trailing-zero (`min_tz`) counts where applicable.
+- **Right panel (bottom)**: Lag-1 Pearson autocorrelation ($\rho$) computed over valid adjacent pairs along every axis, showing which dimensions carry strong predictable structure and which are weakly correlated or independent.
+
+All figures can be regenerated deterministically from `./tmp/sample_data/` with:
+
+```sh
+uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
+```
+
+---
+
+## Corpus Overview
+
+![Corpus overview of sparsity and directional correlation](images/samples/corpus_overview.png)
+
+| Domain | Dim | Dataset | Shape | Dtype | Size | `nodata` | Exact `0` | Lag-1 $\rho$ (per axis) |
+| :--- | :---: | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| **EO** | 1D | [`jason3_altitude_1d`](#jason3_altitude_1d) | `35167` | `int32` | 137 KB | 0.0% | 0.0% | `along_track=1.00` |
+| **EO** | 1D | [`jason3_range_ocean_1d`](#jason3_range_ocean_1d) | `35167` | `int32` | 137 KB | 24.4% | 0.0% | `along_track=1.00` |
+| **EO** | 2D | [`cloudnet_lidar_beta_2d`](#cloudnet_lidar_beta_2d) | `2880 × 370` | `float32` | 4.06 MB | 74.7% | 0.0% | `time=0.88, height=0.82` |
+| **EO** | 2D | [`cloudnet_radar_z_2d`](#cloudnet_radar_z_2d) | `2880 × 370` | `float32` | 4.06 MB | 77.6% | 0.0% | `time=0.97, height=0.99` |
+| **EO** | 2D | [`jason3_waveforms_2d`](#jason3_waveforms_2d) | `4096 × 104` | `int32` | 1.62 MB | 0.0% | 9.3% | `shot=0.61, range_gate=0.78` |
+| **EO** | 2D | [`tropomi_co_2d`](#tropomi_co_2d) | `372 × 215` | `float32` | 312 KB | 36.2% | 0.0% | `scanline=0.82, ground_pixel=0.41` |
+| **EO** | 2D | [`tropomi_co_qa_2d`](#tropomi_co_qa_2d) | `372 × 215` | `float32` | 312 KB | 50.9% | 0.0% | `scanline=0.83, ground_pixel=0.44` |
+| **EO** | 3D | [`aviris_cuprite_3d`](#aviris_cuprite_3d) | `128 × 128 × 224` | `int16` | 7.00 MB | 8.0% | 0.0% | `y=0.85, x=0.84, wavelength=0.67` |
+| **EO** | 3D | [`goes18_abi_limb_3d`](#goes18_abi_limb_3d) | `36 × 256 × 256` | `uint16` | 4.50 MB | 19.2% | 0.0% | `time=0.95, y=0.87, x=0.94` |
+| **EO** | 3D | [`goes18_abi_rrqpe_3d`](#goes18_abi_rrqpe_3d) | `36 × 256 × 256` | `uint16` | 4.50 MB | 0.0% | 69.3% | `time=0.95, y=0.98, x=0.94` |
+| **EO** | 3D | [`noaa_ssh_sla_3d`](#noaa_ssh_sla_3d) | `61 × 65 × 129` | `float64` | 3.90 MB | 9.8% | 0.0% | `time=0.97, lat=0.93, lon=0.96` |
+| **EO** | 3D | [`tropomi_co_ak_3d`](#tropomi_co_ak_3d) | `128 × 215 × 50` | `float32` | 5.25 MB | 27.9% | 0.0% | `scanline=0.90, ground_pixel=0.85, layer=0.97` |
+| **EO** | 4D | [`cmip6_ocean_thetao_4d`](#cmip6_ocean_thetao_4d) | `36 × 40 × 32 × 48` | `float32` | 8.44 MB | 33.3% | 0.0% | `time=1.00, depth=1.00, lat=1.00, lon=1.00` |
+| **EO** | 4D | [`cmip6_ocean_thetao_bitround_4d`](#cmip6_ocean_thetao_bitround_4d) | `36 × 40 × 32 × 48` | `float32` | 8.44 MB | 33.3% | 0.0% | `time=1.00, depth=1.00, lat=1.00, lon=1.00` (`min_tz=12`) |
+| **EO** | 4D | [`cris_fs_lwir_4d`](#cris_fs_lwir_4d) | `16 × 30 × 9 × 717` | `float32` | 11.82 MB | 0.0% | 0.0% | `scan=0.98, for=0.98, fov=0.99, channel=0.94` |
+| **EO** | 4D | [`cris_fs_swir_4d`](#cris_fs_swir_4d) | `16 × 30 × 9 × 637` | `float32` | 10.50 MB | 0.0% | 0.0% | `scan=0.96, for=0.96, fov=0.98, channel=0.97` |
+| **EO** | 4D | [`goes18_abi_radm_4d`](#goes18_abi_radm_4d) | `48 × 4 × 128 × 128` | `int16` | 6.00 MB | 0.0% | 0.0% | `time=1.00, band=0.77, y=0.99, x=0.99` |
+| **EO** | 5D | [`wb2_ifs_ens_5d`](#wb2_ifs_ens_5d) | `4 × 8 × 32 × 64 × 32` | `float32` | 8.00 MB | 0.0% | 0.0% | `init=0.81, member=0.88, lead=0.95, lon=0.92, lat=0.64` |
+| **SITS** | 3D | [`hls_s30_fmask_3d`](#hls_s30_fmask_3d) | `32 × 128 × 128` | `uint8` | 0.50 MB | 38.6% | 0.0% | `time=-0.09, y=0.96, x=0.97` |
+| **SITS** | 4D | [`hls_s30_ard_4d`](#hls_s30_ard_4d) | `32 × 6 × 128 × 128` | `int16` | 6.00 MB | 37.2% | 0.0% | `time=0.21, band=0.85, y=0.99, x=0.99` |
+| **SITS** | 4D | [`hls_s30_sits_4d`](#hls_s30_sits_4d) | `64 × 4 × 128 × 128` | `int16` | 8.00 MB | 0.0% | 0.0% | `time=0.24, band=0.93, y=0.99, x=0.99` |
+| **SITS** | 4D | [`hls_s30_sits_clear_4d`](#hls_s30_sits_clear_4d) | `64 × 4 × 128 × 128` | `int16` | 8.00 MB | 43.6% | 0.0% | `time=0.99, band=0.65, y=0.98, x=0.98` |
+| **SITS** | 4D | [`sentinel1_rtc_4d`](#sentinel1_rtc_4d) | `32 × 2 × 128 × 128` | `float32` | 4.00 MB | 0.0% | 0.0% | `time=0.90, pol=0.69, y=0.78, x=0.57` |
+| **SITS** | 4D | [`sentinel2_l2a_4d`](#sentinel2_l2a_4d) | `32 × 4 × 128 × 128` | `uint16` | 4.00 MB | 0.0% | 0.0% | `time=0.32, band=0.93, y=1.00, x=1.00` |
+| **Embeddings** | 3D | [`tessera_scales_3d`](#tessera_scales_3d) | `9 × 64 × 128` | `float32` | 288 KB | 0.0% | 0.0% | `year=-0.02, y=0.71, x=0.73` |
+| **Embeddings** | 4D | [`tessera_embeddings_4d`](#tessera_embeddings_4d) | `9 × 64 × 128 × 128` | `int8` | 9.00 MB | 0.0% | 0.9% | `year=0.69, y=0.94, x=0.95, channel=0.03` |
+| **Microscopy** | 3D | [`janelia_fibsem_3d`](#janelia_fibsem_3d) | `128 × 128 × 128` | `uint8` | 2.00 MB | 0.0% | 0.0% | `z=0.73, y=0.77, x=0.73` |
+| **Microscopy** | 4D | [`cells3d_confocal_4d`](#cells3d_confocal_4d) | `60 × 2 × 128 × 128` | `uint16` | 3.75 MB | 0.0% | 0.0% | `z=0.95, channel=-0.21, y=0.94, x=0.94` |
+| **Medical** | 3D | [`openneuro_mri_t1w_3d`](#openneuro_mri_t1w_3d) | `128 × 160 × 160` | `int16` | 6.25 MB | 12.2% | 0.0% | `z=0.94, y=0.94, x=0.96` |
+| **Medical** | 4D | [`openneuro_fmri_bold_4d`](#openneuro_fmri_bold_4d) | `121 × 32 × 48 × 40` | `int16` | 14.18 MB | 2.5% | 0.0% | `time=1.00, z=0.96, y=0.97, x=0.96` |
+
+---
+
+## 1. Earth Observation (1D–5D)
+
+### 1.1 1D Altimetry
+
+#### `jason3_altitude_1d`
+- **Array**: `1D (35167)` `[along_track]`, `int32` (137 KB), `nodata=2147483647` (0.0% missing).
+- **Source**: NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159).
+
+![jason3_altitude_1d](images/samples/jason3_altitude_1d.png)
+
+A continuous 20 Hz orbital trajectory spanning half a revolution. The 1st difference $\Delta x$ is a smooth ramp and the 2nd difference $\Delta^2 x$ stays near zero with tiny integer quantization noise — an ideal test case for 2nd-order linear prediction (exact 2nd-order differencing collapses almost all dynamic range).
+
+#### `jason3_range_ocean_1d`
+- **Array**: `1D (35167)` `[along_track]`, `int32` (137 KB), `nodata=2147483647` (24.4% missing).
+- **Source**: NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159).
+
+![jason3_range_ocean_1d](images/samples/jason3_range_ocean_1d.png)
+
+Ku-band ocean altimeter range along the same pass as `jason3_altitude_1d`, but interrupted by land, sea-ice, and coastal fill gaps. The zoomed window shows short, irregular 1D dropouts interspersed with smooth ocean segments, testing how predictors handle gap re-entry without velocity-shock spikes.
+
+---
+
+### 1.2 2D Curtains, Waveforms & Swaths
+
+#### `cloudnet_lidar_beta_2d`
+- **Array**: `2D (2880 × 370)` `[time, height]`, `float32` (4.06 MB), `nodata=NaN` (74.7% missing).
+- **Source**: FMI / ACTRIS Cloudnet Hyytiälä Categorize (2024-07-05).
+
+![cloudnet_lidar_beta_2d](images/samples/cloudnet_lidar_beta_2d.png)
+
+A 24-hour vertical lidar attenuated backscatter curtain (`30 s` time steps × `370` height bins). Three-quarters of the array is clear-sky/attenuated `NaN`; valid values are strictly positive and span ~7 orders of magnitude ($10^{-11}$ to $6\times 10^{-4}$), with strong horizontal layering and sharp cloud-base spikes.
+
+#### `cloudnet_radar_z_2d`
+- **Array**: `2D (2880 × 370)` `[time, height]`, `float32` (4.06 MB), `nodata=NaN` (77.6% missing).
+- **Source**: FMI / ACTRIS Cloudnet Hyytiälä Categorize (2024-07-05).
+
+![cloudnet_radar_z_2d](images/samples/cloudnet_radar_z_2d.png)
+
+Co-located cloud radar reflectivity (dBZ) from the same day. Like the lidar curtain it is ~78% `NaN`, but values are smooth in both time ($\rho=0.97$) and height ($\rho=0.99$) and cross `0 dBZ` smoothly inside precipitating columns, exercising zero-crossing `float32` prediction alongside heavy `NaN` sparsity.
+
+#### `jason3_waveforms_2d`
+- **Array**: `2D (4096 × 104)` `[shot, range_gate]`, `int32` (1.62 MB), no `nodata` (9.3% exact `0`).
+- **Source**: NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159).
+
+![jason3_waveforms_2d](images/samples/jason3_waveforms_2d.png)
+
+20 Hz radar altimeter return echoes (`4096` shots × `104` range gates). Each waveform consists of a low-amplitude thermal-noise floor (`gates 0–25`, many exact `0`s), a steep leading edge around gate ~32, and a noisy exponential trailing decay — creating strongly non-stationary variance along the `range_gate` axis.
+
+#### `tropomi_co_2d`
+- **Array**: `2D (372 × 215)` `[scanline, ground_pixel]`, `float32` (312 KB), `nodata=NaN` (36.2% missing).
+- **Source**: ESA Sentinel-5P TROPOMI NRTI `L2__CO` (2024-07-01).
+
+![tropomi_co_2d](images/samples/tropomi_co_2d.png)
+
+Total-column carbon monoxide over a push-broom orbital swath. Missing values form heavily fragmented, cloud-peppered holes rather than clean contiguous blocks. Along-track correlation (`scanline`, $\rho=0.82$) is roughly twice as strong as across-track correlation (`ground_pixel`, $\rho=0.41$), which also reflects across-track striping.
+
+#### `tropomi_co_qa_2d`
+- **Array**: `2D (372 × 215)` `[scanline, ground_pixel]`, `float32` (312 KB), `nodata=NaN` (50.9% missing).
+- **Source**: ESA Sentinel-5P TROPOMI NRTI `L2__CO` (2024-07-01, `qa_value > 0.5` filtered).
+
+![tropomi_co_qa_2d](images/samples/tropomi_co_qa_2d.png)
+
+The same CO swath after quality-assurance filtering, raising `NaN` sparsity from 36.2% to 50.9% and fragmenting valid runs even further while preserving the anisotropic `scanline` vs. `ground_pixel` correlation structure.
+
+---
+
+### 1.3 3D Cubes & Spatio-Temporal Grids
+
+#### `aviris_cuprite_3d`
+- **Array**: `3D (128 × 128 × 224)` `[y, x, wavelength]`, `int16` (7.00 MB), `nodata=0` (8.0% missing).
+- **Source**: NASA AVIRIS Cuprite hyperspectral scene (`danaroth/cuprite`).
+
+![aviris_cuprite_3d](images/samples/aviris_cuprite_3d.png)
+
+A 224-band airborne hyperspectral radiance cube over Cuprite, Nevada. The spectral traces show smooth reflectance/radiance curves interrupted by two contiguous bands of dead $\text{H}_2\text{O}$ absorption channels (`nodata=0`, 8% of the cube) that occur at identical `wavelength` indices across all pixels.
+
+#### `goes18_abi_limb_3d`
+- **Array**: `3D (36 × 256 × 256)` `[time, y, x]`, `uint16` (4.50 MB), `nodata=65535` (19.2% missing).
+- **Source**: NOAA GOES-18 ABI Full-Disk (AWS Open Data, 6 h at 10-min cadence).
+
+![goes18_abi_limb_3d](images/samples/goes18_abi_limb_3d.png)
+
+Geostationary infrared/radiance crop straddling the circular Earth limb. Outer space produces a stationary curved `nodata=65535` region (19.2%) visible in both the spatial frame and the `time × x` Hovmöller slice, while clouds advect smoothly across the valid Earth disk ($\rho_t=0.95, \rho_x=0.94$).
+
+#### `goes18_abi_rrqpe_3d`
+- **Array**: `3D (36 × 256 × 256)` `[time, y, x]`, `uint16` (4.50 MB), `nodata=65535` (0.0% missing, **69.3% exact `0`**).
+- **Source**: NOAA GOES-18 ABI Rain Rate / QPE (AWS Open Data, 6 h at 10-min cadence).
+
+![goes18_abi_rrqpe_3d](images/samples/goes18_abi_rrqpe_3d.png)
+
+Quantitative precipitation estimate over 6 hours. Almost 70% of all samples are exact `0` (no rain), punctuated by compact, smoothly advecting convective rain cores. This is the primary benchmark for sparse-zero / dominant-background coding where symbol-by-symbol prefix codes would otherwise hit a 1 bit/sample floor.
+
+#### `noaa_ssh_sla_3d`
+- **Array**: `3D (61 × 65 × 129)` `[time, lat, lon]`, `float64` (3.90 MB), `nodata=NaN` (9.8% missing).
+- **Source**: NOAA CoastWatch ERDDAP Sea-Level Anomaly (61 daily grids).
+
+![noaa_ssh_sla_3d](images/samples/noaa_ssh_sla_3d.png)
+
+Daily sea-surface height anomaly (`float64`) around complex coastlines (9.8% land `NaN`). Values cross zero smoothly in space and time ($\rho \in [0.93, 0.97]$ on all three axes) and originate from a `1e-4 m` decimal scale grid stored in `float64`, testing both zero-crossing float prediction and bit-exact decimal-scale coding.
+
+#### `tropomi_co_ak_3d`
+- **Array**: `3D (128 × 215 × 50)` `[scanline, ground_pixel, layer]`, `float32` (5.25 MB), `nodata=NaN` (27.9% missing).
+- **Source**: ESA Sentinel-5P TROPOMI NRTI `L2__CO` averaging kernels (2024-07-01).
+
+![tropomi_co_ak_3d](images/samples/tropomi_co_ak_3d.png)
+
+50-layer vertical averaging kernels paired with the TROPOMI CO retrieval. Missingness is column-invariant (entire 50-layer vertical profiles are either valid or `NaN`), and valid profiles vary very smoothly with pressure layer ($\rho_{\text{layer}}=0.97$).
+
+---
+
+### 1.4 4D Ocean, Sounder & Geostationary Cubes
+
+#### `cmip6_ocean_thetao_4d`
+- **Array**: `4D (36 × 40 × 32 × 48)` `[time, depth, lat, lon]`, `float32` (8.44 MB), `nodata=NaN` (33.3% missing).
+- **Source**: CMIP6 NASA-GISS ocean potential temperature (`thetao`, 36 monthly steps).
+
+![cmip6_ocean_thetao_4d](images/samples/cmip6_ocean_thetao_4d.png)
+
+Three years of monthly 3D ocean temperature (`°C`). One-third of the volume is static land and seafloor bathymetry `NaN` (clearly visible as a stepped terrain profile in the `depth × lon` section). Valid water cells are strictly positive and extremely smooth along all four axes ($\rho = 1.00$).
+
+#### `cmip6_ocean_thetao_bitround_4d`
+- **Array**: `4D (36 × 40 × 32 × 48)` `[time, depth, lat, lon]`, `float32` (8.44 MB), `nodata=NaN` (33.3% missing, `min_tz=12`).
+- **Source**: Same CMIP6 `thetao` volume after `BitRound(keepbits=11)` mantissa grooming.
+
+![cmip6_ocean_thetao_bitround_4d](images/samples/cmip6_ocean_thetao_bitround_4d.png)
+
+Physically indistinguishable from `cmip6_ocean_thetao_4d` at the slice level, but the IEEE 754 bit-plane occupancy chart reveals that the bottom 12 mantissa bits (`bits 0–11`) are identically `0` across every valid value (`min_tz=12`). This directly tests trailing-zero stripping in bit-exact float codecs.
+
+#### `cris_fs_lwir_4d`
+- **Array**: `4D (16 × 30 × 9 × 717)` `[scan, for, fov, channel]`, `float32` (11.82 MB), no `nodata`.
+- **Source**: NOAA-20 JPSS CrIS Full-Spectral-Resolution LWIR radiances (AWS Open Data).
+
+![cris_fs_lwir_4d](images/samples/cris_fs_lwir_4d.png)
+
+Hyperspectral longwave infrared sounder radiances (`16` scans × `30` fields of regard × `9` fields of view × `717` spectral channels). All values are strictly positive (`6.8–84.8`) and highly correlated across all four axes ($\rho \in [0.94, 0.99]$), with rich atmospheric absorption structure across channels.
+
+#### `cris_fs_swir_4d`
+- **Array**: `4D (16 × 30 × 9 × 637)` `[scan, for, fov, channel]`, `float32` (10.50 MB), no `nodata`.
+- **Source**: NOAA-20 JPSS CrIS Full-Spectral-Resolution SWIR radiances (AWS Open Data).
+
+![cris_fs_swir_4d](images/samples/cris_fs_swir_4d.png)
+
+Shortwave infrared companion to `cris_fs_lwir_4d` (`637` channels). Unlike LWIR, SWIR radiances drop to tiny amplitudes and cross zero (`-0.035` to `+1.05`) in dark absorption bands, exposing the IEEE 754 zero-crossing exponent chasm if floats are mapped naively.
+
+#### `goes18_abi_radm_4d`
+- **Array**: `4D (48 × 4 × 128 × 128)` `[time, band, y, x]`, `int16` (6.00 MB), `nodata=4095` (0.0% missing).
+- **Source**: NOAA GOES-18 ABI Mesoscale (`RadM`, 48 1-minute frames × 4 IR bands).
+
+![goes18_abi_radm_4d](images/samples/goes18_abi_radm_4d.png)
+
+High-cadence (1-minute) geostationary mesoscale imagery across 4 infrared bands. Spatial ($\rho_{xy}=0.99$) and temporal ($\rho_t=1.00$) continuity are both exceptionally high, while cross-band correlation ($\rho_{\text{band}}=0.77$) is moderate because the 4 IR channels sense different atmospheric levels.
+
+---
+
+### 1.5 5D Ensemble Weather Forecast
+
+#### `wb2_ifs_ens_5d`
+- **Array**: `5D (4 × 8 × 32 × 64 × 32)` `[init_time, member, lead_time, lon, lat]`, `float32` (8.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: Google Cloud WeatherBench2 ECMWF IFS Ensemble (Zarr).
+
+![wb2_ifs_ens_5d](images/samples/wb2_ifs_ens_5d.png)
+
+A 5D global ensemble forecast cube (`4` init times × `8` members × `32` 6-hourly lead times × `64 × 32` grid) of a zero-crossing atmospheric field. The ensemble plume shows tight agreement among the 8 members at short lead times that gradually diverges over the 8-day forecast window, with strong correlation along `lead_time` ($\rho=0.95$), `lon` ($\rho=0.92$), and `member` ($\rho=0.88$).
+
+---
+
+## 2. Satellite Image Time Series (SITS)
+
+#### `hls_s30_fmask_3d`
+- **Array**: `3D (32 × 128 × 128)` `[time, y, x]`, `uint8` (0.50 MB), `nodata=255` (38.6% missing).
+- **Source**: NASA Harmonized Landsat Sentinel-2 (HLS S30, Microsoft Planetary Computer).
+
+![hls_s30_fmask_3d](images/samples/hls_s30_fmask_3d.png)
+
+Categorical cloud/shadow/water quality bitmask (`Fmask`) across 32 dates. Diagonal satellite swath boundaries produce 38.6% `nodata=255` fill, and valid pixels take only ~35 discrete bitmask codes that form large constant spatial regions ($\rho_{xy} \approx 0.96$) but jump abruptly from date to date ($\rho_t = -0.09$) as clouds come and go.
+
+#### `hls_s30_ard_4d`
+- **Array**: `4D (32 × 6 × 128 × 128)` `[time, band, y, x]`, `int16` (6.00 MB), `nodata=-9999` (37.2% missing).
+- **Source**: NASA HLS S30 Analysis-Ready Data (6 spectral bands × 32 dates).
+
+![hls_s30_ard_4d](images/samples/hls_s30_ard_4d.png)
+
+Six-band surface reflectance stack paired with `hls_s30_fmask_3d`. Notice the sharp diagonal swath edge in the spatial frame (`nodata=-9999`) and the large unmasked cloud spikes in the pixel time series, which pull temporal autocorrelation down to $\rho_t = 0.21$ even though spatial ($\rho_{xy}=0.99$) and spectral ($\rho_{\text{band}}=0.85$) correlations remain high.
+
+#### `hls_s30_sits_4d`
+- **Array**: `4D (64 × 4 × 128 × 128)` `[time, band, y, x]`, `int16` (8.00 MB), `nodata=-9999` (0.0% missing).
+- **Source**: NASA HLS S30 1-year time series (64 dates × 4 bands, all-weather).
+
+![hls_s30_sits_4d](images/samples/hls_s30_sits_4d.png)
+
+A full-year (64-date) 4-band Sentinel-2/HLS reflectance series with zero swath gaps. Unmasked clouds appear as frequent high-reflectance spikes across all 4 bands, keeping $\rho_t = 0.24$ while spatial ($\rho_{xy}=0.99$) and cross-band ($\rho_{\text{band}}=0.93$) correlations are very strong.
+
+#### `hls_s30_sits_clear_4d`
+- **Array**: `4D (64 × 4 × 128 × 128)` `[time, band, y, x]`, `int16` (8.00 MB), `nodata=-9999` (43.6% missing).
+- **Source**: Same 64-date HLS S30 stack with Fmask cloud/shadow pixels masked to `-9999`.
+
+![hls_s30_sits_clear_4d](images/samples/hls_s30_sits_clear_4d.png)
+
+Masking out clouds (`43.6%` dynamic irregular holes, visible in the spatial slice) removes the bright cloud spikes and reveals the underlying seasonal vegetation phenology cycle in the time series — jumping temporal autocorrelation from `0.24` to **`0.99`**. Comparing `hls_s30_sits_4d` vs. `hls_s30_sits_clear_4d` illustrates how cloud masking fundamentally changes which axes are most predictable.
+
+#### `sentinel1_rtc_4d`
+- **Array**: `4D (32 × 2 × 128 × 128)` `[time, pol, y, x]`, `float32` (4.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: Copernicus Sentinel-1 Radiometrically Terrain-Corrected (RTC) SAR (Planetary Computer).
+
+![sentinel1_rtc_4d](images/samples/sentinel1_rtc_4d.png)
+
+32-pass dual-polarization (`VV`, `VH`) synthetic aperture radar backscatter over 1+ year. Multiplicative SAR speckle makes single frames granular ($\rho_x=0.57, \rho_y=0.78$) with a heavy right tail spanning several orders of magnitude, whereas persistent ground scatterers make the `time` axis significantly more correlated ($\rho_t=0.90$) than space.
+
+#### `sentinel2_l2a_4d`
+- **Array**: `4D (32 × 4 × 128 × 128)` `[time, band, y, x]`, `uint16` (4.00 MB), `nodata=0` (0.0% missing).
+- **Source**: Element84 `sentinel-cogs` Sentinel-2 L2A 10 m bands (AWS Open Data).
+
+![sentinel2_l2a_4d](images/samples/sentinel2_l2a_4d.png)
+
+32-date × 4-band 10 m multispectral `uint16` series. Like `hls_s30_sits_4d`, unmasked clouds create sporadic temporal jumps ($\rho_t=0.32$), while within each date the 10 m spatial field ($\rho_{xy}=1.00$) and the 4 optical bands ($\rho_{\text{band}}=0.93$) are tightly correlated.
+
+---
+
+## 3. Geospatial Embeddings
+
+#### `tessera_scales_3d`
+- **Array**: `3D (9 × 64 × 128)` `[year, y, x]`, `float32` (288 KB), `nodata=0.0` (0.0% missing).
+- **Source**: Cambridge TESSERA v1 geospatial foundation-model embeddings (2017–2025).
+
+![tessera_scales_3d](images/samples/tessera_scales_3d.png)
+
+Per-pixel dequantization scale factors accompanying the 9-year TESSERA embeddings. Values are spatially structured ($\rho_{xy} \approx 0.72$) over a narrow positive range (`0.038–0.092`), but vary independently from year to year ($\rho_{\text{year}} = -0.02$).
+
+#### `tessera_embeddings_4d`
+- **Array**: `4D (9 × 64 × 128 × 128)` `[year, y, x, channel]`, `int8` (9.00 MB), no `nodata` (0.9% exact `0`).
+- **Source**: Cambridge TESSERA v1 128-D annual embeddings (2017–2025).
+
+![tessera_embeddings_4d](images/samples/tessera_embeddings_4d.png)
+
+Quantized `int8` 128-dimensional learned feature maps over 9 years. The `year × channel` heatmap at a single pixel makes the axis asymmetry unmistakable: adjacent spatial pixels ($\rho_{xy} \approx 0.94$) and consecutive years ($\rho_{\text{year}} = 0.69$) are strongly coherent, whereas adjacent embedding channels are nearly orthogonal ($\rho_{\text{channel}} = 0.03$) — demonstrating why correlation-aware sub-chunking should shrink the `channel` dimension rather than predict across it.
+
+---
+
+## 4. Microscopy
+
+#### `janelia_fibsem_3d`
+- **Array**: `3D (128 × 128 × 128)` `[z, y, x]`, `uint8` (2.00 MB), no `nodata`.
+- **Source**: HHMI Janelia OpenOrganelle FIB-SEM volume electron microscopy.
+
+![janelia_fibsem_3d](images/samples/janelia_fibsem_3d.png)
+
+Isotropic 3D focused-ion-beam scanning electron microscopy (`uint8`). Both orthogonal slices show fine-grained ultrastructural membranes and acquisition shot noise; all three spatial axes exhibit nearly identical moderate autocorrelation ($\rho \in [0.73, 0.77]$) and a narrow bell-shaped intensity distribution centered near `153`.
+
+#### `cells3d_confocal_4d`
+- **Array**: `4D (60 × 2 × 128 × 128)` `[z, channel, y, x]`, `uint16` (3.75 MB), no `nodata`.
+- **Source**: Allen Institute for Cell Science 3D confocal fluorescence microscopy (`cells3d`).
+
+![cells3d_confocal_4d](images/samples/cells3d_confocal_4d.png)
+
+Two-channel 3D fluorescence stack of human cells: channel 0 stains cell membranes (green) and channel 1 stains nuclei (magenta). Spatial correlation is high in all three dimensions ($\rho_{z,y,x} \in [0.94, 0.95]$), while the two biological channels are spatially mutually exclusive and thus negatively correlated ($\rho_{\text{channel}} = -0.21$) with distinct intensity histograms.
+
+---
+
+## 5. Medical Imaging
+
+#### `openneuro_mri_t1w_3d`
+- **Array**: `3D (128 × 160 × 160)` `[z, y, x]`, `int16` (6.25 MB), `nodata=0` (12.2% missing).
+- **Source**: OpenNeuro structural T1-weighted brain MRI (AWS Open Data).
+
+![openneuro_mri_t1w_3d](images/samples/openneuro_mri_t1w_3d.png)
+
+Isotropic 3D structural brain scan (`int16`). Exact-zero air background outside the head accounts for 12.2% of the volume (`nodata=0`), while anatomical tissue exhibits smooth 3D continuity ($\rho_{z,y,x} \in [0.94, 0.96]$) and a right-skewed multi-tissue intensity distribution.
+
+#### `openneuro_fmri_bold_4d`
+- **Array**: `4D (121 × 32 × 48 × 40)` `[time, z, y, x]`, `int16` (14.18 MB), `nodata=0` (2.5% missing).
+- **Source**: OpenNeuro resting-state BOLD fMRI time series (AWS Open Data, 121 volumes).
+
+![openneuro_fmri_bold_4d](images/samples/openneuro_fmri_bold_4d.png)
+
+Four-dimensional functional MRI volume (`121` repetition times × `32 × 48 × 40` voxels). Each voxel's BOLD trace fluctuates only slightly around a nearly constant baseline intensity ($\rho_t = 1.00$), making `time` by far the strongest prediction axis alongside smooth 3D anatomy ($\rho_{z,y,x} \in [0.96, 0.97]$).

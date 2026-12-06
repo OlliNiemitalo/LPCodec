@@ -164,7 +164,7 @@ To preserve reproducible compression research and ablations without bloating the
 
 To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer and floating-point dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
 
-Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots.
+Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 30 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation).
 
 ```sh
 # Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes

@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+"""Generate visual analysis figures for all 30 LPComp sample datasets.
+
+Reads ./tmp/sample_data/manifest.json and the corresponding .npy arrays,
+renders one tailored 3-panel PNG per dataset plus a corpus overview chart into
+./docs/images/samples/, and prints/saves computed per-dataset diagnostics.
+
+Run with:
+    uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+# Missing / nodata values are left blank (white) in 2D plots.
+NODATA_COLOR = "white"
+
+plt.rcParams.update(
+    {
+        "font.size": 8.5,
+        "axes.titlesize": 9.5,
+        "axes.labelsize": 8.5,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "legend.fontsize": 7.5,
+        "figure.titlesize": 10.5,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "savefig.dpi": 125,
+    }
+)
+
+
+def make_cmap(name: str, bad_color: str = NODATA_COLOR):
+    cmap = plt.get_cmap(name).copy()
+    cmap.set_bad(color=bad_color)
+    return cmap
+
+
+def get_valid_mask(arr: np.ndarray, nodata: Any) -> np.ndarray:
+    if nodata == "NaN":
+        return ~np.isnan(arr)
+    if nodata is not None:
+        return arr != nodata
+    return np.ones(arr.shape, dtype=bool)
+
+
+def compute_axis_rhos(arr: np.ndarray, valid_mask: np.ndarray) -> List[float]:
+    rhos: List[float] = []
+    for ax in range(arr.ndim):
+        if arr.shape[ax] < 2:
+            rhos.append(float("nan"))
+            continue
+        sl0 = [slice(None)] * arr.ndim
+        sl1 = [slice(None)] * arr.ndim
+        sl0[ax] = slice(0, -1)
+        sl1[ax] = slice(1, None)
+        m = valid_mask[tuple(sl0)] & valid_mask[tuple(sl1)]
+        if int(np.sum(m)) < 10:
+            rhos.append(float("nan"))
+            continue
+        a = arr[tuple(sl0)][m].astype(np.float64)
+        b = arr[tuple(sl1)][m].astype(np.float64)
+        if a.size > 250_000:
+            step = a.size // 250_000
+            a, b = a[::step], b[::step]
+        sa, sb = float(a.std()), float(b.std())
+        if sa == 0.0 or sb == 0.0:
+            rhos.append(float("nan"))
+        else:
+            rhos.append(float(np.corrcoef(a, b)[0, 1]))
+    return rhos
+
+
+def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
+    valid_mask = get_valid_mask(arr, meta["nodata"])
+    vals = arr[valid_mask]
+    n_tot = arr.size
+    n_val = vals.size
+    nd_pct = 100.0 * (1.0 - n_val / n_tot)
+    zero_pct = 100.0 * float(np.sum(vals == 0)) / n_tot if n_val > 0 else 0.0
+    if n_val > 0:
+        fvals = vals.astype(np.float64)
+        qs = [float(x) for x in np.percentile(fvals, [0, 1, 5, 50, 95, 99, 100])]
+        sample = vals if n_val <= 250_000 else vals[:: max(1, n_val // 250_000)]
+        nuniq = int(len(np.unique(sample)))
+    else:
+        qs = [0.0] * 7
+        nuniq = 0
+    rhos = compute_axis_rhos(arr, valid_mask)
+
+    min_tz: Optional[int] = None
+    if arr.dtype == np.float32 and n_val > 0:
+        bits = vals.view(np.uint32)
+        nz = bits[(bits & np.uint32(0x7FFF_FFFF)) != 0]
+        if nz.size > 0:
+            or_all = int(np.bitwise_or.reduce(nz))
+            min_tz = (or_all & -or_all).bit_length() - 1 if or_all else 32
+    elif arr.dtype == np.float64 and n_val > 0:
+        bits = vals.view(np.uint64)
+        nz = bits[(bits & np.uint64(0x7FFF_FFFF_FFFF_FFFF)) != 0]
+        if nz.size > 0:
+            or_all = int(np.bitwise_or.reduce(nz))
+            min_tz = (or_all & -or_all).bit_length() - 1 if or_all else 64
+
+    return {
+        "name": meta["name"],
+        "group": meta["group"],
+        "domain": meta["domain"],
+        "ndim": meta["ndim"],
+        "shape": meta["shape"],
+        "axes": meta["axes"],
+        "dtype": meta["dtype"],
+        "nodata": meta["nodata"],
+        "nodata_pct": round(nd_pct, 2),
+        "zero_pct": round(zero_pct, 2),
+        "nbytes": meta["nbytes"],
+        "unique_approx": nuniq,
+        "p0": qs[0],
+        "p1": qs[1],
+        "p5": qs[2],
+        "p50": qs[3],
+        "p95": qs[4],
+        "p99": qs[5],
+        "p100": qs[6],
+        "rhos": [None if np.isnan(r) else round(r, 4) for r in rhos],
+        "min_tz": min_tz,
+        "description": meta["description"],
+        "source_name": meta["source_name"],
+        "regime_tags": meta.get("regime_tags", []),
+    }
+
+
+def mask_to_float(slice_arr: np.ndarray, nodata: Any) -> np.ndarray:
+    out = slice_arr.astype(np.float64, copy=True)
+    if nodata == "NaN":
+        return out
+    if nodata is not None:
+        out[slice_arr == nodata] = np.nan
+    return out
+
+
+def robust_vmin_vmax(
+    data: np.ndarray,
+    symmetric_zero: bool = False,
+    p_low: float = 1.0,
+    p_high: float = 99.0,
+) -> Tuple[float, float]:
+    fin = data[np.isfinite(data)]
+    if fin.size == 0:
+        return 0.0, 1.0
+    lo, hi = float(np.percentile(fin, p_low)), float(np.percentile(fin, p_high))
+    if symmetric_zero:
+        m = max(abs(lo), abs(hi), 1e-12)
+        return -m, m
+    if hi <= lo:
+        lo, hi = float(fin.min()), float(fin.max())
+        if hi <= lo:
+            return lo - 1.0, hi + 1.0
+    return lo, hi
+
+
+def plot_dist_and_rho(
+    ax_hist: plt.Axes,
+    arr: np.ndarray,
+    valid_mask: np.ndarray,
+    stats: Dict[str, Any],
+    *,
+    log_x: bool = False,
+    per_channel: bool = False,
+    channel_axis: int = 1,
+    channel_labels: Optional[List[str]] = None,
+) -> None:
+    """Right-hand panel: valid value distribution + inset/bottom bar of per-axis lag-1 rho."""
+    # Split ax_hist vertically: top 62% histogram, bottom 30% lag-1 correlation bars
+    pos = ax_hist.get_position()
+    ax_hist.set_visible(False)
+    fig = ax_hist.figure
+
+    ax_top = fig.add_axes([pos.x0, pos.y0 + pos.height * 0.45, pos.width, pos.height * 0.55])
+    ax_bot = fig.add_axes([pos.x0, pos.y0, pos.width, pos.height * 0.27])
+
+    vals = arr[valid_mask]
+    if vals.size > 300_000:
+        vals = vals[:: max(1, vals.size // 300_000)]
+
+    if per_channel and arr.shape[channel_axis] <= 4:
+        colors = ["#1f77b4", "#d62728", "#2ca02c", "#ff7f0e"]
+        for c in range(arr.shape[channel_axis]):
+            c_arr = np.take(arr, c, axis=channel_axis)
+            c_m = np.take(valid_mask, c, axis=channel_axis)
+            cv = c_arr[c_m].astype(np.float64)
+            if cv.size > 100_000:
+                cv = cv[:: max(1, cv.size // 100_000)]
+            if cv.size == 0:
+                continue
+            lo, hi = np.percentile(cv, [0.5, 99.5])
+            lbl = channel_labels[c] if channel_labels else f"ch {c}"
+            ax_top.hist(
+                cv[(cv >= lo) & (cv <= hi)],
+                bins=45,
+                alpha=0.55,
+                color=colors[c % len(colors)],
+                label=lbl,
+                density=True,
+            )
+        ax_top.legend(frameon=False, loc="upper right")
+    elif vals.size > 0:
+        fvals = vals.astype(np.float64)
+        if log_x:
+            pos_vals = fvals[fvals > 0]
+            if pos_vals.size > 0:
+                lv = np.log10(pos_vals)
+                ax_top.hist(lv, bins=50, color="#3b6ea5", alpha=0.85, edgecolor="none")
+                ax_top.set_xlabel("log10(valid value)", fontsize=7.5)
+        else:
+            lo, hi = np.percentile(fvals, [0.5, 99.5])
+            if hi <= lo:
+                lo, hi = float(fvals.min()), float(fvals.max())
+            clipped = fvals[(fvals >= lo) & (fvals <= hi)]
+            nuniq = stats["unique_approx"]
+            bins = min(50, max(12, nuniq)) if nuniq < 50 else 50
+            ax_top.hist(clipped, bins=bins, color="#3b6ea5", alpha=0.85, edgecolor="none")
+            ax_top.ticklabel_format(axis="x", style="sci", scilimits=(-3, 4))
+
+    ax_top.set_yticks([])
+    title_bits = []
+    if stats["nodata_pct"] > 0.0:
+        title_bits.append(f"nodata {stats['nodata_pct']:.1f}%")
+    if stats["zero_pct"] >= 1.0:
+        title_bits.append(f"exact 0: {stats['zero_pct']:.1f}%")
+    if stats["min_tz"] is not None and stats["min_tz"] >= 4:
+        title_bits.append(f"min_tz={stats['min_tz']}")
+    suffix = f" ({', '.join(title_bits)})" if title_bits else ""
+    ax_top.set_title(f"Value distribution{suffix}", fontsize=8.5, pad=3)
+
+    # Bottom: lag-1 autocorrelation per axis
+    axes_names = stats["axes"]
+    rhos = [0.0 if r is None else r for r in stats["rhos"]]
+    y_pos = np.arange(len(axes_names))
+    ax_bot.barh(y_pos, rhos, color="#4c78a8", height=0.62)
+    ax_bot.axvline(0.0, color="#444444", linewidth=0.7)
+    ax_bot.set_xlim(-0.35, 1.15)
+    ax_bot.set_yticks(y_pos)
+    ax_bot.set_yticklabels(axes_names, fontsize=7.5)
+    ax_bot.invert_yaxis()
+    ax_bot.set_xlabel("Lag-1 autocorrelation (ρ)", fontsize=7.5)
+    for idx, r in enumerate(stats["rhos"]):
+        if r is None:
+            continue
+        x_txt = max(r, 0.0) + 0.02
+        ax_bot.text(x_txt, idx, f"{r:.2f}", va="center", ha="left", fontsize=7.0, color="#222222")
+
+
+def add_header(fig: plt.Figure, stats: Dict[str, Any]) -> None:
+    shape_str = " × ".join(f"{n}" for n in stats["shape"])
+    axes_str = ", ".join(stats["axes"])
+    mb = stats["nbytes"] / (1024 * 1024)
+    size_str = f"{mb:.2f} MB" if mb >= 0.5 else f"{stats['nbytes'] / 1024:.0f} KB"
+    nd_str = f"nodata={stats['nodata']}" if stats["nodata"] is not None else "no nodata"
+    fig.suptitle(
+        f"{stats['name']}  |  {stats['ndim']}D ({shape_str}) [{axes_str}]  |  {stats['dtype']} ({size_str})  |  {nd_str}",
+        fontweight="bold",
+        y=0.985,
+    )
+
+
+def plot_1d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    valid = get_valid_mask(arr, meta["nodata"])
+    y = mask_to_float(arr, meta["nodata"])
+    x = np.arange(arr.shape[0])
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+
+    # Panel 1: full series (nodata breaks the line naturally)
+    ax = axes[0]
+    ax.plot(x, y, linewidth=0.9, color="#1f77b4")
+    ax.set_title("Full along-track series")
+    ax.set_xlabel("along_track index")
+    ax.set_ylabel("value (raw int32)")
+    ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4))
+
+    # Panel 2: Zoom + 1st & 2nd difference on a representative window
+    ax = axes[1]
+    if meta["name"] == "jason3_range_ocean_1d":
+        win_start, win_end = 1000, 1900
+        best_s = win_start
+        best_score = -1.0
+        for s in range(0, len(arr) - 900, 300):
+            frac = 1.0 - float(valid[s : s + 900].mean())
+            transitions = int(np.sum(np.abs(np.diff(valid[s : s + 900].astype(np.int8)))))
+            score = transitions if 0.10 <= frac <= 0.50 else 0.0
+            if score > best_score:
+                best_score = score
+                best_s = s
+        win_start, win_end = best_s, best_s + 900
+        xw = x[win_start:win_end]
+        yw = y[win_start:win_end]
+        ax.plot(xw, yw, linewidth=1.0, color="#1f77b4")
+        ax.set_title(f"Zoomed window [{win_start}:{win_end}]")
+        ax.set_xlabel("along_track index")
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4))
+    else:
+        d1 = np.diff(arr.astype(np.float64))
+        d2 = np.diff(d1)
+        ax.plot(d1, linewidth=0.9, color="#2ca02c", label="1st diff Δx")
+        ax2 = ax.twinx()
+        ax2.plot(d2[::10], linewidth=0.6, color="#d62728", alpha=0.75, label="2nd diff Δ²x")
+        ax2.spines["top"].set_visible(False)
+        ax.set_title("1st & 2nd differences")
+        ax.set_xlabel("along_track index")
+        ax.set_ylabel("Δx", color="#2ca02c")
+        ax2.set_ylabel("Δ²x", color="#d62728")
+        ax2.set_xticks(ax.get_xticks())
+
+    plot_dist_and_rho(axes[2], arr, valid, stats)
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def plot_2d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    name = meta["name"]
+    valid = get_valid_mask(arr, meta["nodata"])
+    f = mask_to_float(arr, meta["nodata"])
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+
+    ax0, ax1, ax2 = axes
+    if name == "cloudnet_lidar_beta_2d":
+        img = np.log10(np.where(f > 0, f, np.nan)).T  # height on y-axis, time on x-axis
+        vmin, vmax = robust_vmin_vmax(img)
+        im = ax0.imshow(img, origin="lower", aspect="auto", cmap=make_cmap("viridis"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="log10(β)")
+        ax0.set_title("Time × height curtain")
+        ax0.set_xlabel("time (30 s steps)")
+        ax0.set_ylabel("height bin")
+        cov = valid.mean(axis=1)
+        ts = np.linspace(100, arr.shape[0] - 100, 4, dtype=int)
+        for t in ts:
+            if cov[t] < 0.05:
+                t = int(np.argmax(cov[max(0, t - 200) : min(arr.shape[0], t + 200)]) + max(0, t - 200))
+            ax1.plot(img[:, t], np.arange(arr.shape[1]), linewidth=0.9, alpha=0.85, label=f"t={t}")
+        ax1.set_title("Vertical log10(β) profiles")
+        ax1.set_xlabel("log10(β)")
+        ax1.set_ylabel("height bin")
+        ax1.legend(frameon=False, loc="upper right")
+        plot_dist_and_rho(ax2, arr, valid, stats, log_x=True)
+
+    elif name == "cloudnet_radar_z_2d":
+        img = f.T
+        vmin, vmax = robust_vmin_vmax(img, symmetric_zero=True)
+        im = ax0.imshow(img, origin="lower", aspect="auto", cmap=make_cmap("coolwarm"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="dBZ")
+        ax0.set_title("Time × height radar reflectivity")
+        ax0.set_xlabel("time (30 s steps)")
+        ax0.set_ylabel("height bin")
+        cov = valid.mean(axis=1)
+        for t in np.linspace(200, arr.shape[0] - 200, 4, dtype=int):
+            t_best = int(np.argmax(cov[max(0, t - 250) : min(arr.shape[0], t + 250)]) + max(0, t - 250))
+            ax1.plot(img[:, t_best], np.arange(arr.shape[1]), linewidth=0.9, alpha=0.85, label=f"t={t_best}")
+        ax1.axvline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title("Vertical dBZ profiles")
+        ax1.set_xlabel("dBZ")
+        ax1.set_ylabel("height bin")
+        ax1.legend(frameon=False, loc="upper right")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "jason3_waveforms_2d":
+        img = np.log10(np.maximum(f, 0.0) + 1.0).T  # range_gate on y, shot on x
+        vmin, vmax = robust_vmin_vmax(img, p_low=1.0, p_high=99.5)
+        im = ax0.imshow(img, origin="lower", aspect="auto", cmap=make_cmap("magma"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="log10(count+1)")
+        ax0.set_title("Shot × range_gate echogram")
+        ax0.set_xlabel("shot index")
+        ax0.set_ylabel("range_gate (0–103)")
+        for s in [200, 1200, 2400, 3600]:
+            ax1.plot(np.arange(arr.shape[1]), f[s], linewidth=1.0, alpha=0.85, label=f"shot {s}")
+        ax1.set_title("Individual radar return waveforms")
+        ax1.set_xlabel("range_gate")
+        ax1.set_ylabel("power count")
+        ax1.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4))
+        ax1.legend(frameon=False, loc="upper right")
+        plot_dist_and_rho(ax2, arr, valid, stats, log_x=True)
+
+    else:  # tropomi_co_2d, tropomi_co_qa_2d
+        vmin, vmax = robust_vmin_vmax(f)
+        im = ax0.imshow(f, origin="upper", aspect="auto", cmap=make_cmap("plasma"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="mol/m²")
+        ax0.set_title("Scanline × ground_pixel swath")
+        ax0.set_xlabel("ground_pixel")
+        ax0.set_ylabel("scanline")
+        col_best = int(np.argmax(valid.mean(axis=0)))
+        row_best = int(np.argmax(valid.mean(axis=1)))
+        ax1.plot(np.arange(arr.shape[0]), f[:, col_best], linewidth=0.9, label=f"along-track (px={col_best})", color="#1f77b4")
+        ax1.plot(np.arange(arr.shape[1]), f[row_best, :], linewidth=0.9, label=f"across-track (line={row_best})", color="#d62728", alpha=0.85)
+        ax1.set_title("Along-track vs across-track 1D cuts")
+        ax1.set_xlabel("index")
+        ax1.set_ylabel("CO column (mol/m²)")
+        ax1.legend(frameon=False, loc="best")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def plot_3d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    name = meta["name"]
+    valid = get_valid_mask(arr, meta["nodata"])
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+    ax0, ax1, ax2 = axes
+
+    if name == "aviris_cuprite_3d":
+        band_cov = valid.mean(axis=(0, 1))
+        b_show = 40 if band_cov[40] > 0.9 else int(np.argmax(band_cov))
+        sl = mask_to_float(arr[:, :, b_show], meta["nodata"])
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, cmap=make_cmap("terrain"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Spatial slice y × x (band {b_show})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        wl = np.arange(arr.shape[2])
+        for yy, xx in [(20, 20), (48, 80), (90, 40), (105, 105)]:
+            sp = mask_to_float(arr[yy, xx, :], meta["nodata"])
+            ax1.plot(wl, sp, linewidth=0.9, alpha=0.85, label=f"({yy},{xx})")
+        ax1.set_title("Pixel spectra (224 bands)")
+        ax1.set_xlabel("wavelength band")
+        ax1.set_ylabel("radiance (int16)")
+        ax1.legend(frameon=False, loc="upper right", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "goes18_abi_limb_3d":
+        t_mid = arr.shape[0] // 2
+        sl = mask_to_float(arr[t_mid], meta["nodata"])
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, cmap=make_cmap("inferno"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Spatial slice y × x (t={t_mid})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        hov = mask_to_float(arr[:, arr.shape[1] // 2, :], meta["nodata"])
+        ax1.imshow(hov, aspect="auto", cmap=make_cmap("inferno"), vmin=vmin, vmax=vmax)
+        ax1.set_title(f"Time × x slice (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("time step")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "goes18_abi_rrqpe_3d":
+        nz_counts = (arr > 0).sum(axis=(1, 2))
+        t_best = int(np.argmax(nz_counts))
+        sl = np.log10(arr[t_best].astype(np.float64) + 1.0)
+        vmin, vmax = 0.0, float(np.percentile(sl[sl > 0], 99.0)) if np.any(sl > 0) else 1.0
+        im = ax0.imshow(sl, cmap=make_cmap("YlGnBu"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="log10(val+1)")
+        ax0.set_title(f"Spatial slice y × x (t={t_best})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        y_best = int(np.argmax((arr > 0).sum(axis=(0, 2))))
+        hov = np.log10(arr[:, y_best, :].astype(np.float64) + 1.0)
+        ax1.imshow(hov, aspect="auto", cmap=make_cmap("YlGnBu"), vmin=vmin, vmax=vmax)
+        ax1.set_title(f"Time × x slice (y={y_best})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("time step")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "hls_s30_fmask_3d":
+        t_best = int(np.argmax(valid.mean(axis=(1, 2))))
+        sl = mask_to_float(arr[t_best], meta["nodata"])
+        im = ax0.imshow(sl, cmap=make_cmap("tab20"), vmin=64, vmax=228)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="Fmask code")
+        ax0.set_title(f"Spatial slice y × x (t={t_best})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        hov = mask_to_float(arr[:, arr.shape[1] // 2, :], meta["nodata"])
+        ax1.imshow(hov, aspect="auto", cmap=make_cmap("tab20"), vmin=64, vmax=228)
+        ax1.set_title(f"Time × x slice (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("date index (0–31)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "janelia_fibsem_3d":
+        sl_yx = arr[arr.shape[0] // 2].astype(np.float64)
+        sl_zx = arr[:, arr.shape[1] // 2, :].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl_yx)
+        im = ax0.imshow(sl_yx, cmap="gray", vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Axial slice y × x (z={arr.shape[0] // 2})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        ax1.imshow(sl_zx, cmap="gray", vmin=vmin, vmax=vmax)
+        ax1.set_title(f"Orthogonal slice z × x (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("z")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "noaa_ssh_sla_3d":
+        t_mid = arr.shape[0] // 2
+        sl = arr[t_mid]
+        vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
+        im = ax0.imshow(sl, origin="lower", aspect="auto", cmap=make_cmap("coolwarm"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="SLA (m)")
+        ax0.set_title(f"Spatial slice lat × lon (t={t_mid})")
+        ax0.set_xlabel("lon")
+        ax0.set_ylabel("lat")
+        t_idx = np.arange(arr.shape[0])
+        pts = [(15, 25), (30, 60), (45, 95), (20, 105)]
+        for yy, xx in pts:
+            if valid[:, yy, xx].mean() > 0.8:
+                ax1.plot(t_idx, arr[:, yy, xx], linewidth=1.0, label=f"({yy},{xx})")
+        ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title("Daily time series at 4 grid points")
+        ax1.set_xlabel("day (0–60)")
+        ax1.set_ylabel("SLA (m)")
+        ax1.legend(frameon=False, loc="best", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "openneuro_mri_t1w_3d":
+        sl_yx = mask_to_float(arr[arr.shape[0] // 2], meta["nodata"])
+        sl_zx = mask_to_float(arr[:, arr.shape[1] // 2, :], meta["nodata"])
+        vmin, vmax = robust_vmin_vmax(sl_yx, p_low=1.0, p_high=99.5)
+        im = ax0.imshow(sl_yx, cmap=make_cmap("gray"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Slice y × x (z={arr.shape[0] // 2})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        ax1.imshow(sl_zx, origin="lower", cmap=make_cmap("gray"), vmin=vmin, vmax=vmax)
+        ax1.set_title(f"Orthogonal slice z × x (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("z")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "tessera_scales_3d":
+        sl = arr[arr.shape[0] // 2]
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap("viridis"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Spatial slice y × x (year=2021)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        yrs = np.arange(2017, 2017 + arr.shape[0])
+        for yy, xx in [(10, 20), (25, 60), (45, 90), (55, 110)]:
+            ax1.plot(yrs, arr[:, yy, xx], marker="o", markersize=3, linewidth=1.0, label=f"({yy},{xx})")
+        ax1.set_title("Per-pixel scales across 9 years")
+        ax1.set_xlabel("year")
+        ax1.set_ylabel("scale (float32)")
+        ax1.legend(frameon=False, loc="best", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    else:  # tropomi_co_ak_3d: (scanline, ground_pixel, layer)
+        sl = arr[:, :, 10]
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap("cividis"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Scanline × ground_pixel (layer=10)")
+        ax0.set_xlabel("ground_pixel")
+        ax0.set_ylabel("scanline")
+        layers = np.arange(arr.shape[2])
+        for s_i, p_i in [(20, 40), (50, 100), (80, 150), (110, 180)]:
+            if valid[s_i, p_i, :].mean() > 0.5:
+                ax1.plot(arr[s_i, p_i, :], layers, linewidth=1.0, label=f"({s_i},{p_i})")
+        ax1.set_title("Vertical averaging-kernel profiles")
+        ax1.set_xlabel("averaging kernel")
+        ax1.set_ylabel("pressure layer")
+        ax1.legend(frameon=False, loc="best")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def plot_4d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    name = meta["name"]
+    valid = get_valid_mask(arr, meta["nodata"])
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+    ax0, ax1, ax2 = axes
+
+    if name == "cells3d_confocal_4d":
+        # (z=60, ch=2, y=128, x=128) -> RGB composite (ch0 magenta/green, ch1 cyan/red)
+        z_mid = arr.shape[0] // 2
+        c0 = arr[z_mid, 0].astype(np.float64)
+        c1 = arr[z_mid, 1].astype(np.float64)
+        n0 = np.clip((c0 - np.percentile(c0, 1)) / max(np.percentile(c0, 99.5) - np.percentile(c0, 1), 1.0), 0, 1)
+        n1 = np.clip((c1 - np.percentile(c1, 1)) / max(np.percentile(c1, 99.5) - np.percentile(c1, 1), 1.0), 0, 1)
+        rgb = np.stack([n1, n0, n1], axis=-1)  # green=membrane, magenta=nuclei
+        ax0.imshow(rgb)
+        ax0.set_title(f"Mid-z={z_mid} composite (green=ch0, magenta=ch1)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        # Orthogonal z × x composite
+        y_mid = arr.shape[2] // 2
+        cz0 = arr[:, 0, y_mid, :].astype(np.float64)
+        cz1 = arr[:, 1, y_mid, :].astype(np.float64)
+        nz0 = np.clip((cz0 - np.percentile(c0, 1)) / max(np.percentile(c0, 99.5) - np.percentile(c0, 1), 1.0), 0, 1)
+        nz1 = np.clip((cz1 - np.percentile(c1, 1)) / max(np.percentile(c1, 99.5) - np.percentile(c1, 1), 1.0), 0, 1)
+        ax1.imshow(np.stack([nz1, nz0, nz1], axis=-1), aspect="auto")
+        ax1.set_title(f"Orthogonal z × x (y={y_mid})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("z (60 planes)")
+        plot_dist_and_rho(ax2, arr, valid, stats, per_channel=True, channel_axis=1, channel_labels=["ch0 membrane", "ch1 nuclei"])
+
+    elif name in ("cmip6_ocean_thetao_4d", "cmip6_ocean_thetao_bitround_4d"):
+        t_mid = arr.shape[0] // 2
+        sl = arr[t_mid, 0]
+        vmin, vmax = robust_vmin_vmax(arr[t_mid])
+        im = ax0.imshow(sl, origin="lower", aspect="auto", cmap=make_cmap("turbo"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="°C")
+        ax0.set_title(f"Surface slice lat × lon (t={t_mid}, depth=0)")
+        ax0.set_xlabel("lon")
+        ax0.set_ylabel("lat")
+        if name == "cmip6_ocean_thetao_4d":
+            lat_mid = arr.shape[2] // 2
+            sec = arr[t_mid, :, lat_mid, :]
+            ax1.imshow(sec, origin="upper", aspect="auto", cmap=make_cmap("turbo"), vmin=vmin, vmax=vmax)
+            ax1.set_title(f"Depth × lon section (lat={lat_mid})")
+            ax1.set_xlabel("lon")
+            ax1.set_ylabel("depth level (0=surface)")
+        else:
+            bits = arr[valid].view(np.uint32)
+            bit_fracs = np.array([float(((bits >> b) & 1).mean()) for b in range(32)])
+            ax1.bar(np.arange(32), bit_fracs, color="#4c78a8", width=0.8)
+            ax1.set_ylim(0, 1.05)
+            ax1.set_xlim(-0.5, 31.5)
+            ax1.set_title("IEEE 754 bit-plane 1-bit fraction")
+            ax1.set_xlabel("float32 bit index (0=LSB, 31=sign)")
+            ax1.set_ylabel("P(bit = 1)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name in ("cris_fs_lwir_4d", "cris_fs_swir_4d"):
+        # (scan=16, for=30, fov=9, channel=717/637)
+        ch_mid = arr.shape[3] // 3
+        sl = arr[:, :, 4, ch_mid]
+        sym = name == "cris_fs_swir_4d"
+        vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=sym)
+        cmap_name = "RdBu_r" if sym else "inferno"
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap(cmap_name), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Scan × FOR map (fov=4, ch={ch_mid})")
+        ax0.set_xlabel("FOR (0–29)")
+        ax0.set_ylabel("scan (0–15)")
+        chs = np.arange(arr.shape[3])
+        for sc, fo in [(2, 5), (6, 15), (10, 22), (14, 27)]:
+            ax1.plot(chs, arr[sc, fo, 4, :], linewidth=0.75, alpha=0.85, label=f"({sc},{fo})")
+        if sym:
+            ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title(f"IR radiance spectra ({arr.shape[3]} channels)")
+        ax1.set_xlabel("spectral channel")
+        ax1.set_ylabel("radiance")
+        ax1.legend(frameon=False, loc="best", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name in (
+        "goes18_abi_radm_4d",
+        "hls_s30_ard_4d",
+        "hls_s30_sits_4d",
+        "hls_s30_sits_clear_4d",
+        "sentinel1_rtc_4d",
+        "sentinel2_l2a_4d",
+    ):
+        # (time, band/pol, y, x)
+        # Pick a representative timestep (partial coverage when dataset has nodata)
+        t_cov = valid.mean(axis=(1, 2, 3))
+        if stats["nodata_pct"] > 5.0:
+            # Prefer a frame with 45%-85% valid pixels so both scene and nodata geometry are visible
+            partial = np.where((t_cov >= 0.45) & (t_cov <= 0.85))[0]
+            t_best = int(partial[len(partial) // 2]) if partial.size > 0 else int(np.argmax(t_cov))
+        else:
+            t_best = int(np.argmax(t_cov))
+        b_show = 0
+        sl = mask_to_float(arr[t_best, b_show], meta["nodata"])
+        if name == "sentinel1_rtc_4d":
+            sl_plot = 10.0 * np.log10(np.maximum(sl, 1e-6))
+            vmin, vmax = robust_vmin_vmax(sl_plot)
+            im = ax0.imshow(sl_plot, cmap=make_cmap("gray"), vmin=vmin, vmax=vmax)
+            fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="dB")
+            ax0.set_title(f"SAR backscatter t={t_best}, pol=0 (dB)")
+        else:
+            vmin, vmax = robust_vmin_vmax(sl)
+            im = ax0.imshow(sl, cmap=make_cmap("viridis"), vmin=vmin, vmax=vmax)
+            fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+            ax0.set_title(f"Spatial slice y × x (t={t_best}, band={b_show})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        # Panel 2: Temporal trajectory across all dates for each band (patch mean or pixel)
+        t_idx = np.arange(arr.shape[0])
+        # Pick a pixel with high valid count so trace is informative
+        pix_cov = valid[:, 0, :, :].mean(axis=0)
+        py, px = np.unravel_index(int(np.argmax(pix_cov)), pix_cov.shape)
+        n_bands = arr.shape[1]
+        for b in range(n_bands):
+            tr = mask_to_float(arr[:, b, py, px], meta["nodata"])
+            if name == "sentinel1_rtc_4d":
+                tr = 10.0 * np.log10(np.maximum(tr, 1e-6))
+            ax1.plot(t_idx, tr, marker=".", markersize=3, linewidth=0.95, alpha=0.85, label=f"b{b}")
+        ax1.set_title(f"Pixel ({py},{px}) across time ({arr.shape[0]} steps)")
+        ax1.set_xlabel("time index")
+        ax1.set_ylabel("dB" if name == "sentinel1_rtc_4d" else "value")
+        ax1.legend(frameon=False, loc="best", ncol=min(3, n_bands))
+        plot_dist_and_rho(ax2, arr, valid, stats, log_x=(name == "sentinel1_rtc_4d"))
+
+    elif name == "openneuro_fmri_bold_4d":
+        # (time=121, z=32, y=48, x=40)
+        z_mid = arr.shape[1] // 2
+        sl = mask_to_float(arr[0, z_mid], meta["nodata"])
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, origin="lower", cmap=make_cmap("gray"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Axial brain slice t=0, z={z_mid}")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        # 4 bright brain voxels over 121 volumes
+        t_idx = np.arange(arr.shape[0])
+        brain_pts = [(16, 24, 20), (16, 20, 15), (16, 28, 25), (12, 24, 20)]
+        for zz, yy, xx in brain_pts:
+            ax1.plot(t_idx, arr[:, zz, yy, xx], linewidth=0.9, label=f"({zz},{yy},{xx})")
+        ax1.set_title("BOLD voxel time series (121 volumes)")
+        ax1.set_xlabel("volume (time)")
+        ax1.set_ylabel("BOLD signal")
+        ax1.legend(frameon=False, loc="best", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    else:  # tessera_embeddings_4d: (year=9, y=64, x=128, channel=128)
+        sl = arr[arr.shape[0] // 2, :, :, 0].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Spatial map y × x (year=2021, ch=0)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        # Year × channel heatmap at one pixel showing temporal continuity vs uncorrelated channels
+        yc = arr[:, arr.shape[1] // 2, arr.shape[2] // 2, :].astype(np.float64)
+        ax1.imshow(yc, aspect="auto", cmap=make_cmap("RdBu_r"), vmin=-127, vmax=127)
+        ax1.set_title("Year × channel at center pixel")
+        ax1.set_xlabel("embedding channel (0–127)")
+        ax1.set_ylabel("year (2017–2025)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def plot_5d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    # wb2_ifs_ens_5d: (init_time=4, member=8, lead_time=32, lon=64, lat=32)
+    valid = get_valid_mask(arr, meta["nodata"])
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+    ax0, ax1, ax2 = axes
+
+    sl = arr[0, 0, 0].T  # lat × lon
+    vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
+    im = ax0.imshow(sl, origin="lower", aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+    fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+    ax0.set_title("Spatial field (init=0, member=0, lead=0)")
+    ax0.set_xlabel("lon")
+    ax0.set_ylabel("lat")
+
+    # Ensemble plume across 32 lead times (6h steps = 8 days) for all 8 members
+    leads = np.arange(arr.shape[2]) * 6
+    lo_i, la_i = arr.shape[3] // 2, arr.shape[4] // 2
+    for m in range(arr.shape[1]):
+        ax1.plot(leads, arr[0, m, :, lo_i, la_i], linewidth=0.95, alpha=0.8)
+    ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+    ax1.set_title("8-member ensemble plume over lead time (init=0)")
+    ax1.set_xlabel("lead time (hours)")
+    ax1.set_ylabel("value (float32)")
+
+    plot_dist_and_rho(ax2, arr, valid, stats)
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
+    """Create a corpus-wide overview figure: sparsity (nodata + exact 0) and axis autocorrelation range."""
+    # Sort by domain order matching README, then ndim, then name
+    domain_order = {"eo": 0, "sits": 1, "embeddings": 2, "microscopy": 3, "medical": 4}
+    ordered = sorted(all_stats, key=lambda s: (domain_order.get(s["domain"], 9), s["ndim"], s["name"]))
+
+    names = [f"{s['name']} ({s['ndim']}D {s['dtype']})" for s in ordered]
+    nd_pcts = np.array([s["nodata_pct"] for s in ordered])
+    z0_pcts = np.array([s["zero_pct"] for s in ordered])
+    valid_nz = np.maximum(0.0, 100.0 - nd_pcts - z0_pcts)
+
+    y = np.arange(len(ordered))
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.2, 8.2), sharey=True)
+    fig.subplots_adjust(left=0.28, right=0.985, bottom=0.08, top=0.92, wspace=0.08)
+
+    # Left: stacked composition bar (valid non-zero / exact zero / nodata)
+    ax0.barh(y, valid_nz, color="#4c78a8", height=0.72, label="Valid non-zero")
+    ax0.barh(y, z0_pcts, left=valid_nz, color="#f58518", height=0.72, label="Valid exact 0")
+    ax0.barh(y, nd_pcts, left=valid_nz + z0_pcts, color="#b279a2", height=0.72, label="Nodata / NaN")
+    ax0.set_xlim(0, 100)
+    ax0.set_yticks(y)
+    ax0.set_yticklabels(names, fontsize=8.0)
+    ax0.invert_yaxis()
+    ax0.set_xlabel("Percentage of elements (%)")
+    ax0.set_title("Sparsity & nodata composition")
+    ax0.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, -0.10), ncol=3)
+
+    # Right: per-axis lag-1 autocorrelation dot plot (min..max span + individual axes)
+    ax1.axvline(0.0, color="#666666", linewidth=0.8, linestyle="--")
+    for idx, s in enumerate(ordered):
+        vals = [r for r in s["rhos"] if r is not None]
+        if not vals:
+            continue
+        if len(vals) > 1:
+            ax1.plot([min(vals), max(vals)], [idx, idx], color="#999999", linewidth=1.6, zorder=1)
+        ax1.scatter(vals, [idx] * len(vals), color="#1f77b4", s=24, zorder=2)
+        # Annotate max-rho axis name on the right if helpful
+        best_i = int(np.argmax(vals))
+        valid_axes = [ax for ax, r in zip(s["axes"], s["rhos"]) if r is not None]
+        worst_i = int(np.argmin(vals))
+        if len(vals) == 1:
+            lbl = f"{valid_axes[0]}={vals[0]:.2f}"
+        else:
+            lbl = f"max:{valid_axes[best_i]}({vals[best_i]:.2f}), min:{valid_axes[worst_i]}({vals[worst_i]:.2f})"
+        ax1.text(1.03, idx, lbl, va="center", ha="left", fontsize=7.0, color="#333333")
+
+    ax1.set_xlim(-0.30, 2.15)
+    ax1.set_xticks([-0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax1.set_xlabel("Lag-1 autocorrelation (ρ) across axes")
+    ax1.set_title("Directional predictability (each dot = one axis)")
+
+    fig.suptitle("LPComp 30-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview", fontweight="bold", y=0.965)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Visualize LPComp sample datasets.")
+    parser.add_argument("--data-dir", type=Path, default=Path("tmp/sample_data"))
+    parser.add_argument("--out-dir", type=Path, default=Path("docs/images/samples"))
+    parser.add_argument("--stats-json", type=Path, default=None, help="Optional path to write computed stats JSON.")
+    args = parser.parse_args()
+
+    manifest_path = args.data_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    all_stats: List[Dict[str, Any]] = []
+    for meta in manifest["datasets"]:
+        arr = np.load(args.data_dir / meta["file"])
+        stats = compute_stats(arr, meta)
+        all_stats.append(stats)
+        out_png = args.out_dir / f"{meta['name']}.png"
+
+        ndim = meta["ndim"]
+        if ndim == 1:
+            plot_1d(arr, meta, stats, out_png)
+        elif ndim == 2:
+            plot_2d(arr, meta, stats, out_png)
+        elif ndim == 3:
+            plot_3d(arr, meta, stats, out_png)
+        elif ndim == 4:
+            plot_4d(arr, meta, stats, out_png)
+        elif ndim == 5:
+            plot_5d(arr, meta, stats, out_png)
+        else:
+            raise ValueError(f"Unsupported ndim {ndim} for {meta['name']}")
+        print(f"wrote {out_png} ({out_png.stat().st_size // 1024} KB)")
+
+    overview_png = args.out_dir / "corpus_overview.png"
+    plot_overview(all_stats, overview_png)
+    print(f"wrote {overview_png} ({overview_png.stat().st_size // 1024} KB)")
+
+    if args.stats_json is not None:
+        args.stats_json.write_text(json.dumps(all_stats, indent=2), encoding="utf-8")
+        print(f"wrote {args.stats_json}")
+
+
+if __name__ == "__main__":
+    main()
