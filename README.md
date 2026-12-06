@@ -4,6 +4,14 @@
 
 LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D shape `(num_rows, num_cols)` (with 1D arrays as `num_cols = 1`, and interleaved multi-channel data as `num_cols = num_channels`). It encodes each chunk into a self-describing, variable-size byte buffer. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 
+## Roadmap
+
+- ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction
+- ⬜ Generalize the compression method to multi-dimensional integer and floating-point (lossless up to rounding) dtypes, including `NaN`/nodata handling
+- ⬜ Port the codec to Rust
+- ⬜ Formally verify lossless reversibility (`decode(encode(x)) == x`)
+- ⬜ Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs)
+
 ## Compression Method
 
 Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\_rows}, \text{num\_cols})$ with elements $s[i, c]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the chunk:
@@ -84,13 +92,6 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 ```sh
 make test
 ```
-
-## Roadmap
-
-1. Finalize the compression method and support general multi-dimensional integer and floating-point (lossless up to rounding) dtypes.
-2. Port the codec to Rust.
-3. Formally verify lossless reversibility (`decode(encode(x)) == x`).
-4. Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs).
 
 ## License
 
