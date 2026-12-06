@@ -4,7 +4,7 @@ mod npy;
 use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
 use lpcomp::{
     ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, MaskCoding, NodataValue,
-    OrderStrategy, ShadowMode, decode_array, encode_array,
+    OrderStrategy, ShadowMode, SubchunkPolicy, decode_array, encode_array,
 };
 use npy::{NpyArray, read_npy};
 use serde::Deserialize;
@@ -461,8 +461,31 @@ fn run_format_ablations(datasets: &[LoadedDataset]) {
 
     let variants: Vec<(&str, Box<dyn Fn(&mut EncodeConfig)>)> = vec![
         (
-            "Default (Q6, k0, sc16k, Auto, ChAuto, Kalm)",
+            "Default (Q4, k0, CorrSC16k, SpZ+Bg, Dec)",
             Box::new(|_| {}),
+        ),
+        (
+            "subchunk_policy = Symmetric (blind halving)",
+            Box::new(|c| c.subchunk_policy = SubchunkPolicy::Symmetric),
+        ),
+        (
+            "sparse_zero = false",
+            Box::new(|c| c.sparse_zero = false),
+        ),
+        (
+            "dominant_bg = false",
+            Box::new(|c| c.dominant_bg = false),
+        ),
+        (
+            "sparse_zero = false & dominant_bg = false",
+            Box::new(|c| {
+                c.sparse_zero = false;
+                c.dominant_bg = false;
+            }),
+        ),
+        (
+            "float_mode = TotalOrderTzSqueeze (no Dec)",
+            Box::new(|c| c.float_mode = FloatMode::TotalOrderTzSqueeze),
         ),
         (
             "coef_shift = Q4 (COEF_DIVISOR=16)",
@@ -595,10 +618,10 @@ fn run_format_ablations(datasets: &[LoadedDataset]) {
             fl_datasets.len()
         );
         println!(
-            "{:30} {:7} | {:>6} {:>6} {:>7} | {:>7} {:>7} {:>7}",
-            "Dataset", "Dtype", "TotOrd", "+Tz", "+Sqz", "BR(11)", "BR(7)", "UQuant"
+            "{:30} {:7} | {:>6} {:>6} {:>7} {:>7} | {:>7} {:>7} {:>7}",
+            "Dataset", "Dtype", "TotOrd", "+Tz", "+Sqz", "+Dec", "BR(11)", "BR(7)", "UQuant"
         );
-        println!("{}", "-".repeat(94));
+        println!("{}", "-".repeat(102));
         for ds in &fl_datasets {
             let raw_len = ds.arr.data.len();
             let eval = |fm: FloatMode| -> f64 {
@@ -614,12 +637,13 @@ fn run_format_ablations(datasets: &[LoadedDataset]) {
             };
             let step = range / 10000.0;
             println!(
-                "{:30} {:7} | {:>5.2}x {:>5.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:>6.2}x",
+                "{:30} {:7} | {:>5.2}x {:>5.2}x {:>6.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:>6.2}x",
                 ds.meta.name,
                 ds.arr.dtype.name(),
                 eval(FloatMode::TotalOrder),
                 eval(FloatMode::TotalOrderTz),
                 eval(FloatMode::TotalOrderTzSqueeze),
+                eval(FloatMode::TotalOrderDecimal),
                 eval(FloatMode::BitRound { keepbits: 11 }),
                 eval(FloatMode::BitRound { keepbits: 7 }),
                 eval(FloatMode::UniformQuant { step }),

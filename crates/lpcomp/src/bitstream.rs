@@ -33,16 +33,10 @@ impl BitWriter {
         self.bit_len().div_ceil(8)
     }
 
-    /// Write the low `nbits` (0..=64) of `value`, LSB first.
     #[inline]
-    pub fn write_bits(&mut self, value: u64, nbits: u32) {
-        debug_assert!(nbits <= 64);
+    fn write_bits_le56(&mut self, value: u64, nbits: u32) {
+        debug_assert!(nbits <= 56);
         if nbits == 0 {
-            return;
-        }
-        if nbits > 56 {
-            self.write_bits(value, 32);
-            self.write_bits(value >> 32, nbits - 32);
             return;
         }
         let mask = (1u64 << nbits) - 1;
@@ -52,6 +46,18 @@ impl BitWriter {
             self.out.push((self.acc & 0xff) as u8);
             self.acc >>= 8;
             self.nacc -= 8;
+        }
+    }
+
+    /// Write the low `nbits` (0..=64) of `value`, LSB first.
+    #[inline]
+    pub fn write_bits(&mut self, value: u64, nbits: u32) {
+        debug_assert!(nbits <= 64);
+        if nbits <= 56 {
+            self.write_bits_le56(value, nbits);
+        } else {
+            self.write_bits_le56(value, 32);
+            self.write_bits_le56(value >> 32, nbits - 32);
         }
     }
 
@@ -134,17 +140,11 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Read `nbits` (0..=64) LSB-first bits into the low bits of a `u64`.
     #[inline]
-    pub fn read_bits(&mut self, nbits: u32) -> Result<u64, LpcompError> {
-        debug_assert!(nbits <= 64);
+    fn read_bits_le56(&mut self, nbits: u32) -> Result<u64, LpcompError> {
+        debug_assert!(nbits <= 56);
         if nbits == 0 {
             return Ok(0);
-        }
-        if nbits > 56 {
-            let lo = self.read_bits(32)?;
-            let hi = self.read_bits(nbits - 32)?;
-            return Ok(lo | (hi << 32));
         }
         if self.nacc < nbits {
             self.refill();
@@ -158,6 +158,19 @@ impl<'a> BitReader<'a> {
         self.nacc -= nbits;
         self.bits_read += nbits as usize;
         Ok(val)
+    }
+
+    /// Read `nbits` (0..=64) LSB-first bits into the low bits of a `u64`.
+    #[inline]
+    pub fn read_bits(&mut self, nbits: u32) -> Result<u64, LpcompError> {
+        debug_assert!(nbits <= 64);
+        if nbits <= 56 {
+            self.read_bits_le56(nbits)
+        } else {
+            let lo = self.read_bits_le56(32)?;
+            let hi = self.read_bits_le56(nbits - 32)?;
+            Ok(lo | (hi << 32))
+        }
     }
 
     #[inline]

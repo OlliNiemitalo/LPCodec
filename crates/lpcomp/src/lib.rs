@@ -14,8 +14,8 @@ pub use error::LpcompError;
 pub use float_map::FloatMode;
 pub use mask::MaskCoding;
 pub use nd::{
-    ChannelMode, DecodedArray, DeltaPolicy, EncodeConfig, EncodeStats, compute_subchunk_shape,
-    decode_array, encode_array,
+    ChannelMode, DecodedArray, DeltaPolicy, EncodeConfig, EncodeStats, SubchunkPolicy,
+    compute_subchunk_shape, compute_subchunk_shape_corr_aware, decode_array, encode_array,
 };
 pub use order::{DimPlan, OrderStrategy};
 pub use predictor::ShadowMode;

@@ -439,3 +439,130 @@ fn smooth_quadratic_curve_with_jump_and_nodata() {
         raw.len() as f64 / enc.len() as f64
     );
 }
+
+#[test]
+fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
+    // 1. Zero-dimension with huge trailing dims must NOT overflow stride computation.
+    let mut w = BitWriter::new();
+    w.write_aligned_bytes(b"LPC0");
+    w.write_bits(Dtype::I16.to_id() as u64, 4);
+    w.write_bits(4, 4); // ndim = 4
+    w.write_bits(0, 2); // nodata = None
+    w.write_bits(5, 4); // coef_shift = 6
+    w.write_bits(0, 6); // k_min = 0
+    w.write_bits(0, 2); // shadow_mode
+    w.write_bit(false);
+    w.write_bit(false);
+    w.write_bit(false);
+    // shape = [0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]
+    w.write_bits(0, 32);
+    w.write_bits(0xffff_ffff, 32);
+    w.write_bits(0xffff_ffff, 32);
+    w.write_bits(0xffff_ffff, 32);
+    // sc_shape = [1, 1, 1, 1]
+    for _ in 0..4 {
+        w.write_bits(1, 32);
+    }
+    for d in 0..4 {
+        w.write_bits(d, 4);
+    }
+    w.write_bits(4, 4);
+    for _ in 0..4 {
+        w.write_bits(1, 4);
+    }
+    let crafted_zero = w.finish();
+    let dec = decode_array(&crafted_zero, 1024).expect("zero-elem array should decode safely");
+    assert!(dec.data.is_empty());
+
+    // 2. Crafted tile-bomb: shape = [100_000], sc_shape = [1], truncated payload -> immediate Err.
+    let mut w2 = BitWriter::new();
+    w2.write_aligned_bytes(b"LPC0");
+    w2.write_bits(Dtype::U8.to_id() as u64, 4);
+    w2.write_bits(1, 4);
+    w2.write_bits(0, 2);
+    w2.write_bits(3, 4);
+    w2.write_bits(0, 6);
+    w2.write_bits(0, 2);
+    w2.write_bit(false);
+    w2.write_bit(false);
+    w2.write_bit(false);
+    w2.write_bits(100_000, 32);
+    w2.write_bits(1, 32);
+    w2.write_bits(0, 4);
+    w2.write_bits(1, 4);
+    w2.write_bits(1, 4);
+    let crafted_bomb = w2.finish();
+    assert!(matches!(
+        decode_array(&crafted_bomb, 1_000_000),
+        Err(LpcompError::TruncatedInput)
+    ));
+
+    // 3. BitRound near f32::MAX / f64::MAX must stay finite (never overflow to +-Inf).
+    let f32_max_vals = [f32::MAX, -f32::MAX, f32::MAX * 0.9999999, f32::INFINITY];
+    let raw_f32: Vec<u8> = f32_max_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cfg = EncodeConfig {
+        float_mode: FloatMode::BitRound { keepbits: 8 },
+        ..EncodeConfig::default()
+    };
+    let (enc, _) = encode_array(&raw_f32, Dtype::F32, &[4], &cfg).unwrap();
+    let dec = decode_array(&enc, 4).unwrap();
+    for i in 0..3 {
+        let got = f32::from_le_bytes(dec.data[i * 4..i * 4 + 4].try_into().unwrap());
+        assert!(got.is_finite(), "BitRound overflowed finite f32[{i}] to {got}");
+    }
+    let got_inf = f32::from_le_bytes(dec.data[12..16].try_into().unwrap());
+    assert!(got_inf.is_infinite() && got_inf.is_sign_positive());
+
+    // 4. Post-mapped constant BitRound block uses SC_MODE_CONSTANT.
+    let near_const: Vec<u8> = (0..64)
+        .map(|i| 100.0f32 + (i as f32) * 1e-6)
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (enc_c, stats_c) = encode_array(&near_const, Dtype::F32, &[64], &cfg).unwrap();
+    assert_eq!(stats_c.mode_constant, 1);
+    let _ = decode_array(&enc_c, 64).unwrap();
+}
+
+#[test]
+fn soft_ieee_mul_matches_hardware_and_decimal_float_bit_exact() {
+    use lpcomp::float_map::soft_ieee_mul_i64;
+
+    // Verify FPU-free soft_ieee_mul_i64 matches hardware IEEE 754 bit-for-bit across scales & ints.
+    for &scale in &[1e-1f64, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 5e-4, 2.5e-3] {
+        let sbits64 = scale.to_bits();
+        let sbits32 = (scale as f32).to_bits() as u64;
+        for q in -2000i64..=2000 {
+            let hw64 = ((q as f64) * scale).to_bits();
+            let sw64 = soft_ieee_mul_i64(q, sbits64, Dtype::F64);
+            assert_eq!(sw64, hw64, "f64 mismatch q={q} scale={scale}");
+
+            let hw32 = ((q as f32) * (scale as f32)).to_bits() as u64;
+            let sw32 = soft_ieee_mul_i64(q, sbits32, Dtype::F32);
+            assert_eq!(sw32, hw32, "f32 mismatch q={q} scale={scale}");
+        }
+    }
+
+    // Bit-exact roundtrip on decimal-scaled f64 with NaN, -0.0, +0.0, and 1-ULP perturbations!
+    let shape = [8, 16];
+    let n = 128usize;
+    let mut raw = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let bits: u64 = if i % 17 == 0 {
+            f64::NAN.to_bits()
+        } else if i == 5 {
+            (-0.0f64).to_bits()
+        } else {
+            let base = (((i as i64) * 3 - 150) as f64 * 1e-4).to_bits();
+            if i == 11 { base.wrapping_add(1) } else { base }
+        };
+        raw.extend_from_slice(&bits.to_le_bytes());
+    }
+    let cfg = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        float_mode: FloatMode::TotalOrderDecimal,
+        ..EncodeConfig::default()
+    };
+    let (enc, _) = encode_array(&raw, Dtype::F64, &shape, &cfg).unwrap();
+    let dec = decode_array(&enc, n).unwrap();
+    assert_eq!(dec.data, raw, "TotalOrderDecimal bit-exact roundtrip mismatch");
+}

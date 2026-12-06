@@ -28,16 +28,16 @@ The repository contains:
 ### Multi-Dimensional Rust Codec (`crates/lpcomp`, experimental `LPC0`)
 
 1. **L1-sized ND sub-chunking & axis ordering**:
-   - Each array chunk is partitioned into smaller ND rectangular sub-chunks so predictor parameters, validity masks, and entropy parameters adapt locally while staying cache-resident and independently decodable.
-   - Sub-chunks traverse axes in a configurable or automatically selected permutation (ranking smooth spatial/temporal/spectral axes ahead of short or uncorrelated axes).
-2. **`NaN` / `nodata` separation & block shortcuts**:
-   - All-`nodata` and constant sub-chunks short-circuit into compact headers; partial `nodata` masks are coded with adaptive raw bits, run-length coding, or stride-XOR run-length coding.
-   - Valid values are mapped deterministically into signed integers (including `uW` sign-bit shift and bit-exact IEEE 754 `totalOrder` + trailing-zero stripping + exponent dead-zone squeeze for `f32`/`f64`, with optional `BitRound` or uniform $\Delta$ pre-quantization).
+   - Each array chunk is partitioned into smaller ND rectangular sub-chunks using correlation-aware sizing (keeping smooth axes longer and shrinking uncorrelated axes toward `1`) so predictor parameters, validity masks, and entropy parameters adapt locally while staying cache-resident and independently decodable.
+   - Sub-chunks traverse axes in a configurable or automatically selected permutation (`GreedyCorr`, `GreedyForward`, or `Exhaustive`), ranking smooth spatial/temporal/spectral axes ahead of short or uncorrelated axes.
+2. **`NaN` / `nodata` separation, dominant-background pre-masking & float mapping**:
+   - All-`nodata` and constant sub-chunks short-circuit into compact headers; partial `nodata` masks and optional dominant-background (`>50%` majority value) masks are coded with adaptive raw bits, run-length coding, or stride-XOR run-length coding.
+   - Valid values are mapped deterministically into signed integers (including `uW` sign-bit shift, bit-exact IEEE 754 `totalOrder` + trailing-zero stripping + exponent dead-zone squeeze, and FPU-free bit-exact decimal-scale decomposition `soft_ieee_mul(q, scale_bits) + ulp_err` for `f32`/`f64`, plus optional bounded-error `BitRound` or uniform $\Delta$ pre-quantization).
 3. **Sequential dimension cascade**:
-   - Undifferentiated anchor slices are peeled once per fiber using **Anchor + wrapping first-order delta + stabilized 2nd-order LP**, recursively compressing faces and edges down to a single scalar corner.
-   - Already-differentiated residual layers pass through causal 1D **AR(2)** predictors (or per-slice cross-channel gains on short trailing axes) fitted via complete-tuple ordinary least squares (OLS) and clamped strictly inside the discrete fixed-point stability triangle.
-4. **Bounded signed subexponential entropy coding & raw fallback**:
-   - Valid residuals are coded with a bounded, signed two's-complement variant of **Howard & Vitter's subexponential code** (*Fast Progressive Lossless Image Compression*, IS&T/SPIE Vol. 2186, 1994, Section 4, Table 2) with exact convex optimization of parameter $k \in \{k_{\min}, \dots, W - 1\}$.
+   - Undifferentiated anchor slices are peeled once per fiber using **Anchor + wrapping first-order delta + stabilized Q4 2nd-order LP** (including exact 2nd-order difference support), recursively compressing faces and edges down to a single scalar corner.
+   - Already-differentiated residual layers pass through causal 1D **AR(2)** predictors (or per-slice cross-channel gains on short trailing axes) fitted via complete-tuple ordinary least squares (OLS) and clamped inside the discrete fixed-point stability triangle.
+4. **Bounded signed subexponential entropy coding, sparse-zero mode & raw fallback**:
+   - Valid residuals are coded with a bounded, signed two's-complement variant of **Howard & Vitter's subexponential code** (*Fast Progressive Lossless Image Compression*, IS&T/SPIE Vol. 2186, 1994, Section 4, Table 2) with exact convex optimization of parameter $k \in \{k_{\min}, \dots, W - 1\}$, plus table-free per-layer sparse-zero mask coding for sub-1-bit/sample layers.
    - Any sub-chunk whose compressed representation exceeds raw element storage falls back to uncompressed `SC_MODE_RAW`.
 
 ### Legacy 2D `int16` C++ Baseline (`src/`)

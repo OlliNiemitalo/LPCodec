@@ -282,40 +282,38 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 
 ## 8. Audit & Empirical Findings on the `LPC0` Rust Prototype
 
-Initial corpus-wide runs of [crates/lpcomp](./crates/lpcomp) (`2.10x` weighted / `2.51x` geomean vs. `1.93x` / `2.36x` for Pcodec level 8 and `1.76x` / `2.09x` for ByteShuffle+Zstd) validate the ND cascade architecture, while code review and outlier analysis highlight specific items to address before freezing `LPC1`:
+Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162.5 MB, 1D–5D, 100% bit-exact verified) progressed from `2.10x` weighted / `2.51x` geomean to **`2.20x` weighted / `2.77x` geomean** (vs. `1.93x` / `2.36x` for Pcodec level 8, `1.76x` / `2.09x` for ByteShuffle+Zstd3, `1.67x` / `1.93x` for 8 KiB MSB BitShuffle+Zstd3, and `1.52x` / `1.85x` for raw Zstd3; single-threaded `27.9` MB/s encode, `91.1` MB/s decode).
 
 ### 8.1 Bugs, Untrusted-Input Safety & Verus-Readiness Gaps
 
-1. **Zero-dimension stride overflow & tile-allocation DoS on untrusted headers:**
-   - In `dtype::checked_num_elements`, left-to-right multiplication turns `0` on a leading zero dimension (e.g., `shape = [0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]`), returning `Ok(0) <= max_elements`. Subsequent right-to-left multiplication in `order::compute_strides` overflows `usize` and panics.
-   - Similarly, a crafted header with `shape = [max_elements]` and `sc_shape = [1]` causes `enumerate_subchunks` to eagerly allocate `max_elements` heap `(Vec<usize>, Vec<usize>)` pairs from a ~24-byte input before reading any sub-chunk payload.
-   - **Remedies:** Short-circuit zero-element shapes immediately (or check suffix products), clamp `sc_shape[d] = sc_shape[d].min(shape[d])`, and step sub-chunk grid coordinates lazily without pre-allocating a `Vec` of tiles.
-2. **`BitRound` exponent overflow near `MAX` finite floats (`float_map::bitround_raw`):**
-   - Adding the nearest-even rounding bias to values near `f32::MAX` / `f64::MAX` can carry out of the mantissa into `exp == exp_mask`, turning a finite value into `±Inf` ($\infty$ relative error). Clamp mantissa-rounding overflow to the maximum rounded finite bit pattern.
-3. **`DeltaPolicy::Auto` anchor mis-pricing & `SC_MODE_CONSTANT` in bounded-error modes:**
-   - In `encode_subchunk_lp_body`, `DeltaPolicy::Auto` estimates the future bit cost of `next_u` from the bit depths of *raw undifferentiated levels* (inflated by DC offsets or positive float exponents), rather than accounting for differentiation on Pass `p + 1`.
-   - `SC_MODE_CONSTANT` is currently skipped for `BitRound` / `UniformQuant`; checking constancy on the *post-mapped* valid values lets flat rounded blocks use `SC_MODE_CONSTANT`.
-4. **Verus-readiness idioms for `LPC1`:**
-   - Replace recursive `nbits > 56` splits in `BitWriter::write_bits` / `BitReader::read_bits` with non-recursive helpers; replace iterator/closure chains (`iter().product()`, `zip().filter()`) in core decode/encode paths with explicit `while` loops; and keep `UniformQuant` (which currently executes `(val as f64) * step` in `float_inverse`) factored outside the verified integer/bit-exact core so the TCB contains zero hardware FPU instructions.
+1. **Zero-dimension stride overflow & tile-allocation DoS on untrusted headers — ✅ fixed in `LPC0`:**
+   - `dtype::checked_num_elements` short-circuits any zero dimension immediately; `encode_array` and `decode_array` short-circuit `num_elems == 0` before computing strides; and `SubchunkGrid` steps ND tiles lazily with clamped `sc_shape[d] = sc_shape[d].max(1).min(shape[d])` (no eager tile `Vec` allocation). Covered by regression tests in `crates/lpcomp/tests/roundtrip.rs`.
+2. **`BitRound` exponent overflow near `MAX` finite floats (`float_map::bitround_raw`) — ✅ fixed in `LPC0`:**
+   - Finite mantissa-rounding carries that reach `exp == exp_mask` are clamped back to the maximum rounded finite bit pattern (never promoting finite values to `±Inf`).
+3. **`DeltaPolicy::Auto` anchor mis-pricing & `SC_MODE_CONSTANT` in bounded-error modes — ✅ fixed in `LPC0`:**
+   - `DeltaPolicy::Auto` estimates `next_u`'s future bit cost after first-order differentiation along Pass `p + 1`, and `SC_MODE_CONSTANT` checks post-mapped valid values so flat `BitRound` / `UniformQuant` blocks emit constant headers.
+4. **Verus-readiness idioms remaining for `LPC1`:**
+   - Non-recursive `nbits > 56` splits (`write_bits_le56` / `read_bits_le56`) are in place; before freezing `LPC1`, replace remaining iterator/closure chains (`iter().product()`, `zip().filter()`) in core decode/encode paths with explicit `while` loops and factor `UniformQuant` (which executes `(val as f64) * step`) outside the verified integer/bit-exact core so the TCB contains zero hardware FPU instructions.
 
-### 8.2 Algorithmic & Format Opportunities Exposed by Corpus Outliers
+### 8.2 Algorithmic & Format Ablations on Corpus Outliers
 
-1. **Bit-exact decimal / scale-factor float sub-mode (`noaa_ssh_sla_3d`: `1.32x` vs. `5.92x` Pco8, `9.07x` UQuant):**
-   - Many scientific `f32`/`f64` arrays (such as `noaa_ssh_sla_3d`, where `(round(x * 1e4) * 1e-4).to_bits() == x.to_bits()` holds on **100%** of finite samples) originate from unpacked integer `q * scale + offset` products (`1e-4`, `1e-3`, `1e-2`, `0.1`). Because `1/10000` is non-terminating in binary, all 52 `f64` mantissa bits carry pseudo-random rounding bits under `TotalOrderTzSqueeze`, whereas `Pco` recovers `q` via `FloatMult`.
-   - **100% bit-exact, FPU-free design:** Detect candidate decimal/linear scale `scale_bits` per chunk/sub-chunk, encode integer `q[i]` via the standard LPComp cascade, reconstruct `hat_bits = soft_ieee_mul(q[i], scale_bits)` using pure `u64`/`u128` integer IEEE-754 rounding (zero hardware FPU), and emit `ulp_err[i] = total_order(bits[i]) - total_order(hat_bits)` (with a 1-bit `all_ulp_zero` flag when exact everywhere). Verus reversibility reduces to `total_order` group addition regardless of `hat_bits`, while lifting decimal-scaled `f64` arrays from `~1.3x` to `~9x`.
-2. **Correlation-aware sub-chunk shaping (`nd::compute_subchunk_shape`):**
-   - Blindly halving the longest axis before inspecting axis smoothness slices ultra-smooth spectral/temporal axes into tiny fragments (e.g., `cris_fs_lwir_4d` `[16, 9, 30, 717] -> [8, 9, 15, 12]`, turning `1/12` of the 717-channel spectrum into anchors) while spending L1 budget on uncorrelated axes (e.g., `tessera_embeddings_4d` $\rho_c = 0.03$ or `wb2_ifs_ens_5d` ensemble `member = 8`).
-   - Sizing sub-chunks *after* a cheap strided lag-1 correlation probe — shrinking uncorrelated axes toward `1` and keeping high-$\rho$ axes at length $\ge 32\text{–}64$ — improves both anchor overhead and OLS sample support.
-3. **Table-free sparse-zero / dominant-background mode (< 1 bit/sample without V2V tables):**
-   - On sparse precipitation (`goes18_abi_rrqpe_3d`, 69% exact `0`) and categorical masks (`hls_s30_fmask_3d`), symbol-by-symbol `subexp(k = 0)` hits its 1 bit/sample floor and LP rings across sharp `0 -> core` transitions.
-   - Reusing `mask.rs` (`Rlc` / `XorRlc`) to encode a binary `is_nonzero` residual mask (or dominant-value mask when $>60\%$ of valid samples equal a background value) breaks the 1 bit/sample barrier while preserving forward streaming and a tiny decoder TCB.
-4. **Heterogeneous axis placement & per-slice $k$ (`jason3_waveforms_2d`, `sentinel2_l2a_4d`, `hls_s30_sits_4d`):**
-   - `greedy_step_pass` does not model `ChannelMode` or `per_slice_k` during steps `0..ndim-2`, occasionally placing a 4-band multispectral axis second-to-last and disabling `Channel` gains + `k[c]` (currently restricted to `p + 1 == m` and `axis_len <= 16`).
-   - On `jason3_waveforms_2d` (`4096 × 104`), noise variance changes by orders of magnitude between thermal-noise pre-bins (`0..25`) and radar leading-edge peak bins (`28..45`); narrower sub-chunking or per-slice `k` along range bins prevents peak bins from inflating `k` across quiet bins.
-5. **Benchmark harness fidelity (`lpcomp-bench/src/baselines.rs`):**
-   - `bit_shuffle` currently transposes bitplanes across the entire multi-MB array LSB-first and omits `bit_unshuffle` during decode timing. Standard Blosc/Zarr `bitshuffle` transposes MSB-first in 8 KiB blocks (keeping neighboring elements' MSBs within Zstd's local match window) and includes unshuffle in decode throughput.
+1. **Bit-exact, FPU-free decimal / scale-factor float sub-mode (`FloatMode::TotalOrderDecimal`) — ✅ implemented & validated:**
+   - Implemented pure-integer `float_map::soft_ieee_mul_i64` (exact IEEE 754 round-to-nearest-even in `u64`/`u128`, verified bit-for-bit against hardware `f32`/`f64` across 64,016 test pairs) with `totalOrder` ULP residual coding (0 ULP bits when `all_ulp_zero = true`).
+   - **Critical detection guard:** Require `>= 90%` exact `0`-ULP probe hits and strict width reduction vs. `TotalOrderTz` (`q_bits + 6 < w - tz`); without this, coarse `f32` ULPs (`~1.2e-7` near `1.0`) or `BitRound`-groomed floats (`tz = 12`) false-trigger `DecimalScale` and pay extra ULP bits.
+   - **Result:** Lifts `noaa_ssh_sla_3d` (`float64`, `1e-4` scale) from `1.32x` $\to$ **`7.71x`** (+30% over Pcodec-8's `5.92x`, 100% bit-exact, zero FPU) with zero regression on non-decimal float arrays (`cmip6_ocean_thetao_bitround_4d` `11.05x`, `tessera_scales_3d` `1.43x`, `cris_fs_lwir_4d` `1.69x`).
+2. **Correlation-aware sub-chunk shaping (`SubchunkPolicy::CorrelationAware`) — ✅ implemented & validated:**
+   - Fast strided lag-1 Pearson probe (`probe_axis_correlations`) shrinks uncorrelated axes ($\lvert\rho_d\rvert < 0.15$) toward `1` while keeping high-$\rho$ axes longer and protecting short correlated channel axes ($\le 8$, $\lvert\rho_d\rvert \ge 0.20$).
+   - **Result:** Lifts `openneuro_fmri_bold_4d` (14.5 MB) from `2.60x` $\to$ **`2.77x`** (capturing the global 2D flattening gain inside Full 4D) and improves corpus geomean from `2.724x` (`Symmetric`) to `2.762x` (`CorrelationAware`).
+3. **Table-free sparse-zero & dominant-background coding (`sparse_zero`, `dominant_bg`) — ✅ implemented & validated:**
+   - Per-layer `sparse_zero` reuses `mask.rs` (`Rlc` / `XorRlc`) + `best_signed_subexp_k` + bijective `v > 0 -> v - 1` shift (plus a 2-bit all-zero layer shortcut); sub-chunk `dominant_bg` uses $O(n)$, $O(1)$-memory Boyer-Moore majority vote to pre-mask $>50\%$ background values before LP, preventing LP ringing across `0 -> core` boundaries.
+   - **Result:** Lifts `goes18_abi_rrqpe_3d` (`69%` exact `0`) from `2.29x` $\to$ **`3.58x`** (beating ByteShuffle+Zstd `3.46x` and Pcodec-8 `3.56x`) and `hls_s30_fmask_3d` from `4.91x` $\to$ **`10.13x`** (`0.79` bits/element — breaking the 1 bit/sample floor without V2V tables).
+4. **Remaining pre-freeze opportunities:**
+   - *Heterogeneous axis placement & per-slice $k$ (`jason3_waveforms_2d`, `sentinel2_l2a_4d`, `hls_s30_sits_4d`):* Extending per-slice `k` beyond `axis_len <= 16` (or banded `k` along range gates for `jason3_waveforms_2d` `2.06x` vs. Pco8 `2.40x`) and modeling `ChannelMode` earlier in `greedy_step_pass`.
+   - *Automated flattening selection:* Extending `OrderStrategy` to optionally fold weakly correlated geometric axes when beneficial (e.g., `cris_fs_lwir_4d` `1.75x` under `([0*1*2], 3)`).
+5. **Benchmark harness fidelity (`lpcomp-bench/src/baselines.rs`) — ✅ fixed:**
+   - Updated `bit_shuffle` to standard Blosc/Zarr 8 KiB-blocked MSB-first bitplanes and added round-trip-verified `bit_unshuffle` to decode timing.
 
-### 8.3 Pre-Freeze Simplifications Supported by Ablation Data
+### 8.3 Pre-Freeze Simplifications Confirmed by Ablation Data
 
-- **`coef_shift = Q4` (`COEF_DIVISOR = 16`) consistently slightly outperforms `Q5`, `Q6`, and `Q8`** across both integer and floating-point subsets — saving coefficient header bits with no loss in prediction accuracy and keeping fixed-point products narrower.
-- **`ShadowMode::ZeroReset` matches or slightly outperforms `FreeRunDamped` and `FreeRunKalman`** across the corpus (e.g., avoiding coastal/cloud-edge slope overshoot across land/bathymetry gaps in `cmip6_ocean_thetao_bitround_4d` and `hls_s30_sits_clear_4d`), while eliminating `i128` divisions in `DeltaAr2State` and `Ar2State` — making it a strong candidate to simplify both hot loops and the `LPC1` Verus proof if further ablations confirm no regression.
+- **`coef_shift = Q4` (`COEF_DIVISOR = 16`) is now the default** and consistently outperforms `Q5`, `Q6`, and `Q8` (`2.189x` / `2.762x` vs. `2.186x` / `2.756x` at `Q8`) while keeping fixed-point products narrower and coefficient headers smaller.
+- **`ShadowMode::ZeroReset` is now the default**: across all 18 `nodata` datasets it matches or outperforms `FreeRunDamped` and `FreeRunKalman` on 17/18 arrays (`hls_s30_fmask_3d` `10.13x` vs `10.05x`, `cmip6_ocean_thetao_bitround_4d` `11.05x`, `hls_s30_sits_clear_4d` `3.61x` vs `3.60x`) while eliminating `i128` divisions in `DeltaAr2State` / `Ar2State` and lifting aggregate decode throughput from `84.1` $\to$ `91.1 MB/s`.

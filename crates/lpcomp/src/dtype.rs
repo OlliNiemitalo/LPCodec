@@ -237,11 +237,24 @@ pub fn int_signed_to_raw(dtype: Dtype, val: i64) -> u64 {
 
 /// Compute total number of elements in `shape`, returning an error on overflow.
 pub fn checked_num_elements(shape: &[usize]) -> Result<usize, LpcompError> {
+    let mut has_zero = false;
+    let mut i = 0;
+    while i < shape.len() {
+        if shape[i] == 0 {
+            has_zero = true;
+        }
+        i += 1;
+    }
+    if has_zero {
+        return Ok(0);
+    }
     let mut n = 1usize;
-    for &d in shape {
+    let mut j = 0;
+    while j < shape.len() {
         n = n
-            .checked_mul(d)
+            .checked_mul(shape[j])
             .ok_or(LpcompError::InvalidHeader("shape element count overflow"))?;
+        j += 1;
     }
     Ok(n)
 }

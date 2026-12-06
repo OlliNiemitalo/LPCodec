@@ -39,26 +39,86 @@ pub fn byte_unshuffle(src: &[u8], elem_bytes: usize) -> Vec<u8> {
     dst
 }
 
-/// Standard bitshuffle across `n` elements of `elem_bytes` bytes (grouped into `8 * elem_bytes` bitplanes).
+/// Standard Blosc/Zarr 8 KiB-blocked MSB-first bitshuffle.
 pub fn bit_shuffle(src: &[u8], elem_bytes: usize) -> Vec<u8> {
-    let n = src.len() / elem_bytes;
+    const BLOCK_BYTES: usize = 8192;
     let total_bits = elem_bytes * 8;
-    let plane_bytes = n.div_ceil(8);
-    let mut dst = vec![0u8; total_bits * plane_bytes];
-    for i in 0..n {
-        let byte_idx = i >> 3;
-        let bit_pos = (i & 7) as u8;
-        let base = i * elem_bytes;
-        for eb in 0..elem_bytes {
-            let mut v = src[base + eb];
-            for b in 0..8 {
-                if (v & 1) != 0 {
-                    let plane = eb * 8 + b;
-                    dst[plane * plane_bytes + byte_idx] |= 1u8 << bit_pos;
+    let elems_per_block = (BLOCK_BYTES / elem_bytes).max(8) & !7;
+    let n_total = src.len() / elem_bytes;
+    let mut dst = Vec::with_capacity(src.len() + total_bits);
+
+    let mut start = 0usize;
+    while start < n_total {
+        let count = (n_total - start).min(elems_per_block);
+        let full8 = count & !7;
+        let plane_bytes = full8 / 8;
+        let base_out = dst.len();
+        dst.resize(base_out + total_bits * plane_bytes, 0);
+
+        // MSB-first bitplanes (plane 0 = MSB of most-significant byte in LE element).
+        for i in 0..full8 {
+            let byte_idx = i >> 3;
+            let bit_shift = 7 - (i & 7);
+            let elem_off = (start + i) * elem_bytes;
+            for eb in 0..elem_bytes {
+                let v = src[elem_off + (elem_bytes - 1 - eb)];
+                for b in 0..8 {
+                    let bit = (v >> (7 - b)) & 1;
+                    if bit != 0 {
+                        let plane = eb * 8 + b;
+                        dst[base_out + plane * plane_bytes + byte_idx] |= 1u8 << bit_shift;
+                    }
                 }
-                v >>= 1;
             }
         }
+        // Tail elements (< 8) stored unshuffled at end of block (standard bitshuffle convention).
+        if full8 < count {
+            let tail_off = (start + full8) * elem_bytes;
+            let tail_len = (count - full8) * elem_bytes;
+            dst.extend_from_slice(&src[tail_off..tail_off + tail_len]);
+        }
+        start += count;
+    }
+    dst
+}
+
+/// Inverse of `bit_shuffle`.
+pub fn bit_unshuffle(src: &[u8], n_total: usize, elem_bytes: usize) -> Vec<u8> {
+    const BLOCK_BYTES: usize = 8192;
+    let total_bits = elem_bytes * 8;
+    let elems_per_block = (BLOCK_BYTES / elem_bytes).max(8) & !7;
+    let mut dst = vec![0u8; n_total * elem_bytes];
+
+    let mut start = 0usize;
+    let mut in_pos = 0usize;
+    while start < n_total {
+        let count = (n_total - start).min(elems_per_block);
+        let full8 = count & !7;
+        let plane_bytes = full8 / 8;
+        let block_in = &src[in_pos..in_pos + total_bits * plane_bytes];
+        in_pos += total_bits * plane_bytes;
+
+        for i in 0..full8 {
+            let byte_idx = i >> 3;
+            let bit_shift = 7 - (i & 7);
+            let elem_off = (start + i) * elem_bytes;
+            for eb in 0..elem_bytes {
+                let mut byte_val = 0u8;
+                for b in 0..8 {
+                    let plane = eb * 8 + b;
+                    let bit = (block_in[plane * plane_bytes + byte_idx] >> bit_shift) & 1;
+                    byte_val |= bit << (7 - b);
+                }
+                dst[elem_off + (elem_bytes - 1 - eb)] = byte_val;
+            }
+        }
+        if full8 < count {
+            let tail_len = (count - full8) * elem_bytes;
+            let tail_off = (start + full8) * elem_bytes;
+            dst[tail_off..tail_off + tail_len].copy_from_slice(&src[in_pos..in_pos + tail_len]);
+            in_pos += tail_len;
+        }
+        start += count;
     }
     dst
 }
@@ -100,14 +160,17 @@ pub fn bench_zstd_byte_shuffle(data: &[u8], elem_bytes: usize, level: i32) -> Ba
 }
 
 pub fn bench_zstd_bit_shuffle(data: &[u8], elem_bytes: usize, level: i32) -> BaselineResult {
+    let n_elems = data.len() / elem_bytes;
     let t0 = Instant::now();
     let shuf = bit_shuffle(data, elem_bytes);
     let enc = zstd::bulk::compress(&shuf, level).expect("zstd compress");
     let enc_s = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
-    let _dec_shuf = zstd::bulk::decompress(&enc, shuf.len()).expect("zstd decompress");
+    let dec_shuf = zstd::bulk::decompress(&enc, shuf.len()).expect("zstd decompress");
+    let dec = bit_unshuffle(&dec_shuf, n_elems, elem_bytes);
     let dec_s = t1.elapsed().as_secs_f64();
+    assert_eq!(dec, data, "bit_unshuffle roundtrip mismatch");
 
     BaselineResult {
         bytes: enc.len(),
