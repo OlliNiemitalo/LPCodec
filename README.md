@@ -2,7 +2,12 @@
 
 > **Status: Experimental / Work in progress.** The compression method, encoded chunk format, and API are under active development and are not yet frozen. Data encoded with one revision may not decode with another.
 
-LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D shape `(num_rows, num_cols)` (with 1D arrays as `num_cols = 1`, and interleaved multi-channel data as `num_cols = num_channels`). It encodes each chunk into a self-describing, variable-size byte buffer. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
+LPComp is a linear-predictive array chunk codec targeting multidimensional scientific, remote-sensing, and medical datasets (such as Zarr chunks). Each array chunk is compressed into a self-describing, variable-size byte buffer with a strict uncompressed fallback bound. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
+
+The repository contains:
+- **[crates/lpcomp](crates/lpcomp)** — zero-dependency Rust codec generalizing LPComp to arbitrary $n$-D shapes, integer (`i8`–`u64`) and floating-point (`f32`, `f64`) dtypes (bit-exact lossless and optional bounded-error modes), and `NaN`/`nodata` masks;
+- **[crates/lpcomp-bench](crates/lpcomp-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D evaluation suite;
+- **[src/](src)** — frozen 2D `int16` C++/C prototype baseline.
 
 ## Roadmap
 
@@ -10,15 +15,32 @@ LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D
 - ✅ Curated 1D–5D evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
 - ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcomp](crates/lpcomp)) and benchmark/ablation CLI ([crates/lpcomp-bench](crates/lpcomp-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
 - ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream:
-  - ND sub-chunking and sequential dimension cascade (order-aware sub-chunk shaping, automated dimension-order selection via greedy heuristics & exhaustive combinatorics, flattened-dimension ablations, delta-once vs. per-axis delta, homogeneous vs. per-slice/channel modes)
-  - Arbitrary-width integers (`i8`–`u64`) and floating-point (`f32`/`f64`) — both bit-exact lossless (`to_bits()` reversible) and optional bounded-error modes (`keepbits` / uniform $\Delta$ quantization)
-  - `NaN`/`nodata` mask coding, latent shadow-state prediction across gaps, and missing-data-safe OLS fitting
-  - Entropy coding and predictor precision (`k_min = 0`, coefficient Q-precision, exact 2nd-order difference, constant/sparse/all-nodata block modes, bit-packing order)
+  - ND sub-chunking and sequential dimension cascade (correlation-aware sub-chunk shaping, automated dimension-order selection via greedy heuristics & exhaustive combinatorics, flattened-dimension ablations, delta-once vs. per-axis delta, homogeneous vs. heterogeneous per-slice/channel modes)
+  - Arbitrary-width integers (`i8`–`u64`) and floating-point (`f32`/`f64`) — bit-exact lossless (`to_bits()` reversible, including `tz` stripping, exponent dead-zone squeeze, and decimal/scale-factor float coding) and optional bounded-error modes (`keepbits` / uniform $\Delta$ quantization)
+  - `NaN`/`nodata` mask coding, latent state handling across gaps, and missing-data-safe complete-tuple OLS fitting
+  - Entropy coding and predictor precision (`k_min = 0`, coefficient Q-precision, exact 2nd-order difference, constant/all-nodata and sparse-zero/background block modes, bit-packing order)
 - ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Snapshot the parameterized research engine into `crates/lpcomp-lab` (`publish = false`), slim `crates/lpcomp` down to the frozen v1 format (`LPC1`) with a minimal decompressor specification (`spec.rs`), and formally verify lossless round-trip reversibility (`decode(encode(x)) == x`), strict `MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
 - ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution, effort presets) while keeping all Verus proofs green
 - ⬜ **Zarr integration & GitHub Releases**: Package `lpcomp` and `lpcomp-zarrs` ([zarrs](https://github.com/zarrs/zarrs) Zarr v3 / numcodecs), plus tagged GitHub Releases with Verus-gated CI, prebuilt CLI/C-ABI artifacts, checksums, and corpus benchmark summaries
 
 ## Compression Method
+
+### Multi-Dimensional Rust Codec (`crates/lpcomp`, experimental `LPC0`)
+
+1. **L1-sized ND sub-chunking & axis ordering**:
+   - Each array chunk is partitioned into smaller ND rectangular sub-chunks so predictor parameters, validity masks, and entropy parameters adapt locally while staying cache-resident and independently decodable.
+   - Sub-chunks traverse axes in a configurable or automatically selected permutation (ranking smooth spatial/temporal/spectral axes ahead of short or uncorrelated axes).
+2. **`NaN` / `nodata` separation & block shortcuts**:
+   - All-`nodata` and constant sub-chunks short-circuit into compact headers; partial `nodata` masks are coded with adaptive raw bits, run-length coding, or stride-XOR run-length coding.
+   - Valid values are mapped deterministically into signed integers (including `uW` sign-bit shift and bit-exact IEEE 754 `totalOrder` + trailing-zero stripping + exponent dead-zone squeeze for `f32`/`f64`, with optional `BitRound` or uniform $\Delta$ pre-quantization).
+3. **Sequential dimension cascade**:
+   - Undifferentiated anchor slices are peeled once per fiber using **Anchor + wrapping first-order delta + stabilized 2nd-order LP**, recursively compressing faces and edges down to a single scalar corner.
+   - Already-differentiated residual layers pass through causal 1D **AR(2)** predictors (or per-slice cross-channel gains on short trailing axes) fitted via complete-tuple ordinary least squares (OLS) and clamped strictly inside the discrete fixed-point stability triangle.
+4. **Bounded signed subexponential entropy coding & raw fallback**:
+   - Valid residuals are coded with a bounded, signed two's-complement variant of **Howard & Vitter's subexponential code** (*Fast Progressive Lossless Image Compression*, IS&T/SPIE Vol. 2186, 1994, Section 4, Table 2) with exact convex optimization of parameter $k \in \{k_{\min}, \dots, W - 1\}$.
+   - Any sub-chunk whose compressed representation exceeds raw element storage falls back to uncompressed `SC_MODE_RAW`.
+
+### Legacy 2D `int16` C++ Baseline (`src/`)
 
 Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\_rows}, \text{num\_cols})$ with elements $s[i, c]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the chunk:
 
@@ -34,7 +56,7 @@ Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\
    - Each recursive predictor pair $(c_{1,c}, c_{2,c})$ is stabilized by reciprocating any poles outside the unit circle (following [arXiv:2502.12300v1, Appendix A1](https://arxiv.org/html/2502.12300v1#A1)) before quantizing to Q4 fixed-point integers (`COEF_DIVISOR = 16`).
 
 3. **Residual entropy coding**:
-   - Wrapping 16-bit residuals $r[k, c] = (x[k, c] - \hat{x}[k, c]) \bmod 2^{16}$ ($2 \le k < N - 1$) are coded with a signed Exp-Golomb-like code parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
+   - Wrapping 16-bit residuals $r[k, c] = (x[k, c] - \hat{x}[k, c]) \bmod 2^{16}$ ($2 \le k < N - 1$) are coded with a bounded signed subexponential code ("Exp-Golomb-like" in `src/lpcomp-core.hpp`, matching Howard & Vitter 1994) parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
    - For each column, the exact bit-optimal $k_c$ is selected from its residual bit-depth histogram.
    - Per-column anchors ($s[0, c]$) and warmup deltas ($x[0, c], x[1, c]$) are coded with $k = 14$, and biased quantized coefficients ($c_{1,c} - 4$, $c_{2,c} + 8$, and $d_{0,c} - 8$ for $c \ge 1$) are coded with $k = 3$.
 
@@ -66,9 +88,9 @@ Because $n_b \ge 0$, the tail counts $A_k$ are monotonically non-decreasing as $
 
 $$\Delta(k - 1) - \Delta(k) = A_{k-2} - A_k = n_{k-1} + n_k \ge 0.$$
 
-Thus $B(k)$ is discretely convex in $k$. Starting from $B(15) = 16M$ and $A_{15} = n_{16}$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(16 - k_{\min})$ additions without multiplications (implemented in `bestExpGolombLikeParameter16`).
+Thus $B(k)$ is discretely convex in $k$. Starting from $B(15) = 16M$ and $A_{15} = n_{16}$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(16 - k_{\min})$ additions without multiplications (implemented in `bestExpGolombLikeParameter16`, and generalized to word width $W \in [1, 64]$ and $k_{\min} = 0$ in `lpcomp::subexp::best_signed_subexp_k`).
 
-## Encoded Chunk Format
+## Encoded Chunk Format (Legacy 2D `int16` Baseline)
 
 Bits are packed MSB-first into bytes, with zero-padding in any unused trailing bits of the final byte:
 
@@ -86,12 +108,15 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 
 ## API
 
-- **C++ (header-only)**: Include `src/lpcomp-core.hpp` (`namespace lpcomp`):
+- **Rust (`crates/lpcomp`)**:
+  - `lpcomp::encode_array(data, dtype, shape, &config)` — encodes a C-contiguous little-endian ND array buffer into `(Vec<u8>, EncodeStats)`
+  - `lpcomp::decode_array(encoded, max_elements)` — decodes an encoded chunk buffer into `DecodedArray { dtype, shape, data }`, enforcing `max_elements` before allocation
+- **C++ (legacy 2D `int16` header-only baseline)**: Include `src/lpcomp-core.hpp` (`namespace lpcomp`):
   - `maxEncodedBytes(numRows, numCols)` — maximum encoded buffer size in bytes
   - `decodedShape(src, srcBytes, numRows, numCols)` — reads chunk shape `(numRows, numCols)` from an encoded buffer
   - `LPCompEncoder::encode(src, numRows, numCols, dst, numBitsWritten = nullptr)` — returns encoded byte count
   - `LPCompDecoder::decode(src, srcBytes, dst, dstCapacity, numRows, numCols)` — returns `true` on success
-- **C wrapper**: Compile `liblpcomp-encoder.o` and `liblpcomp-decoder.o` and include `src/liblpcomp-encoder.h` and `src/liblpcomp-decoder.h` (`lpcomp_max_encoded_bytes`, `lpcomp_encode`, `lpcomp_decoded_shape`, `lpcomp_decode`).
+- **C wrapper (legacy 2D `int16` baseline)**: Compile `liblpcomp-encoder.o` and `liblpcomp-decoder.o` and include `src/liblpcomp-encoder.h` and `src/liblpcomp-decoder.h` (`lpcomp_max_encoded_bytes`, `lpcomp_encode`, `lpcomp_decoded_shape`, `lpcomp_decode`).
 
 ## Building and Testing
 
