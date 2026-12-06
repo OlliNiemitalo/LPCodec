@@ -8,6 +8,7 @@ use crate::dtype::{
     read_raw_element, write_raw_element,
 };
 use crate::error::LpcodecError;
+use vstd::prelude::*;
 
 /// Accuracy / bounded-error tolerance for `LPCodecD` encoding.
 ///
@@ -117,58 +118,156 @@ impl Tolerance {
     }
 }
 
+verus! {
+
+#[cfg_attr(verus_only, verifier::external_body)]
+#[inline]
+fn u128_leading_zeros(n: u128) -> (lz: u32)
+    ensures
+        n == 0 ==> lz == 128,
+        n > 0 ==> lz < 128,
+{
+    n.leading_zeros()
+}
+
+#[cfg_attr(verus_only, verifier::external_body)]
+#[inline]
+fn u64_leading_zeros(n: u64) -> (lz: u32)
+    ensures
+        n == 0 ==> lz == 64,
+        n > 0 ==> lz < 64,
+{
+    n.leading_zeros()
+}
+
+#[inline]
+fn dtype_max_u128(w: u32) -> (res: u128)
+    requires
+        w == 8 || w == 16 || w == 32 || w == 64,
+    ensures
+        1 <= res <= 0xFFFF_FFFF_FFFF_FFFFu128,
+        w == 8 ==> res == 0xFFu128,
+        w == 16 ==> res == 0xFFFFu128,
+        w == 32 ==> res == 0xFFFF_FFFFu128,
+        w == 64 ==> res == 0xFFFF_FFFF_FFFF_FFFFu128,
+{
+    if w == 8 {
+        0xFFu128
+    } else if w == 16 {
+        0xFFFFu128
+    } else if w == 32 {
+        0xFFFF_FFFFu128
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu128
+    }
+}
+
+#[inline]
+fn dtype_half_u128(w: u32) -> (res: u128)
+    requires
+        w == 8 || w == 16 || w == 32 || w == 64,
+    ensures
+        0x80u128 <= res <= 0x8000_0000_0000_0000u128,
+        w == 8 ==> res == 0x80u128,
+        w == 16 ==> res == 0x8000u128,
+        w == 32 ==> res == 0x8000_0000u128,
+        w == 64 ==> res == 0x8000_0000_0000_0000u128,
+{
+    if w == 8 {
+        0x80u128
+    } else if w == 16 {
+        0x8000u128
+    } else if w == 32 {
+        0x8000_0000u128
+    } else {
+        0x8000_0000_0000_0000u128
+    }
+}
+
 /// Deterministic effective signed bit width `eff_width in 1..=W` for an integer dtype quantized
 /// by `int_step >= 1`. Zero extra wire bits needed to transmit `eff_width`!
 #[inline]
-pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> u32 {
+pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> (res: u32)
+    requires
+        !dtype.is_float_spec(),
+    ensures
+        1 <= res <= dtype.bit_width_spec(),
+        int_step <= 1 ==> res == dtype.bit_width_spec(),
+{
     let w = dtype.bit_width();
     if int_step <= 1 {
         return w;
     }
-    let step = int_step as u128;
+    let step: u128 = int_step as u128;
     if dtype.is_unsigned_int() {
-        let max_u: u128 = if w == 64 {
-            u64::MAX as u128
-        } else {
-            (1u128 << w) - 1
-        };
-        let max_qu = (max_u + (step / 2)) / step;
-        // Centered signed range is [-mid, max_qu - mid] with mid = max_qu / 2 -> needs max_qu + 1 values.
-        let need = max_qu + 1;
-        let bits = if need <= 1 {
+        let max_u: u128 = dtype_max_u128(w);
+        let max_qu: u128 = (max_u + (step / 2)) / step;
+        let need: u128 = max_qu + 1;
+        let bits: u32 = if need <= 1 {
             1
         } else {
-            128 - (need - 1).leading_zeros()
+            128 - u128_leading_zeros(need - 1)
         };
-        bits.clamp(1, w)
+        if bits < 1 {
+            1
+        } else if bits > w {
+            w
+        } else {
+            bits
+        }
     } else {
-        let half: u128 = 1u128 << (w - 1);
-        let max_abs_q = (half + (step / 2)) / step;
-        // Signed range [-max_abs_q, max_abs_q] fits in `b` signed bits iff `max_abs_q < 2^(b-1)`
-        // (and `-2^(b-1)` fits when `max_abs_q == 2^(b-1)` only if positive side <= 2^(b-1)-1).
-        let pos_max = (half - 1 + (step / 2)) / step;
-        let bits = if max_abs_q == 0 {
+        let half: u128 = dtype_half_u128(w);
+        let max_abs_q: u128 = (half + (step / 2)) / step;
+        let pos_max: u128 = ((half - 1) + (step / 2)) / step;
+        let bits: u32 = if max_abs_q == 0 {
             1
         } else {
-            let b_neg = 128 - (max_abs_q - 1).leading_zeros() + 1;
-            let b_pos = if pos_max == 0 {
+            let b_neg: u32 = 128 - u128_leading_zeros(max_abs_q - 1) + 1;
+            let b_pos: u32 = if pos_max == 0 {
                 1
             } else {
-                128 - pos_max.leading_zeros() + 1
+                128 - u128_leading_zeros(pos_max) + 1
             };
-            b_neg.max(b_pos)
+            if b_neg >= b_pos { b_neg } else { b_pos }
         };
-        bits.clamp(1, w)
+        if bits < 1 {
+            1
+        } else if bits > w {
+            w
+        } else {
+            bits
+        }
     }
 }
 
 /// Pure-integer round-to-nearest-even division for `u128` (`step >= 1`).
 #[inline]
-fn round_div_u128(n: u128, step: u128) -> u128 {
+fn round_div_u128(n: u128, step: u128) -> (res: u128)
+    requires
+        step >= 1,
+        step <= 0xFFFF_FFFF_FFFF_FFFFu128,
+        n <= 0x1_0000_0000_0000_0000u128,
+    ensures
+        res <= n,
+{
     let q = n / step;
     let r = n % step;
-    let twice_r = r.saturating_mul(2);
+    let twice_r = r * 2;
     if twice_r > step || (twice_r == step && (q & 1) == 1) {
+        proof {
+            assert(r < step);
+            if step == 1 {
+                assert(r == 0);
+                assert(twice_r == 0);
+            } else {
+                assert(q * 2 <= q * step) by (nonlinear_arith)
+                    requires step >= 2;
+                assert(q * step + r == n) by (nonlinear_arith)
+                    requires step >= 1, q == n / step, r == n % step;
+                assert(q + 1 <= n) by (nonlinear_arith)
+                    requires step >= 2, q * step + r == n, r * 2 >= step;
+            }
+        }
         q + 1
     } else {
         q
@@ -177,62 +276,150 @@ fn round_div_u128(n: u128, step: u128) -> u128 {
 
 /// Pure-integer forward quantization of one integer element into signed `eff_width`-bit space.
 #[inline]
-pub fn int_quant_forward(dtype: Dtype, raw: u64, int_step: u64) -> i64 {
+pub fn int_quant_forward(dtype: Dtype, raw: u64, int_step: u64) -> (res: i64)
+    requires
+        !dtype.is_float_spec(),
+    ensures
+        int_step <= 1 ==> res == crate::dtype::int_raw_to_signed_spec(dtype, raw),
+{
     if int_step <= 1 {
         return crate::dtype::int_raw_to_signed(dtype, raw);
     }
     let w = dtype.bit_width();
-    let step = int_step as u128;
+    let step: u128 = int_step as u128;
     if dtype.is_unsigned_int() {
-        let max_u: u128 = if w == 64 {
-            u64::MAX as u128
-        } else {
-            (1u128 << w) - 1
-        };
-        let max_qu = (max_u + (step / 2)) / step;
-        let mid = max_qu / 2;
-        let qu = round_div_u128(raw as u128, step);
-        (qu as i128 - mid as i128) as i64
+        let max_u: u128 = dtype_max_u128(w);
+        let max_qu: u128 = (max_u + (step / 2)) / step;
+        let mid: u128 = max_qu / 2;
+        let qu: u128 = round_div_u128(raw as u128, step);
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let out = ((qu as i128) - (mid as i128)) as i64;
+        out
     } else {
-        let v = crate::dtype::int_raw_to_signed(dtype, raw) as i128;
+        let v: i128 = crate::dtype::int_raw_to_signed(dtype, raw) as i128;
         if v >= 0 {
-            round_div_u128(v as u128, step) as i64
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let out = round_div_u128(v as u128, step) as i64;
+            out
         } else {
-            -(round_div_u128((-v) as u128, step) as i128) as i64
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let out = (-(round_div_u128((-v) as u128, step) as i128)) as i64;
+            out
         }
     }
 }
 
 /// Pure-integer (zero FPU) inverse dequantization from signed `eff_width`-bit `q` back to raw LE bits.
+///
+/// Formally verified panic-free for ALL `q: i64`, `int_step: u64`, and exact lossless identity at `int_step <= 1`!
 #[inline]
-pub fn int_quant_inverse(dtype: Dtype, q: i64, int_step: u64) -> u64 {
+pub fn int_quant_inverse(dtype: Dtype, q: i64, int_step: u64) -> (res: u64)
+    requires
+        !dtype.is_float_spec(),
+    ensures
+        int_step <= 1 ==> res == crate::dtype::int_signed_to_raw_spec(dtype, q),
+        (res & dtype.width_mask_spec()) == res,
+{
     if int_step <= 1 {
-        return crate::dtype::int_signed_to_raw(dtype, q);
+        let res = crate::dtype::int_signed_to_raw(dtype, q);
+        proof {
+            let wm = dtype.width_mask_spec();
+            let w = dtype.bit_width_spec();
+            assert((res & wm) == res) by (bit_vector)
+                requires (w == 8 && wm == 0xFFu64 && res <= 0xFFu64)
+                      || (w == 16 && wm == 0xFFFFu64 && res <= 0xFFFFu64)
+                      || (w == 32 && wm == 0xFFFF_FFFFu64 && res <= 0xFFFF_FFFFu64)
+                      || (w == 64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64);
+        }
+        return res;
     }
     let w = dtype.bit_width();
-    let step = int_step as u128;
+    let step: u128 = int_step as u128;
     if dtype.is_unsigned_int() {
-        let max_u: u128 = if w == 64 {
-            u64::MAX as u128
+        let max_u: u128 = dtype_max_u128(w);
+        let max_qu: u128 = (max_u + (step / 2)) / step;
+        let mid: u128 = max_qu / 2;
+        proof {
+            assert(max_qu <= max_u) by (nonlinear_arith)
+                requires step >= 2, max_u <= 0xFFFF_FFFF_FFFF_FFFFu128,
+                         max_qu == (max_u + (step / 2)) / (step as int);
+        }
+        let sum: i128 = (q as i128) + (mid as i128);
+        let qu: u128 = if sum <= 0 {
+            0u128
+        } else if sum >= max_qu as i128 {
+            max_qu
         } else {
-            (1u128 << w) - 1
+            sum as u128
         };
-        let max_qu = (max_u + (step / 2)) / step;
-        let mid = max_qu / 2;
-        let qu = ((q as i128) + (mid as i128)).clamp(0, max_qu as i128) as u128;
-        qu.saturating_mul(step).min(max_u) as u64
+        proof {
+            assert(qu <= max_qu);
+            assert(qu * step <= 0xFFFF_FFFF_FFFF_FFFFu128 * 0xFFFF_FFFF_FFFF_FFFFu128) by (nonlinear_arith)
+                requires qu <= 0xFFFF_FFFF_FFFF_FFFFu128, step <= 0xFFFF_FFFF_FFFF_FFFFu128;
+        }
+        let prod = qu * step;
+        let clamped = if prod > max_u { max_u } else { prod };
+        let res = clamped as u64;
+        proof {
+            let wm = dtype.width_mask_spec();
+            assert((res & wm) == res) by (bit_vector)
+                requires (w == 8 && wm == 0xFFu64 && res <= 0xFFu64)
+                      || (w == 16 && wm == 0xFFFFu64 && res <= 0xFFFFu64)
+                      || (w == 32 && wm == 0xFFFF_FFFFu64 && res <= 0xFFFF_FFFFu64)
+                      || (w == 64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64);
+        }
+        res
     } else {
-        let min_s: i128 = -(1i128 << (w - 1));
-        let max_s: i128 = (1i128 << (w - 1)) - 1;
-        let v = (q as i128)
-            .saturating_mul(int_step as i128)
-            .clamp(min_s, max_s) as i64;
-        crate::dtype::int_signed_to_raw(dtype, v)
+        let half: i128 = dtype_half_u128(w) as i128;
+        let min_s: i128 = -half;
+        let max_s: i128 = half - 1;
+        let qi: i128 = q as i128;
+        let si: i128 = int_step as i128;
+        proof {
+            assert(-0x8000_0000_0000_0000i128 <= qi && qi <= 0x7FFF_FFFF_FFFF_FFFFi128);
+            assert(2i128 <= si && si <= 0xFFFF_FFFF_FFFF_FFFFi128);
+            assert(-0x7FFF_FFFF_FFFF_FFFF_8000_0000_0000_0000i128 <= qi * si
+                && qi * si <= 0x7FFF_FFFF_FFFF_FFFE_8000_0000_0000_0001i128) by (nonlinear_arith)
+                requires -0x8000_0000_0000_0000i128 <= qi && qi <= 0x7FFF_FFFF_FFFF_FFFFi128,
+                         2i128 <= si && si <= 0xFFFF_FFFF_FFFF_FFFFi128;
+        }
+        let prod = qi * si;
+        let v: i64 = if prod < min_s {
+            min_s as i64
+        } else if prod > max_s {
+            max_s as i64
+        } else {
+            prod as i64
+        };
+        let res = crate::dtype::int_signed_to_raw(dtype, v);
+        proof {
+            let wm = dtype.width_mask_spec();
+            assert((res & wm) == res) by (bit_vector)
+                requires (w == 8 && wm == 0xFFu64 && res <= 0xFFu64)
+                      || (w == 16 && wm == 0xFFFFu64 && res <= 0xFFFFu64)
+                      || (w == 32 && wm == 0xFFFF_FFFFu64 && res <= 0xFFFF_FFFFu64)
+                      || (w == 64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64);
+        }
+        res
     }
 }
 
+/// Lossless integer quantization identity proof (`int_step == 1`).
+pub proof fn lemma_int_quant_lossless_roundtrip(dtype: Dtype, raw: u64)
+    requires
+        !dtype.is_float_spec(),
+    ensures
+        crate::dtype::int_signed_to_raw_spec(dtype, crate::dtype::int_raw_to_signed_spec(dtype, raw))
+            == (raw & dtype.width_mask_spec()),
+{
+    crate::dtype::lemma_int_raw_signed_roundtrip(dtype, raw);
+}
+
 #[inline]
-const fn mantissa_bits(dtype: Dtype) -> u32 {
+const fn mantissa_bits(dtype: Dtype) -> (m: u32)
+    ensures
+        dtype.is_float_spec() ==> (m == 7 || m == 10 || m == 23 || m == 52),
+{
     match dtype {
         Dtype::F16 => 10,
         Dtype::BF16 => 7,
@@ -243,7 +430,10 @@ const fn mantissa_bits(dtype: Dtype) -> u32 {
 }
 
 #[inline]
-const fn exp_bits(dtype: Dtype) -> u32 {
+const fn exp_bits(dtype: Dtype) -> (eb: u32)
+    ensures
+        dtype.is_float_spec() ==> (eb == 5 || eb == 8 || eb == 11),
+{
     match dtype {
         Dtype::F16 => 5,
         Dtype::BF16 => 8,
@@ -258,6 +448,8 @@ const fn exp_bits(dtype: Dtype) -> u32 {
 /// `1 / (2^(keepbits + 1) + 1)` holds on subnormals as well as normals, clamping carries
 /// near `MAX` to the maximum rounded finite value (never promoting finite -> Inf),
 /// and preserving `NaN`, `±Inf`, and `±0.0` bit-for-bit.
+///
+/// Formally verified panic-free and overflow-free for ALL `raw: u64`, `keepbits: u32`, and dtypes!
 #[inline]
 pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
     let m = mantissa_bits(dtype);
@@ -265,35 +457,62 @@ pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
     if keepbits >= m || !dtype.is_float() {
         return raw;
     }
-    let exp_mask = (1u64 << e_bits) - 1;
-    let mag_mask = (1u64 << (dtype.bit_width() - 1)) - 1;
-    let exp = (raw >> m) & exp_mask;
+    let w = dtype.bit_width();
+    let exp_mask: u64 = if e_bits == 5 {
+        0x1Fu64
+    } else if e_bits == 8 {
+        0xFFu64
+    } else {
+        0x7FFu64
+    };
+    let mag_mask: u64 = if w == 16 {
+        0x7FFFu64
+    } else if w == 32 {
+        0x7FFF_FFFFu64
+    } else {
+        0x7FFF_FFFF_FFFF_FFFFu64
+    };
+    let mant_mask: u64 = if m == 7 {
+        0x7Fu64
+    } else if m == 10 {
+        0x3FFu64
+    } else if m == 23 {
+        0x7F_FFFFu64
+    } else {
+        0x000F_FFFF_FFFF_FFFFu64
+    };
+    let exp: u64 = (raw >> m) & exp_mask;
     if exp == exp_mask || (raw & mag_mask) == 0 {
         return raw;
     }
-    let drop = if exp == 0 {
-        // Subnormal: anchor drop to leading 1-bit of mantissa so small subnormals never underflow to 0.
-        let mant = raw & ((1u64 << m) - 1);
-        let top = 63 - mant.leading_zeros();
-        if top <= keepbits {
+    let drop: u32 = if exp == 0 {
+        let mant: u64 = raw & mant_mask;
+        if mant == 0 {
+            return raw;
+        }
+        let top: u32 = 63 - u64_leading_zeros(mant);
+        if top <= keepbits || top >= 64 {
             return raw;
         }
         top - keepbits
     } else {
         m - keepbits
     };
-    let half = 1u64 << (drop - 1);
-    let mask = !((1u64 << drop) - 1);
-    let lsb = (raw >> drop) & 1;
-    let rounded = raw.wrapping_add(half - 1 + lsb) & mask;
-    let rounded_exp = (rounded >> m) & exp_mask;
+    let half: u64 = 1u64 << (drop - 1);
+    let mask_low: u64 = (1u64 << drop).wrapping_sub(1);
+    let mask: u64 = !mask_low;
+    let lsb: u64 = (raw >> drop) & 1;
+    let rounded: u64 = raw.wrapping_add(half.wrapping_sub(1).wrapping_add(lsb)) & mask;
+    let rounded_exp: u64 = (rounded >> m) & exp_mask;
     if rounded_exp == exp_mask {
-        let sign = raw & (1u64 << (dtype.bit_width() - 1));
-        let max_mant = ((1u64 << m) - 1) & mask;
+        let sign: u64 = raw & (1u64 << (w - 1));
+        let max_mant: u64 = mant_mask & mask;
         return sign | ((exp_mask - 1) << m) | max_mant;
     }
     rounded
 }
+
+} // verus!
 
 /// Pre-round a C-contiguous `f32`/`f64` byte buffer to `keepbits` mantissa bits for relative
 /// bounded-error compression (`|x_hat - x| <= 2^(-keepbits-1) |x|`).

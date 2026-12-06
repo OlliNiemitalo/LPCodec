@@ -12,6 +12,756 @@ use crate::dtype::{
 use crate::error::LpcodecError;
 use crate::quant::{Tolerance, bitround_raw};
 use crate::subexp::{wrap_add, wrap_sub};
+#[cfg(verus_only)]
+use crate::subexp::{in_signed_width, sign_extend_spec};
+use vstd::prelude::*;
+
+verus! {
+
+#[cfg_attr(verus_only, verifier::external_body)]
+#[inline]
+fn u128_leading_zeros(n: u128) -> (lz: u32)
+    ensures
+        n == 0 ==> lz == 128,
+        n > 0 ==> lz < 128,
+        forall|k: u32| #![auto] n > 0 && k < 128 && (n >= (1u128 << k)) ==> (127 - lz) >= k,
+        forall|k: u32| #![auto] n > 0 && k < 128 && (n < (1u128 << k)) ==> (127 - lz) < k,
+{
+    n.leading_zeros()
+}
+
+pub open spec fn total_order_encode_spec(raw: u64, width: u32) -> i64 {
+    let mag_mask: u64 = ((1u64 << ((width - 1) as u32)) - 1) as u64;
+    let sign: u64 = (raw >> ((width - 1) as u32)) & 1u64;
+    let mag: u64 = raw & mag_mask;
+    if sign == 0 {
+        mag as i64
+    } else {
+        !(mag as i64)
+    }
+}
+
+pub open spec fn total_order_decode_spec(val: i64, width: u32) -> u64 {
+    let mag_mask: u64 = ((1u64 << ((width - 1) as u32)) - 1) as u64;
+    if val >= 0 {
+        (val as u64) & mag_mask
+    } else {
+        (1u64 << ((width - 1) as u32)) | (((!val) as u64) & mag_mask)
+    }
+}
+
+/// Exact bitvector bijection proof for IEEE 754 `totalOrder` sign-magnitude <-> two's-complement
+/// across all float widths (`16`, `32`, `64` bits).
+pub proof fn lemma_total_order_bijection(raw: u64, val: i64, width: u32)
+    requires
+        width == 16 || width == 32 || width == 64,
+    ensures
+        in_signed_width(total_order_encode_spec(raw, width), width),
+        total_order_decode_spec(total_order_encode_spec(raw, width), width)
+            == (if width == 64 { raw } else { raw & (((1u64 << width) - 1) as u64) }),
+        in_signed_width(val, width) ==> total_order_encode_spec(total_order_decode_spec(val, width), width) == val,
+{
+    let w1: u32 = (width - 1) as u32;
+    let mag_mask: u64 = ((1u64 << w1) - 1) as u64;
+    if width == 64 {
+        assert(
+            ((if ((raw >> 63u32) & 1u64) == 0u64 { (raw & mag_mask) as i64 } else { !((raw & mag_mask) as i64) }) >= 0i64)
+                == (((raw >> 63u32) & 1u64) == 0u64)
+            && (if ((raw >> 63u32) & 1u64) == 0u64 {
+                    (((raw & mag_mask) as i64) as u64) & mag_mask
+                } else {
+                    (1u64 << 63u32) | (((!(!((raw & mag_mask) as i64))) as u64) & mag_mask)
+                }) == raw
+        ) by (bit_vector)
+            requires mag_mask == ((1u64 << 63u32) - 1) as u64;
+        assert(
+            (if val >= 0i64 {
+                if ((((val as u64) & mag_mask) >> 63u32) & 1u64) == 0u64 {
+                    (((val as u64) & mag_mask) & mag_mask) as i64
+                } else {
+                    !((((val as u64) & mag_mask) & mag_mask) as i64)
+                }
+            } else {
+                let enc = (1u64 << 63u32) | (((!val) as u64) & mag_mask);
+                if ((enc >> 63u32) & 1u64) == 0u64 { (enc & mag_mask) as i64 } else { !((enc & mag_mask) as i64) }
+            }) == val
+        ) by (bit_vector)
+            requires mag_mask == ((1u64 << 63u32) - 1) as u64;
+        assert(((total_order_encode_spec(raw, 64) as u64) as i64) == total_order_encode_spec(raw, 64)) by (bit_vector);
+    } else {
+        let shift: u32 = (64 - width) as u32;
+        let full_mask: u64 = ((1u64 << width) - 1) as u64;
+        assert(
+            (if ((raw >> w1) & 1u64) == 0u64 {
+                ((((((raw & mag_mask) as i64) as u64) << shift) as i64) >> shift) == ((raw & mag_mask) as i64)
+                    && ((raw & mag_mask) as i64) >= 0i64
+                    && ((((raw & mag_mask) as i64) as u64) & mag_mask) == (raw & full_mask)
+            } else {
+                (((((!((raw & mag_mask) as i64)) as u64) << shift) as i64) >> shift) == !((raw & mag_mask) as i64)
+                    && (!((raw & mag_mask) as i64)) < 0i64
+                    && ((1u64 << w1) | (((!(!((raw & mag_mask) as i64))) as u64) & mag_mask)) == (raw & full_mask)
+            })
+        ) by (bit_vector)
+            requires (width == 16 || width == 32), w1 == (width - 1) as u32, shift == (64 - width) as u32,
+                     mag_mask == ((1u64 << w1) - 1) as u64, full_mask == ((1u64 << width) - 1) as u64;
+        assert(
+            (((((val as u64) << shift) as i64) >> shift) == val)
+            ==> (if val >= 0i64 {
+                let enc = (val as u64) & mag_mask;
+                ((enc >> w1) & 1u64) == 0u64 && ((enc & mag_mask) as i64) == val
+            } else {
+                let enc = (1u64 << w1) | (((!val) as u64) & mag_mask);
+                ((enc >> w1) & 1u64) == 1u64 && (!((enc & mag_mask) as i64)) == val
+            })
+        ) by (bit_vector)
+            requires (width == 16 || width == 32), w1 == (width - 1) as u32, shift == (64 - width) as u32,
+                     mag_mask == ((1u64 << w1) - 1) as u64;
+    }
+}
+
+/// Pure-integer IEEE 754 `totalOrder` sign-magnitude -> signed two's-complement bijection.
+#[inline]
+pub fn total_order_encode(raw: u64, width: u32) -> (res: i64)
+    requires
+        width == 16 || width == 32 || width == 64,
+    ensures
+        res == total_order_encode_spec(raw, width),
+        in_signed_width(res, width),
+{
+    let w1: u32 = width - 1;
+    let mag_mask: u64 = if width == 16 {
+        0x7FFFu64
+    } else if width == 32 {
+        0x7FFF_FFFFu64
+    } else {
+        0x7FFF_FFFF_FFFF_FFFFu64
+    };
+    proof {
+        assert(mag_mask == ((1u64 << w1) - 1) as u64) by (bit_vector)
+            requires (width == 16 && w1 == 15 && mag_mask == 0x7FFFu64)
+                  || (width == 32 && w1 == 31 && mag_mask == 0x7FFF_FFFFu64)
+                  || (width == 64 && w1 == 63 && mag_mask == 0x7FFF_FFFF_FFFF_FFFFu64);
+    }
+    let sign: u64 = (raw >> w1) & 1;
+    let mag: u64 = raw & mag_mask;
+    proof {
+        assert(mag <= 0x7FFF_FFFF_FFFF_FFFFu64) by (bit_vector)
+            requires mag == (raw & mag_mask), mag_mask <= 0x7FFF_FFFF_FFFF_FFFFu64;
+    }
+    let res = if sign == 0 {
+        mag as i64
+    } else {
+        !(mag as i64)
+    };
+    proof {
+        lemma_total_order_bijection(raw, res, width);
+    }
+    res
+}
+
+/// Inverse of `total_order_encode`.
+#[inline]
+pub fn total_order_decode(val: i64, width: u32) -> (res: u64)
+    requires
+        width == 16 || width == 32 || width == 64,
+    ensures
+        res == total_order_decode_spec(val, width),
+{
+    let w1: u32 = width - 1;
+    let mag_mask: u64 = if width == 16 {
+        0x7FFFu64
+    } else if width == 32 {
+        0x7FFF_FFFFu64
+    } else {
+        0x7FFF_FFFF_FFFF_FFFFu64
+    };
+    proof {
+        assert(mag_mask == ((1u64 << w1) - 1) as u64) by (bit_vector)
+            requires (width == 16 && w1 == 15 && mag_mask == 0x7FFFu64)
+                  || (width == 32 && w1 == 31 && mag_mask == 0x7FFF_FFFFu64)
+                  || (width == 64 && w1 == 63 && mag_mask == 0x7FFF_FFFF_FFFF_FFFFu64);
+    }
+    if val >= 0 {
+        (val as u64) & mag_mask
+    } else {
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let inv = (!val) as u64;
+        (1u64 << w1) | (inv & mag_mask)
+    }
+}
+
+#[inline]
+pub const fn canonical_nan_bits(dtype: Dtype) -> (res: u64)
+    ensures
+        (res & dtype.width_mask_spec()) == res,
+{
+    let res = match dtype {
+        Dtype::F16 => 0x7E00u64,
+        Dtype::BF16 => 0x7FC0u64,
+        Dtype::F32 => 0x7FC0_0000u64,
+        Dtype::F64 => 0x7FF8_0000_0000_0000u64,
+        _ => 0u64,
+    };
+    proof {
+        let wm = dtype.width_mask_spec();
+        assert((res & wm) == res) by (bit_vector)
+            requires (res == 0x7E00u64 && wm == 0xFFFFu64)
+                  || (res == 0x7FC0u64 && wm == 0xFFFFu64)
+                  || (res == 0x7FC0_0000u64 && wm == 0xFFFF_FFFFu64)
+                  || (res == 0x7FF8_0000_0000_0000u64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64)
+                  || res == 0u64;
+    }
+    res
+}
+
+pub open spec fn mantissa_bits_spec(dtype: Dtype) -> u32 {
+    match dtype {
+        Dtype::F16 => 10,
+        Dtype::BF16 => 7,
+        Dtype::F32 => 23,
+        Dtype::F64 => 52,
+        _ => 0,
+    }
+}
+
+pub open spec fn exp_bits_spec(dtype: Dtype) -> u32 {
+    match dtype {
+        Dtype::F16 => 5,
+        Dtype::BF16 => 8,
+        Dtype::F32 => 8,
+        Dtype::F64 => 11,
+        _ => 0,
+    }
+}
+
+pub open spec fn tz_header_bits_spec(dtype: Dtype) -> u32 {
+    match dtype {
+        Dtype::F16 => 4,
+        Dtype::BF16 => 3,
+        Dtype::F32 => 5,
+        Dtype::F64 => 6,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn mantissa_bits(dtype: Dtype) -> (m: u32)
+    ensures
+        m == mantissa_bits_spec(dtype),
+        dtype.is_float_spec() ==> (m == 7 || m == 10 || m == 23 || m == 52),
+{
+    match dtype {
+        Dtype::F16 => 10,
+        Dtype::BF16 => 7,
+        Dtype::F32 => 23,
+        Dtype::F64 => 52,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn exp_bits(dtype: Dtype) -> (eb: u32)
+    ensures
+        eb == exp_bits_spec(dtype),
+        dtype.is_float_spec() ==> (eb == 5 || eb == 8 || eb == 11),
+{
+    match dtype {
+        Dtype::F16 => 5,
+        Dtype::BF16 => 8,
+        Dtype::F32 => 8,
+        Dtype::F64 => 11,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn tz_header_bits(dtype: Dtype) -> (tb: u32)
+    ensures
+        tb == tz_header_bits_spec(dtype),
+        tb <= 6,
+{
+    match dtype {
+        Dtype::F16 => 4,
+        Dtype::BF16 => 3,
+        Dtype::F32 => 5,
+        Dtype::F64 => 6,
+        _ => 0,
+    }
+}
+
+/// Pure-integer (zero FPU) IEEE 754 round-to-nearest-even product `(q as f{16,bf16,32,64}) * scale`
+/// where `scale_bits` is a positive normal finite IEEE 754 float of type `dtype`.
+///
+/// Formally verified panic-free and overflow-free for ALL `q: i64`, `scale_bits: u64`, and float dtypes!
+pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> (res: u64)
+    requires
+        dtype.is_float_spec(),
+    ensures
+        (res & dtype.width_mask_spec()) == res,
+{
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let eb = exp_bits(dtype);
+    let exp_mask: u64 = if eb == 5 {
+        0x1Fu64
+    } else if eb == 8 {
+        0xFFu64
+    } else {
+        0x7FFu64
+    };
+    proof {
+        assert(exp_mask == ((1u64 << eb) - 1) as u64) by (bit_vector)
+            requires (eb == 5 && exp_mask == 0x1Fu64)
+                  || (eb == 8 && exp_mask == 0xFFu64)
+                  || (eb == 11 && exp_mask == 0x7FFu64);
+    }
+    let s_exp_u: u64 = (scale_bits >> m) & exp_mask;
+    proof {
+        assert(s_exp_u <= 0x7FFu64) by (bit_vector)
+            requires s_exp_u == ((scale_bits >> m) & exp_mask), exp_mask <= 0x7FFu64;
+    }
+    let s_exp: i32 = s_exp_u as i32;
+    let s_sign: u64 = (scale_bits >> (w - 1)) & 1;
+    if q == 0 || s_exp <= 0 || s_exp >= exp_mask as i32 {
+        proof {
+            let wm = dtype.width_mask_spec();
+            assert((0u64 & wm) == 0u64) by (bit_vector);
+        }
+        return 0;
+    }
+    let out_sign: u64 = (if q < 0 { 1u64 } else { 0u64 }) ^ s_sign;
+    proof {
+        assert(out_sign <= 1u64) by (bit_vector)
+            requires s_sign == ((scale_bits >> ((w - 1) as u32)) & 1u64),
+                     out_sign == ((if q < 0i64 { 1u64 } else { 0u64 }) ^ s_sign);
+    }
+    let aq: u128 = if q == i64::MIN {
+        0x8000_0000_0000_0000u128
+    } else if q < 0 {
+        (-q) as u128
+    } else {
+        q as u128
+    };
+    let mant_mask: u64 = if m == 7 {
+        0x7Fu64
+    } else if m == 10 {
+        0x3FFu64
+    } else if m == 23 {
+        0x7F_FFFFu64
+    } else {
+        0x000F_FFFF_FFFF_FFFFu64
+    };
+    proof {
+        assert(mant_mask == ((1u64 << m) - 1) as u64) by (bit_vector)
+            requires (m == 7 && mant_mask == 0x7Fu64)
+                  || (m == 10 && mant_mask == 0x3FFu64)
+                  || (m == 23 && mant_mask == 0x7F_FFFFu64)
+                  || (m == 52 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64);
+    }
+    let s_mant: u64 = scale_bits & mant_mask;
+    let m_s: u128 = ((1u64 << m) | s_mant) as u128;
+
+    proof {
+        assert(1u128 <= aq && aq <= 0x8000_0000_0000_0000u128);
+        assert((1u128 << (m as u128)) <= m_s && m_s < (1u128 << ((m + 1) as u128))) by (bit_vector)
+            requires (m == 7 || m == 10 || m == 23 || m == 52),
+                     mant_mask == ((1u64 << m) - 1) as u64,
+                     s_mant == (scale_bits & mant_mask),
+                     m_s == (((1u64 << m) | s_mant) as u128);
+        assert(m_s <= 0x001F_FFFF_FFFF_FFFFu128) by (bit_vector)
+            requires (m == 7 || m == 10 || m == 23 || m == 52),
+                     mant_mask == ((1u64 << m) - 1) as u64,
+                     s_mant == (scale_bits & mant_mask),
+                     m_s == (((1u64 << m) | s_mant) as u128);
+        assert(aq * m_s <= 0x8000_0000_0000_0000u128 * 0x001F_FFFF_FFFF_FFFFu128) by (nonlinear_arith)
+            requires aq <= 0x8000_0000_0000_0000u128, m_s <= 0x001F_FFFF_FFFF_FFFFu128;
+    }
+
+    let prod: u128 = aq * m_s;
+    let lz = u128_leading_zeros(prod);
+    proof {
+        // prod >= 1 * 2^m => top = 127 - lz >= m.
+        // prod <= 2^63 * (2^(m+1) - 1) < 2^(64 + m) => top <= 63 + m => sh = top - m <= 63.
+        assert(prod >= (1u128 << (m as u128))) by (nonlinear_arith)
+            requires aq >= 1, m_s >= (1u128 << (m as u128)), prod == aq * m_s;
+        let bound_k: u32 = (64 + m) as u32;
+        assert(bound_k < 128);
+        assert((1u128 << (bound_k as u128)) == 0x8000_0000_0000_0000u128 * (1u128 << ((m + 1) as u128))) by (bit_vector)
+            requires (m == 7 || m == 10 || m == 23 || m == 52), bound_k == (64 + m) as u32;
+        assert(prod < (1u128 << (bound_k as u128))) by (nonlinear_arith)
+            requires aq <= 0x8000_0000_0000_0000u128,
+                     m_s < (1u128 << ((m + 1) as u128)),
+                     prod == aq * m_s,
+                     (1u128 << (bound_k as u128)) == 0x8000_0000_0000_0000u128 * (1u128 << ((m + 1) as u128));
+        assert((1u128 << (m as u128)) >= 1u128) by (bit_vector)
+            requires (m == 7 || m == 10 || m == 23 || m == 52);
+        assert(prod > 0);
+        assert((127 - lz) >= m);
+        assert((127 - lz) < bound_k);
+    }
+    let top: u32 = 127 - lz;
+    let sh: u32 = top - m;
+    let mut e_out: i32 = s_exp + (sh as i32);
+
+    let mut mant_full: u64 = if sh == 0 {
+        proof {
+            assert(prod < (1u128 << ((m + 1) as u128))) by {
+                assert((127 - lz) < (m + 1) as u32);
+                // If prod >= 2^(m+1), then 127 - lz >= m + 1, contradiction!
+            };
+            assert(prod < 0x1_0000_0000_0000_0000u128) by (bit_vector)
+                requires (m == 7 || m == 10 || m == 23 || m == 52), prod < (1u128 << ((m + 1) as u128));
+        }
+        prod as u64
+    } else {
+        let q_part: u128 = prod >> (sh as u128);
+        proof {
+            assert((1u128 << (sh as u128)) >= 1u128) by (bit_vector)
+                requires 1 <= sh <= 63;
+        }
+        let rem: u128 = prod & ((1u128 << (sh as u128)) - 1);
+        let half: u128 = 1u128 << ((sh - 1) as u128);
+        let round_up: bool = rem > half || (rem == half && (q_part & 1) == 1);
+        proof {
+            let top1: u32 = (top + 1) as u32;
+            assert(top1 < 128);
+            // prod < 2^(top + 1) => q_part = prod >> sh < 2^(m + 1) <= 2^53.
+            assert(prod < (1u128 << (top1 as u128))) by {
+                // Contrapositive of u128_leading_zeros ensures!
+            };
+            assert(
+                (prod < (1u128 << (top1 as u128)))
+                ==> ((prod >> (sh as u128)) < (1u128 << ((m + 1) as u128)))
+            ) by (bit_vector)
+                requires (m == 7 || m == 10 || m == 23 || m == 52),
+                         1 <= sh <= 63, top == (m + sh) as u32, top1 == (top + 1) as u32;
+            assert(q_part + 1 <= (1u128 << ((m + 1) as u128)));
+            assert((1u128 << ((m + 1) as u128)) <= 0x0020_0000_0000_0000u128) by (bit_vector)
+                requires (m == 7 || m == 10 || m == 23 || m == 52);
+        }
+        (q_part + (if round_up { 1u128 } else { 0u128 })) as u64
+    };
+
+    if mant_full >= (1u64 << (m + 1)) {
+        mant_full >>= 1;
+        e_out += 1;
+    }
+    if e_out >= exp_mask as i32 {
+        let inf = (out_sign << (w - 1)) | (exp_mask << m);
+        proof {
+            let wm = dtype.width_mask_spec();
+            assert((inf & wm) == inf) by (bit_vector)
+                requires (w == 16 && m == 10 && eb == 5 && wm == 0xFFFFu64)
+                      || (w == 16 && m == 7 && eb == 8 && wm == 0xFFFFu64)
+                      || (w == 32 && m == 23 && eb == 8 && wm == 0xFFFF_FFFFu64)
+                      || (w == 64 && m == 52 && eb == 11 && wm == 0xFFFF_FFFF_FFFF_FFFFu64),
+                         out_sign <= 1, exp_mask == ((1u64 << eb) - 1) as u64,
+                         inf == ((out_sign << ((w - 1) as u32)) | (exp_mask << m));
+        }
+        return inf;
+    }
+    let out = (out_sign << (w - 1)) | ((e_out as u64) << m) | (mant_full & mant_mask);
+    proof {
+        let wm = dtype.width_mask_spec();
+        let eu = e_out as u64;
+        assert((out & wm) == out) by (bit_vector)
+            requires (w == 16 && m == 10 && eb == 5 && wm == 0xFFFFu64)
+                  || (w == 16 && m == 7 && eb == 8 && wm == 0xFFFFu64)
+                  || (w == 32 && m == 23 && eb == 8 && wm == 0xFFFF_FFFFu64)
+                  || (w == 64 && m == 52 && eb == 11 && wm == 0xFFFF_FFFF_FFFF_FFFFu64),
+                     out_sign <= 1, exp_mask == ((1u64 << eb) - 1) as u64,
+                     mant_mask == ((1u64 << m) - 1) as u64,
+                     eu < exp_mask,
+                     out == ((out_sign << ((w - 1) as u32)) | (eu << m) | (mant_full & mant_mask));
+    }
+    out
+}
+
+/// Bit-exact `LPCodecD` sub-chunk float metadata (1-bit kind selector: `TotalOrderTzSqueeze` vs `DecimalScale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloatTransformMeta {
+    pub is_decimal_scale: bool,
+    pub tz: u32,
+    pub e_min: u32,
+    pub eff_width: u32,
+    pub all_nans_canonical: bool,
+    pub scale_bits: u64,
+    pub all_ulp_zero: bool,
+}
+
+impl FloatTransformMeta {
+    pub open spec fn wf(self, dtype: Dtype) -> bool {
+        dtype.is_float_spec()
+            && 1 <= self.eff_width <= 64
+            && if self.is_decimal_scale {
+                true
+            } else {
+                self.tz <= mantissa_bits_spec(dtype)
+                    && self.eff_width == (dtype.bit_width_spec() - self.tz) as u32
+                    && (self.e_min as u64) < (1u64 << exp_bits_spec(dtype))
+            }
+    }
+
+    pub fn write(&self, writer: &mut BitWriter, dtype: Dtype, has_nodata_nan: bool)
+        requires
+            old(writer).wf(),
+            self.wf(dtype),
+        ensures
+            final(writer).wf(),
+    {
+        writer.write_bit(self.is_decimal_scale);
+        if self.is_decimal_scale {
+            writer.write_bits(self.scale_bits, dtype.bit_width());
+            writer.write_bits((self.eff_width - 1) as u64, 6);
+            writer.write_bit(self.all_ulp_zero);
+        } else {
+            writer.write_bits(self.tz as u64, tz_header_bits(dtype));
+            writer.write_bits(self.e_min as u64, exp_bits(dtype));
+        }
+        if has_nodata_nan {
+            writer.write_bit(self.all_nans_canonical);
+        }
+    }
+
+    pub fn read(
+        reader: &mut BitReader<'_>,
+        dtype: Dtype,
+        has_nodata_nan: bool,
+    ) -> (res: Result<Self, LpcodecError>)
+        requires
+            old(reader).wf(),
+            dtype.is_float_spec(),
+        ensures
+            final(reader).wf(),
+            final(reader).data_spec() == old(reader).data_spec(),
+            match res {
+                Ok(m) => m.wf(dtype),
+                Err(_) => true,
+            },
+    {
+        let is_decimal_scale = reader.read_bit()?;
+        let (tz, e_min, eff_width, scale_bits, all_ulp_zero) = if is_decimal_scale {
+            let scale_bits = reader.read_bits(dtype.bit_width())?;
+            let ghost p_ew = reader.pos();
+            let ew_m1_u64 = reader.read_bits(6)?;
+            proof {
+                crate::bitstream::lemma_bytes_bits(reader.data_spec());
+                crate::bitstream::lemma_wbits_bound(
+                    crate::bitstream::bytes_bits(reader.data_spec()),
+                    p_ew as int,
+                    6nat,
+                );
+                crate::bitstream::lemma_pow2_eq_u64_shift(6);
+                assert((1u64 << 6u32) == 64u64) by (bit_vector);
+            }
+            let ew_m1 = ew_m1_u64 as u32;
+            let eff_width = ew_m1 + 1;
+            if eff_width > 64 {
+                return Err(LpcodecError::InvalidHeader("invalid decimal q width"));
+            }
+            let all_ulp_zero = reader.read_bit()?;
+            (0u32, 0u32, eff_width, scale_bits, all_ulp_zero)
+        } else {
+            let tb = tz_header_bits(dtype);
+            let ghost p_tz = reader.pos();
+            let tz_u64 = reader.read_bits(tb)?;
+            proof {
+                crate::bitstream::lemma_bytes_bits(reader.data_spec());
+                crate::bitstream::lemma_wbits_bound(
+                    crate::bitstream::bytes_bits(reader.data_spec()),
+                    p_tz as int,
+                    tb as nat,
+                );
+                crate::bitstream::lemma_pow2_eq_u64_shift(tb);
+                assert((1u64 << tb) <= 64u64) by (bit_vector)
+                    requires tb <= 6;
+            }
+            let tz = tz_u64 as u32;
+            if tz > mantissa_bits(dtype) {
+                return Err(LpcodecError::InvalidHeader("tz exceeds mantissa width"));
+            }
+            let eb = exp_bits(dtype);
+            let ghost p_em = reader.pos();
+            let e_min_u64 = reader.read_bits(eb)?;
+            proof {
+                crate::bitstream::lemma_bytes_bits(reader.data_spec());
+                crate::bitstream::lemma_wbits_bound(
+                    crate::bitstream::bytes_bits(reader.data_spec()),
+                    p_em as int,
+                    eb as nat,
+                );
+                crate::bitstream::lemma_pow2_eq_u64_shift(eb);
+                assert((1u64 << eb) <= 2048u64) by (bit_vector)
+                    requires eb == 5 || eb == 8 || eb == 11;
+            }
+            let e_min = e_min_u64 as u32;
+            (tz, e_min, dtype.bit_width() - tz, 0u64, true)
+        };
+        let all_nans_canonical = if has_nodata_nan {
+            reader.read_bit()?
+        } else {
+            true
+        };
+        Ok(Self {
+            is_decimal_scale,
+            tz,
+            e_min,
+            eff_width,
+            all_nans_canonical,
+            scale_bits,
+            all_ulp_zero,
+        })
+    }
+}
+
+/// 100% FPU-free bit-exact inverse signed integer -> raw IEEE 754 bits mapping.
+///
+/// Formally verified panic-free and overflow-free on arbitrary untrusted inputs!
+pub fn float_inverse(
+    mapped: &[i64],
+    valid: &[bool],
+    dtype: Dtype,
+    nodata: NodataValue,
+    meta: FloatTransformMeta,
+    nan_payloads: &[u64],
+    ulp_errs: &[i64],
+) -> (res: Result<Vec<u64>, LpcodecError>)
+    requires
+        dtype.is_float_spec(),
+        meta.wf(dtype),
+        valid@.len() == mapped@.len(),
+    ensures
+        match res {
+            Ok(out) => out@.len() == mapped@.len(),
+            Err(_) => true,
+        },
+{
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let canonical = canonical_nan_bits(dtype);
+    let nodata_bits = match nodata {
+        NodataValue::Bits(b) => b,
+        NodataValue::FloatNaN => canonical,
+        NodataValue::None => 0,
+    };
+
+    let n = mapped.len();
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    let mut nan_idx: usize = 0;
+
+    if meta.is_decimal_scale {
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == mapped@.len(),
+                valid@.len() == n,
+                out@.len() == i,
+                nan_idx <= nan_payloads@.len(),
+                dtype.is_float_spec(),
+                w == dtype.bit_width_spec(),
+                meta.wf(dtype),
+            decreases n - i,
+        {
+            if !valid[i] {
+                if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
+                    if nan_idx >= nan_payloads.len() {
+                        return Err(LpcodecError::TruncatedInput);
+                    }
+                    out.push(nan_payloads[nan_idx]);
+                    nan_idx += 1;
+                } else {
+                    out.push(nodata_bits);
+                }
+            } else {
+                let hat = soft_ieee_mul_i64(mapped[i], meta.scale_bits, dtype);
+                if meta.all_ulp_zero {
+                    out.push(hat);
+                } else {
+                    if i >= ulp_errs.len() {
+                        return Err(LpcodecError::TruncatedInput);
+                    }
+                    let ord = wrap_add(total_order_encode(hat, w), ulp_errs[i], w);
+                    out.push(total_order_decode(ord, w));
+                }
+            }
+            i += 1;
+        }
+        return Ok(out);
+    }
+
+    let m_eff: u32 = m - meta.tz;
+    let offset_s: u64 = if meta.e_min > 0 {
+        let em: u64 = meta.e_min as u64;
+        let shifted = em << m_eff;
+        proof {
+            let eb = exp_bits_spec(dtype);
+            assert(shifted >= 1u64) by (bit_vector)
+                requires (eb == 5 || eb == 8 || eb == 11),
+                         m_eff <= 52,
+                         0 < em,
+                         em < (1u64 << eb),
+                         shifted == (em << m_eff);
+        }
+        shifted - 1
+    } else {
+        0
+    };
+    let mag_s_limit: u64 = 1u64 << (meta.eff_width - 1);
+
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == mapped@.len(),
+            valid@.len() == n,
+            out@.len() == i,
+            nan_idx <= nan_payloads@.len(),
+            dtype.is_float_spec(),
+            w == dtype.bit_width_spec(),
+            meta.wf(dtype),
+            !meta.is_decimal_scale,
+        decreases n - i,
+    {
+        if !valid[i] {
+            if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
+                if nan_idx >= nan_payloads.len() {
+                    return Err(LpcodecError::TruncatedInput);
+                }
+                out.push(nan_payloads[nan_idx]);
+                nan_idx += 1;
+            } else {
+                out.push(nodata_bits);
+            }
+        } else {
+            let val = mapped[i];
+            let (sign, mag_sq): (u64, u64) = if val >= 0 {
+                (0u64, val as u64)
+            } else {
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let inv = (!val) as u64;
+                (1u64, inv)
+            };
+            let mag_s = if mag_sq == 0 {
+                0u64
+            } else {
+                mag_sq.wrapping_add(offset_s)
+            };
+            if mag_s >= mag_s_limit {
+                return Err(LpcodecError::InvalidHeader(
+                    "float magnitude overflow on decode",
+                ));
+            }
+            let mag = mag_s << meta.tz;
+            out.push((sign << (w - 1)) | mag);
+        }
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+} // verus!
 
 /// Encoder-only helper converting raw IEEE float bits (`F16`/`BF16`/`F32`/`F64`) to `f64`.
 /// Never called by the FPU-free core decoder.
@@ -195,183 +945,6 @@ fn quantize_float_absolute(
         ulp_errs.clear();
     }
     Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero))
-}
-
-/// Pure-integer IEEE 754 `totalOrder` sign-magnitude -> signed two's-complement bijection.
-#[inline]
-pub fn total_order_encode(raw: u64, width: u32) -> i64 {
-    let mag_mask = (1u64 << (width - 1)) - 1;
-    let sign = (raw >> (width - 1)) & 1;
-    let mag = raw & mag_mask;
-    if sign == 0 {
-        mag as i64
-    } else {
-        !(mag as i64)
-    }
-}
-
-/// Inverse of `total_order_encode`.
-#[inline]
-pub fn total_order_decode(val: i64, width: u32) -> u64 {
-    let mag_mask = (1u64 << (width - 1)) - 1;
-    if val >= 0 {
-        (val as u64) & mag_mask
-    } else {
-        (1u64 << (width - 1)) | ((!val) as u64 & mag_mask)
-    }
-}
-
-/// Pure-integer (zero FPU) IEEE 754 round-to-nearest-even product `(q as f{32,64}) * scale`
-/// where `scale_bits` is a positive normal finite IEEE 754 float of type `dtype`.
-pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
-    let w = dtype.bit_width();
-    let m = mantissa_bits(dtype);
-    let eb = exp_bits(dtype);
-    let exp_mask = (1u64 << eb) - 1;
-    let s_exp = ((scale_bits >> m) & exp_mask) as i32;
-    let s_sign = (scale_bits >> (w - 1)) & 1;
-    if q == 0 || s_exp <= 0 || s_exp >= exp_mask as i32 {
-        return 0;
-    }
-    let out_sign = (if q < 0 { 1u64 } else { 0u64 }) ^ s_sign;
-    let aq = q.unsigned_abs() as u128;
-    let s_mant = scale_bits & ((1u64 << m) - 1);
-    let m_s = ((1u64 << m) | s_mant) as u128;
-
-    let prod = aq * m_s;
-    let top = 127 - (prod.leading_zeros() as i32);
-    let sh = (top - (m as i32)) as u32;
-    let mut e_out = s_exp + (sh as i32);
-
-    let mut mant_full: u64 = if sh == 0 {
-        prod as u64
-    } else {
-        let q_part = prod >> sh;
-        let rem = prod & ((1u128 << sh) - 1);
-        let half = 1u128 << (sh - 1);
-        let round_up = rem > half || (rem == half && (q_part & 1) == 1);
-        (q_part + (round_up as u128)) as u64
-    };
-
-    if mant_full >= (1u64 << (m + 1)) {
-        mant_full >>= 1;
-        e_out += 1;
-    }
-    if e_out >= exp_mask as i32 {
-        return (out_sign << (w - 1)) | (exp_mask << m);
-    }
-    (out_sign << (w - 1)) | ((e_out as u64) << m) | (mant_full & ((1u64 << m) - 1))
-}
-
-#[inline]
-pub const fn canonical_nan_bits(dtype: Dtype) -> u64 {
-    match dtype {
-        Dtype::F16 => 0x7E00,
-        Dtype::BF16 => 0x7FC0,
-        Dtype::F32 => 0x7FC0_0000,
-        Dtype::F64 => 0x7FF8_0000_0000_0000,
-        _ => 0,
-    }
-}
-
-#[inline]
-const fn mantissa_bits(dtype: Dtype) -> u32 {
-    match dtype {
-        Dtype::F16 => 10,
-        Dtype::BF16 => 7,
-        Dtype::F32 => 23,
-        Dtype::F64 => 52,
-        _ => 0,
-    }
-}
-
-#[inline]
-const fn exp_bits(dtype: Dtype) -> u32 {
-    match dtype {
-        Dtype::F16 => 5,
-        Dtype::BF16 => 8,
-        Dtype::F32 => 8,
-        Dtype::F64 => 11,
-        _ => 0,
-    }
-}
-
-#[inline]
-const fn tz_header_bits(dtype: Dtype) -> u32 {
-    match dtype {
-        Dtype::F16 => 4,  // 0..=10
-        Dtype::BF16 => 3, // 0..=7
-        Dtype::F32 => 5,  // 0..=23
-        Dtype::F64 => 6,  // 0..=52
-        _ => 0,
-    }
-}
-
-/// Bit-exact `LPCodecD` sub-chunk float metadata (1-bit kind selector: `TotalOrderTzSqueeze` vs `DecimalScale`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatTransformMeta {
-    pub is_decimal_scale: bool,
-    pub tz: u32,
-    pub e_min: u32,
-    pub eff_width: u32,
-    pub all_nans_canonical: bool,
-    pub scale_bits: u64,
-    pub all_ulp_zero: bool,
-}
-
-impl FloatTransformMeta {
-    pub fn write(&self, writer: &mut BitWriter, dtype: Dtype, has_nodata_nan: bool) {
-        writer.write_bit(self.is_decimal_scale);
-        if self.is_decimal_scale {
-            writer.write_bits(self.scale_bits, dtype.bit_width());
-            writer.write_bits((self.eff_width - 1) as u64, 6);
-            writer.write_bit(self.all_ulp_zero);
-        } else {
-            writer.write_bits(self.tz as u64, tz_header_bits(dtype));
-            writer.write_bits(self.e_min as u64, exp_bits(dtype));
-        }
-        if has_nodata_nan {
-            writer.write_bit(self.all_nans_canonical);
-        }
-    }
-
-    pub fn read(
-        reader: &mut BitReader<'_>,
-        dtype: Dtype,
-        has_nodata_nan: bool,
-    ) -> Result<Self, LpcodecError> {
-        let is_decimal_scale = reader.read_bit()?;
-        let (tz, e_min, eff_width, scale_bits, all_ulp_zero) = if is_decimal_scale {
-            let scale_bits = reader.read_bits(dtype.bit_width())?;
-            let eff_width = (reader.read_bits(6)? as u32) + 1;
-            if eff_width > 64 {
-                return Err(LpcodecError::InvalidHeader("invalid decimal q width"));
-            }
-            let all_ulp_zero = reader.read_bit()?;
-            (0, 0, eff_width, scale_bits, all_ulp_zero)
-        } else {
-            let tz = reader.read_bits(tz_header_bits(dtype))? as u32;
-            if tz > mantissa_bits(dtype) {
-                return Err(LpcodecError::InvalidHeader("tz exceeds mantissa width"));
-            }
-            let e_min = reader.read_bits(exp_bits(dtype))? as u32;
-            (tz, e_min, dtype.bit_width() - tz, 0, true)
-        };
-        let all_nans_canonical = if has_nodata_nan {
-            reader.read_bit()?
-        } else {
-            true
-        };
-        Ok(Self {
-            is_decimal_scale,
-            tz,
-            e_min,
-            eff_width,
-            all_nans_canonical,
-            scale_bits,
-            all_ulp_zero,
-        })
-    }
 }
 
 /// Isolated encoder heuristic to detect decimal/linear float scales (`q * scale_bits`).
@@ -747,103 +1320,4 @@ pub fn float_forward_with_tolerance(
         all_ulp_zero: true,
     };
     (meta, mapped, nan_payloads, Vec::new())
-}
-
-/// 100% FPU-free bit-exact inverse signed integer -> raw IEEE 754 bits mapping.
-pub fn float_inverse(
-    mapped: &[i64],
-    valid: &[bool],
-    dtype: Dtype,
-    nodata: NodataValue,
-    meta: FloatTransformMeta,
-    nan_payloads: &[u64],
-    ulp_errs: &[i64],
-) -> Result<Vec<u64>, LpcodecError> {
-    let w = dtype.bit_width();
-    let m = mantissa_bits(dtype);
-    let canonical = canonical_nan_bits(dtype);
-    let nodata_bits = match nodata {
-        NodataValue::Bits(b) => b,
-        NodataValue::FloatNaN => canonical,
-        NodataValue::None => 0,
-    };
-
-    let n = mapped.len();
-    let mut out = vec![0u64; n];
-    let mut nan_idx = 0usize;
-
-    if meta.is_decimal_scale {
-        let mut i = 0;
-        while i < n {
-            if !valid[i] {
-                if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
-                    if nan_idx >= nan_payloads.len() {
-                        return Err(LpcodecError::TruncatedInput);
-                    }
-                    out[i] = nan_payloads[nan_idx];
-                    nan_idx += 1;
-                } else {
-                    out[i] = nodata_bits;
-                }
-            } else {
-                let hat = soft_ieee_mul_i64(mapped[i], meta.scale_bits, dtype);
-                if meta.all_ulp_zero {
-                    out[i] = hat;
-                } else {
-                    if i >= ulp_errs.len() {
-                        return Err(LpcodecError::TruncatedInput);
-                    }
-                    let ord = wrap_add(total_order_encode(hat, w), ulp_errs[i], w);
-                    out[i] = total_order_decode(ord, w);
-                }
-            }
-            i += 1;
-        }
-        return Ok(out);
-    }
-
-    let m_eff = m - meta.tz;
-    let offset_s = if meta.e_min > 0 {
-        (u64::from(meta.e_min) << m_eff) - 1
-    } else {
-        0
-    };
-    let mag_s_limit = 1u64 << (meta.eff_width - 1);
-
-    let mut i = 0;
-    while i < n {
-        if !valid[i] {
-            if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical {
-                if nan_idx >= nan_payloads.len() {
-                    return Err(LpcodecError::TruncatedInput);
-                }
-                out[i] = nan_payloads[nan_idx];
-                nan_idx += 1;
-            } else {
-                out[i] = nodata_bits;
-            }
-        } else {
-            let val = mapped[i];
-            let (sign, mag_sq) = if val >= 0 {
-                (0u64, val as u64)
-            } else {
-                (1u64, (!val) as u64)
-            };
-            let mag_s = if mag_sq == 0 {
-                0
-            } else {
-                mag_sq.wrapping_add(offset_s)
-            };
-            if mag_s >= mag_s_limit {
-                return Err(LpcodecError::InvalidHeader(
-                    "float magnitude overflow on decode",
-                ));
-            }
-            let mag = mag_s << meta.tz;
-            out[i] = (sign << (w - 1)) | mag;
-        }
-        i += 1;
-    }
-
-    Ok(out)
 }

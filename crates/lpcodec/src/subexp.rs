@@ -1,28 +1,396 @@
 use crate::bitstream::{BitReader, BitWriter};
+#[cfg(verus_only)]
+use crate::bitstream::{
+    bits_of, bytes_bits, lemma_bits_of, lemma_bytes_bits, lemma_pow2_eq_u64_shift,
+    lemma_read_unary_prefix, lemma_wbits_bound, lemma_wbits_prefix, lemma_wbits_subrange,
+    lemma_wbits_suffix, ones_seq, read_unary_spec, wbits,
+};
 use crate::error::LpcodecError;
+#[cfg(verus_only)]
+use vstd::arithmetic::div_mod::*;
+#[cfg(verus_only)]
+use vstd::arithmetic::power2::*;
+#[cfg(verus_only)]
+use vstd::bits::*;
+use vstd::prelude::*;
 
-/// Sign-extend the low `width` (1..=64) bits of `raw` to `i64`.
-#[inline]
-pub fn sign_extend(raw: u64, width: u32) -> i64 {
-    debug_assert!((1..=64).contains(&width));
+verus! {
+
+/// Pure bitvector specification of sign-extending the low `width` (1..=64) bits of `raw`.
+pub open spec fn sign_extend_spec(raw: u64, width: u32) -> i64 {
     if width == 64 {
         raw as i64
     } else {
-        let shift = 64 - width;
+        let shift: u32 = (64 - width) as u32;
         ((raw << shift) as i64) >> shift
     }
 }
 
+/// Predicate: `x` is a canonical sign-extended `width`-bit signed integer (`1 <= width <= 64`).
+pub open spec fn in_signed_width(x: i64, width: u32) -> bool {
+    1 <= width <= 64 && sign_extend_spec(x as u64, width) == x
+}
+
+pub open spec fn wrap_add_spec(a: i64, b: i64, width: u32) -> i64 {
+    sign_extend_spec(add(a as u64, b as u64), width)
+}
+
+pub open spec fn wrap_sub_spec(a: i64, b: i64, width: u32) -> i64 {
+    sign_extend_spec(sub(a as u64, b as u64), width)
+}
+
+proof fn lemma_wrapping_add_eq_bv(x: u64, y: u64)
+    ensures
+        (if x + y >= 0x1_0000_0000_0000_0000 { (x + y - 0x1_0000_0000_0000_0000) as u64 } else { (x + y) as u64 }) == add(x, y),
+{
+    assert(
+        (if x + y >= 0x1_0000_0000_0000_0000 { (x + y - 0x1_0000_0000_0000_0000) as u64 } else { (x + y) as u64 }) == add(x, y)
+    ) by (bit_vector);
+}
+
+proof fn lemma_wrapping_sub_eq_bv(x: u64, y: u64)
+    ensures
+        (if x >= y { (x - y) as u64 } else { (x - y + 0x1_0000_0000_0000_0000) as u64 }) == sub(x, y),
+{
+    assert(
+        (if x >= y { (x - y) as u64 } else { (x - y + 0x1_0000_0000_0000_0000) as u64 }) == sub(x, y)
+    ) by (bit_vector);
+}
+
+/// Group inverse property of width-bit wrapping arithmetic (`by (bit_vector)`):
+/// for every canonical `width`-bit signed `sample` and arbitrary `pred`,
+/// `wrap_add(pred, wrap_sub(sample, pred, width), width) == sample`.
+pub proof fn lemma_wrap_add_sub_inverse(sample: i64, pred: i64, width: u32)
+    requires
+        in_signed_width(sample, width),
+    ensures
+        wrap_add_spec(pred, wrap_sub_spec(sample, pred, width), width) == sample,
+        wrap_add_spec(wrap_sub_spec(sample, pred, width), pred, width) == sample,
+{
+    if width == 64 {
+        assert(
+            (add(pred as u64, (sub(sample as u64, pred as u64) as i64) as u64) as i64) == sample
+            && (add((sub(sample as u64, pred as u64) as i64) as u64, pred as u64) as i64) == sample
+        ) by (bit_vector);
+    } else {
+        let shift: u32 = (64 - width) as u32;
+        assert(1 <= shift <= 63);
+        let diff: i64 = wrap_sub_spec(sample, pred, width);
+        assert(diff == (((sub(sample as u64, pred as u64) << shift) as i64) >> shift));
+        assert(
+            ((((sample as u64) << shift) as i64) >> shift) == sample
+            ==> (
+                ((add(pred as u64, ((((sub(sample as u64, pred as u64) << shift) as i64) >> shift) as u64)) << shift) as i64) >> shift == sample
+                && ((add(((((sub(sample as u64, pred as u64) << shift) as i64) >> shift) as u64), pred as u64) << shift) as i64) >> shift == sample
+            )
+        ) by (bit_vector)
+            requires 1 <= shift <= 63;
+    }
+}
+
+/// Sign-extend the low `width` (1..=64) bits of `raw` to `i64`.
+#[inline]
+pub fn sign_extend(raw: u64, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+    ensures
+        res == sign_extend_spec(raw, width),
+        in_signed_width(res, width),
+{
+    let res = if width == 64 {
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let r = raw as i64;
+        proof {
+            assert(((r as u64) as i64) == r) by (bit_vector);
+        }
+        r
+    } else {
+        let shift: u32 = 64 - width;
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let shifted = (raw << shift) as i64;
+        let r = shifted >> shift;
+        proof {
+            assert(
+                (((((raw << shift) as i64) >> shift) as u64) << shift) as i64 >> shift
+                == ((raw << shift) as i64) >> shift
+            ) by (bit_vector)
+                requires 1 <= shift <= 63;
+        }
+        r
+    };
+    res
+}
+
 /// Wrapping addition in `width`-bit signed two's complement, sign-extended to `i64`.
 #[inline]
-pub fn wrap_add(a: i64, b: i64, width: u32) -> i64 {
-    sign_extend((a as u64).wrapping_add(b as u64), width)
+pub fn wrap_add(a: i64, b: i64, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+    ensures
+        res == wrap_add_spec(a, b, width),
+        in_signed_width(res, width),
+{
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let au = a as u64;
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let bu = b as u64;
+    let sum = au.wrapping_add(bu);
+    proof {
+        lemma_wrapping_add_eq_bv(au, bu);
+    }
+    sign_extend(sum, width)
 }
 
 /// Wrapping subtraction in `width`-bit signed two's complement, sign-extended to `i64`.
 #[inline]
-pub fn wrap_sub(a: i64, b: i64, width: u32) -> i64 {
-    sign_extend((a as u64).wrapping_sub(b as u64), width)
+pub fn wrap_sub(a: i64, b: i64, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+    ensures
+        res == wrap_sub_spec(a, b, width),
+        in_signed_width(res, width),
+{
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let au = a as u64;
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let bu = b as u64;
+    let diff = au.wrapping_sub(bu);
+    proof {
+        lemma_wrapping_sub_eq_bv(au, bu);
+    }
+    sign_extend(diff, width)
+}
+
+/// Pure spec of unsigned bit depth: smallest `d in 0..=64` with `n < 2^d`.
+pub open spec fn unsigned_bit_depth_spec(n: u64) -> u32
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        (1 + unsigned_bit_depth_spec((n / 2) as u64)) as u32
+    }
+}
+
+proof fn lemma_unsigned_bit_depth_bounds(n: u64)
+    ensures
+        unsigned_bit_depth_spec(n) <= 64,
+        n == 0 <==> unsigned_bit_depth_spec(n) == 0,
+        n > 0 ==> (pow2((unsigned_bit_depth_spec(n) - 1) as nat) <= n as nat
+            && (n as nat) < pow2(unsigned_bit_depth_spec(n) as nat)),
+    decreases n,
+{
+    if n == 0 {
+        lemma2_to64();
+    } else {
+        let half: u64 = (n / 2) as u64;
+        lemma_unsigned_bit_depth_bounds(half);
+        let d_half = unsigned_bit_depth_spec(half);
+        if half == 0 {
+            assert(n == 1);
+            assert(d_half == 0);
+            lemma2_to64();
+        } else {
+            assert(d_half <= 63) by {
+                if d_half == 64 {
+                    lemma2_to64();
+                    lemma_pow2_unfold(64);
+                    assert(pow2(63) <= half as nat);
+                    assert(2 * (half as nat) <= n as nat);
+                    assert((n as nat) < pow2(64));
+                    assert(pow2(64) == 2 * pow2(63));
+                    assert(false);
+                }
+            }
+            lemma_pow2_unfold(d_half as nat);
+            lemma_pow2_unfold((d_half + 1) as nat);
+        }
+    }
+}
+
+#[cfg_attr(verus_only, verifier::external_body)]
+#[inline]
+fn u64_leading_zeros(n: u64) -> (lz: u32)
+    ensures
+        n == 0 ==> lz == 64,
+        n > 0 ==> (lz < 64 && 64 - lz == unsigned_bit_depth_spec(n)),
+{
+    n.leading_zeros()
+}
+
+/// Bit depth of unsigned `n`: `0` for `n == 0`, else `64 - n.leading_zeros()` (in `1..=64`).
+#[inline]
+pub fn unsigned_bit_depth(n: u64) -> (d: u32)
+    ensures
+        d == unsigned_bit_depth_spec(n),
+        d <= 64,
+        n == 0 <==> d == 0,
+        n > 0 ==> (pow2((d - 1) as nat) <= n as nat && (n as nat) < pow2(d as nat)),
+{
+    if n == 0 {
+        proof { lemma_unsigned_bit_depth_bounds(0); }
+        0
+    } else {
+        let lz = u64_leading_zeros(n);
+        let d = 64 - lz;
+        proof {
+            lemma_unsigned_bit_depth_bounds(n);
+        }
+        d
+    }
+}
+
+/// Pure spec of `signed_bit_depth`:
+/// `0 -> 0`, `-1 -> 1`, else `1 + unsigned_bit_depth((x ^ (x >> 63)) as u64)` (in `2..=64`).
+pub open spec fn signed_bit_depth_spec(x: i64) -> u32 {
+    if x == 0 {
+        0
+    } else if x == -1 {
+        1
+    } else {
+        let folded: u64 = (x ^ (x >> 63i64)) as u64;
+        (1 + unsigned_bit_depth_spec(folded)) as u32
+    }
+}
+
+/// Key two's-complement bitvector theorem:
+/// 1. For `x` with `d = signed_bit_depth_spec(x)`: `d <= 64`, `in_signed_width(x, w) ==> d <= w`.
+/// 2. If `d <= k` (with `1 <= k <= 64`): `sign_extend(x as u64 & mask(k), k) == x`.
+/// 3. If `2 <= d <= 64`: dropping bit `d - 1` and restoring `sign_bit = ((suffix >> (d - 2)) & 1) ^ 1`
+///    reconstructs `x` identically!
+pub proof fn lemma_signed_bit_depth_props(x: i64, width: u32)
+    requires
+        in_signed_width(x, width),
+    ensures
+        signed_bit_depth_spec(x) <= width,
+{
+    let d = signed_bit_depth_spec(x);
+    if x == 0 {
+    } else if x == -1 {
+    } else {
+        let folded: u64 = (x ^ (x >> 63i64)) as u64;
+        assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
+        lemma_unsigned_bit_depth_bounds(folded);
+        if width < 64 {
+            let shift: u32 = (64 - width) as u32;
+            let w1: u32 = (width - 1) as u32;
+            lemma_pow2_eq_u64_shift(w1);
+            assert(
+                ((((x as u64) << shift) as i64) >> shift) == x
+                ==> (((x ^ (x >> 63i64)) as u64) < (1u64 << w1))
+            ) by (bit_vector)
+                requires 1 <= width < 64, shift == (64 - width) as u32, w1 == (width - 1) as u32;
+            let df = unsigned_bit_depth_spec(folded);
+            if df > w1 {
+                lemma_pow2_strictly_increases(w1 as nat, (df - 1) as nat);
+                assert(false);
+            }
+        } else {
+            assert(((x ^ (x >> 63i64)) as u64) < (1u64 << 63u32)) by (bit_vector);
+            lemma_pow2_eq_u64_shift(63);
+            if unsigned_bit_depth_spec(folded) == 64 {
+                assert(false);
+            }
+        }
+    }
+}
+
+pub proof fn lemma_signed_subexp_base_reconstruct(x: i64, k: u32)
+    requires
+        1 <= k <= 64,
+        signed_bit_depth_spec(x) <= k,
+    ensures
+        k < 64 ==> sign_extend_spec(((x as u64) as nat % pow2(k as nat)) as u64, k) == x,
+        k == 64 ==> sign_extend_spec(x as u64, 64) == x,
+{
+    if k == 64 {
+        assert(((x as u64) as i64) == x) by (bit_vector);
+    } else if x == 0 {
+        lemma_pow2_pos(k as nat);
+        assert(0nat % pow2(k as nat) == 0nat);
+        let shift: u32 = (64 - k) as u32;
+        assert((((0u64 << shift) as i64) >> shift) == 0i64) by (bit_vector) requires 1 <= shift <= 63;
+    } else if x == -1 {
+        lemma_pow2_eq_u64_shift(k);
+        lemma_pow2_pos(k as nat);
+        lemma_u64_low_bits_mask_is_mod((-1i64) as u64, k as nat);
+        let mask: u64 = ((1u64 << k) - 1) as u64;
+        assert(low_bits_mask(k as nat) == (pow2(k as nat) - 1) as nat);
+        let shift: u32 = (64 - k) as u32;
+        assert((((-1i64 as u64 & mask) << shift) as i64) >> shift == -1i64) by (bit_vector)
+            requires 1 <= k <= 63, shift == (64 - k) as u32, mask == ((1u64 << k) - 1) as u64;
+    } else {
+        let folded: u64 = (x ^ (x >> 63i64)) as u64;
+        assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
+        lemma_unsigned_bit_depth_bounds(folded);
+        let df = unsigned_bit_depth_spec(folded);
+        let k1: u32 = (k - 1) as u32;
+        assert(df <= k1);
+        if df < k1 {
+            lemma_pow2_strictly_increases(df as nat, k1 as nat);
+        }
+        lemma_pow2_eq_u64_shift(k1);
+        lemma_pow2_eq_u64_shift(k);
+        lemma_pow2_pos(k as nat);
+        lemma_u64_low_bits_mask_is_mod(x as u64, k as nat);
+        assert(low_bits_mask(k as nat) == (pow2(k as nat) - 1) as nat);
+        let mask: u64 = ((1u64 << k) - 1) as u64;
+        let shift: u32 = (64 - k) as u32;
+        assert(
+            folded < (1u64 << k1)
+            ==> ((((x as u64 & mask) << shift) as i64) >> shift) == x
+        ) by (bit_vector)
+            requires 1 <= k <= 63, k1 == (k - 1) as u32, shift == (64 - k) as u32,
+                     mask == ((1u64 << k) - 1) as u64, folded == ((x ^ (x >> 63i64)) as u64);
+    }
+}
+
+pub proof fn lemma_signed_subexp_high_reconstruct(x: i64, d: u32)
+    requires
+        2 <= d <= 64,
+        signed_bit_depth_spec(x) == d,
+    ensures
+        ({
+            let suffix: u64 = ((x as u64) as nat % pow2((d - 1) as nat)) as u64;
+            let sign_bit: u64 = ((suffix >> ((d - 2) as u32)) & 1u64) ^ 1u64;
+            let full: u64 = suffix | (sign_bit << ((d - 1) as u32));
+            sign_extend_spec(full, d) == x
+        }),
+{
+    let folded: u64 = (x ^ (x >> 63i64)) as u64;
+    assert(x != 0 && x != -1);
+    assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
+    lemma_unsigned_bit_depth_bounds(folded);
+    let d1: u32 = (d - 1) as u32;
+    let d2: u32 = (d - 2) as u32;
+    assert(unsigned_bit_depth_spec(folded) == d1);
+    lemma_pow2_eq_u64_shift(d2);
+    lemma_pow2_eq_u64_shift(d1);
+    lemma_pow2_pos(d1 as nat);
+    lemma_u64_low_bits_mask_is_mod(x as u64, d1 as nat);
+    assert(low_bits_mask(d1 as nat) == (pow2(d1 as nat) - 1) as nat);
+    let mask: u64 = ((1u64 << d1) - 1) as u64;
+    let suffix: u64 = (x as u64) & mask;
+    assert(suffix as nat == (x as u64) as nat % pow2(d1 as nat));
+    if d == 64 {
+        assert(
+            ((1u64 << 62u32) <= folded && folded < (1u64 << 63u32))
+            ==> ((suffix | ((((suffix >> 62u32) & 1u64) ^ 1u64) << 63u32)) as i64) == x
+        ) by (bit_vector)
+            requires folded == ((x ^ (x >> 63i64)) as u64),
+                     mask == ((1u64 << 63u32) - 1) as u64,
+                     suffix == ((x as u64) & mask);
+    } else {
+        let shift: u32 = (64 - d) as u32;
+        assert(
+            ((1u64 << d2) <= folded && folded < (1u64 << d1))
+            ==> ((((suffix | ((((suffix >> d2) & 1u64) ^ 1u64) << d1)) << shift) as i64) >> shift) == x
+        ) by (bit_vector)
+            requires 2 <= d <= 63, d1 == (d - 1) as u32, d2 == (d - 2) as u32, shift == (64 - d) as u32,
+                     folded == ((x ^ (x >> 63i64)) as u64),
+                     mask == ((1u64 << d1) - 1) as u64,
+                     suffix == ((x as u64) & mask);
+    }
 }
 
 /// Minimum signed two's-complement bit depth `d` in `0..=64` for a sign-extended `i64`:
@@ -30,23 +398,41 @@ pub fn wrap_sub(a: i64, b: i64, width: u32) -> i64 {
 /// - `-1` => `1`
 /// - `x` in `[-2^(d-1), 2^(d-1) - 1]` for `d >= 2`.
 #[inline]
-pub fn signed_bit_depth(x: i64) -> u32 {
+pub fn signed_bit_depth(x: i64) -> (d: u32)
+    ensures
+        d == signed_bit_depth_spec(x),
+        d <= 64,
+{
     if x == 0 {
         0
     } else if x == -1 {
         1
     } else {
-        let folded = (x ^ (x >> 63)) as u64;
-        65 - folded.leading_zeros()
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let folded: u64 = (x ^ (x >> 63)) as u64;
+        proof {
+            assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
+            lemma_unsigned_bit_depth_bounds(folded);
+            assert(folded < (1u64 << 63u32)) by (bit_vector) requires folded == ((x ^ (x >> 63i64)) as u64);
+            lemma_pow2_eq_u64_shift(63);
+            if unsigned_bit_depth_spec(folded) == 64 {
+                assert(false);
+            }
+        }
+        1 + unsigned_bit_depth(folded)
     }
 }
 
 /// Codeword length in bits for a signed `width`-bit value with bit depth `d` and parameter `k`.
 #[inline]
-pub fn signed_subexp_len(d: u32, k: u32, width: u32) -> u32 {
-    debug_assert!(width >= 1 && width <= 64);
-    debug_assert!(k < width);
-    debug_assert!(d <= width);
+pub fn signed_subexp_len(d: u32, k: u32, width: u32) -> (len: u32)
+    requires
+        1 <= width <= 64,
+        k < width,
+        d <= width,
+    ensures
+        len <= 2 * width,
+{
     if d <= k {
         k + 1
     } else if d == width {
@@ -56,54 +442,788 @@ pub fn signed_subexp_len(d: u32, k: u32, width: u32) -> u32 {
     }
 }
 
+/// Pure bit-sequence specification of `write_signed_subexp(value, k, width)`.
+pub open spec fn signed_subexp_bits(value: i64, k: u32, width: u32) -> Seq<nat> {
+    let d_raw = signed_bit_depth_spec(value);
+    let d: u32 = if d_raw <= width { d_raw } else { width };
+    if d <= k {
+        seq![0nat] + bits_of((value as u64) as nat, k as nat)
+    } else if d == width {
+        ones_seq((width - k) as nat) + bits_of((value as u64) as nat, (width - 1) as nat)
+    } else {
+        ones_seq((d - k) as nat) + seq![0nat] + bits_of((value as u64) as nat, (d - 1) as nat)
+    }
+}
+
 /// Encode a `width`-bit signed integer using bounded signed Howard & Vitter subexponential code.
 #[inline]
-pub fn write_signed_subexp(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
-    let d = signed_bit_depth(value).min(width);
+pub fn write_signed_subexp(writer: &mut BitWriter, value: i64, k: u32, width: u32)
+    requires
+        old(writer).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(writer).wf(),
+        final(writer).bits() =~= old(writer).bits() + signed_subexp_bits(value, k, width),
+{
+    let d_raw = signed_bit_depth(value);
+    let d = if d_raw <= width { d_raw } else { width };
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let v_u64 = value as u64;
     if d <= k {
         writer.write_bit(false);
-        writer.write_bits(value as u64, k);
+        writer.write_bits(v_u64, k);
     } else if d == width {
-        // Truncated unary prefix (no terminating 0 bit).
         writer.write_ones(width - k);
-        writer.write_bits(value as u64, width - 1);
+        writer.write_bits(v_u64, width - 1);
     } else {
         writer.write_ones(d - k);
         writer.write_bit(false);
-        writer.write_bits(value as u64, d - 1);
+        writer.write_bits(v_u64, d - 1);
     }
 }
 
 /// Decode a `width`-bit signed integer encoded with `write_signed_subexp`.
+///
+/// Panic-free on arbitrary untrusted bitstreams; always returns a canonical `width`-bit signed integer.
 #[inline]
 pub fn read_signed_subexp(
     reader: &mut BitReader<'_>,
     k: u32,
     width: u32,
-) -> Result<i64, LpcodecError> {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
+) -> (res: Result<i64, LpcodecError>)
+    requires
+        old(reader).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(reader).wf(),
+        final(reader).data_spec() == old(reader).data_spec(),
+        match decode_signed_subexp_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
+            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && in_signed_width(v, width),
+            None => res.is_err(),
+        },
+{
+    let ghost bb = bytes_bits(reader.data_spec());
+    proof { lemma_bytes_bits(reader.data_spec()); }
     let max_ones = width - k;
     let u = reader.read_unary_ones_capped(max_ones)?;
     if u == 0 {
         if k == 0 {
+            proof {
+                if width < 64 {
+                    let shift: u32 = (64 - width) as u32;
+                    assert((((0u64 << shift) as i64) >> shift) == 0i64) by (bit_vector) requires 1 <= shift <= 63;
+                }
+            }
             return Ok(0);
         }
         let raw = reader.read_bits(k)?;
-        Ok(sign_extend(raw, k))
+        let v = sign_extend(raw, k);
+        proof {
+            lemma_in_signed_width_widen(v, k, width);
+            assert(bb.len() == 8 * reader.data_spec().len());
+        }
+        Ok(v)
     } else {
         let d = k + u;
         if d == 1 {
+            proof {
+                if width == 64 {
+                    assert((((-1i64) as u64) as i64) == -1i64) by (bit_vector);
+                } else {
+                    let shift: u32 = (64 - width) as u32;
+                    assert((((-1i64 as u64) << shift) as i64) >> shift == -1i64) by (bit_vector) requires 1 <= shift <= 63;
+                }
+            }
             return Ok(-1);
         }
         let suffix = reader.read_bits(d - 1)?;
         let sign_bit = ((suffix >> (d - 2)) & 1) ^ 1;
         let full = suffix | (sign_bit << (d - 1));
-        Ok(sign_extend(full, d))
+        let v = sign_extend(full, d);
+        proof {
+            lemma_in_signed_width_widen(v, d, width);
+            assert(bb.len() == 8 * reader.data_spec().len());
+        }
+        Ok(v)
     }
 }
+
+proof fn lemma_in_signed_width_widen(v: i64, w1: u32, w2: u32)
+    requires
+        in_signed_width(v, w1),
+        w1 <= w2 <= 64,
+    ensures
+        in_signed_width(v, w2),
+{
+    if w2 == 64 {
+        assert(((v as u64) as i64) == v) by (bit_vector);
+    } else if w1 < w2 {
+        let s1: u32 = (64 - w1) as u32;
+        let s2: u32 = (64 - w2) as u32;
+        assert(
+            ((((v as u64) << s1) as i64) >> s1) == v
+            ==> ((((v as u64) << s2) as i64) >> s2) == v
+        ) by (bit_vector)
+            requires 1 <= s2 < s1 <= 63;
+    }
+}
+
+/// Pure bit-sequence specification of `write_unsigned_subexp(n, k, width)`.
+pub open spec fn unsigned_subexp_bits(n: u64, k: u32, width: u32) -> Seq<nat> {
+    let d_raw = unsigned_bit_depth_spec(n);
+    let d: u32 = if d_raw <= width { d_raw } else { width };
+    if d <= k {
+        seq![0nat] + bits_of(n as nat, k as nat)
+    } else if d == width {
+        ones_seq((width - k) as nat) + bits_of(n as nat, (width - 1) as nat)
+    } else {
+        ones_seq((d - k) as nat) + seq![0nat] + bits_of(n as nat, (d - 1) as nat)
+    }
+}
+
+/// Encode an unsigned `width`-bit integer (0 <= n < 2^width, `1 <= width <= 64`)
+/// with Howard & Vitter subexponential parameter `k` (`0 <= k < width`).
+#[inline]
+pub fn write_unsigned_subexp(writer: &mut BitWriter, n: u64, k: u32, width: u32)
+    requires
+        old(writer).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(writer).wf(),
+        final(writer).bits() =~= old(writer).bits() + unsigned_subexp_bits(n, k, width),
+{
+    let d_raw = unsigned_bit_depth(n);
+    let d = if d_raw <= width { d_raw } else { width };
+    if d <= k {
+        writer.write_bit(false);
+        writer.write_bits(n, k);
+    } else if d == width {
+        writer.write_ones(width - k);
+        writer.write_bits(n, width - 1);
+    } else {
+        writer.write_ones(d - k);
+        writer.write_bit(false);
+        writer.write_bits(n, d - 1);
+    }
+}
+
+/// Decode an unsigned `width`-bit integer encoded with `write_unsigned_subexp`.
+#[inline]
+pub fn read_unsigned_subexp(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> (res: Result<u64, LpcodecError>)
+    requires
+        old(reader).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(reader).wf(),
+        final(reader).data_spec() == old(reader).data_spec(),
+        match decode_unsigned_subexp_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
+            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && (v as nat) < pow2(width as nat),
+            None => res.is_err(),
+        },
+{
+    let ghost bb = bytes_bits(reader.data_spec());
+    proof { lemma_bytes_bits(reader.data_spec()); }
+    let max_ones = width - k;
+    let u = reader.read_unary_ones_capped(max_ones)?;
+    if u == 0 {
+        let val = reader.read_bits(k)?;
+        proof {
+            assert(bb.len() == 8 * reader.data_spec().len());
+            lemma_wbits_bound(bb, (reader.pos() - k) as int, k as nat);
+            lemma_pow2_strictly_increases(k as nat, width as nat);
+        }
+        Ok(val)
+    } else {
+        let d = k + u;
+        let low = reader.read_bits(d - 1)?;
+        let bit: u64 = 1u64 << (d - 1);
+        let res = bit | low;
+        proof {
+            assert(bb.len() == 8 * reader.data_spec().len());
+            lemma_wbits_bound(bb, (reader.pos() - (d - 1)) as int, (d - 1) as nat);
+            lemma_pow2_eq_u64_shift((d - 1) as u32);
+            let d1 = (d - 1) as u32;
+            let p: u64 = 1u64 << d1;
+            assert((low < p) ==> ((p | low) as u128 == (p as u128) + (low as u128))) by (bit_vector)
+                requires d1 < 64, p == (1u64 << d1);
+            lemma_pow2_unfold(d as nat);
+            if d < width {
+                lemma_pow2_strictly_increases(d as nat, width as nat);
+            }
+        }
+        Ok(res)
+    }
+}
+
+/// Number of bits required to code `k` in `k_min..width` as fixed-width unsigned integer.
+#[inline]
+pub fn k_header_bits(width: u32, k_min: u32) -> (bits: u32)
+    ensures
+        bits <= 32,
+        width <= 64 ==> bits <= 6,
+{
+    let range = width.saturating_sub(k_min);
+    if range <= 1 {
+        0
+    } else {
+        let rm1: u64 = (range - 1) as u64;
+        let bits = unsigned_bit_depth(rm1);
+        proof {
+            lemma_pow2_eq_u64_shift(32);
+            assert((1u64 << 32u32) == 0x1_0000_0000u64) by (bit_vector);
+            assert(rm1 < pow2(32));
+            if bits > 32 {
+                lemma_pow2_strictly_increases(32, (bits - 1) as nat);
+            }
+            if width <= 64 {
+                lemma_pow2_eq_u64_shift(6);
+                assert((1u64 << 6u32) == 64u64) by (bit_vector);
+                assert(rm1 < pow2(6));
+                if bits > 6 {
+                    lemma_pow2_strictly_increases(6, (bits - 1) as nat);
+                }
+            }
+        }
+        bits
+    }
+}
+
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD`).
+pub const RICE_ESCAPE_CAP: u32 = 16;
+
+pub open spec fn zigzag_encode_spec(x: i64) -> u64 {
+    ((x << 1i64) ^ (x >> 63i64)) as u64
+}
+
+pub open spec fn zigzag_decode_spec(z: u64) -> i64 {
+    ((z >> 1u64) as i64) ^ sub(0i64, (z & 1u64) as i64)
+}
+
+/// Exact bitvector bijection theorem for zig-zag encoding (`forall x: i64, z: u64`):
+/// 1. `zigzag_decode(zigzag_encode(x)) == x` and `zigzag_encode(zigzag_decode(z)) == z`.
+/// 2. `in_signed_width(x, width) <==> (zigzag_encode(x) as nat) < pow2(width as nat)`.
+pub proof fn lemma_zigzag_bijection(x: i64, z: u64, width: u32)
+    requires
+        1 <= width <= 64,
+    ensures
+        zigzag_decode_spec(zigzag_encode_spec(x)) == x,
+        zigzag_encode_spec(zigzag_decode_spec(z)) == z,
+        width < 64 ==> (in_signed_width(x, width) <==> zigzag_encode_spec(x) < (1u64 << width)),
+        width < 64 ==> (z < (1u64 << width) ==> in_signed_width(zigzag_decode_spec(z), width)),
+{
+    assert(
+        ((((((x << 1i64) ^ (x >> 63i64)) as u64) >> 1u64) as i64)
+            ^ sub(0i64, (((((x << 1i64) ^ (x >> 63i64)) as u64) & 1u64) as i64))) == x
+    ) by (bit_vector);
+    assert(
+        ((((((z >> 1u64) as i64) ^ sub(0i64, (z & 1u64) as i64)) << 1i64)
+            ^ ((((z >> 1u64) as i64) ^ sub(0i64, (z & 1u64) as i64)) >> 63i64)) as u64) == z
+    ) by (bit_vector);
+    if width < 64 {
+        let shift: u32 = (64 - width) as u32;
+        assert(
+            (((((x as u64) << shift) as i64) >> shift) == x)
+            <==> (((x << 1i64) ^ (x >> 63i64)) as u64) < (1u64 << width)
+        ) by (bit_vector)
+            requires 1 <= width < 64, shift == (64 - width) as u32;
+        assert(
+            (z < (1u64 << width))
+            ==> (((((((z >> 1u64) as i64) ^ sub(0i64, (z & 1u64) as i64)) as u64) << shift) as i64) >> shift)
+                == (((z >> 1u64) as i64) ^ sub(0i64, (z & 1u64) as i64))
+        ) by (bit_vector)
+            requires 1 <= width < 64, shift == (64 - width) as u32;
+    }
+}
+
+/// Bijective signed -> unsigned zig-zag map on `W`-bit sign-extended `i64` (`1 <= W <= 64`).
+#[inline]
+pub const fn zigzag_encode(x: i64) -> (z: u64)
+    ensures
+        z == zigzag_encode_spec(x),
+{
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let z = ((x << 1) ^ (x >> 63)) as u64;
+    z
+}
+
+/// Inverse of `zigzag_encode`.
+#[inline]
+pub const fn zigzag_decode(z: u64) -> (x: i64)
+    ensures
+        x == zigzag_decode_spec(z),
+{
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let lo: i64 = (z & 1) as i64;
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let hi: i64 = (z >> 1) as i64;
+    proof {
+        assert(((z & 1u64) as i64) == 0i64 || ((z & 1u64) as i64) == 1i64) by (bit_vector);
+    }
+    let neg: i64 = 0i64 - lo;
+    proof {
+        assert((0i64 - lo) == sub(0i64, lo)) by (bit_vector) requires lo == 0 || lo == 1;
+    }
+    hi ^ neg
+}
+
+/// Pure bit-sequence specification of `write_rice_esc(value, k, width)`.
+pub open spec fn rice_esc_bits(value: i64, k: u32, width: u32) -> Seq<nat> {
+    let z = zigzag_encode_spec(value);
+    let q = z >> (k as u64);
+    if q < RICE_ESCAPE_CAP as u64 {
+        ones_seq(q as nat) + seq![0nat] + bits_of(z as nat, k as nat)
+    } else {
+        ones_seq(RICE_ESCAPE_CAP as nat) + bits_of(z as nat, width as nat)
+    }
+}
+
+/// Encode a `width`-bit signed integer with escape-bounded Golomb-Rice (`k in 0..width`).
+#[inline]
+pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32)
+    requires
+        old(writer).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(writer).wf(),
+        final(writer).bits() =~= old(writer).bits() + rice_esc_bits(value, k, width),
+{
+    let z = zigzag_encode(value);
+    let q = z >> k;
+    if q < RICE_ESCAPE_CAP as u64 {
+        let q32 = q as u32;
+        if q32 > 0 {
+            writer.write_ones(q32);
+        }
+        writer.write_bit(false);
+        writer.write_bits(z, k);
+    } else {
+        writer.write_ones(RICE_ESCAPE_CAP);
+        writer.write_bits(z, width);
+    }
+}
+
+/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
+///
+/// Panic-free on arbitrary untrusted bitstreams; always returns a canonical `width`-bit signed integer.
+#[inline]
+pub fn read_rice_esc(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> (res: Result<i64, LpcodecError>)
+    requires
+        old(reader).wf(),
+        1 <= width <= 64,
+        k < width,
+    ensures
+        final(reader).wf(),
+        final(reader).data_spec() == old(reader).data_spec(),
+        match decode_rice_esc_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
+            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && in_signed_width(v, width),
+            None => res.is_err(),
+        },
+{
+    let ghost bb = bytes_bits(reader.data_spec());
+    proof { lemma_bytes_bits(reader.data_spec()); }
+    let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
+    let z = if u < RICE_ESCAPE_CAP {
+        let rem = reader.read_bits(k)?;
+        let z = ((u as u64) << k) | rem;
+        if width < 64 && z >= (1u64 << width) {
+            proof { assert(bb.len() == 8 * reader.data_spec().len()); }
+            return Err(LpcodecError::InvalidHeader("rice value exceeds width"));
+        }
+        z
+    } else {
+        let z = reader.read_bits(width)?;
+        proof {
+            assert(bb.len() == 8 * reader.data_spec().len());
+            if width < 64 {
+                lemma_wbits_bound(bb, (reader.pos() - width) as int, width as nat);
+                lemma_pow2_eq_u64_shift(width);
+            }
+        }
+        z
+    };
+    let v = zigzag_decode(z);
+    proof {
+        assert(bb.len() == 8 * reader.data_spec().len());
+        lemma_zigzag_bijection(v, z, width);
+        if width == 64 {
+            assert(((v as u64) as i64) == v) by (bit_vector);
+        }
+    }
+    Ok(v)
+}
+
+/// Exact bit length of `write_rice_esc(value, k, width)`.
+#[inline]
+pub const fn rice_esc_len(value: i64, k: u32, width: u32) -> (len: u64)
+    requires
+        1 <= width <= 64,
+        k < width,
+    ensures
+        len <= RICE_ESCAPE_CAP as u64 + width as u64,
+{
+    let q = zigzag_encode(value) >> k;
+    if q < RICE_ESCAPE_CAP as u64 {
+        q + 1 + k as u64
+    } else {
+        RICE_ESCAPE_CAP as u64 + width as u64
+    }
+}
+
+/// Pure decoder spec for bounded signed Howard & Vitter subexponential code.
+pub open spec fn decode_signed_subexp_spec(
+    bb: Seq<nat>,
+    p: int,
+    k: u32,
+    width: u32,
+) -> Option<(i64, int)> {
+    match read_unary_spec(bb, p, (width - k) as u32) {
+        None => None,
+        Some((u, p1)) => {
+            if u == 0 {
+                if k == 0 {
+                    Some((0i64, p1))
+                } else if p1 + k <= bb.len() {
+                    let raw = wbits(bb, p1, k as nat) as u64;
+                    Some((sign_extend_spec(raw, k), p1 + k))
+                } else {
+                    None
+                }
+            } else {
+                let d: u32 = (k + u) as u32;
+                if d == 1 {
+                    Some((-1i64, p1))
+                } else if p1 + (d - 1) <= bb.len() {
+                    let suffix = wbits(bb, p1, (d - 1) as nat) as u64;
+                    let sign_bit = ((suffix >> ((d - 2) as u32)) & 1u64) ^ 1u64;
+                    let full = suffix | (sign_bit << ((d - 1) as u32));
+                    Some((sign_extend_spec(full, d), p1 + d - 1))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Pure decoder spec for bounded unsigned Howard & Vitter subexponential code.
+pub open spec fn decode_unsigned_subexp_spec(
+    bb: Seq<nat>,
+    p: int,
+    k: u32,
+    width: u32,
+) -> Option<(u64, int)> {
+    match read_unary_spec(bb, p, (width - k) as u32) {
+        None => None,
+        Some((u, p1)) => {
+            if u == 0 {
+                if p1 + k <= bb.len() {
+                    Some((wbits(bb, p1, k as nat) as u64, p1 + k))
+                } else {
+                    None
+                }
+            } else {
+                let d: u32 = (k + u) as u32;
+                if p1 + (d - 1) <= bb.len() {
+                    let low = wbits(bb, p1, (d - 1) as nat) as u64;
+                    Some(((1u64 << ((d - 1) as u32)) | low, p1 + d - 1))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Pure decoder spec for escape-bounded signed Golomb-Rice (`RICE_ESCAPE_CAP = 16`).
+pub open spec fn decode_rice_esc_spec(
+    bb: Seq<nat>,
+    p: int,
+    k: u32,
+    width: u32,
+) -> Option<(i64, int)> {
+    match read_unary_spec(bb, p, RICE_ESCAPE_CAP) {
+        None => None,
+        Some((u, p1)) => {
+            if u < RICE_ESCAPE_CAP {
+                if p1 + k <= bb.len() {
+                    let rem = wbits(bb, p1, k as nat) as u64;
+                    let z = ((u as u64) << k) | rem;
+                    if width < 64 && z >= (1u64 << width) {
+                        None
+                    } else {
+                        Some((zigzag_decode_spec(z), p1 + k))
+                    }
+                } else {
+                    None
+                }
+            } else if p1 + width <= bb.len() {
+                let z = wbits(bb, p1, width as nat) as u64;
+                Some((zigzag_decode_spec(z), p1 + width))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Prefix-free round-trip theorem for signed Howard & Vitter subexponential code (`1 <= width <= 64, k < width`).
+#[cfg_attr(verus_only, verifier::rlimit(30))]
+pub proof fn lemma_signed_subexp_prefix_roundtrip(
+    bb: Seq<nat>,
+    p: int,
+    x: i64,
+    k: u32,
+    width: u32,
+)
+    requires
+        1 <= width <= 64,
+        k < width,
+        in_signed_width(x, width),
+        0 <= p,
+        p + signed_subexp_bits(x, k, width).len() <= bb.len(),
+        bb.subrange(p, p + signed_subexp_bits(x, k, width).len()) == signed_subexp_bits(x, k, width),
+    ensures
+        decode_signed_subexp_spec(bb, p, k, width)
+            == Some((x, p + signed_subexp_bits(x, k, width).len())),
+{
+    lemma_signed_bit_depth_props(x, width);
+    let d = signed_bit_depth_spec(x);
+    let cw = signed_subexp_bits(x, k, width);
+    let max_ones = (width - k) as u32;
+    assert(d <= width);
+    if x != 0 && x != -1 {
+        let folded: u64 = (x ^ (x >> 63i64)) as u64;
+        assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
+        lemma_unsigned_bit_depth_bounds(folded);
+        assert(d >= 2);
+    }
+    if d <= k {
+        lemma_bits_of((x as u64) as nat, k as nat);
+        assert(cw == seq![0nat] + bits_of((x as u64) as nat, k as nat));
+        assert(bb[p] == cw[0]);
+        assert(bb.subrange(p, p) =~= ones_seq(0nat));
+        lemma_read_unary_prefix(bb, p, 0u32, max_ones);
+        if k == 0 {
+            assert(d == 0);
+            assert(x == 0);
+        } else {
+            lemma_wbits_subrange(bb, p, p + cw.len(), 1, k as nat);
+            lemma_wbits_suffix(seq![0nat], bits_of((x as u64) as nat, k as nat), 0, k as nat);
+            assert(wbits(bb, p + 1, k as nat) == (x as u64) as nat % pow2(k as nat));
+            lemma_signed_subexp_base_reconstruct(x, k);
+            assert(k < 64);
+        }
+    } else if d == width {
+        lemma_bits_of((x as u64) as nat, (width - 1) as nat);
+        assert(cw == ones_seq(max_ones as nat) + bits_of((x as u64) as nat, (width - 1) as nat));
+        assert(bb.subrange(p, p + max_ones) =~= ones_seq(max_ones as nat));
+        lemma_read_unary_prefix(bb, p, max_ones, max_ones);
+        if width == 1 {
+            assert(d == 1);
+            assert(x == -1);
+        } else {
+            lemma_wbits_subrange(bb, p, p + cw.len(), max_ones as int, (width - 1) as nat);
+            lemma_wbits_suffix(ones_seq(max_ones as nat), bits_of((x as u64) as nat, (width - 1) as nat), 0, (width - 1) as nat);
+            assert(wbits(bb, p + max_ones, (width - 1) as nat) == (x as u64) as nat % pow2((width - 1) as nat));
+            lemma_signed_subexp_high_reconstruct(x, width);
+        }
+    } else {
+        let u = (d - k) as u32;
+        lemma_bits_of((x as u64) as nat, (d - 1) as nat);
+        assert(cw == ones_seq(u as nat) + seq![0nat] + bits_of((x as u64) as nat, (d - 1) as nat));
+        assert(bb.subrange(p, p + u) =~= ones_seq(u as nat));
+        assert(bb[p + u] == cw[u as int]);
+        assert(bb[p + u] == 0);
+        lemma_read_unary_prefix(bb, p, u, max_ones);
+        if d == 1 {
+            assert(x == -1);
+        } else {
+            lemma_wbits_subrange(bb, p, p + cw.len(), (u + 1) as int, (d - 1) as nat);
+            lemma_wbits_suffix(ones_seq(u as nat) + seq![0nat], bits_of((x as u64) as nat, (d - 1) as nat), 0, (d - 1) as nat);
+            assert(wbits(bb, p + u + 1, (d - 1) as nat) == (x as u64) as nat % pow2((d - 1) as nat));
+            lemma_signed_subexp_high_reconstruct(x, d);
+        }
+    }
+}
+
+/// Prefix-free round-trip theorem for unsigned Howard & Vitter subexponential code (`n < 2^width`).
+#[cfg_attr(verus_only, verifier::rlimit(30))]
+pub proof fn lemma_unsigned_subexp_prefix_roundtrip(
+    bb: Seq<nat>,
+    p: int,
+    n: u64,
+    k: u32,
+    width: u32,
+)
+    requires
+        1 <= width <= 64,
+        k < width,
+        (n as nat) < pow2(width as nat),
+        0 <= p,
+        p + unsigned_subexp_bits(n, k, width).len() <= bb.len(),
+        bb.subrange(p, p + unsigned_subexp_bits(n, k, width).len()) == unsigned_subexp_bits(n, k, width),
+    ensures
+        decode_unsigned_subexp_spec(bb, p, k, width)
+            == Some((n, p + unsigned_subexp_bits(n, k, width).len())),
+{
+    lemma_unsigned_bit_depth_bounds(n);
+    let d = unsigned_bit_depth_spec(n);
+    let cw = unsigned_subexp_bits(n, k, width);
+    let max_ones = (width - k) as u32;
+    assert(d <= width) by {
+        if d > width {
+            if width < (d - 1) {
+                lemma_pow2_strictly_increases(width as nat, (d - 1) as nat);
+            }
+            assert(false);
+        }
+    }
+    if d <= k {
+        lemma_bits_of(n as nat, k as nat);
+        assert(cw == seq![0nat] + bits_of(n as nat, k as nat));
+        assert(bb[p] == cw[0]);
+        assert(bb.subrange(p, p) =~= ones_seq(0nat));
+        lemma_read_unary_prefix(bb, p, 0u32, max_ones);
+        lemma_wbits_subrange(bb, p, p + cw.len(), 1, k as nat);
+        lemma_wbits_suffix(seq![0nat], bits_of(n as nat, k as nat), 0, k as nat);
+        lemma_pow2_pos(k as nat);
+        if d > 0 && d < k {
+            lemma_pow2_strictly_increases(d as nat, k as nat);
+        }
+        assert((n as nat) < pow2(k as nat));
+        lemma_small_mod(n as nat, pow2(k as nat));
+        assert(wbits(bb, p + 1, k as nat) == n as nat);
+    } else if d == width {
+        lemma_bits_of(n as nat, (width - 1) as nat);
+        assert(cw == ones_seq(max_ones as nat) + bits_of(n as nat, (width - 1) as nat));
+        assert(bb.subrange(p, p + max_ones) =~= ones_seq(max_ones as nat));
+        lemma_read_unary_prefix(bb, p, max_ones, max_ones);
+        lemma_wbits_subrange(bb, p, p + cw.len(), max_ones as int, (width - 1) as nat);
+        lemma_wbits_suffix(ones_seq(max_ones as nat), bits_of(n as nat, (width - 1) as nat), 0, (width - 1) as nat);
+        let w1 = (width - 1) as u32;
+        lemma_pow2_eq_u64_shift(w1);
+        lemma_pow2_unfold(width as nat);
+        lemma_u64_low_bits_mask_is_mod(n, w1 as nat);
+        assert(low_bits_mask(w1 as nat) == (pow2(w1 as nat) - 1) as nat);
+        let mask: u64 = ((1u64 << w1) - 1) as u64;
+        assert(wbits(bb, p + max_ones, w1 as nat) as u64 == (n & mask));
+        if width < 64 {
+            lemma_pow2_eq_u64_shift(width);
+        }
+        assert(
+            ((1u64 << w1) <= n && (width == 64 || n < (1u64 << width)))
+            ==> ((1u64 << w1) | (n & mask)) == n
+        ) by (bit_vector)
+            requires 1 <= width <= 64, w1 == (width - 1) as u32, mask == ((1u64 << w1) - 1) as u64;
+    } else {
+        let u = (d - k) as u32;
+        lemma_bits_of(n as nat, (d - 1) as nat);
+        assert(cw == ones_seq(u as nat) + seq![0nat] + bits_of(n as nat, (d - 1) as nat));
+        assert(bb.subrange(p, p + u) =~= ones_seq(u as nat));
+        assert(bb[p + u] == cw[u as int]);
+        lemma_read_unary_prefix(bb, p, u, max_ones);
+        lemma_wbits_subrange(bb, p, p + cw.len(), (u + 1) as int, (d - 1) as nat);
+        assert((ones_seq(u as nat) + seq![0nat]).len() == u + 1);
+        lemma_wbits_suffix(ones_seq(u as nat) + seq![0nat], bits_of(n as nat, (d - 1) as nat), 0, (d - 1) as nat);
+        let d1 = (d - 1) as u32;
+        lemma_pow2_pos(d1 as nat);
+        lemma_pow2_eq_u64_shift(d1);
+        lemma_pow2_eq_u64_shift(d);
+        lemma_u64_low_bits_mask_is_mod(n, d1 as nat);
+        assert(low_bits_mask(d1 as nat) == (pow2(d1 as nat) - 1) as nat);
+        let mask: u64 = ((1u64 << d1) - 1) as u64;
+        assert(wbits(bb, p + u + 1, d1 as nat) == (n as nat) % pow2(d1 as nat));
+        assert(wbits(bb, p + u + 1, d1 as nat) as u64 == (n & mask));
+        assert(
+            ((1u64 << d1) <= n && n < (1u64 << d))
+            ==> ((1u64 << d1) | (n & mask)) == n
+        ) by (bit_vector)
+            requires 1 <= d < 64, d1 == (d - 1) as u32, mask == ((1u64 << d1) - 1) as u64;
+    }
+}
+
+/// Prefix-free round-trip theorem for escape-bounded signed Golomb-Rice (`RICE_ESCAPE_CAP = 16`).
+#[cfg_attr(verus_only, verifier::rlimit(30))]
+pub proof fn lemma_rice_esc_prefix_roundtrip(
+    bb: Seq<nat>,
+    p: int,
+    x: i64,
+    k: u32,
+    width: u32,
+)
+    requires
+        1 <= width <= 64,
+        k < width,
+        in_signed_width(x, width),
+        0 <= p,
+        p + rice_esc_bits(x, k, width).len() <= bb.len(),
+        bb.subrange(p, p + rice_esc_bits(x, k, width).len()) == rice_esc_bits(x, k, width),
+    ensures
+        decode_rice_esc_spec(bb, p, k, width)
+            == Some((x, p + rice_esc_bits(x, k, width).len())),
+{
+    let z = zigzag_encode_spec(x);
+    let q = z >> (k as u64);
+    let cw = rice_esc_bits(x, k, width);
+    lemma_zigzag_bijection(x, z, width);
+    if q < RICE_ESCAPE_CAP as u64 {
+        let u = q as u32;
+        lemma_bits_of(z as nat, k as nat);
+        assert(cw == ones_seq(u as nat) + seq![0nat] + bits_of(z as nat, k as nat));
+        assert(bb.subrange(p, p + u) =~= ones_seq(u as nat));
+        assert(bb[p + u] == cw[u as int]);
+        lemma_read_unary_prefix(bb, p, u, RICE_ESCAPE_CAP);
+        lemma_wbits_subrange(bb, p, p + cw.len(), (u + 1) as int, k as nat);
+        assert((ones_seq(u as nat) + seq![0nat]).len() == u + 1);
+        lemma_wbits_suffix(ones_seq(u as nat) + seq![0nat], bits_of(z as nat, k as nat), 0, k as nat);
+        assert(wbits(bb, p + u + 1, k as nat) == (z as nat) % pow2(k as nat));
+        assert(u as u64 == q);
+        if k == 0 {
+            lemma2_to64();
+            assert(wbits(bb, p + u + 1, 0) == 0);
+            assert((((z >> 0u64) << 0u32) | 0u64) == z) by (bit_vector);
+        } else {
+            lemma_pow2_pos(k as nat);
+            lemma_pow2_eq_u64_shift(k);
+            lemma_u64_low_bits_mask_is_mod(z, k as nat);
+            assert(low_bits_mask(k as nat) == (pow2(k as nat) - 1) as nat);
+            let mask: u64 = ((1u64 << k) - 1) as u64;
+            assert(wbits(bb, p + u + 1, k as nat) as u64 == (z & mask));
+            assert((((z >> (k as u64)) << k) | (z & mask)) == z) by (bit_vector)
+                requires 1 <= k <= 63, mask == ((1u64 << k) - 1) as u64;
+        }
+    } else {
+        lemma_bits_of(z as nat, width as nat);
+        assert(cw == ones_seq(RICE_ESCAPE_CAP as nat) + bits_of(z as nat, width as nat));
+        assert(bb.subrange(p, p + RICE_ESCAPE_CAP) =~= ones_seq(RICE_ESCAPE_CAP as nat));
+        lemma_read_unary_prefix(bb, p, RICE_ESCAPE_CAP, RICE_ESCAPE_CAP);
+        lemma_wbits_subrange(bb, p, p + cw.len(), RICE_ESCAPE_CAP as int, width as nat);
+        lemma_wbits_suffix(ones_seq(RICE_ESCAPE_CAP as nat), bits_of(z as nat, width as nat), 0, width as nat);
+        if width < 64 {
+            lemma_pow2_eq_u64_shift(width);
+            lemma_small_mod(z as nat, pow2(width as nat));
+        } else {
+            lemma2_to64();
+            lemma_small_mod(z as nat, pow2(64));
+        }
+        assert(wbits(bb, p + RICE_ESCAPE_CAP, width as nat) as u64 == z);
+    }
+}
+
+} // verus!
 
 /// Exact O(width - k_min) convex minimization for optimal signed subexponential parameter `k`.
 ///
@@ -149,147 +1269,9 @@ pub fn best_signed_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64
     (best_k, best_bits)
 }
 
-/// Bit depth of unsigned `n`: `0` for `n == 0`, else `64 - n.leading_zeros()` (in `1..=64`).
-#[inline]
-pub fn unsigned_bit_depth(n: u64) -> u32 {
-    if n == 0 {
-        0
-    } else {
-        64 - n.leading_zeros()
-    }
-}
-
-/// Encode an unsigned `width`-bit integer (0 <= n < 2^width, `1 <= width <= 64`)
-/// with Howard & Vitter subexponential parameter `k` (`0 <= k < width`).
-#[inline]
-pub fn write_unsigned_subexp(writer: &mut BitWriter, n: u64, k: u32, width: u32) {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
-    let d = unsigned_bit_depth(n).min(width);
-    if d <= k {
-        writer.write_bit(false);
-        writer.write_bits(n, k);
-    } else if d == width {
-        writer.write_ones(width - k);
-        writer.write_bits(n, width - 1);
-    } else {
-        writer.write_ones(d - k);
-        writer.write_bit(false);
-        writer.write_bits(n, d - 1);
-    }
-}
-
-/// Decode an unsigned `width`-bit integer encoded with `write_unsigned_subexp`.
-#[inline]
-pub fn read_unsigned_subexp(
-    reader: &mut BitReader<'_>,
-    k: u32,
-    width: u32,
-) -> Result<u64, LpcodecError> {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
-    let max_ones = width - k;
-    let u = reader.read_unary_ones_capped(max_ones)?;
-    if u == 0 {
-        reader.read_bits(k)
-    } else {
-        let d = k + u;
-        let low = reader.read_bits(d - 1)?;
-        Ok((1u64 << (d - 1)) | low)
-    }
-}
-
 /// Optimal parameter `k` for unsigned subexponential code (same convex recurrence).
 pub fn best_unsigned_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64) {
     best_signed_subexp_k(counts, width, k_min)
-}
-
-/// Number of bits required to code `k` in `k_min..width` as fixed-width unsigned integer.
-#[inline]
-pub fn k_header_bits(width: u32, k_min: u32) -> u32 {
-    let range = width.saturating_sub(k_min);
-    if range <= 1 {
-        0
-    } else {
-        32 - (range - 1).leading_zeros()
-    }
-}
-
-/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD`).
-///
-/// Using `cap = 16 = 2^4` enables **100% bit-exact** single-pass Rice `k`-selection for all
-/// `k in 0..W` from a compact `(exponent, 3-bit mantissa)` histogram (`<= 496` bins for 64-bit,
-/// `112` bins for 16-bit) alongside exact `Subexp(k)` selection — zero second scan over residuals.
-pub const RICE_ESCAPE_CAP: u32 = 16;
-
-/// Bijective signed -> unsigned zig-zag map on `W`-bit sign-extended `i64` (`1 <= W <= 64`):
-/// `0->0, -1->1, 1->2, -2->3, ..., -2^(W-1) -> 2^W - 1`.
-#[inline]
-pub const fn zigzag_encode(x: i64) -> u64 {
-    ((x << 1) ^ (x >> 63)) as u64
-}
-
-/// Inverse of `zigzag_encode`.
-#[inline]
-pub const fn zigzag_decode(z: u64) -> i64 {
-    ((z >> 1) as i64) ^ (-((z & 1) as i64))
-}
-
-/// Encode a `width`-bit signed integer with escape-bounded Golomb-Rice (`k in 0..width`).
-///
-/// If quotient `q = z >> k < RICE_ESCAPE_CAP`, emits `q` ones + `0` + `k` LSBs of `z`.
-/// Otherwise emits truncated `RICE_ESCAPE_CAP` ones (no terminating `0`) + raw `width` bits of `z`.
-#[inline]
-pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
-    let z = zigzag_encode(value);
-    let q = z >> k;
-    if q < RICE_ESCAPE_CAP as u64 {
-        let q32 = q as u32;
-        if q32 > 0 {
-            writer.write_ones(q32);
-        }
-        writer.write_bit(false);
-        writer.write_bits(z, k);
-    } else {
-        writer.write_ones(RICE_ESCAPE_CAP);
-        writer.write_bits(z, width);
-    }
-}
-
-/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
-#[inline]
-pub fn read_rice_esc(
-    reader: &mut BitReader<'_>,
-    k: u32,
-    width: u32,
-) -> Result<i64, LpcodecError> {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
-    let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
-    let z = if u < RICE_ESCAPE_CAP {
-        let rem = reader.read_bits(k)?;
-        let z = ((u as u64) << k) | rem;
-        if width < 64 && z >= (1u64 << width) {
-            return Err(LpcodecError::InvalidHeader("rice value exceeds width"));
-        }
-        z
-    } else {
-        reader.read_bits(width)?
-    };
-    Ok(zigzag_decode(z))
-}
-
-/// Exact bit length of `write_rice_esc(value, k, width)`.
-#[inline]
-pub const fn rice_esc_len(value: i64, k: u32, width: u32) -> u64 {
-    let q = zigzag_encode(value) >> k;
-    if q < RICE_ESCAPE_CAP as u64 {
-        q + 1 + k as u64
-    } else {
-        RICE_ESCAPE_CAP as u64 + width as u64
-    }
 }
 
 /// Maximum bin count of the exact `(exponent, 3-bit mantissa)` histogram (`W <= 64`: `8 + 61*8 = 496`).

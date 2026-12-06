@@ -5,4 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Lossless multi-dimensional linear-predictive array chunk codec (draft LPCodecD)"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

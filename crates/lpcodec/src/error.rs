@@ -1,5 +1,9 @@
 use core::fmt;
+use vstd::prelude::*;
 
+verus! {
+
+#[cfg_attr(verus_only, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LpcodecError {
     TruncatedInput,
@@ -9,6 +13,8 @@ pub enum LpcodecError {
     ElementLimitExceeded { requested: usize, limit: usize },
     UnsupportedDtype,
 }
+
+} // verus!
 
 impl fmt::Display for LpcodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

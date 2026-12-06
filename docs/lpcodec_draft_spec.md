@@ -36,10 +36,10 @@
 
 If `num_elems == 0`, decoding terminates immediately with an empty buffer.
 
-Otherwise, let `num_subchunks` be the total tile count $\prod_d \lceil \text{shape}[d] / \min(\text{sc\_shape}[d], \text{shape}[d]) \rceil$:
+Otherwise, let `num_subchunks` be the total tile count $\prod_d \lceil s_d / \min(t_d, s_d) \rceil$ (where $s_d$ is `shape[d]` and $t_d$ is `sc_shape[d]`):
 9. If `num_subchunks > 1`: `sc_len_u32` (1 bit: `0` = little-endian `u16` byte lengths, `1` = little-endian `u32` byte lengths).
 10. **Byte alignment**: zero-pad `0..7` bits to the next byte boundary.
-11. **Sub-chunk byte-length directory** (present iff `num_subchunks > 1`): `num_subchunks` little-endian `u16` (`2` bytes each) or `u32` (`4` bytes each) byte lengths `sc_len[0..num_subchunks]`. Every entry must be `> 0`, and $\sum \text{sc\_len}[i]$ must fit within the remaining input bytes (validated before allocating output memory).
+11. **Sub-chunk byte-length directory** (present iff `num_subchunks > 1`): `num_subchunks` little-endian `u16` (`2` bytes each) or `u32` (`4` bytes each) byte lengths `sc_len[0..num_subchunks]`. Every entry must be `> 0`, and $\sum_i \ell_i$ (the sum of `sc_len[i]`) must fit within the remaining input bytes (validated before allocating output memory).
 
 This framing makes every sub-chunk an independently addressable byte slice, enabling parallel multithreaded encode/decode (`par::run`), Zarr v3 partial chunk reads (`decode_partial`), exact byte-level `SC_MODE_RAW` size bounds, and modular per-subchunk Verus verification.
 
@@ -73,7 +73,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
    - **When `dtype` is integer (`I8`..`U64`)**:
      - `has_int_step` (1 bit):
        - `0`: lossless (`int_step = 1`, $W_{\text{eff}} = W$).
-       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting overflow), and deterministically derive $W_{\text{eff}} = \text{int\_quant\_eff\_width}(\text{dtype}, \text{int\_step}) \in 1..=W$. On decode, valid elements reconstruct via pure-integer `int_quant_inverse(dtype, q, int_step)` (`sat(q * int_step)` for signed; centered `qu * int_step` for unsigned, preserving `0 -> 0` exact).
+       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting overflow), and deterministically derive $W_{\text{eff}} \in \{1, \dots, W\}$ via `int_quant_eff_width(dtype, int_step)`. On decode, valid elements reconstruct via pure-integer `int_quant_inverse(dtype, q, int_step)` (`sat(q * int_step)` for signed; centered `qu * int_step` for unsigned, preserving `0 -> 0` exact).
 3. **Pass headers (`p = 0..m`)**:
    Maintain deterministic undifferentiated validity `cur_undiff_valid` (initially `Some(valid)`) and list `diff_layers`. For each pass `p` with `L_p >= 2`:
    - If `p + 1 == m && L_p <= 16 && !diff_layers.is_empty()`: `is_channel` (1 bit).

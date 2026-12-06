@@ -20,7 +20,9 @@ The repository contains:
   - Arbitrary-width integers (`i8`–`u64`) and bit-exact FPU-free floating-point (`f16`/`bf16`/`f32`/`f64`: `totalOrder` + `tz` + $E_{\min}$ squeeze + `soft_ieee_mul_i64` decimal scale), plus outer `BitRound` / uniform $\Delta$ helpers
   - `NaN`/`nodata` mask coding (`Raw`/`RLC`/`XOR-RLC`), `ZeroReset` vs. Kalman gap/ARMA(2,$q$) ablations, and table-free sparse-zero & dominant-background modes
   - Entropy coding ablations (`Subexp(k)`, `EG(k)`, `Rice(k)+Esc`, `Golomb(m)+Esc`, `DepthHuff`, `DepthH0` bound, pair coding, and partitioned-$k$ `TileK`), adopting the 1-bit `Subexp`/`Rice+Esc16` hybrid with exact single-pass `(exponent, 3-bit mantissa)` `DualEntropyHist`
-- ⬜ **Formal verification (Verus) & `numcodecs`/Zarr v3 integration (before freezing `LPCodec1`)**: Formalize `spec.rs` in Verus (`decode(encode(x)) == Ok(x)`, exact `SC_MODE_RAW` size bounds, untrusted-input safety), integrate with `zarrs`/Zarr v3 & `numcodecs` (including refining how accuracy / bounded-error settings are expressed for Zarr use cases), and only then freeze the bitstream as **`LPCodec1`**
+- 🔄 **Formal verification (Verus) & `numcodecs`/Zarr v3 integration (before freezing `LPCodec1`)**:
+  - ✅ **Verus core & full decoder verification (`475 verified, 0 errors`, zero `assume`/`admit`)**: Formally verified `error.rs`, `dtype.rs` (all 12 dtypes, LE I/O, integer raw/signed bijection, overflow-safe `checked_num_elements`), `predictor.rs` (Q4 stability triangle, `DeltaAr2State` & `Ar2State` step round-trip lemmas), `bitstream.rs` (Ghost `Seq<nat>` `BitWriter`/`BitReader` with verified single-instruction `trailing_ones` unary fast path), `subexp.rs` (exact prefix-free round-trip theorems for signed subexponential, unsigned subexponential, and `Rice(k)+Esc16`), `float_map.rs` (`totalOrder` bijection, overflow-free `soft_ieee_mul_i64`, `FloatTransformMeta`, FPU-free `float_inverse`), `quant.rs` (lossless `int_step == 1` identity, `bitround_raw`), `mask.rs` (`decode_mask` RLC/XOR-RLC zip-bomb immunity & XOR bijection), `order.rs` (`DimPlan`, `compute_strides_checked`, `unpermute_u64_checked`), and `decoder.rs` (entire public `decode_array`, `parse_chunk_directory`, `decode_one_subchunk`, `decode_subchunk_lp_body`, `SubchunkGrid`, and all 6 ND cascade passes — 100% panic-free, overflow-free, bounds-safe, and FPU-free on arbitrary untrusted `&[u8]`)
+  - ⬜ Integrate with `zarrs`/Zarr v3 & `numcodecs` (including `fill_value` $\leftrightarrow$ `NodataValue`, JSON tolerance config, and `decode_partial` via `parse_chunk_directory`), add full encoder-to-decoder `spec_decode` round-trip proof, and only then freeze the bitstream as **`LPCodec1`**
 - ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution via `par::run`, Zarr partial chunk reads via the sub-chunk directory) while keeping all Verus proofs green
 - ⬜ **Final held-out report evaluation & GitHub Releases**: Compare frozen `LPCodec1` against **Zstd**, **Blosc Zstd (byte/bit shuffle)**, **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out example datasets from publications/repositories for those codecs (never tuned against during development), and ship Verus-gated GitHub Releases with prebuilt CLI/C-ABI artifacts, checksums, and benchmark summaries
 
@@ -43,7 +45,7 @@ The repository contains:
 
 ### Legacy 2D `int16` C++ Baseline (`src/`)
 
-Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\_rows}, \text{num\_cols})$ with elements $s[i, c]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the chunk:
+Each input chunk is a C-contiguous `int16` buffer of shape $(N, C)$ (`num_rows`, `num_cols`) with elements $s[i, c]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the chunk:
 
 1. **Anchor + first-order delta transform (along axis 0)**: Each column $c$ stores its initial anchor $s[0, c]$ separately from the LP and computes wrapping 16-bit first differences:
    - $x[k, c] = (s[k+1, c] - s[k, c]) \bmod 2^{16}$ for $0 \le k < N - 1$
@@ -135,6 +137,9 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 ```sh
 # Run unit and round-trip tests
 cargo test --workspace
+
+# Run Verus formal verification on crates/lpcodec (requires cargo-verus in PATH)
+cargo verus verify -p lpcodec
 
 # Build and run draft LPCodecD benchmarks and LPCodec0 research ablations over ./tmp/sample_data/
 cargo run --release -p lpcodec-bench -- --mode prod

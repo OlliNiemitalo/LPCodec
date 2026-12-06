@@ -1,9 +1,14 @@
 use crate::subexp::{wrap_add, wrap_sub};
+#[cfg(verus_only)]
+use crate::subexp::{in_signed_width, lemma_wrap_add_sub_inverse, sign_extend_spec, wrap_add_spec, wrap_sub_spec};
+use vstd::prelude::*;
+
+verus! {
 
 /// Fixed-point shift for LP coefficients in draft `LPCodecD`: Q4 (`COEF_DIVISOR = 16`).
 pub const COEF_SHIFT: u32 = 4;
-pub const COEF_DIVISOR: i32 = 1 << COEF_SHIFT;
-pub const COEF_HALF: i128 = 1i128 << (COEF_SHIFT - 1);
+pub const COEF_DIVISOR: i32 = 16;
+pub const COEF_HALF: i128 = 8;
 
 /// Fixed-point Q4 AR(2) coefficients scaled by `16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,68 +19,215 @@ pub struct Ar2Coefs {
 
 impl Ar2Coefs {
     #[inline]
-    pub const fn is_zero(self) -> bool {
+    pub const fn is_zero(self) -> (res: bool)
+        ensures
+            res == (self.c1 == 0 && self.c2 == 0),
+    {
         self.c1 == 0 && self.c2 == 0
+    }
+
+    pub open spec fn is_valid_q4(self) -> bool {
+        (self.c1 == COEF_DIVISOR && self.c2 == 0)
+            || (-(COEF_DIVISOR - 1) <= self.c2 <= COEF_DIVISOR - 1
+                && -(COEF_DIVISOR - self.c2 - 1) <= self.c1 <= (COEF_DIVISOR - self.c2 - 1))
     }
 }
 
 /// Clamp `(c1, c2)` inside the discrete-time Q4 stability triangle (`|c2| < 16` and
 /// `|c1| < 16 - c2`), allowing the exact 2nd-order difference unit root `(c1 = 16, c2 = 0)`.
 #[inline]
-pub fn sanitize_ar2(c1: i32, c2: i32) -> Ar2Coefs {
+pub fn sanitize_ar2(c1: i32, c2: i32) -> (res: Ar2Coefs)
+    ensures
+        res.is_valid_q4(),
+        -31 <= res.c1 <= 31,
+        -15 <= res.c2 <= 15,
+{
     if c1 == COEF_DIVISOR && c2 == 0 {
         return Ar2Coefs {
             c1: COEF_DIVISOR,
             c2: 0,
         };
     }
-    let c2 = c2.clamp(-(COEF_DIVISOR - 1), COEF_DIVISOR - 1);
-    let max_c1 = (COEF_DIVISOR - c2 - 1).max(0);
-    let c1 = c1.clamp(-max_c1, max_c1);
-    Ar2Coefs { c1, c2 }
+    let c2_lo = -(COEF_DIVISOR - 1);
+    let c2_hi = COEF_DIVISOR - 1;
+    let c2_c = if c2 < c2_lo {
+        c2_lo
+    } else if c2 > c2_hi {
+        c2_hi
+    } else {
+        c2
+    };
+    let max_c1 = COEF_DIVISOR - c2_c - 1;
+    let c1_c = if c1 < -max_c1 {
+        -max_c1
+    } else if c1 > max_c1 {
+        max_c1
+    } else {
+        c1
+    };
+    Ar2Coefs { c1: c1_c, c2: c2_c }
+}
+
+pub open spec fn sat_signed_spec(v: i128, width: u32) -> i64 {
+    if width == 64 {
+        if v < i64::MIN as i128 {
+            i64::MIN
+        } else if v > i64::MAX as i128 {
+            i64::MAX
+        } else {
+            v as i64
+        }
+    } else {
+        let half: i128 = 1i128 << ((width - 1) as u32);
+        let lo: i128 = (-half) as i128;
+        let hi: i128 = (half - 1) as i128;
+        if v < lo {
+            lo as i64
+        } else if v > hi {
+            hi as i64
+        } else {
+            v as i64
+        }
+    }
 }
 
 /// Saturate an `i128` value to the signed `width`-bit range `[-2^(width-1), 2^(width-1) - 1]`.
 #[inline]
-pub fn sat_signed(v: i128, width: u32) -> i64 {
-    debug_assert!((1..=64).contains(&width));
+pub fn sat_signed(v: i128, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+    ensures
+        in_signed_width(res, width),
+        res == sat_signed_spec(v, width),
+{
     if width == 64 {
-        v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        let min64: i128 = i64::MIN as i128;
+        let max64: i128 = i64::MAX as i128;
+        let res = if v < min64 {
+            i64::MIN
+        } else if v > max64 {
+            i64::MAX
+        } else {
+            v as i64
+        };
+        proof {
+            assert(((res as u64) as i64) == res) by (bit_vector);
+        }
+        res
     } else {
-        let lo = -(1i128 << (width - 1));
-        let hi = (1i128 << (width - 1)) - 1;
-        v.clamp(lo, hi) as i64
+        let shift: u32 = width - 1;
+        let half: i128 = 1i128 << shift;
+        proof {
+            assert(1i128 <= (1i128 << shift) && (1i128 << shift) <= 0x4000_0000_0000_0000i128)
+                by (bit_vector)
+                requires 0 <= shift <= 62;
+        }
+        let lo: i128 = -half;
+        let hi: i128 = half - 1;
+        let clamped: i128 = if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        };
+        let res: i64 = clamped as i64;
+        proof {
+            let wshift: u32 = (64 - width) as u32;
+            assert(
+                (-(1i128 << shift) <= clamped && clamped <= (1i128 << shift) - 1)
+                ==> (((((clamped as i64) as u64) << wshift) as i64) >> wshift) == (clamped as i64)
+            ) by (bit_vector)
+                requires 0 <= shift <= 62, 1 <= wshift <= 63, shift + wshift == 63;
+        }
+        res
     }
+}
+
+/// Pure spec of fixed-point Q4 AR(2) prediction.
+pub open spec fn predict_ar2_spec(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> i64 {
+    let num: i128 = ((coefs.c1 as i128) * (d1 as i128) + (coefs.c2 as i128) * (d2 as i128) + COEF_HALF) as i128;
+    sat_signed_spec(num >> (COEF_SHIFT as i128), width)
 }
 
 /// Fixed-point Q4 AR(2) prediction (rounding half-up, zero divisions).
 #[inline]
-pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> i64 {
-    let num = (coefs.c1 as i128) * (d1 as i128) + (coefs.c2 as i128) * (d2 as i128) + COEF_HALF;
+pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+        -128 <= coefs.c1 <= 128,
+        -128 <= coefs.c2 <= 128,
+    ensures
+        in_signed_width(res, width),
+        res == predict_ar2_spec(d1, d2, coefs, width),
+{
+    proof {
+        assert(
+            -0x1_0000_0000_0000_0000_0000i128 <= (coefs.c1 as i128) * (d1 as i128)
+                && (coefs.c1 as i128) * (d1 as i128) <= 0x1_0000_0000_0000_0000_0000i128
+                && -0x1_0000_0000_0000_0000_0000i128 <= (coefs.c2 as i128) * (d2 as i128)
+                && (coefs.c2 as i128) * (d2 as i128) <= 0x1_0000_0000_0000_0000_0000i128
+        ) by (nonlinear_arith)
+            requires -128 <= coefs.c1 <= 128, -128 <= coefs.c2 <= 128, i64::MIN <= d1 <= i64::MAX, i64::MIN <= d2 <= i64::MAX;
+    }
+    let t1: i128 = (coefs.c1 as i128) * (d1 as i128);
+    let t2: i128 = (coefs.c2 as i128) * (d2 as i128);
+    let num: i128 = t1 + t2 + COEF_HALF;
     sat_signed(num >> COEF_SHIFT, width)
 }
 
 /// Fixed-point Q4 1-tap cross-slice prediction.
 #[inline]
-pub fn predict_gain(prev: i64, d0: i32, width: u32) -> i64 {
-    let num = (d0 as i128) * (prev as i128) + COEF_HALF;
+pub fn predict_gain(prev: i64, d0: i32, width: u32) -> (res: i64)
+    requires
+        1 <= width <= 64,
+        -1024 <= d0 <= 1024,
+    ensures
+        in_signed_width(res, width),
+{
+    proof {
+        assert(
+            -0x1_0000_0000_0000_0000_0000i128 <= (d0 as i128) * (prev as i128)
+                && (d0 as i128) * (prev as i128) <= 0x1_0000_0000_0000_0000_0000i128
+        ) by (nonlinear_arith)
+            requires -1024 <= d0 <= 1024, i64::MIN <= prev <= i64::MAX;
+    }
+    let num: i128 = (d0 as i128) * (prev as i128) + COEF_HALF;
     sat_signed(num >> COEF_SHIFT, width)
 }
 
 /// Shared deterministic state for Anchor + Delta + Q4 AR(2) (`ZeroReset` across `nodata` gaps).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaAr2State {
-    level: i64,
-    d1: i64,
-    d2: i64,
-    gap: bool,
-    coefs: Ar2Coefs,
-    width: u32,
+    pub level: i64,
+    pub d1: i64,
+    pub d2: i64,
+    pub gap: bool,
+    pub coefs: Ar2Coefs,
+    pub width: u32,
 }
 
 impl DeltaAr2State {
+    pub open spec fn wf(self) -> bool {
+        1 <= self.width <= 64
+            && -128 <= self.coefs.c1 <= 128
+            && -128 <= self.coefs.c2 <= 128
+    }
+
+    pub open spec fn width_spec(self) -> u32 {
+        self.width
+    }
+
     #[inline]
-    pub const fn new(anchor: i64, coefs: Ar2Coefs, width: u32) -> Self {
+    pub const fn new(anchor: i64, coefs: Ar2Coefs, width: u32) -> (res: Self)
+        requires
+            1 <= width <= 64,
+            -128 <= coefs.c1 <= 128,
+            -128 <= coefs.c2 <= 128,
+        ensures
+            res.wf(),
+            res.width_spec() == width,
+    {
         Self {
             level: anchor,
             d1: 0,
@@ -87,7 +239,26 @@ impl DeltaAr2State {
     }
 
     #[inline]
-    pub fn encode_valid(&mut self, sample: i64) -> i64 {
+    pub fn encode_valid(&mut self, sample: i64) -> (residual: i64)
+        requires
+            old(self).wf(),
+            in_signed_width(sample, old(self).width_spec()),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            in_signed_width(residual, old(self).width_spec()),
+            ({
+                let pred_delta = predict_ar2_spec(old(self).d1, old(self).d2, old(self).coefs, old(self).width);
+                let pred_level = wrap_add_spec(old(self).level, pred_delta, old(self).width);
+                residual == wrap_sub_spec(sample, pred_level, old(self).width)
+                    && final(self).d2 == old(self).d1
+                    && final(self).d1 == (if old(self).gap { 0 } else { wrap_add_spec(pred_delta, residual, old(self).width) })
+                    && final(self).level == sample
+                    && !final(self).gap
+                    && final(self).coefs == old(self).coefs
+                    && final(self).width == old(self).width
+            }),
+    {
         let pred_delta = predict_ar2(self.d1, self.d2, self.coefs, self.width);
         let pred_level = wrap_add(self.level, pred_delta, self.width);
         let residual = wrap_sub(sample, pred_level, self.width);
@@ -104,7 +275,25 @@ impl DeltaAr2State {
     }
 
     #[inline]
-    pub fn decode_valid(&mut self, residual: i64) -> i64 {
+    pub fn decode_valid(&mut self, residual: i64) -> (sample: i64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            in_signed_width(sample, old(self).width_spec()),
+            ({
+                let pred_delta = predict_ar2_spec(old(self).d1, old(self).d2, old(self).coefs, old(self).width);
+                let pred_level = wrap_add_spec(old(self).level, pred_delta, old(self).width);
+                sample == wrap_add_spec(pred_level, residual, old(self).width)
+                    && final(self).d2 == old(self).d1
+                    && final(self).d1 == (if old(self).gap { 0 } else { wrap_add_spec(pred_delta, residual, old(self).width) })
+                    && final(self).level == sample
+                    && !final(self).gap
+                    && final(self).coefs == old(self).coefs
+                    && final(self).width == old(self).width
+            }),
+    {
         let pred_delta = predict_ar2(self.d1, self.d2, self.coefs, self.width);
         let pred_level = wrap_add(self.level, pred_delta, self.width);
         let sample = wrap_add(pred_level, residual, self.width);
@@ -121,25 +310,75 @@ impl DeltaAr2State {
     }
 
     #[inline]
-    pub fn on_nodata(&mut self) {
+    pub fn on_nodata(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            final(self).level == old(self).level,
+            final(self).d1 == 0,
+            final(self).d2 == 0,
+            final(self).gap,
+            final(self).coefs == old(self).coefs,
+            final(self).width == old(self).width,
+    {
         self.d1 = 0;
         self.d2 = 0;
         self.gap = true;
     }
 }
 
+/// Exact step-by-step round-trip theorem for `DeltaAr2State`:
+/// if encoder and decoder share state `st`, then encoding `sample` and decoding the residual
+/// recovers `sample` bit-for-bit and transitions both states identically.
+pub proof fn lemma_delta_ar2_step_roundtrip(st: DeltaAr2State, sample: i64)
+    requires
+        st.wf(),
+        in_signed_width(sample, st.width),
+    ensures
+        ({
+            let pred_delta = predict_ar2_spec(st.d1, st.d2, st.coefs, st.width);
+            let pred_level = wrap_add_spec(st.level, pred_delta, st.width);
+            let residual = wrap_sub_spec(sample, pred_level, st.width);
+            wrap_add_spec(pred_level, residual, st.width) == sample
+        }),
+{
+    let pred_delta = predict_ar2_spec(st.d1, st.d2, st.coefs, st.width);
+    let pred_level = wrap_add_spec(st.level, pred_delta, st.width);
+    lemma_wrap_add_sub_inverse(sample, pred_level, st.width);
+}
+
 /// Shared deterministic state for pure Q4 AR(2) (no delta, `ZeroReset` across `nodata` gaps).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ar2State {
-    x1: i64,
-    x2: i64,
-    coefs: Ar2Coefs,
-    width: u32,
+    pub x1: i64,
+    pub x2: i64,
+    pub coefs: Ar2Coefs,
+    pub width: u32,
 }
 
 impl Ar2State {
+    pub open spec fn wf(self) -> bool {
+        1 <= self.width <= 64
+            && -128 <= self.coefs.c1 <= 128
+            && -128 <= self.coefs.c2 <= 128
+    }
+
+    pub open spec fn width_spec(self) -> u32 {
+        self.width
+    }
+
     #[inline]
-    pub const fn new(coefs: Ar2Coefs, width: u32) -> Self {
+    pub const fn new(coefs: Ar2Coefs, width: u32) -> (res: Self)
+        requires
+            1 <= width <= 64,
+            -128 <= coefs.c1 <= 128,
+            -128 <= coefs.c2 <= 128,
+        ensures
+            res.wf(),
+            res.width_spec() == width,
+    {
         Self {
             x1: 0,
             x2: 0,
@@ -149,7 +388,23 @@ impl Ar2State {
     }
 
     #[inline]
-    pub fn encode_valid(&mut self, sample: i64) -> i64 {
+    pub fn encode_valid(&mut self, sample: i64) -> (residual: i64)
+        requires
+            old(self).wf(),
+            in_signed_width(sample, old(self).width_spec()),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            in_signed_width(residual, old(self).width_spec()),
+            ({
+                let pred = predict_ar2_spec(old(self).x1, old(self).x2, old(self).coefs, old(self).width);
+                residual == wrap_sub_spec(sample, pred, old(self).width)
+                    && final(self).x2 == old(self).x1
+                    && final(self).x1 == sample
+                    && final(self).coefs == old(self).coefs
+                    && final(self).width == old(self).width
+            }),
+    {
         let pred = predict_ar2(self.x1, self.x2, self.coefs, self.width);
         let residual = wrap_sub(sample, pred, self.width);
         self.x2 = self.x1;
@@ -158,7 +413,22 @@ impl Ar2State {
     }
 
     #[inline]
-    pub fn decode_valid(&mut self, residual: i64) -> i64 {
+    pub fn decode_valid(&mut self, residual: i64) -> (sample: i64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            in_signed_width(sample, old(self).width_spec()),
+            ({
+                let pred = predict_ar2_spec(old(self).x1, old(self).x2, old(self).coefs, old(self).width);
+                sample == wrap_add_spec(pred, residual, old(self).width)
+                    && final(self).x2 == old(self).x1
+                    && final(self).x1 == sample
+                    && final(self).coefs == old(self).coefs
+                    && final(self).width == old(self).width
+            }),
+    {
         let pred = predict_ar2(self.x1, self.x2, self.coefs, self.width);
         let sample = wrap_add(pred, residual, self.width);
         self.x2 = self.x1;
@@ -167,8 +437,36 @@ impl Ar2State {
     }
 
     #[inline]
-    pub fn on_nodata(&mut self) {
+    pub fn on_nodata(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).width_spec() == old(self).width_spec(),
+            final(self).x1 == 0,
+            final(self).x2 == 0,
+            final(self).coefs == old(self).coefs,
+            final(self).width == old(self).width,
+    {
         self.x1 = 0;
         self.x2 = 0;
     }
 }
+
+/// Exact step-by-step round-trip theorem for `Ar2State`.
+pub proof fn lemma_ar2_step_roundtrip(st: Ar2State, sample: i64)
+    requires
+        st.wf(),
+        in_signed_width(sample, st.width),
+    ensures
+        ({
+            let pred = predict_ar2_spec(st.x1, st.x2, st.coefs, st.width);
+            let residual = wrap_sub_spec(sample, pred, st.width);
+            wrap_add_spec(pred, residual, st.width) == sample
+        }),
+{
+    let pred = predict_ar2_spec(st.x1, st.x2, st.coefs, st.width);
+    lemma_wrap_add_sub_inverse(sample, pred, st.width);
+}
+
+} // verus!
