@@ -41,8 +41,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import netCDF4
 import numpy as np
 
-USER_AGENT = "lpcomp-sample-downloader/1.1 (+https://github.com/OlliNiemitalo/lpcomp)"
+USER_AGENT = "lpcomp-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcomp)"
 DEFAULT_CHECKSUMS_PATH = Path(__file__).resolve().parent / "sample_checksums.json"
+DEFAULT_SOURCES_PATH = Path(__file__).resolve().parent / "sample_sources.json"
+PINNED_SOURCES: Dict[str, Any] = json.loads(DEFAULT_SOURCES_PATH.read_text(encoding="utf-8"))
 
 
 @dataclass
@@ -712,34 +714,27 @@ def build_cloudnet(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     return entries
 
 
-GOES18_RADF_BASE = "https://noaa-goes18.s3.amazonaws.com/"
-GOES18_RADF_C08_KEYS = [
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801800215_e20241801809523_c20241801809579.nc",
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801810215_e20241801819523_c20241801819574.nc",
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801820215_e20241801829523_c20241801829581.nc",
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801830215_e20241801839523_c20241801839585.nc",
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801840215_e20241801849523_c20241801849577.nc",
-    "ABI-L1b-RadF/2024/180/18/OR_ABI-L1b-RadF-M6C08_G18_s20241801850215_e20241801859523_c20241801859581.nc",
-]
+GOES18_BASE = "https://noaa-goes18.s3.amazonaws.com/"
+GOES18_ACHAF_KEYS: List[str] = PINNED_SOURCES["goes18_achaf_keys"]
 
 
 def build_goes18_limb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    tasks = [(ti, key, ctx.raw_dir / "goes18_limb" / key.split("/")[-1]) for ti, key in enumerate(GOES18_RADF_C08_KEYS)]
+    tasks = [(ti, key, ctx.raw_dir / "goes18_limb" / key.split("/")[-1]) for ti, key in enumerate(GOES18_ACHAF_KEYS)]
     raw_files = [t[2] for t in tasks]
     try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(lambda t: download_to_file(GOES18_RADF_BASE + t[1], t[2], timeout=max(ctx.timeout, 90.0)), tasks))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda t: download_to_file(GOES18_BASE + t[1], t[2], timeout=max(ctx.timeout, 90.0)), tasks))
         frames = []
-        fv = 4095
+        fv = 65535
         for _ti, _key, p in tasks:
             ds = netCDF4.Dataset(p)
             ds.set_auto_maskandscale(False)
-            rad = ds.variables["Rad"]
-            fv = int(rad._FillValue)
-            arr = np.asarray(rad[:], dtype=np.int16)
+            ht = ds.variables["HT"]
+            fv = int(ht._FillValue)
+            arr = np.asarray(ht[:], dtype=np.uint16)
             ds.close()
-            # Full disk is 5424x5424 with 21.7% outer-space fill; crop across NW circular horizon.
-            frames.append(arr if full else arr[400:912, 920:1432])
+            # Full disk 1086x1086 (10 km) with ~40% space+clear-sky fill; crop across NW circular horizon.
+            frames.append(arr if full else arr[80:336, 180:436])
         cube = np.stack(frames, axis=0)
         return [
             save_sample_array(
@@ -748,33 +743,26 @@ def build_goes18_limb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 arr=cube,
                 axes=["time", "y", "x"],
                 nodata=fv,
-                source_name="NOAA GOES-18 AWS Open Data ABI-L1b-RadF Band C08 (6 x 10-min, 2024-06-28 18:00-18:50Z)",
-                source_url=GOES18_RADF_BASE + GOES18_RADF_C08_KEYS[0],
+                source_name="NOAA GOES-18 AWS Open Data ABI-L2-ACHAF Cloud-Top Height (36 x 10-min, 2024-06-28 12:00-17:50Z)",
+                source_url=GOES18_BASE + GOES18_ACHAF_KEYS[0],
                 license_or_origin="NOAA Public Domain (AWS Open Data)",
-                description="3D 10-minute geostationary 12-bit IR time series (int16) crossing Earth's circular outer-space limb.",
-                regime_tags=["3d", "int16", "12bit_counts", "circular_limb_nodata", "time_series"],
+                description="3D 6-hour (36 x 10-min) geostationary cloud-top height time series (uint16) crossing Earth's circular outer-space limb.",
+                regime_tags=["3d", "uint16", "circular_limb_nodata", "cloud_mask", "time_series"],
             )
         ]
     finally:
         maybe_cleanup_raw(ctx, raw_files)
 
 
-GOES18_RRQPE_KEYS = [
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801800215_e20241801809523_c20241801810011.nc",
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801810215_e20241801819523_c20241801820010.nc",
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801820215_e20241801829523_c20241801830014.nc",
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801830215_e20241801839523_c20241801840006.nc",
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801840215_e20241801849523_c20241801850012.nc",
-    "ABI-L2-RRQPEF/2024/180/18/OR_ABI-L2-RRQPEF-M6_G18_s20241801850215_e20241801859523_c20241801900008.nc",
-]
+GOES18_RRQPE_KEYS: List[str] = PINNED_SOURCES["goes18_rrqpe_keys"]
 
 
 def build_goes18_rrqpe(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     tasks = [(ti, key, ctx.raw_dir / "goes18_rrqpe" / key.split("/")[-1]) for ti, key in enumerate(GOES18_RRQPE_KEYS)]
     raw_files = [t[2] for t in tasks]
     try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(lambda t: download_to_file(GOES18_RADF_BASE + t[1], t[2], timeout=ctx.timeout), tasks))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda t: download_to_file(GOES18_BASE + t[1], t[2], timeout=ctx.timeout), tasks))
         frames = []
         fv = 65535
         for _ti, _key, p in tasks:
@@ -784,8 +772,8 @@ def build_goes18_rrqpe(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]
             fv = int(v._FillValue)
             arr = np.asarray(v[:], dtype=np.uint16)
             ds.close()
-            # Crop over active convective rainstorm near W horizon (~75% exact 0, ~6% space fill, ~19% rain cores).
-            frames.append(arr if full else arr[2816:3328, 0:512])
+            # Crop over active convective rainstorm near W horizon (~75% exact 0 + moving rain cores + limb fill).
+            frames.append(arr if full else arr[2944:3200, 64:320])
         cube = np.stack(frames, axis=0)
         return [
             save_sample_array(
@@ -794,10 +782,10 @@ def build_goes18_rrqpe(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]
                 arr=cube,
                 axes=["time", "y", "x"],
                 nodata=fv,
-                source_name="NOAA GOES-18 AWS Open Data ABI-L2-RRQPEF (6 x 10-min, 2024-06-28 18:00-18:50Z)",
-                source_url=GOES18_RADF_BASE + GOES18_RRQPE_KEYS[0],
+                source_name="NOAA GOES-18 AWS Open Data ABI-L2-RRQPEF (36 x 10-min, 2024-06-28 15:00-20:50Z)",
+                source_url=GOES18_BASE + GOES18_RRQPE_KEYS[0],
                 license_or_origin="NOAA Public Domain (AWS Open Data)",
-                description="3D 10-minute sparse-zero precipitation time series (uint16, ~75% exact 0 dry air + rain cores + limb fill).",
+                description="3D 6-hour (36 x 10-min) sparse-zero precipitation time series (uint16, ~75% exact 0 dry air + convective rain cores).",
                 regime_tags=["3d", "uint16", "sparse_zero", "circular_limb_nodata", "time_series"],
             )
         ]
@@ -806,23 +794,14 @@ def build_goes18_rrqpe(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]
 
 
 SENTINEL2_COG_ROOT = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/"
-SENTINEL2_SCENES = [
-    "34/V/FM/2024/6/S2A_34VFM_20240627_0_L2A",
-    "34/V/FM/2024/7/S2A_34VFM_20240710_0_L2A",
-    "34/V/FM/2024/7/S2A_34VFM_20240720_0_L2A",
-    "34/V/FM/2024/7/S2B_34VFM_20240722_0_L2A",
-    "34/V/FM/2024/7/S2A_34VFM_20240730_0_L2A",
-    "34/V/FM/2024/8/S2A_34VFM_20240806_0_L2A",
-    "34/V/FM/2024/8/S2B_34VFM_20240814_0_L2A",
-    "34/V/FM/2024/8/S2B_34VFM_20240821_0_L2A",
-]
+SENTINEL2_SCENES: List[str] = PINNED_SOURCES["sentinel2_34vfm_scenes"]
 SENTINEL2_BANDS = ["B02", "B03", "B04", "B08"]
 
 
 def build_sentinel2_uint16(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     # 10980x10980 with 1024x1024 tiles -> 11x11 tiles; tile (1, 7) = index 18 is land/vegetation (strong B04->B08 red edge).
     tile_index = 1 * 11 + 7
-    side = 512 if full else 256
+    side = 256 if full else 128
     jobs = [(ti, bi, f"{SENTINEL2_COG_ROOT}{scene}/{band}.tif") for ti, scene in enumerate(SENTINEL2_SCENES) for bi, band in enumerate(SENTINEL2_BANDS)]
 
     def fetch_one(job: Tuple[int, int, str]) -> Tuple[int, int, np.ndarray]:
@@ -831,7 +810,7 @@ def build_sentinel2_uint16(ctx: DownloadContext, full: bool) -> List[Dict[str, A
         return ti, bi, tile[:side, :side]
 
     cube = np.empty((len(SENTINEL2_SCENES), len(SENTINEL2_BANDS), side, side), dtype=np.uint16)
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for ti, bi, sub in pool.map(fetch_one, jobs):
             cube[ti, bi] = sub
     return [
@@ -841,10 +820,10 @@ def build_sentinel2_uint16(ctx: DownloadContext, full: bool) -> List[Dict[str, A
             arr=cube,
             axes=["time", "band", "y", "x"],
             nodata=0,
-            source_name="Element84 Sentinel-2 L2A COGs (AWS Open Data, Tile 34VFM, 8 dates Jun-Aug 2024)",
+            source_name="Element84 Sentinel-2 L2A COGs (AWS Open Data, Tile 34VFM, 32 dates May-Jul 2024)",
             source_url=f"{SENTINEL2_COG_ROOT}{SENTINEL2_SCENES[0]}/B02.tif",
             license_or_origin="Copernicus Sentinel Data (Open Access)",
-            description="4D 10m multispectral time series (8 dates x B02,B03,B04,B08) in native uint16 via COG HTTP Range reads.",
+            description="4D 32-date 10m multispectral time series (B02,B03,B04,B08) in native uint16 via COG HTTP Range reads.",
             regime_tags=["4d", "uint16", "multispectral", "heterogeneous_bands", "time_series"],
         )
     ]
@@ -852,12 +831,12 @@ def build_sentinel2_uint16(ctx: DownloadContext, full: bool) -> List[Dict[str, A
 
 NOAA_SSH_ERDDAP_URL = (
     "https://coastwatch.pfeg.noaa.gov/erddap/griddap/nesdisSSH1day.nc?"
-    "sla[(2024-07-01T00:00:00Z):1:(2024-07-08T00:00:00Z)][(20.0):1:(52.0)][(-85.0):1:(-21.0)]"
+    "sla[(2024-05-01T00:00:00Z):1:(2024-07-03T00:00:00Z)][(24.0):1:(40.0)][(-82.0):1:(-50.0)]"
 )
 
 
 def build_noaa_ssh(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw_nc = ctx.raw_dir / "nesdisSSH1day_20240701_20240708.nc"
+    raw_nc = ctx.raw_dir / "nesdisSSH1day_20240501_20240703.nc"
     download_to_file(NOAA_SSH_ERDDAP_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
     try:
         ds = netCDF4.Dataset(raw_nc)
@@ -871,11 +850,11 @@ def build_noaa_ssh(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 arr=arr,
                 axes=["time", "lat", "lon"],
                 nodata="NaN",
-                source_name="NOAA CoastWatch ERDDAP Multi-Satellite Altimetry SLA (nesdisSSH1day, Jul 2024)",
+                source_name="NOAA CoastWatch ERDDAP Multi-Satellite Altimetry SLA (nesdisSSH1day, 64 days May-Jul 2024)",
                 source_url=NOAA_SSH_ERDDAP_URL,
                 license_or_origin="NOAA CoastWatch / NESDIS Public Domain",
-                description="3D satellite altimetry sea-level anomaly in float64 with Western Atlantic coastal/land NaN mask.",
-                regime_tags=["3d", "float64", "zero_crossing", "coastal_nodata", "altimetry"],
+                description="3D 64-day satellite altimetry sea-level anomaly time series in float64 with Western Atlantic coastal NaN mask.",
+                regime_tags=["3d", "float64", "zero_crossing", "coastal_nodata", "altimetry", "time_series"],
             )
         ]
     finally:
@@ -913,63 +892,14 @@ def build_aviris_cuprite(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
         maybe_cleanup_raw(ctx, [raw_img])
 
 
-GOES18_RADM_BASE = "https://noaa-goes18.s3.amazonaws.com/"
-GOES18_RADM_KEYS: Dict[str, List[str]] = {
-    "C07": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801800559_e20241801801028_c20241801801062.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801801559_e20241801802029_c20241801802059.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801802559_e20241801803028_c20241801803068.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801803559_e20241801804029_c20241801804071.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801804559_e20241801805028_c20241801805066.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C07_G18_s20241801805559_e20241801806029_c20241801806066.nc",
-    ],
-    "C08": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801800559_e20241801801016_c20241801801065.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801801559_e20241801802016_c20241801802066.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801802559_e20241801803016_c20241801803076.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801803559_e20241801804016_c20241801804076.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801804559_e20241801805016_c20241801805073.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C08_G18_s20241801805559_e20241801806016_c20241801806073.nc",
-    ],
-    "C11": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801800559_e20241801801016_c20241801801071.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801801559_e20241801802016_c20241801802064.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801802559_e20241801803016_c20241801803069.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801803559_e20241801804016_c20241801804078.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801804559_e20241801805016_c20241801805059.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C11_G18_s20241801805559_e20241801806016_c20241801806073.nc",
-    ],
-    "C13": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801800559_e20241801801029_c20241801801064.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801801559_e20241801802029_c20241801802071.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801802559_e20241801803028_c20241801803066.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801803559_e20241801804030_c20241801804082.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801804559_e20241801805029_c20241801805076.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801805559_e20241801806028_c20241801806061.nc",
-    ],
-    "C14": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801800559_e20241801801016_c20241801801066.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801801559_e20241801802017_c20241801802060.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801802559_e20241801803016_c20241801803075.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801803559_e20241801804017_c20241801804070.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801804559_e20241801805017_c20241801805062.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C14_G18_s20241801805559_e20241801806016_c20241801806068.nc",
-    ],
-    "C15": [
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801800559_e20241801801023_c20241801801061.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801801559_e20241801802023_c20241801802068.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801802559_e20241801803022_c20241801803060.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801803559_e20241801804023_c20241801804073.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801804559_e20241801805023_c20241801805070.nc",
-        "ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C15_G18_s20241801805559_e20241801806023_c20241801806064.nc",
-    ],
-}
+GOES18_RADM_KEYS: Dict[str, List[str]] = PINNED_SOURCES["goes18_radm_keys"]
 
 
 def build_goes18_radm_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     bands = list(GOES18_RADM_KEYS.keys())
-    n_t = 6
-    side = 500 if full else 256
+    n_t = len(GOES18_RADM_KEYS[bands[0]])
+    side = 256 if full else 128
+    c0 = (500 - side) // 2
     tasks = [
         (ti, bi, key, ctx.raw_dir / "goes18_radm" / key.split("/")[-1])
         for bi, band in enumerate(bands)
@@ -978,14 +908,14 @@ def build_goes18_radm_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
     raw_files = [t[3] for t in tasks]
     cube = np.empty((n_t, len(bands), side, side), dtype=np.int16)
     try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(lambda t: download_to_file(GOES18_RADM_BASE + t[2], t[3], timeout=ctx.timeout), tasks))
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            list(pool.map(lambda t: download_to_file(GOES18_BASE + t[2], t[3], timeout=ctx.timeout), tasks))
         for ti, bi, _key, p in tasks:
             ds = netCDF4.Dataset(p)
             ds.set_auto_maskandscale(False)
             arr = np.asarray(ds.variables["Rad"][:], dtype=np.int16)
             ds.close()
-            cube[ti, bi] = arr if full else arr[122:378, 122:378]
+            cube[ti, bi] = arr[c0 : c0 + side, c0 : c0 + side]
         return [
             save_sample_array(
                 ctx,
@@ -993,11 +923,11 @@ def build_goes18_radm_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
                 arr=cube,
                 axes=["time", "band", "y", "x"],
                 nodata=4095,
-                source_name="NOAA GOES-18 AWS Open Data ABI-L1b-RadM1 (6 min x 6 IR bands, 2024-06-28 18:00-18:05Z)",
-                source_url=GOES18_RADM_BASE + GOES18_RADM_KEYS["C13"][0],
+                source_name=f"NOAA GOES-18 AWS Open Data ABI-L1b-RadM1 ({n_t} min x {len(bands)} IR bands, 2024-06-28 18:00-18:47Z)",
+                source_url=GOES18_BASE + GOES18_RADM_KEYS["C13"][0],
                 license_or_origin="NOAA Public Domain (AWS Open Data)",
-                description="4D 1-minute geostationary mesoscale IR cube (C07,C08,C11,C13,C14,C15) in 12/14-bit int16 counts.",
-                regime_tags=["4d", "int16", "12bit_counts", "geostationary", "spatiotemporal"],
+                description=f"4D {n_t}-minute geostationary mesoscale IR time series ({','.join(bands)}) in 12/14-bit int16 counts.",
+                regime_tags=["4d", "int16", "12bit_counts", "geostationary", "spatiotemporal", "time_series"],
             )
         ]
     finally:
@@ -1007,47 +937,32 @@ def build_goes18_radm_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
 HLS_PC_ITEM_BASE = "https://planetarycomputer.microsoft.com/api/stac/v1/collections/hls2-s30/items/"
 HLS_PC_SAS_TOKEN = "https://planetarycomputer.microsoft.com/api/sas/v1/token/hls2-s30"
 HLS_BANDS = ["B02", "B03", "B04", "B8A", "B11", "B12"]
-HLS_T35VLG_ITEMS = [
-    "HLS.S30.T35VLG.2024184T093549.v2.0",
-    "HLS.S30.T35VLG.2024190T095549.v2.0",
-    "HLS.S30.T35VLG.2024192T095031.v2.0",
-    "HLS.S30.T35VLG.2024194T093549.v2.0",
-    "HLS.S30.T35VLG.2024195T100031.v2.0",
-    "HLS.S30.T35VLG.2024197T094549.v2.0",
-]
+HLS_T35VLG_ITEMS: List[str] = PINNED_SOURCES["hls_t35vlg_items"]
 
 
 def _fetch_pc_items(item_base: str, item_ids: Sequence[str], *, timeout: float) -> List[Dict[str, Any]]:
     def get_one(iid: str) -> Dict[str, Any]:
         return json.loads(http_request(item_base + iid, timeout=timeout))
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         return list(pool.map(get_one, item_ids))
 
 
 def build_hls_s30_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     feats = _fetch_pc_items(HLS_PC_ITEM_BASE, HLS_T35VLG_ITEMS, timeout=ctx.timeout)
     sas_token = json.loads(http_request(HLS_PC_SAS_TOKEN, timeout=ctx.timeout))["token"]
-    # Tile 14 (row 0, col 14 of 15x15 256x256 COG grid) captures real diagonal orbit swath edges (-9999).
-    tile_indices = [13, 14, 28, 29] if full else [14]
+    # Tile 4 (row 0, col 4 of 15x15 256x256 COG grid) is strictly interior and cuts diagonally across the orbit swath edge (-9999).
+    side = 256 if full else 128
 
     def fetch_window(href: str) -> np.ndarray:
-        signed = f"{href}?{sas_token}"
-        if not full:
-            tile, _ = read_cog_tile(signed, 14, timeout=ctx.timeout)
-            return tile
-        t00, _ = read_cog_tile(signed, tile_indices[0], timeout=ctx.timeout)
-        t01, _ = read_cog_tile(signed, tile_indices[1], timeout=ctx.timeout)
-        t10, _ = read_cog_tile(signed, tile_indices[2], timeout=ctx.timeout)
-        t11, _ = read_cog_tile(signed, tile_indices[3], timeout=ctx.timeout)
-        return np.block([[t00, t01], [t10, t11]])
+        tile, _ = read_cog_tile(f"{href}?{sas_token}", 4, timeout=ctx.timeout)
+        return tile if full else tile[:128, 128:]
 
-    side = 512 if full else 256
     refl = np.empty((len(feats), len(HLS_BANDS), side, side), dtype=np.int16)
     fmask = np.empty((len(feats), side, side), dtype=np.uint8)
     band_jobs = [(ti, bi, feat["assets"][band]["href"]) for ti, feat in enumerate(feats) for bi, band in enumerate(HLS_BANDS)]
     fmask_jobs = [(ti, feat["assets"]["Fmask"]["href"]) for ti, feat in enumerate(feats)]
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         band_results = list(pool.map(lambda j: (j[0], j[1], fetch_window(j[2])), band_jobs))
         fmask_results = list(pool.map(lambda j: (j[0], fetch_window(j[1])), fmask_jobs))
     for ti, bi, tile in band_results:
@@ -1055,7 +970,6 @@ def build_hls_s30_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     for ti, tile in fmask_results:
         fmask[ti] = tile.astype(np.uint8, copy=False)
 
-    item_ids = ", ".join(HLS_T35VLG_ITEMS)
     return [
         save_sample_array(
             ctx,
@@ -1063,10 +977,10 @@ def build_hls_s30_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
             arr=refl,
             axes=["time", "band", "y", "x"],
             nodata=-9999,
-            source_name=f"NASA HLS S30 v2.0 via Microsoft Planetary Computer (MGRS T35VLG, {len(feats)} dates)",
+            source_name=f"NASA HLS S30 v2.0 via Microsoft Planetary Computer (MGRS T35VLG, {len(feats)} dates Apr-Jul 2024)",
             source_url="https://planetarycomputer.microsoft.com/dataset/hls2-s30",
             license_or_origin="NASA / USGS / ESA Public Data (via Planetary Computer)",
-            description=f"4D multispectral ARD stack ({','.join(HLS_BANDS)}) in int16 with diagonal -9999 swath edges ({item_ids}).",
+            description=f"4D {len(feats)}-date multispectral ARD time series ({','.join(HLS_BANDS)}) in int16 with diagonal -9999 swath edges.",
             regime_tags=["4d", "int16", "multispectral", "swath_edge_nodata", "spatiotemporal", "time_series"],
         ),
         save_sample_array(
@@ -1078,35 +992,14 @@ def build_hls_s30_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
             source_name=f"NASA HLS S30 v2.0 Fmask via Microsoft Planetary Computer (MGRS T35VLG, {len(feats)} dates)",
             source_url="https://planetarycomputer.microsoft.com/dataset/hls2-s30",
             license_or_origin="NASA / USGS / ESA Public Data (via Planetary Computer)",
-            description="3D uint8 cloud/shadow/water/swath QA bitmask companion to hls_s30_ard_4d (nodata=255).",
+            description=f"3D {len(feats)}-date uint8 cloud/shadow/water/swath QA bitmask companion to hls_s30_ard_4d (nodata=255).",
             regime_tags=["3d", "uint8", "bitmask", "swath_edge_nodata", "time_series"],
         ),
     ]
 
 
 HLS_SITS_BANDS = ["B02", "B03", "B04", "B8A"]
-HLS_T29SQB_SITS_ITEMS = [
-    "HLS.S30.T29SQB.2024086T110701.v2.0",
-    "HLS.S30.T29SQB.2024096T110621.v2.0",
-    "HLS.S30.T29SQB.2024101T110619.v2.0",
-    "HLS.S30.T29SQB.2024106T110621.v2.0",
-    "HLS.S30.T29SQB.2024111T110619.v2.0",
-    "HLS.S30.T29SQB.2024116T110621.v2.0",
-    "HLS.S30.T29SQB.2024121T110619.v2.0",
-    "HLS.S30.T29SQB.2024126T110621.v2.0",
-    "HLS.S30.T29SQB.2024131T110619.v2.0",
-    "HLS.S30.T29SQB.2024136T110621.v2.0",
-    "HLS.S30.T29SQB.2024141T110619.v2.0",
-    "HLS.S30.T29SQB.2024146T110621.v2.0",
-    "HLS.S30.T29SQB.2024151T110619.v2.0",
-    "HLS.S30.T29SQB.2024156T110621.v2.0",
-    "HLS.S30.T29SQB.2024166T110621.v2.0",
-    "HLS.S30.T29SQB.2024171T110619.v2.0",
-    "HLS.S30.T29SQB.2024176T110641.v2.0",
-    "HLS.S30.T29SQB.2024186T110621.v2.0",
-    "HLS.S30.T29SQB.2024191T110619.v2.0",
-    "HLS.S30.T29SQB.2024196T110621.v2.0",
-]
+HLS_T29SQB_SITS_ITEMS: List[str] = PINNED_SOURCES["hls_t29sqb_sits_items"]
 
 
 def build_hls_s30_sits_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
@@ -1123,7 +1016,7 @@ def build_hls_s30_sits_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, An
     fmask_jobs = [(ti, f["assets"]["Fmask"]["href"]) for ti, f in enumerate(feats)]
     raw_cube = np.empty((len(feats), len(HLS_SITS_BANDS), side, side), dtype=np.int16)
     fmask = np.empty((len(feats), side, side), dtype=np.uint8)
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         band_res = list(pool.map(lambda j: (j[0], j[1], fetch_tile(j[2])), band_jobs))
         fmask_res = list(pool.map(lambda j: (j[0], fetch_tile(j[1])), fmask_jobs))
     for ti, bi, sub in band_res:
@@ -1142,10 +1035,10 @@ def build_hls_s30_sits_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, An
             arr=raw_cube,
             axes=["time", "band", "y", "x"],
             nodata=-9999,
-            source_name="NASA HLS S30 v2.0 Seasonal SITS via Planetary Computer (MGRS T29SQB, 20 dates Mar-Jul 2024)",
+            source_name=f"NASA HLS S30 v2.0 Seasonal SITS via Planetary Computer (MGRS T29SQB, {len(feats)} dates Aug 2023-Aug 2024)",
             source_url="https://planetarycomputer.microsoft.com/dataset/hls2-s30",
             license_or_origin="NASA / USGS / ESA Public Data (via Planetary Computer)",
-            description="4D 20-date all-weather seasonal Satellite Image Time Series (B02,B03,B04,B8A) in int16 with intermittent clouds.",
+            description=f"4D {len(feats)}-date (full annual cycle) all-weather Satellite Image Time Series (B02,B03,B04,B8A) in int16.",
             regime_tags=["4d", "int16", "sits", "multispectral", "spatiotemporal", "time_series"],
         ),
         save_sample_array(
@@ -1154,10 +1047,10 @@ def build_hls_s30_sits_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, An
             arr=clear_cube,
             axes=["time", "band", "y", "x"],
             nodata=-9999,
-            source_name="NASA HLS S30 v2.0 Cloud-Masked Seasonal SITS via Planetary Computer (MGRS T29SQB, 20 dates)",
+            source_name=f"NASA HLS S30 v2.0 Cloud-Masked Seasonal SITS via Planetary Computer (MGRS T29SQB, {len(feats)} dates)",
             source_url="https://planetarycomputer.microsoft.com/dataset/hls2-s30",
             license_or_origin="NASA / USGS / ESA Public Data (via Planetary Computer)",
-            description="4D 20-date Fmask cloud/shadow-masked SITS (int16, ~39% dynamic 3D cloud-hole -9999 + smooth crop phenology).",
+            description=f"4D {len(feats)}-date Fmask cloud/shadow-masked SITS (int16, dynamic 3D cloud-hole -9999 + annual crop phenology).",
             regime_tags=["4d", "int16", "sits", "dynamic_cloud_nodata", "spatiotemporal", "time_series"],
         ),
     ]
@@ -1165,16 +1058,9 @@ def build_hls_s30_sits_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, An
 
 S1_PC_ITEM_BASE = "https://planetarycomputer.microsoft.com/api/stac/v1/collections/sentinel-1-rtc/items/"
 S1_PC_SAS_TOKEN = "https://planetarycomputer.microsoft.com/api/sas/v1/token/sentinel-1-rtc"
-S1_RTC_ITEMS = [
-    "S1A_IW_GRDH_1SDV_20240527T043419_20240527T043444_054052_069268_rtc",
-    "S1A_IW_GRDH_1SDV_20240608T043419_20240608T043444_054227_069879_rtc",
-    "S1A_IW_GRDH_1SDV_20240620T043418_20240620T043443_054402_069E84_rtc",
-    "S1A_IW_GRDH_1SDV_20240702T043418_20240702T043443_054577_06A49A_rtc",
-    "S1A_IW_GRDH_1SDV_20240714T043417_20240714T043442_054752_06AAA8_rtc",
-    "S1A_IW_GRDH_1SDV_20240726T043417_20240726T043442_054927_06B0C4_rtc",
-]
+S1_RTC_ITEMS: List[str] = PINNED_SOURCES["sentinel1_rtc_orb80_items"]
 S1_POLS = ["vv", "vh"]
-# Fixed EPSG:32635 ground origin so all 6 repeat-pass scenes align pixel-for-pixel across time.
+# Fixed EPSG:32635 ground origin so all 32 repeat-pass scenes align pixel-for-pixel across time.
 S1_TARGET_UTM_X = 400000.0
 S1_TARGET_UTM_Y = 6680000.0
 
@@ -1182,7 +1068,7 @@ S1_TARGET_UTM_Y = 6680000.0
 def build_sentinel1_rtc_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     feats = _fetch_pc_items(S1_PC_ITEM_BASE, S1_RTC_ITEMS, timeout=ctx.timeout)
     sas_token = json.loads(http_request(S1_PC_SAS_TOKEN, timeout=ctx.timeout))["token"]
-    side = 512 if full else 256
+    side = 256 if full else 128
 
     jobs = []
     for ti, feat in enumerate(feats):
@@ -1199,7 +1085,7 @@ def build_sentinel1_rtc_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, A
         ti, pi, url, r0, c0 = job
         return ti, pi, read_cog_window(url, r0, c0, side, side, timeout=ctx.timeout)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for ti, pi, win in pool.map(fetch_one, jobs):
             cube[ti, pi] = win.astype(np.float32, copy=False)
 
@@ -1210,30 +1096,34 @@ def build_sentinel1_rtc_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, A
             arr=cube,
             axes=["time", "pol", "y", "x"],
             nodata="NaN",
-            source_name="Copernicus Sentinel-1 RTC (Orbit 80, 6 x 12-day passes May-Jul 2024, Planetary Computer)",
+            source_name=f"Copernicus Sentinel-1 RTC (Orbit 80, {len(feats)} x 12-day passes Aug 2023-Sep 2024, Planetary Computer)",
             source_url="https://planetarycomputer.microsoft.com/dataset/sentinel-1-rtc",
             license_or_origin="Copernicus Sentinel-1 Open Data (via Planetary Computer)",
-            description="4D UTM-aligned dual-pol (VV, VH) SAR RTC backscatter time series (float32, multiplicative speckle stress test).",
+            description=f"4D {len(feats)}-pass UTM-aligned dual-pol (VV, VH) SAR RTC backscatter time series (float32, speckle vs temporal stability).",
             regime_tags=["4d", "float32", "sar_speckle", "high_entropy", "time_series"],
         )
     ]
 
 
-CRIS_FS_SDR_URL = (
-    "https://noaa-nesdis-n20-pds.s3.amazonaws.com/CrIS-FS-SDR/2024/07/01/"
-    "SCRIF_j01_d20240701_t0000189_e0000487_b34286_c20240701002149738000_oebc_ops.h5"
-)
+CRIS_FS_BASE = "https://noaa-nesdis-n20-pds.s3.amazonaws.com/"
+CRIS_FS_KEYS: List[str] = PINNED_SOURCES["cris_fs_keys"]
 
 
 def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw_h5 = ctx.raw_dir / "SCRIF_j01_d20240701_t0000189.h5"
-    download_to_file(CRIS_FS_SDR_URL, raw_h5, timeout=max(ctx.timeout, 90.0))
+    tasks = [(i, key, ctx.raw_dir / "cris_fs" / key.split("/")[-1]) for i, key in enumerate(CRIS_FS_KEYS)]
+    raw_files = [t[2] for t in tasks]
     try:
-        ds = netCDF4.Dataset(raw_h5)
-        grp = ds.groups["All_Data"].groups["CrIS-FS-SDR_All"]
-        lwir = np.asarray(grp.variables["ES_RealLW"][:], dtype=np.float32)
-        swir = np.asarray(grp.variables["ES_RealSW"][:], dtype=np.float32)
-        ds.close()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda t: download_to_file(CRIS_FS_BASE + t[1], t[2], timeout=max(ctx.timeout, 90.0)), tasks))
+        lw_list, sw_list = [], []
+        for _i, _key, p in tasks:
+            ds = netCDF4.Dataset(p)
+            grp = ds.groups["All_Data"].groups["CrIS-FS-SDR_All"]
+            lw_list.append(np.asarray(grp.variables["ES_RealLW"][:], dtype=np.float32))
+            sw_list.append(np.asarray(grp.variables["ES_RealSW"][:], dtype=np.float32))
+            ds.close()
+        lwir = np.concatenate(lw_list, axis=0)  # (16, 30, 9, 717)
+        swir = np.concatenate(sw_list, axis=0)  # (16, 30, 9, 637)
         return [
             save_sample_array(
                 ctx,
@@ -1241,11 +1131,11 @@ def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 arr=lwir,
                 axes=["scan", "for", "fov", "channel"],
                 nodata=None,
-                source_name="NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 2024-07-01 00:00Z)",
-                source_url=CRIS_FS_SDR_URL,
+                source_name="NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 4 consecutive granules / 16 scans, 2024-07-01)",
+                source_url=CRIS_FS_BASE + CRIS_FS_KEYS[0],
                 license_or_origin="NOAA JPSS Public Domain (AWS Open Data)",
-                description="4D hyperspectral LWIR sounder radiances (717 channels, strictly positive float32).",
-                regime_tags=["4d", "float32", "positive_only", "hyperspectral_ir", "no_nodata"],
+                description="4D hyperspectral LWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 717 ch, strictly positive float32).",
+                regime_tags=["4d", "float32", "positive_only", "hyperspectral_ir", "no_nodata", "time_series"],
             ),
             save_sample_array(
                 ctx,
@@ -1253,15 +1143,15 @@ def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 arr=swir,
                 axes=["scan", "for", "fov", "channel"],
                 nodata=None,
-                source_name="NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 2024-07-01 00:00Z)",
-                source_url=CRIS_FS_SDR_URL,
+                source_name="NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 4 consecutive granules / 16 scans, 2024-07-01)",
+                source_url=CRIS_FS_BASE + CRIS_FS_KEYS[0],
                 license_or_origin="NOAA JPSS Public Domain (AWS Open Data)",
-                description="4D hyperspectral SWIR sounder radiances (637 channels, zero-crossing float32 near thermal floor).",
-                regime_tags=["4d", "float32", "zero_crossing", "hyperspectral_ir", "no_nodata"],
+                description="4D hyperspectral SWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 637 ch, zero-crossing float32).",
+                regime_tags=["4d", "float32", "zero_crossing", "hyperspectral_ir", "no_nodata", "time_series"],
             ),
         ]
     finally:
-        maybe_cleanup_raw(ctx, [raw_h5])
+        maybe_cleanup_raw(ctx, raw_files)
 
 
 TROPOMI_CO_URL = (
@@ -1337,11 +1227,18 @@ CMIP6_OCEAN_BASE = (
 
 
 def build_cmip6_ocean_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw = http_request(f"{CMIP6_OCEAN_BASE}/0.0.0.0", timeout=max(ctx.timeout, 90.0))
-    arr = np.frombuffer(blosc_lz4_decompress(raw), dtype="<f4").reshape(6, 40, 180, 288).copy()
-    # Chunk fill_value is 1e20 (or NaN); normalize non-physical fills to canonical NaN.
-    arr = np.where(np.abs(arr) > 1e10, np.float32(np.nan), arr)
-    out = arr if full else arr[:, :, 76:140, 144:272]  # (6, 40, 64, 128) covering North Atlantic shelf->abyss
+    # Each chunk holds 6 months; 6 chunks -> 36 consecutive months (3 full seasonal cycles).
+    n_chunks = 6
+
+    def fetch_chunk(ci: int) -> np.ndarray:
+        raw = http_request(f"{CMIP6_OCEAN_BASE}/{ci}.0.0.0", timeout=max(ctx.timeout, 90.0))
+        arr = np.frombuffer(blosc_lz4_decompress(raw), dtype="<f4").reshape(6, 40, 180, 288)
+        sub = arr if full else arr[:, :, 92:124, 176:224]  # (6, 40, 32, 48) North Atlantic shelf->abyss
+        return np.where(np.abs(sub) > 1e10, np.float32(np.nan), sub)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        parts = list(pool.map(fetch_chunk, range(n_chunks)))
+    out = np.concatenate(parts, axis=0)  # (36, 40, 32, 48)
     groomed = bitround_float32(out, keepbits=11)  # 12 trailing zero mantissa bits (min_tz = 12)
     return [
         save_sample_array(
@@ -1350,10 +1247,10 @@ def build_cmip6_ocean_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
             arr=out,
             axes=["time", "depth", "lat", "lon"],
             nodata="NaN",
-            source_name="CMIP6 NASA-GISS GISS-E2-1-G Ocean Potential Temperature (AWS Open Data cmip6-pds)",
+            source_name="CMIP6 NASA-GISS GISS-E2-1-G Ocean Potential Temperature (36 months, AWS Open Data cmip6-pds)",
             source_url=f"{CMIP6_OCEAN_BASE}/0.0.0.0",
             license_or_origin="CMIP6 CC BY 4.0 (AWS Open Data)",
-            description="4D monthly ocean potential temperature (float32, zero-crossing) with depth-varying bathymetry NaN mask.",
+            description="4D 36-month (3-year) ocean potential temperature (float32, zero-crossing) with depth-varying bathymetry NaNs.",
             regime_tags=["4d", "float32", "zero_crossing", "bathymetry_nodata", "time_series"],
         ),
         save_sample_array(
@@ -1362,10 +1259,10 @@ def build_cmip6_ocean_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
             arr=groomed,
             axes=["time", "depth", "lat", "lon"],
             nodata="NaN",
-            source_name="CMIP6 NASA-GISS GISS-E2-1-G Ocean Temperature BitRound(keepbits=11)",
+            source_name="CMIP6 NASA-GISS GISS-E2-1-G Ocean Temperature BitRound(keepbits=11) (36 months)",
             source_url=f"{CMIP6_OCEAN_BASE}/0.0.0.0",
             license_or_origin="CMIP6 CC BY 4.0 (derived via IEEE-754 half-to-even BitRound)",
-            description="Bit-groomed (keepbits=11, min_tz=12) companion to cmip6_ocean_thetao_4d for trailing-zero stripping tests.",
+            description="Bit-groomed (keepbits=11, min_tz=12) 36-month companion to cmip6_ocean_thetao_4d for trailing-zero stripping tests.",
             regime_tags=["4d", "float32", "bit_groomed", "trailing_zeros", "bathymetry_nodata", "time_series"],
         ),
     ]
@@ -1373,7 +1270,7 @@ def build_cmip6_ocean_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
 
 TESSERA_BASE = "https://data.source.coop/tessera/tessera/npy/v1"
 TESSERA_GRID = "grid_0.15_52.25"  # Cambridge, UK (10m pixel-level 128-D embeddings)
-TESSERA_YEARS = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]
+TESSERA_YEARS = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
 
 
 def build_tessera_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
@@ -1504,7 +1401,7 @@ def build_medical_mri(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
 
         bold = read_nifti_gz(raw_bold).astype(np.int16, copy=False)  # (121, 64, 64, 40)
         if not full:
-            bold = bold[:24, :, :, :]  # (24, 64, 64, 40)
+            bold = bold[:, 16:48, 8:56, :]  # All 121 TRs x (32, 48, 40) center brain crop
 
         return [
             save_sample_array(
@@ -1528,7 +1425,7 @@ def build_medical_mri(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_name="OpenNeuro ds000105 sub-1 Functional BOLD Brain MRI (AWS Open Data)",
                 source_url=OPENNEURO_BOLD_URL,
                 license_or_origin="CC0 / PDDL (OpenNeuro)",
-                description="4D functional BOLD brain MRI volume time series (24 TRs x 64x64x40, int16, rho_t=0.999).",
+                description="4D functional BOLD brain MRI volume time series (all 121 TRs x 32x48x40, int16, rho_t=0.999).",
                 regime_tags=["4d", "int16", "medical_imaging", "fmri", "time_series"],
             ),
         ]
@@ -1544,9 +1441,9 @@ WB2_IFS_ENS_BASE = (
 
 def build_wb2_ifs_ens_5d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     # Zarr chunk shape is (init_time=4, member=50, lead_time=1, lon=64, lat=32), Blosc/LZ4 float32.
-    # Concatenate consecutive lead times (0..3 or 0..5) into a 5D tensor.
-    n_leads = 6 if full else 4
-    n_members = 50 if full else 16
+    # Concatenate 32 consecutive 6-hourly lead times (8 days) into a 5D tensor with a long lead_time axis.
+    n_leads = 48 if full else 32
+    n_members = 24 if full else 8
 
     def fetch_lead(lead: int) -> np.ndarray:
         url = f"{WB2_IFS_ENS_BASE}/0.0.{lead}.0.0"
@@ -1554,9 +1451,9 @@ def build_wb2_ifs_ens_5d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
         arr = np.frombuffer(blosc_lz4_decompress(raw), dtype="<f4").reshape(4, 50, 1, 64, 32)
         return arr[:, :n_members, :, :, :]
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         chunks = list(pool.map(fetch_lead, range(n_leads)))
-    tensor = np.concatenate(chunks, axis=2)  # (init_time=4, member=16|50, lead_time=4|6, lon=64, lat=32)
+    tensor = np.concatenate(chunks, axis=2)  # (init_time=4, member=8|24, lead_time=32|48, lon=64, lat=32)
     return [
         save_sample_array(
             ctx,
@@ -1564,11 +1461,11 @@ def build_wb2_ifs_ens_5d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
             arr=tensor,
             axes=["init_time", "member", "lead_time", "lon", "lat"],
             nodata="NaN",
-            source_name="Google Cloud WeatherBench2 ECMWF IFS Ensemble (10m_u_component_of_wind)",
+            source_name=f"Google Cloud WeatherBench2 ECMWF IFS Ensemble (10m_u_component_of_wind, {n_leads} x 6h leads)",
             source_url=f"{WB2_IFS_ENS_BASE}/0.0.0.0.0",
             license_or_origin="ECMWF / WeatherBench2 CC BY 4.0 (Google Cloud Public Data)",
-            description="5D ensemble weather forecast tensor (init_time, member, lead_time, lon, lat) in zero-crossing float32.",
-            regime_tags=["5d", "float32", "zero_crossing", "ensemble_forecast", "no_nodata"],
+            description=f"5D ensemble forecast tensor (init=4, member={n_members}, lead={n_leads} x 6h, lon=64, lat=32) in zero-crossing float32.",
+            regime_tags=["5d", "float32", "zero_crossing", "ensemble_forecast", "no_nodata", "time_series"],
         )
     ]
 
@@ -1606,24 +1503,24 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="goes18_limb",
         domain="eo",
-        description="3D GOES-18 10-min geostationary 12-bit IR time series crossing Earth's circular outer-space limb",
+        description="3D GOES-18 6-hr (36 x 10-min) cloud-top height time series crossing Earth's circular outer-space limb",
         source_name="NOAA GOES-18 (AWS Open Data)",
         license_or_origin="Public Domain",
-        approx_download_mb=93.6,
-        recipe_inputs={"keys": GOES18_RADF_C08_KEYS, "crop": [400, 912, 920, 1432]},
+        approx_download_mb=52.5,
+        recipe_inputs={"keys": GOES18_ACHAF_KEYS, "crop": [80, 336, 180, 436]},
         outputs=[
-            {"name": "goes18_abi_limb_3d", "ndim": 3, "dtype": "int16"},
+            {"name": "goes18_abi_limb_3d", "ndim": 3, "dtype": "uint16"},
         ],
         builder=build_goes18_limb,
     ),
     DatasetSpec(
         group="goes18_rrqpe",
         domain="eo",
-        description="3D GOES-18 10-min sparse-zero precipitation time series (~75% exact 0 + rain cores + limb fill)",
+        description="3D GOES-18 6-hr (36 x 10-min) sparse-zero precipitation time series (~75% exact 0 + moving rain cores)",
         source_name="NOAA GOES-18 (AWS Open Data)",
         license_or_origin="Public Domain",
-        approx_download_mb=7.2,
-        recipe_inputs={"keys": GOES18_RRQPE_KEYS, "crop": [2816, 3328, 0, 512]},
+        approx_download_mb=43.0,
+        recipe_inputs={"keys": GOES18_RRQPE_KEYS, "crop": [2944, 3200, 64, 320]},
         outputs=[
             {"name": "goes18_abi_rrqpe_3d", "ndim": 3, "dtype": "uint16"},
         ],
@@ -1632,11 +1529,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="sentinel2",
         domain="sits",
-        description="4D Sentinel-2 L2A 10m multispectral time series (8 dates x 4 bands, native uint16, COG Range reads)",
+        description="4D Sentinel-2 L2A 10m multispectral time series (32 dates x 4 bands, native uint16, COG Range reads)",
         source_name="Element84 sentinel-cogs (AWS Open Data)",
         license_or_origin="Copernicus Open Access",
-        approx_download_mb=16.0,
-        recipe_inputs={"scenes": SENTINEL2_SCENES, "bands": SENTINEL2_BANDS, "tile": 18, "side": 256},
+        approx_download_mb=45.0,
+        recipe_inputs={"scenes": SENTINEL2_SCENES, "bands": SENTINEL2_BANDS, "tile": 18, "side": 128},
         outputs=[
             {"name": "sentinel2_l2a_4d", "ndim": 4, "dtype": "uint16"},
         ],
@@ -1645,10 +1542,10 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="noaa_ssh",
         domain="eo",
-        description="3D multi-satellite altimetry Sea Level Anomaly time series (float64, Western Atlantic coastal NaN)",
+        description="3D 64-day multi-satellite altimetry Sea Level Anomaly time series (float64, Western Atlantic coastal NaN)",
         source_name="NOAA CoastWatch ERDDAP",
         license_or_origin="Public Domain",
-        approx_download_mb=2.0,
+        approx_download_mb=3.9,
         recipe_inputs={"url": NOAA_SSH_ERDDAP_URL},
         outputs=[
             {"name": "noaa_ssh_sla_3d", "ndim": 3, "dtype": "float64"},
@@ -1671,11 +1568,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="goes18_radm",
         domain="eo",
-        description="4D GOES-18 1-minute mesoscale IR time series (time, band, y, x; 12/14-bit int16)",
+        description="4D GOES-18 48-minute mesoscale IR time series (48 x 4 bands x 128x128; 12/14-bit int16)",
         source_name="NOAA GOES-18 (AWS Open Data)",
         license_or_origin="Public Domain",
-        approx_download_mb=12.6,
-        recipe_inputs={"keys": GOES18_RADM_KEYS, "crop": [122, 378, 122, 378]},
+        approx_download_mb=66.0,
+        recipe_inputs={"keys": GOES18_RADM_KEYS, "side": 128},
         outputs=[
             {"name": "goes18_abi_radm_4d", "ndim": 4, "dtype": "int16"},
         ],
@@ -1684,11 +1581,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="hls_s30",
         domain="sits",
-        description="4D NASA HLS S30 ARD time series (int16, diagonal -9999 swath edges) + 3D uint8 Fmask",
+        description="4D 32-date NASA HLS S30 ARD time series (int16, diagonal -9999 swath edges) + 3D uint8 Fmask",
         source_name="Microsoft Planetary Computer (NASA HLS)",
         license_or_origin="Public Data",
-        approx_download_mb=2.2,
-        recipe_inputs={"items": HLS_T35VLG_ITEMS, "bands": HLS_BANDS, "tile": 14},
+        approx_download_mb=9.0,
+        recipe_inputs={"items": HLS_T35VLG_ITEMS, "bands": HLS_BANDS, "tile": 4, "crop": [0, 128, 128, 256]},
         outputs=[
             {"name": "hls_s30_ard_4d", "ndim": 4, "dtype": "int16"},
             {"name": "hls_s30_fmask_3d", "ndim": 3, "dtype": "uint8"},
@@ -1698,10 +1595,10 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="hls_s30_sits",
         domain="sits",
-        description="4D 20-date seasonal Satellite Image Time Series (all-weather & Fmask cloud-masked, int16)",
+        description="4D 64-date (1-year) seasonal Satellite Image Time Series (all-weather & Fmask cloud-masked, int16)",
         source_name="Microsoft Planetary Computer (NASA HLS)",
         license_or_origin="Public Data",
-        approx_download_mb=4.5,
+        approx_download_mb=13.0,
         recipe_inputs={"items": HLS_T29SQB_SITS_ITEMS, "bands": HLS_SITS_BANDS, "tile": 112, "side": 128},
         outputs=[
             {"name": "hls_s30_sits_4d", "ndim": 4, "dtype": "int16"},
@@ -1712,11 +1609,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="sentinel1_rtc",
         domain="sits",
-        description="4D UTM-aligned dual-pol Sentinel-1 SAR RTC time series (6 passes x VV/VH, float32 speckle)",
+        description="4D 32-pass (1+ yr) UTM-aligned dual-pol Sentinel-1 SAR RTC time series (VV/VH, float32 speckle)",
         source_name="Microsoft Planetary Computer (Sentinel-1 RTC)",
         license_or_origin="Copernicus Open Data",
-        approx_download_mb=9.5,
-        recipe_inputs={"items": S1_RTC_ITEMS, "pols": S1_POLS, "utm": [S1_TARGET_UTM_X, S1_TARGET_UTM_Y], "side": 256},
+        approx_download_mb=32.0,
+        recipe_inputs={"items": S1_RTC_ITEMS, "pols": S1_POLS, "utm": [S1_TARGET_UTM_X, S1_TARGET_UTM_Y], "side": 128},
         outputs=[
             {"name": "sentinel1_rtc_4d", "ndim": 4, "dtype": "float32"},
         ],
@@ -1725,11 +1622,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="cris_fs",
         domain="eo",
-        description="4D NOAA-20 JPSS CrIS hyperspectral IR sounder (LWIR positive + SWIR zero-crossing float32)",
+        description="4D NOAA-20 JPSS CrIS hyperspectral IR sounder (16 scans, LWIR positive + SWIR zero-crossing float32)",
         source_name="NOAA-20 JPSS (AWS Open Data)",
         license_or_origin="Public Domain",
-        approx_download_mb=15.3,
-        recipe_inputs={"url": CRIS_FS_SDR_URL},
+        approx_download_mb=61.1,
+        recipe_inputs={"keys": CRIS_FS_KEYS},
         outputs=[
             {"name": "cris_fs_lwir_4d", "ndim": 4, "dtype": "float32"},
             {"name": "cris_fs_swir_4d", "ndim": 4, "dtype": "float32"},
@@ -1754,11 +1651,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="cmip6_ocean",
         domain="eo",
-        description="4D CMIP6 ocean potential temperature (depth-varying bathymetry NaNs) + BitRound(11) companion",
+        description="4D 36-month CMIP6 ocean potential temperature (depth-varying bathymetry NaNs) + BitRound(11) companion",
         source_name="CMIP6 NASA-GISS (AWS Open Data cmip6-pds)",
         license_or_origin="CC BY 4.0",
-        approx_download_mb=21.7,
-        recipe_inputs={"base": CMIP6_OCEAN_BASE, "crop": [76, 140, 144, 272], "keepbits": 11},
+        approx_download_mb=130.0,
+        recipe_inputs={"base": CMIP6_OCEAN_BASE, "n_chunks": 6, "crop": [92, 124, 176, 224], "keepbits": 11},
         outputs=[
             {"name": "cmip6_ocean_thetao_4d", "ndim": 4, "dtype": "float32"},
             {"name": "cmip6_ocean_thetao_bitround_4d", "ndim": 4, "dtype": "float32"},
@@ -1768,11 +1665,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="wb2_ifs_ens",
         domain="eo",
-        description="5D WeatherBench2 ECMWF IFS ensemble 10m U-wind (init_time, member, lead, lon, lat; float32)",
+        description="5D WeatherBench2 ECMWF IFS ensemble 10m U-wind (init=4, member=8, lead=32 x 6h, lon=64, lat=32; float32)",
         source_name="Google Cloud WeatherBench2 (Zarr)",
         license_or_origin="CC BY 4.0",
-        approx_download_mb=5.4,
-        recipe_inputs={"base": WB2_IFS_ENS_BASE, "leads": 4, "members": 16},
+        approx_download_mb=43.0,
+        recipe_inputs={"base": WB2_IFS_ENS_BASE, "leads": 32, "members": 8},
         outputs=[
             {"name": "wb2_ifs_ens_5d", "ndim": 5, "dtype": "float32"},
         ],
@@ -1781,10 +1678,10 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="tessera",
         domain="embeddings",
-        description="4D TESSERA annual 128-D foundation-model embeddings (8 yrs, int8) + 3D float32 scales",
+        description="4D TESSERA annual 128-D foundation-model embeddings (all 9 yrs 2017-2025, int8) + 3D float32 scales",
         source_name="Cambridge TESSERA v1 (Source Cooperative)",
         license_or_origin="Open Data",
-        approx_download_mb=46.0,
+        approx_download_mb=51.8,
         recipe_inputs={"base": TESSERA_BASE, "grid": TESSERA_GRID, "years": TESSERA_YEARS, "crop": [400, 64, 200, 128]},
         outputs=[
             {"name": "tessera_embeddings_4d", "ndim": 4, "dtype": "int8"},
@@ -1809,11 +1706,11 @@ DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="medical_mri",
         domain="medical",
-        description="3D OpenNeuro T1w structural brain MRI + 4D BOLD functional brain MRI time series (int16)",
+        description="3D OpenNeuro T1w structural brain MRI + 4D 121-TR BOLD functional brain MRI time series (int16)",
         source_name="OpenNeuro (AWS Open Data)",
         license_or_origin="CC0 / PDDL",
         approx_download_mb=29.9,
-        recipe_inputs={"t1w": OPENNEURO_T1W_URL, "bold": OPENNEURO_BOLD_URL, "t1_crop": [32, 160, 16, 176], "bold_t": 24},
+        recipe_inputs={"t1w": OPENNEURO_T1W_URL, "bold": OPENNEURO_BOLD_URL, "t1_crop": [32, 160, 16, 176], "bold_crop": [16, 48, 8, 56]},
         outputs=[
             {"name": "openneuro_mri_t1w_3d", "ndim": 3, "dtype": "int16"},
             {"name": "openneuro_fmri_bold_4d", "ndim": 4, "dtype": "int16"},

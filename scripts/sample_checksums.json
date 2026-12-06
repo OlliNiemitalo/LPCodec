@@ -48,131 +48,131 @@
     "cmip6_ocean_thetao_4d": {
       "group": "cmip6_ocean",
       "shape": [
-        6,
+        36,
         40,
-        64,
-        128
+        32,
+        48
       ],
       "dtype": "float32",
-      "data_sha256": "d0c3c6ab92be2497774ee181ece243538b70be8114ac6740caf664bb66f6c4e6",
-      "npy_sha256": "0103d48af7841777a5a056e29444527778e369543c2098951ab20b7d0301dc27"
+      "data_sha256": "d3ce28959df7d61aa0cab6d211a44d7dfbb511bbcf26547720506497e99de521",
+      "npy_sha256": "046931a38f55089ce865042345b40d8ec0f90acbdc8a0fe63c17112ddf6208cd"
     },
     "cmip6_ocean_thetao_bitround_4d": {
       "group": "cmip6_ocean",
       "shape": [
-        6,
+        36,
         40,
-        64,
-        128
+        32,
+        48
       ],
       "dtype": "float32",
-      "data_sha256": "0a1600ff9dc7acd4673746cfcccdcc47bdef8bbbab8cf95df6bf2f444f8a7119",
-      "npy_sha256": "60b91546a9f127a907a563685f54053055063c8f93e19fa3b473c0efde3f6cde"
+      "data_sha256": "46d83a5865a596a178d9113f19ccb474666f5fe087e27e03fcfb7cd52bf71013",
+      "npy_sha256": "0a38dd7ec5ee5083148624e378426b6ed329fc071cbdee4d758b7d205de15fda"
     },
     "cris_fs_lwir_4d": {
       "group": "cris_fs",
       "shape": [
-        4,
+        16,
         30,
         9,
         717
       ],
       "dtype": "float32",
-      "data_sha256": "3c01aa357df65d51e9b4a59b30774c8c6a3a4b5cf5bfba60995f457f42cf7fec",
-      "npy_sha256": "963a3e097deecf03789852deef3206594f31120ba316012694f97f7e960db8cd"
+      "data_sha256": "576cdc7195b815bd0d59f5556310d5fe6ee117073fe63d98686890329514e9a3",
+      "npy_sha256": "44e2249b2f23352784623e401251d7776d62ccd0298670e01916fae9122cb378"
     },
     "cris_fs_swir_4d": {
       "group": "cris_fs",
       "shape": [
-        4,
+        16,
         30,
         9,
         637
       ],
       "dtype": "float32",
-      "data_sha256": "fa6c335f76039858799eb293a34dbefa36359f725cbc2a4a8309464c7b74c5a8",
-      "npy_sha256": "9cd42fd05fef10d14da367689cbe46162c70409ddebe0dac67d29a6733d0c2dc"
+      "data_sha256": "c3285256c11fbed840281a903f0761a70a8ad9e59b90b621c8bc770850f6c542",
+      "npy_sha256": "db898652d58d2c86b57cc0f34d31327a462b297961c7a9ee9dc6344d3405c819"
     },
     "goes18_abi_limb_3d": {
       "group": "goes18_limb",
       "shape": [
-        6,
-        512,
-        512
+        36,
+        256,
+        256
       ],
-      "dtype": "int16",
-      "data_sha256": "2b53a50387049ea0eb3549e0cf44c2082755f36bff5a2d02270275ee02cb666c",
-      "npy_sha256": "2f5bd9ca79b6790f89751cf2245c89549f38c6c5e102c3ad75a97a9d6df6db35"
+      "dtype": "uint16",
+      "data_sha256": "bb882ca63672620013b1482a9c34b53df492837875ff10d1bdeb9101934414bb",
+      "npy_sha256": "e8c0072ce2174364f7ec29d0030f7bd52d73fc07dbbb6423f1c3a89add759106"
     },
     "goes18_abi_radm_4d": {
       "group": "goes18_radm",
       "shape": [
-        6,
-        6,
-        256,
-        256
+        48,
+        4,
+        128,
+        128
       ],
       "dtype": "int16",
-      "data_sha256": "8c8db0fcec04f30e00fdf2cd1b014c17cb95be8fcb98be1d6967bfb1e368fa0b",
-      "npy_sha256": "4660fd7c3a8121bcbc068fa51beddef9c598bb9d932bf4a3481fcb0dc7a1afed"
+      "data_sha256": "aaaae354815ab92000b75e53610f0c029c3dfbb1a0f492cfc82230deea9eab32",
+      "npy_sha256": "412cf5bd5764070b70ae5b34a17f8ebb271b240b177607f530219a35711dd280"
     },
     "goes18_abi_rrqpe_3d": {
       "group": "goes18_rrqpe",
       "shape": [
-        6,
-        512,
-        512
+        36,
+        256,
+        256
       ],
       "dtype": "uint16",
-      "data_sha256": "4886a22aee95013d3be724d1f190c00c56d1249817b29d12be0ca2a1cfa60770",
-      "npy_sha256": "0561b3602e64cc1c8d09fdc6bdfdd1c88f33ac73df0d512d2d44cbc5cdb68cd3"
+      "data_sha256": "106190f7c52b9e5677a1f086da2d4807893df55116f9392b3f25099eeb26fbc8",
+      "npy_sha256": "a770b47946b535990188c22f4573e99ae5eaa1e6fdfa0d110db5699008ac3f3e"
     },
     "hls_s30_ard_4d": {
       "group": "hls_s30",
       "shape": [
+        32,
         6,
-        6,
-        256,
-        256
+        128,
+        128
       ],
       "dtype": "int16",
-      "data_sha256": "77ad46006cffe9be67656662d0caaf86ce66ec3e4ac18eb92884b01e9a363f76",
-      "npy_sha256": "be5822e87164b5cb13e02d178d04a5fdbcbfdbf91238bcf6b6427de0aac5ee4a"
+      "data_sha256": "a0f33b424e104c9368835c18e8d6574c32c844ea70b5554a9badb18e6fe75c2c",
+      "npy_sha256": "98700b5b445f31f51192ec42de74dd64249b094707f7c0f73913bb48f78cecf0"
     },
     "hls_s30_fmask_3d": {
       "group": "hls_s30",
       "shape": [
-        6,
-        256,
-        256
+        32,
+        128,
+        128
       ],
       "dtype": "uint8",
-      "data_sha256": "9a3a014bab8c679fdf30a11eb543b18b931301eba8054125bae8d221e0732138",
-      "npy_sha256": "92525e1e8b808f2fc52a8aeb0f8910bc19b665765786d52154967707dd26dedc"
+      "data_sha256": "0660f43dcbc163c5c48128204bc6f49f02ffbf80ed02367b84b5d6bf76678db9",
+      "npy_sha256": "8bf8f7b016dad57ff66a1c9e79fe622c0a246d0fc28a0b76d30e0344c9b397aa"
     },
     "hls_s30_sits_4d": {
       "group": "hls_s30_sits",
       "shape": [
-        20,
+        64,
         4,
         128,
         128
       ],
       "dtype": "int16",
-      "data_sha256": "1b0018050532bd7c809a5a68bff0c42d1227e268dd12b2ef7019efdb83781b94",
-      "npy_sha256": "5deaa4430bc3958c064a0949ba4b76fb5c2fa3bc9473a36e48586e1c241fb635"
+      "data_sha256": "b18806e0cf86ad63c19750e142edad80cd1cc903ffbe275119221ce439006340",
+      "npy_sha256": "fdf4fe76bc65c8cea49afcdf6fd9a29ab03c45aa8c7c5e02800521609e431c96"
     },
     "hls_s30_sits_clear_4d": {
       "group": "hls_s30_sits",
       "shape": [
-        20,
+        64,
         4,
         128,
         128
       ],
       "dtype": "int16",
-      "data_sha256": "79e8b371f75585740d0ba41955828a525ed5a1b623716083557d635ac729cfa7",
-      "npy_sha256": "c6f69704e1d72f496b4e9bdeed3b632286a8697013bbcde99fb6a848ed0b9610"
+      "data_sha256": "ab0e93774a350d781b65265470098d0e834a4363be664463cddb336949850ce0",
+      "npy_sha256": "5a8db3f051c764f317d0d2a8d78cb74c80e76b99018a61c25b543f9fc13cab49"
     },
     "janelia_fibsem_3d": {
       "group": "microscopy",
@@ -216,25 +216,25 @@
     "noaa_ssh_sla_3d": {
       "group": "noaa_ssh",
       "shape": [
-        8,
-        129,
-        257
+        61,
+        65,
+        129
       ],
       "dtype": "float64",
-      "data_sha256": "74d0c42d2d1f06cdb457f439c18ad38e55fb86a60e7dc4b79b4b1558631e2f0b",
-      "npy_sha256": "b7a0c09afdc2aaf804563f91999e42f5098c5c6560fd2e3db20e2ed4481058c0"
+      "data_sha256": "99f3bbd3b636b523cd220c73381458306b6520d77245e85ba9321131b4073dc8",
+      "npy_sha256": "393a5aa5915d984a8cab9866721ac9e748389f1adca6926ddafef7f7b3233466"
     },
     "openneuro_fmri_bold_4d": {
       "group": "medical_mri",
       "shape": [
-        24,
-        64,
-        64,
+        121,
+        32,
+        48,
         40
       ],
       "dtype": "int16",
-      "data_sha256": "7ce9a1ececa4e572054840b73127abd7836eaa4fc8a7767ba9b56a0905295357",
-      "npy_sha256": "eeb9a06863a1f690d8501d3f8b44c85b05072c91df89c0eca285487d86f57046"
+      "data_sha256": "9ca391adb620131cf8ec4b1fdc589c15a2ae7d779e446f1fedebff860b1481c8",
+      "npy_sha256": "4d2de950a797d99eebf4e684ce5f941228ca92fab20eed800a60eb040d8fda93"
     },
     "openneuro_mri_t1w_3d": {
       "group": "medical_mri",
@@ -250,49 +250,49 @@
     "sentinel1_rtc_4d": {
       "group": "sentinel1_rtc",
       "shape": [
-        6,
+        32,
         2,
-        256,
-        256
+        128,
+        128
       ],
       "dtype": "float32",
-      "data_sha256": "96f921b84aabdad1e663b2e991ca412ca5b32b5ced7afe72fa965c7c239a26ba",
-      "npy_sha256": "cd44ae3c84d2008347aa981759c1b96366e5a7c1e6cc60c035582f17d0814366"
+      "data_sha256": "329eee13933735b88b297587ed0eff998a847879ae026ac0e8e554cf85fd0764",
+      "npy_sha256": "00b20ad238c840cee1b78569fbe8168c92c0bb91c8d37174356047373cb8667b"
     },
     "sentinel2_l2a_4d": {
       "group": "sentinel2",
       "shape": [
-        8,
+        32,
         4,
-        256,
-        256
+        128,
+        128
       ],
       "dtype": "uint16",
-      "data_sha256": "d2bdefe386fc1e0b8245ec32cffdc00466cc3d892976973b7c3108b6705c4376",
-      "npy_sha256": "2d96303722ed839f7af387f7750e4a485c3c1a10d06a2f4c4ecf7d1553cfec67"
+      "data_sha256": "5a5e1e4a98541f5f1ebbbad43eaad4200f94626ac582d502191fc2b6df02a842",
+      "npy_sha256": "d397ba51fef2bfa103aafd750f4d38fb966da78ac41e6ab08c46f84f0f5151be"
     },
     "tessera_embeddings_4d": {
       "group": "tessera",
       "shape": [
-        8,
+        9,
         64,
         128,
         128
       ],
       "dtype": "int8",
-      "data_sha256": "cd4ffa9eaf2800200b83e37ff45e144e77d8303690e6a49fd367dbdc6f0e81e0",
-      "npy_sha256": "d73934dacd913720beaf962b5924bcd90738281715f9628fd8a6e4e239076151"
+      "data_sha256": "fcdc46addc15d4d126b4c2c120a7cf04d8e6b1115c95b500d2747da999df133d",
+      "npy_sha256": "8910c20e7d57792159e1bc54549e3ead9cd10c438f1de76f1ed921a6a6c61df9"
     },
     "tessera_scales_3d": {
       "group": "tessera",
       "shape": [
-        8,
+        9,
         64,
         128
       ],
       "dtype": "float32",
-      "data_sha256": "627ee663aaab552dbc72a950eee4ef3286de06703f654e09a737ebcb39f4b15f",
-      "npy_sha256": "a9d6b2155c1a9afab0ef11c2699d21a067074c5effdeb65f6bccfc43eb9cb2bc"
+      "data_sha256": "bfad0d8cdca279de55b7011b22b7875fdedcf3d267e83982c1e3fb756f993a05",
+      "npy_sha256": "2b1130a53e99626a51cd9edf26388279875010d159d1ff40f9a4527639ef537f"
     },
     "tropomi_co_2d": {
       "group": "tropomi_co",
@@ -329,14 +329,14 @@
       "group": "wb2_ifs_ens",
       "shape": [
         4,
-        16,
-        4,
+        8,
+        32,
         64,
         32
       ],
       "dtype": "float32",
-      "data_sha256": "1df9f77f257ba00c1bb52d2d82d4fc9651ee0b251191ffa67b6049bc7ffbaa8a",
-      "npy_sha256": "50161d3be8a059520cf8e355304481f5066e4159f70729f9a533be6c45a73e9f"
+      "data_sha256": "2835ab8aaab3406c63dc40a55a620e13a095d2d4e35bbb53a409ec73a1ab4169",
+      "npy_sha256": "170768befc2a955cf66c2aeafad51f24fdde4f985f49067a8c4261c5f8c32b4d"
     }
   }
 }
