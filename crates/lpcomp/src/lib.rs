@@ -1,0 +1,21 @@
+pub mod bitstream;
+pub mod dtype;
+pub mod error;
+pub mod float_map;
+pub mod mask;
+pub mod nd;
+pub mod ols;
+pub mod order;
+pub mod predictor;
+pub mod subexp;
+
+pub use dtype::{Dtype, NodataValue};
+pub use error::LpcompError;
+pub use float_map::FloatMode;
+pub use mask::MaskCoding;
+pub use nd::{
+    ChannelMode, DecodedArray, DeltaPolicy, EncodeConfig, EncodeStats, compute_subchunk_shape,
+    decode_array, encode_array,
+};
+pub use order::{DimPlan, OrderStrategy};
+pub use predictor::ShadowMode;

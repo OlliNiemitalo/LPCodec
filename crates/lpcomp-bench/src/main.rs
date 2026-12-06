@@ -1,0 +1,715 @@
+mod baselines;
+mod npy;
+
+use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
+use lpcomp::{
+    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, MaskCoding, NodataValue,
+    OrderStrategy, ShadowMode, decode_array, encode_array,
+};
+use npy::{NpyArray, read_npy};
+use serde::Deserialize;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    datasets: Vec<DatasetEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DatasetEntry {
+    name: String,
+    file: String,
+    ndim: usize,
+    #[allow(dead_code)]
+    shape: Vec<usize>,
+    axes: Vec<String>,
+    #[allow(dead_code)]
+    dtype: String,
+    nodata: serde_json::Value,
+    nodata_fraction: f64,
+    valid_min: Option<f64>,
+    valid_max: Option<f64>,
+    #[allow(dead_code)]
+    domain: String,
+}
+
+impl DatasetEntry {
+    fn nodata_value(&self, dtype: Dtype) -> NodataValue {
+        match &self.nodata {
+            serde_json::Value::Null => NodataValue::None,
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case("nan") => {
+                if dtype.is_float() {
+                    NodataValue::FloatNaN
+                } else {
+                    NodataValue::None
+                }
+            }
+            serde_json::Value::Number(num) => {
+                if dtype.is_float() {
+                    num.as_f64()
+                        .map(|v| NodataValue::from_f64(dtype, v))
+                        .unwrap_or(NodataValue::None)
+                } else if let Some(i) = num.as_i64() {
+                    NodataValue::from_int(dtype, i)
+                } else if let Some(u) = num.as_u64() {
+                    NodataValue::Bits(u)
+                } else if let Some(f) = num.as_f64() {
+                    NodataValue::from_f64(dtype, f)
+                } else {
+                    NodataValue::None
+                }
+            }
+            _ => NodataValue::None,
+        }
+    }
+}
+
+struct LoadedDataset {
+    meta: DatasetEntry,
+    arr: NpyArray,
+    nodata: NodataValue,
+}
+
+fn load_datasets(
+    data_dir: &Path,
+    only: &[String],
+    ndims: &[usize],
+) -> Result<Vec<LoadedDataset>, String> {
+    let manifest_path = data_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let manifest: Manifest =
+        serde_json::from_str(&raw).map_err(|e| format!("parse manifest.json: {e}"))?;
+
+    let mut out = Vec::new();
+    for entry in manifest.datasets {
+        if !only.is_empty() && !only.iter().any(|f| entry.name.contains(f)) {
+            continue;
+        }
+        if !ndims.is_empty() && !ndims.contains(&entry.ndim) {
+            continue;
+        }
+        let arr = read_npy(&data_dir.join(&entry.file))?;
+        let nodata = entry.nodata_value(arr.dtype);
+        out.push(LoadedDataset {
+            meta: entry,
+            arr,
+            nodata,
+        });
+    }
+    Ok(out)
+}
+
+fn base_config(nodata: NodataValue) -> EncodeConfig {
+    EncodeConfig {
+        nodata,
+        ..EncodeConfig::default()
+    }
+}
+
+fn ratio(raw_bytes: usize, enc_bytes: usize) -> f64 {
+    if enc_bytes == 0 {
+        0.0
+    } else {
+        (raw_bytes as f64) / (enc_bytes as f64)
+    }
+}
+
+fn run_lpcomp_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    cfg: &EncodeConfig,
+) -> (usize, f64, f64, lpcomp::EncodeStats) {
+    let t0 = Instant::now();
+    let (enc, stats) = encode_array(data, dtype, shape, cfg).expect("lpcomp encode failed");
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let n_elems: usize = shape.iter().product();
+    let t1 = Instant::now();
+    let dec = decode_array(&enc, n_elems).expect("lpcomp decode failed");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    assert_eq!(dec.dtype, dtype);
+    assert_eq!(dec.shape, shape);
+    if !dtype.is_float() || cfg.float_mode.is_bit_exact() {
+        assert_eq!(dec.data, data, "BIT-EXACT ROUNDTRIP FAILURE!");
+    }
+    (enc.len(), enc_s, dec_s, stats)
+}
+
+fn run_baselines(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== BASELINES vs LPComp (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>7} {:>6} | {:>7} {:>6} {:>6} {:>6} {:12}",
+        "Dataset",
+        "Dtype",
+        "Raw KB",
+        "Zstd3",
+        "BShf+Z",
+        "BitS+Z",
+        "Pco8",
+        "LPComp",
+        "b/el",
+        "EncMBs",
+        "DecMBs",
+        "Plan"
+    );
+    println!("{}", "-".repeat(126));
+
+    let mut sum_raw = 0usize;
+    let mut sum_zstd = 0usize;
+    let mut sum_bshf = 0usize;
+    let mut sum_bits = 0usize;
+    let mut sum_pco_raw = 0usize;
+    let mut sum_pco = 0usize;
+    let mut sum_lp = 0usize;
+    let mut sum_lp_enc_s = 0.0f64;
+    let mut sum_lp_dec_s = 0.0f64;
+
+    let mut geo_zstd = 0.0f64;
+    let mut geo_bshf = 0.0f64;
+    let mut geo_bits = 0.0f64;
+    let mut geo_pco = 0.0f64;
+    let mut pco_cnt = 0usize;
+    let mut geo_lp = 0.0f64;
+
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+        let n_elems = raw_len / ds.arr.dtype.byte_width();
+        let bw = ds.arr.dtype.byte_width();
+
+        let r_zstd = bench_zstd_raw(&ds.arr.data, 3);
+        let r_bshf = bench_zstd_byte_shuffle(&ds.arr.data, bw, 3);
+        let r_bits = bench_zstd_bit_shuffle(&ds.arr.data, bw, 3);
+        let r_pco = bench_pco(&ds.arr.data, ds.arr.dtype, 8);
+
+        let cfg = base_config(ds.nodata);
+        let (lp_bytes, lp_enc_s, lp_dec_s, stats) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        let rz = ratio(raw_len, r_zstd.bytes);
+        let rb = ratio(raw_len, r_bshf.bytes);
+        let rbit = ratio(raw_len, r_bits.bytes);
+        let rlp = ratio(raw_len, lp_bytes);
+        let bpe = (lp_bytes as f64 * 8.0) / (n_elems as f64);
+        let enc_mbs = (raw_len as f64 / 1e6) / lp_enc_s.max(1e-9);
+        let dec_mbs = (raw_len as f64 / 1e6) / lp_dec_s.max(1e-9);
+
+        let pco_str = if let Some(ref p) = r_pco {
+            let rp = ratio(raw_len, p.bytes);
+            sum_pco_raw += raw_len;
+            sum_pco += p.bytes;
+            geo_pco += rp.ln();
+            pco_cnt += 1;
+            format!("{rp:5.2}x")
+        } else {
+            "   n/a".into()
+        };
+
+        sum_raw += raw_len;
+        sum_zstd += r_zstd.bytes;
+        sum_bshf += r_bshf.bytes;
+        sum_bits += r_bits.bytes;
+        sum_lp += lp_bytes;
+        sum_lp_enc_s += lp_enc_s;
+        sum_lp_dec_s += lp_dec_s;
+
+        geo_zstd += rz.ln();
+        geo_bshf += rb.ln();
+        geo_bits += rbit.ln();
+        geo_lp += rlp.ln();
+
+        println!(
+            "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>6.2}x {:>6} | {:>6.2}x {:>6.2} {:>6.1} {:>6.1} {:12}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            raw_len as f64 / 1024.0,
+            rz,
+            rb,
+            rbit,
+            pco_str,
+            rlp,
+            bpe,
+            enc_mbs,
+            dec_mbs,
+            stats.chosen_plan.label(),
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    println!("{}", "-".repeat(126));
+    println!(
+        "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>6.2}x {:>5.2}x | {:>6.2}x {:>6} {:>6.1} {:>6.1}",
+        "TOTAL (weighted)",
+        "",
+        sum_raw as f64 / 1024.0,
+        ratio(sum_raw, sum_zstd),
+        ratio(sum_raw, sum_bshf),
+        ratio(sum_raw, sum_bits),
+        ratio(sum_pco_raw, sum_pco),
+        ratio(sum_raw, sum_lp),
+        "",
+        (sum_raw as f64 / 1e6) / sum_lp_enc_s.max(1e-9),
+        (sum_raw as f64 / 1e6) / sum_lp_dec_s.max(1e-9),
+    );
+    println!(
+        "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>6.2}x {:>5.2}x | {:>6.2}x",
+        "GEOMEAN ratio",
+        "",
+        "",
+        (geo_zstd / n).exp(),
+        (geo_bshf / n).exp(),
+        (geo_bits / n).exp(),
+        if pco_cnt > 0 {
+            (geo_pco / pco_cnt as f64).exp()
+        } else {
+            0.0
+        },
+        (geo_lp / n).exp(),
+    );
+}
+
+fn run_order_ablation(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== DIMENSION-ORDER SELECTION ABLATION (C-order vs Rev vs GreedyCorr O(n) vs GreedyForward O(n^2) vs Exhaustive O(n!)) ==="
+    );
+    println!(
+        "{:30} {:3} {:>6} {:>6} | {:>6} {:>7} {:10} | {:>6} {:>7} {:10} | {:>6} {:>7} {:10}",
+        "Dataset",
+        "D",
+        "C-ord",
+        "Rev",
+        "GCorr",
+        "regret%",
+        "plan",
+        "GFwd",
+        "regret%",
+        "plan",
+        "Exh",
+        "ms",
+        "plan"
+    );
+    println!("{}", "-".repeat(138));
+
+    let mut reg_c_sum = 0.0;
+    let mut reg_gc_sum = 0.0;
+    let mut reg_gf_sum = 0.0;
+    let mut cnt = 0usize;
+
+    for ds in datasets {
+        let ndim = ds.arr.shape.len();
+        if ndim < 2 {
+            continue;
+        }
+        let raw_len = ds.arr.data.len();
+
+        let mut cfg = base_config(ds.nodata);
+        cfg.order_strategy = OrderStrategy::Fixed(DimPlan::identity(ndim));
+        let (b_c, _, _, _) = run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        cfg.order_strategy =
+            OrderStrategy::Fixed(DimPlan::from_perm((0..ndim).rev().collect()).unwrap());
+        let (b_rev, _, _, _) = run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        cfg.order_strategy = OrderStrategy::GreedyCorr;
+        let (b_gc, _, _, st_gc) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        cfg.order_strategy = OrderStrategy::GreedyForward;
+        let (b_gf, _, _, st_gf) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        cfg.order_strategy = OrderStrategy::Exhaustive;
+        let (b_ex, t_ex, _, st_ex) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        let reg_c = ((b_c as f64) / (b_ex as f64) - 1.0) * 100.0;
+        let reg_gc = ((b_gc as f64) / (b_ex as f64) - 1.0) * 100.0;
+        let reg_gf = ((b_gf as f64) / (b_ex as f64) - 1.0) * 100.0;
+        reg_c_sum += reg_c;
+        reg_gc_sum += reg_gc;
+        reg_gf_sum += reg_gf;
+        cnt += 1;
+
+        println!(
+            "{:30} {:>2}D {:>5.2}x {:>5.2}x | {:>5.2}x {:>+6.2}% {:10} | {:>5.2}x {:>+6.2}% {:10} | {:>5.2}x {:>7.0} {:10}",
+            ds.meta.name,
+            ndim,
+            ratio(raw_len, b_c),
+            ratio(raw_len, b_rev),
+            ratio(raw_len, b_gc),
+            reg_gc,
+            st_gc.chosen_plan.label(),
+            ratio(raw_len, b_gf),
+            reg_gf,
+            st_gf.chosen_plan.label(),
+            ratio(raw_len, b_ex),
+            t_ex * 1000.0,
+            st_ex.chosen_plan.label(),
+        );
+    }
+
+    if cnt > 0 {
+        println!("{}", "-".repeat(138));
+        println!(
+            "Mean size overhead vs Exhaustive ({cnt} ND arrays): C-order {:+.2}%, GreedyCorr {:+.2}%, GreedyForward {:+.2}%",
+            reg_c_sum / cnt as f64,
+            reg_gc_sum / cnt as f64,
+            reg_gf_sum / cnt as f64,
+        );
+    }
+}
+
+fn run_flatten_ablation(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== FLATTENED-DIMENSION ABLATION (Full ND vs Within-Subchunk Flattenings vs Global Array Flattenings) ==="
+    );
+    println!(
+        "{:28} {:3} {:>7} {:>7} | {:>7} {:>7} {:14} | {:>7} {:>7} {:16} | {:>7}",
+        "Dataset",
+        "D",
+        "ND(C)",
+        "ND(GF)",
+        "SC-1D",
+        "SC-Best",
+        "SC-BestPlan",
+        "Glb-1D",
+        "Glb-Best",
+        "Glb-BestShape",
+        "Best/ND%"
+    );
+    println!("{}", "-".repeat(134));
+
+    for ds in datasets {
+        let ndim = ds.arr.shape.len();
+        if ndim < 2 {
+            continue;
+        }
+        let raw_len = ds.arr.data.len();
+
+        // 1. Full ND (C-order and GreedyForward)
+        let mut cfg = base_config(ds.nodata);
+        cfg.order_strategy = OrderStrategy::Fixed(DimPlan::identity(ndim));
+        let (b_nd_c, _, _, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        cfg.order_strategy = OrderStrategy::GreedyForward;
+        let (b_nd_gf, _, _, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+
+        // 2. All 2^(ndim-1) contiguous within-subchunk flattenings
+        let plans = DimPlan::contiguous_flattenings(ndim);
+        let mut b_sc_1d = usize::MAX;
+        let mut best_sc = (usize::MAX, String::new());
+        for plan in plans {
+            cfg.order_strategy = OrderStrategy::Fixed(plan.clone());
+            let (b, _, _, _) =
+                run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+            if plan.groups.len() == 1 {
+                b_sc_1d = b;
+            }
+            if b < best_sc.0 {
+                best_sc = (b, plan.label());
+            }
+        }
+
+        // 3. Global array flattenings (all 2^(ndim-1) contiguous reshapes BEFORE sub-chunking,
+        //    using GreedyForward on the reshaped global array!)
+        let global_plans = DimPlan::contiguous_flattenings(ndim);
+        let mut b_glb_1d = usize::MAX;
+        let mut best_glb = (usize::MAX, String::new());
+        for gplan in global_plans {
+            let eff_shape = gplan.effective_shape(&ds.arr.shape);
+            cfg.order_strategy = OrderStrategy::GreedyForward;
+            let (b, _, _, _) = run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &eff_shape, &cfg);
+            if eff_shape.len() == 1 {
+                b_glb_1d = b;
+            }
+            if b < best_glb.0 {
+                best_glb = (b, gplan.label());
+            }
+        }
+
+        let best_flat = best_sc.0.min(best_glb.0);
+        let delta_pct = ((best_flat as f64) / (b_nd_gf as f64) - 1.0) * 100.0;
+
+        println!(
+            "{:28} {:>2}D {:>6.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:14} | {:>6.2}x {:>6.2}x {:16} | {:>+6.2}%",
+            ds.meta.name,
+            ndim,
+            ratio(raw_len, b_nd_c),
+            ratio(raw_len, b_nd_gf),
+            ratio(raw_len, b_sc_1d),
+            ratio(raw_len, best_sc.0),
+            best_sc.1,
+            ratio(raw_len, b_glb_1d),
+            ratio(raw_len, best_glb.0),
+            best_glb.1,
+            delta_pct,
+        );
+    }
+}
+
+fn run_format_ablations(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== FORMAT PARAMETER ABLATIONS (weighted total & geomean ratio across {} datasets) ===",
+        datasets.len()
+    );
+
+    let variants: Vec<(&str, Box<dyn Fn(&mut EncodeConfig)>)> = vec![
+        (
+            "Default (Q6, k0, sc16k, Auto, ChAuto, Kalm)",
+            Box::new(|_| {}),
+        ),
+        (
+            "coef_shift = Q4 (COEF_DIVISOR=16)",
+            Box::new(|c| c.coef_shift = 4),
+        ),
+        (
+            "coef_shift = Q5 (COEF_DIVISOR=32)",
+            Box::new(|c| c.coef_shift = 5),
+        ),
+        (
+            "coef_shift = Q6 (COEF_DIVISOR=64)",
+            Box::new(|c| c.coef_shift = 6),
+        ),
+        (
+            "coef_shift = Q8 (COEF_DIVISOR=256)",
+            Box::new(|c| c.coef_shift = 8),
+        ),
+        (
+            "k_min = 7 (C++ prototype floor)",
+            Box::new(|c| c.k_min = 7),
+        ),
+        ("k_min = 1", Box::new(|c| c.k_min = 1)),
+        (
+            "subchunk = 4096 elems",
+            Box::new(|c| c.subchunk_target_elems = 4096),
+        ),
+        (
+            "subchunk = 16384 elems",
+            Box::new(|c| c.subchunk_target_elems = 16384),
+        ),
+        (
+            "subchunk = 65536 elems",
+            Box::new(|c| c.subchunk_target_elems = 65536),
+        ),
+        (
+            "subchunk = FULL array (no subchunking)",
+            Box::new(|c| c.subchunk_target_elems = usize::MAX),
+        ),
+        (
+            "delta_policy = DeltaOnce",
+            Box::new(|c| c.delta_policy = DeltaPolicy::DeltaOnce),
+        ),
+        (
+            "delta_policy = NoDelta",
+            Box::new(|c| c.delta_policy = DeltaPolicy::NoDelta),
+        ),
+        (
+            "channel_mode = Off",
+            Box::new(|c| c.channel_mode = ChannelMode::Off),
+        ),
+        (
+            "channel_mode = Force",
+            Box::new(|c| c.channel_mode = ChannelMode::Force),
+        ),
+    ];
+
+    println!(
+        "{:45} {:>10} {:>10} {:>10}",
+        "Variant", "Total KB", "WgtRatio", "GeoRatio"
+    );
+    println!("{}", "-".repeat(80));
+    for (name, mutate) in &variants {
+        let mut tot_raw = 0usize;
+        let mut tot_enc = 0usize;
+        let mut geo = 0.0f64;
+        for ds in datasets {
+            let mut cfg = base_config(ds.nodata);
+            mutate(&mut cfg);
+            let (b, _, _, _) =
+                run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+            tot_raw += ds.arr.data.len();
+            tot_enc += b;
+            geo += ratio(ds.arr.data.len(), b).ln();
+        }
+        println!(
+            "{:45} {:>10.1} {:>9.3}x {:>9.3}x",
+            name,
+            tot_enc as f64 / 1024.0,
+            ratio(tot_raw, tot_enc),
+            (geo / datasets.len().max(1) as f64).exp()
+        );
+    }
+
+    let nd_datasets: Vec<&LoadedDataset> = datasets
+        .iter()
+        .filter(|d| d.meta.nodata_fraction > 0.0)
+        .collect();
+    if !nd_datasets.is_empty() {
+        println!(
+            "\n=== NODATA ABLATION ({} datasets with nodata > 0%) ===",
+            nd_datasets.len()
+        );
+        println!(
+            "{:28} {:>5} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6}",
+            "Dataset", "ND%", "ZReset", "Damp", "Kalm", "RawM", "RlcM", "XorM", "AutoM", "NoIntp"
+        );
+        println!("{}", "-".repeat(106));
+        for ds in &nd_datasets {
+            let raw_len = ds.arr.data.len();
+            let eval = |f: &dyn Fn(&mut EncodeConfig)| -> f64 {
+                let mut cfg = base_config(ds.nodata);
+                f(&mut cfg);
+                let (b, _, _, _) =
+                    run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+                ratio(raw_len, b)
+            };
+            println!(
+                "{:28} {:>4.1}% | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x",
+                ds.meta.name,
+                ds.meta.nodata_fraction * 100.0,
+                eval(&|c| c.shadow_mode = ShadowMode::ZeroReset),
+                eval(&|c| c.shadow_mode = ShadowMode::FreeRunDamped),
+                eval(&|c| c.shadow_mode = ShadowMode::FreeRunKalman),
+                eval(&|c| c.mask_coding = MaskCoding::RawBits),
+                eval(&|c| c.mask_coding = MaskCoding::Rlc),
+                eval(&|c| c.mask_coding = MaskCoding::XorRlc),
+                eval(&|c| c.mask_coding = MaskCoding::Auto),
+                eval(&|c| c.ols_interp_1gap = false),
+            );
+        }
+    }
+
+    let fl_datasets: Vec<&LoadedDataset> = datasets
+        .iter()
+        .filter(|d| d.arr.dtype.is_float())
+        .collect();
+    if !fl_datasets.is_empty() {
+        println!(
+            "\n=== FLOATING-POINT ABLATION ({} float datasets: bit-exact vs bounded-error) ===",
+            fl_datasets.len()
+        );
+        println!(
+            "{:30} {:7} | {:>6} {:>6} {:>7} | {:>7} {:>7} {:>7}",
+            "Dataset", "Dtype", "TotOrd", "+Tz", "+Sqz", "BR(11)", "BR(7)", "UQuant"
+        );
+        println!("{}", "-".repeat(94));
+        for ds in &fl_datasets {
+            let raw_len = ds.arr.data.len();
+            let eval = |fm: FloatMode| -> f64 {
+                let mut cfg = base_config(ds.nodata);
+                cfg.float_mode = fm;
+                let (b, _, _, _) =
+                    run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+                ratio(raw_len, b)
+            };
+            let range = match (ds.meta.valid_min, ds.meta.valid_max) {
+                (Some(lo), Some(hi)) if hi > lo => hi - lo,
+                _ => 1.0,
+            };
+            let step = range / 10000.0;
+            println!(
+                "{:30} {:7} | {:>5.2}x {:>5.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:>6.2}x",
+                ds.meta.name,
+                ds.arr.dtype.name(),
+                eval(FloatMode::TotalOrder),
+                eval(FloatMode::TotalOrderTz),
+                eval(FloatMode::TotalOrderTzSqueeze),
+                eval(FloatMode::BitRound { keepbits: 11 }),
+                eval(FloatMode::BitRound { keepbits: 7 }),
+                eval(FloatMode::UniformQuant { step }),
+            );
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut data_dir = PathBuf::from("tmp/sample_data");
+    let mut mode = String::from("all");
+    let mut only: Vec<String> = Vec::new();
+    let mut ndims: Vec<usize> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                data_dir = PathBuf::from(&args[i]);
+            }
+            "--mode" => {
+                i += 1;
+                mode = args[i].clone();
+            }
+            "--only" => {
+                i += 1;
+                only.extend(args[i].split(',').map(|s| s.to_string()));
+            }
+            "--ndim" => {
+                i += 1;
+                for s in args[i].split(',') {
+                    if let Ok(d) = s.parse::<usize>() {
+                        ndims.push(d);
+                    }
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: lpcomp-bench [--mode all|baselines|order|flatten|ablations] [--only substr,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let datasets = load_datasets(&data_dir, &only, &ndims).unwrap_or_else(|e| {
+        eprintln!("Error loading datasets: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "Loaded {} datasets ({:.1} MB uncompressed) from {}",
+        datasets.len(),
+        datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6,
+        data_dir.display()
+    );
+    for ds in &datasets {
+        if only.len() == 1 {
+            println!(
+                "  {} shape={:?} axes={:?} dtype={} nodata={:?} ({:.1}%)",
+                ds.meta.name,
+                ds.arr.shape,
+                ds.meta.axes,
+                ds.arr.dtype.name(),
+                ds.nodata,
+                ds.meta.nodata_fraction * 100.0
+            );
+        }
+    }
+
+    match mode.as_str() {
+        "baselines" => run_baselines(&datasets),
+        "order" => run_order_ablation(&datasets),
+        "flatten" => run_flatten_ablation(&datasets),
+        "ablations" => run_format_ablations(&datasets),
+        "all" => {
+            run_baselines(&datasets);
+            run_order_ablation(&datasets);
+            run_flatten_ablation(&datasets);
+            run_format_ablations(&datasets);
+        }
+        other => {
+            eprintln!("Unknown --mode: {other}");
+            std::process::exit(1);
+        }
+    }
+}

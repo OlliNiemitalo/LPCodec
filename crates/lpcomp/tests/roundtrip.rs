@@ -1,0 +1,441 @@
+use lpcomp::bitstream::{BitReader, BitWriter};
+use lpcomp::subexp::{
+    best_signed_subexp_k, read_signed_subexp, read_unsigned_subexp, sign_extend, signed_bit_depth,
+    signed_subexp_len, write_signed_subexp, write_unsigned_subexp,
+};
+use lpcomp::{
+    ChannelMode, DeltaPolicy, DimPlan, Dtype, EncodeConfig, FloatMode, LpcompError, MaskCoding,
+    NodataValue, OrderStrategy, ShadowMode, decode_array, encode_array,
+};
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+#[test]
+fn subexp_signed_and_unsigned_all_widths() {
+    let widths = [1u32, 2, 3, 5, 8, 12, 16, 24, 32, 48, 64];
+    for &w in &widths {
+        let lo = if w == 64 { i64::MIN } else { -(1i64 << (w - 1)) };
+        let hi = if w == 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
+        let mut vals = vec![0i64, -1, lo, hi];
+        if w >= 2 {
+            vals.extend_from_slice(&[1, -2]);
+        }
+        if w >= 4 {
+            vals.extend_from_slice(&[3, -4, 7, -8]);
+        }
+        let mut rng = Rng::new(0x1234_5678 ^ w as u64);
+        for _ in 0..20 {
+            vals.push(sign_extend(rng.next_u64(), w));
+        }
+
+        let ks: Vec<u32> = if w <= 16 {
+            (0..w).collect()
+        } else {
+            vec![0, 1, 3, 7, w / 2, w - 2, w - 1]
+        };
+        for &k in &ks {
+            let mut writer = BitWriter::new();
+            let mut expected_bits = 0usize;
+            for &v in &vals {
+                let d = signed_bit_depth(v).min(w);
+                expected_bits += signed_subexp_len(d, k, w) as usize;
+                write_signed_subexp(&mut writer, v, k, w);
+            }
+            assert_eq!(writer.bit_len(), expected_bits, "w={w}, k={k}");
+            let buf = writer.finish();
+            let mut reader = BitReader::new(&buf);
+            for &v in &vals {
+                let dec = read_signed_subexp(&mut reader, k, w).expect("decode failed");
+                assert_eq!(dec, v, "mismatch for w={w}, k={k}, v={v}");
+            }
+            assert_eq!(reader.bits_read(), expected_bits);
+        }
+
+        // Unsigned round-trip for widths >= 2.
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let uvals = [0u64, 1, 2, 3, 7 & mask, mask >> 1, mask];
+        for &k in &ks {
+            let mut writer = BitWriter::new();
+            for &v in &uvals {
+                write_unsigned_subexp(&mut writer, v & mask, k, w);
+            }
+            let buf = writer.finish();
+            let mut reader = BitReader::new(&buf);
+            for &v in &uvals {
+                let dec = read_unsigned_subexp(&mut reader, k, w).expect("unsigned decode");
+                assert_eq!(dec, v & mask, "unsigned mismatch w={w}, k={k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn best_subexp_k_matches_bruteforce() {
+    let mut rng = Rng::new(0xdead_beef_cafe);
+    for &w in &[4u32, 8, 16, 32, 64] {
+        for &k_min in &[0u32, 1, 3, w.saturating_sub(1)] {
+            let mut counts = vec![0u64; (w + 1) as usize];
+            for c in &mut counts {
+                *c = rng.next_u64() % 50;
+            }
+            let (opt_k, opt_bits) = best_signed_subexp_k(&counts, w, k_min);
+            let mut bf_bits = u64::MAX;
+            for k in k_min..w {
+                let bits: u64 = counts
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &c)| c * signed_subexp_len(d as u32, k, w) as u64)
+                    .sum();
+                bf_bits = bf_bits.min(bits);
+            }
+            assert_eq!(opt_bits, bf_bits, "w={w}, k_min={k_min}, opt_k={opt_k}");
+            let check_opt: u64 = counts
+                .iter()
+                .enumerate()
+                .map(|(d, &c)| c * signed_subexp_len(d as u32, opt_k, w) as u64)
+                .sum();
+            assert_eq!(check_opt, bf_bits);
+        }
+    }
+}
+
+#[test]
+fn all_integer_dtypes_roundtrip_with_extremes_and_nodata() {
+    let shape = [6, 5, 7];
+    let n: usize = shape.iter().product();
+
+    let cases: &[(Dtype, NodataValue)] = &[
+        (Dtype::I8, NodataValue::from_int(Dtype::I8, -128)),
+        (Dtype::U8, NodataValue::from_int(Dtype::U8, 255)),
+        (Dtype::I16, NodataValue::from_int(Dtype::I16, -9999)),
+        (Dtype::U16, NodataValue::from_int(Dtype::U16, 65535)),
+        (Dtype::I32, NodataValue::from_int(Dtype::I32, i32::MAX as i64)),
+        (Dtype::U32, NodataValue::None),
+        (Dtype::I64, NodataValue::from_int(Dtype::I64, i64::MIN)),
+        (Dtype::U64, NodataValue::None),
+    ];
+
+    for &(dtype, nodata) in cases {
+        let bw = dtype.byte_width();
+        let mut raw = vec![0u8; n * bw];
+        let mut rng = Rng::new(0x1111_2222 ^ dtype.to_id() as u64);
+        for i in 0..n {
+            let v: u64 = if i % 7 == 0 {
+                match nodata {
+                    NodataValue::Bits(b) => b,
+                    _ => rng.next_u64(),
+                }
+            } else if i == 1 {
+                0
+            } else if i == 2 {
+                u64::MAX
+            } else {
+                // Smooth-ish signal with occasional wraparound jumps
+                ((i as i64 * 17 - 100) + ((rng.next_u64() % 9) as i64 - 4)) as u64
+            };
+            let off = i * bw;
+            let bytes = v.to_le_bytes();
+            raw[off..off + bw].copy_from_slice(&bytes[..bw]);
+        }
+
+        for shadow in [
+            ShadowMode::ZeroReset,
+            ShadowMode::FreeRunDamped,
+            ShadowMode::FreeRunKalman,
+        ] {
+            for order in [
+                OrderStrategy::Fixed(DimPlan::identity(3)),
+                OrderStrategy::GreedyCorr,
+                OrderStrategy::GreedyForward,
+                OrderStrategy::Exhaustive,
+            ] {
+                let cfg = EncodeConfig {
+                    nodata,
+                    shadow_mode: shadow,
+                    order_strategy: order,
+                    subchunk_target_elems: 64,
+                    ..EncodeConfig::default()
+                };
+                let (enc, _) = encode_array(&raw, dtype, &shape, &cfg).expect("encode");
+                let dec = decode_array(&enc, n).expect("decode");
+                assert_eq!(dec.dtype, dtype);
+                assert_eq!(dec.shape, shape);
+                assert_eq!(dec.data, raw, "roundtrip failed for {dtype:?} {shadow:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn float_bit_exact_special_values_and_noncanonical_nans() {
+    let shape = [4, 6, 5];
+    let n: usize = shape.iter().product();
+
+    // f32 with +0.0, -0.0, subnormals, zero-crossings, +-Inf, canonical NaN, and non-canonical NaN payloads!
+    let mut f32_bits = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = match i % 15 {
+            0 => 0.0f32.to_bits(),
+            1 => (-0.0f32).to_bits(),
+            2 => f32::NAN.to_bits(),        // canonical qNaN
+            3 => 0x7fc0_1234u32,            // positive payload qNaN
+            4 => 0xffc0_0001u32,            // negative payload qNaN
+            5 => 0x7f80_0001u32,            // signaling NaN
+            6 => f32::INFINITY.to_bits(),
+            7 => f32::NEG_INFINITY.to_bits(),
+            8 => 1u32,                      // smallest positive subnormal
+            9 => 0x8000_0001u32,            // smallest negative subnormal
+            _ => (((i as f32) - 40.0) * 0.0025).to_bits(),
+        };
+        f32_bits.push(b);
+    }
+    let raw_f32: Vec<u8> = f32_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+
+    for mode in [
+        FloatMode::TotalOrder,
+        FloatMode::TotalOrderTz,
+        FloatMode::TotalOrderTzSqueeze,
+    ] {
+        for nodata in [NodataValue::None, NodataValue::FloatNaN] {
+            let cfg = EncodeConfig {
+                nodata,
+                float_mode: mode,
+                subchunk_target_elems: 40,
+                ..EncodeConfig::default()
+            };
+            let (enc, _) = encode_array(&raw_f32, Dtype::F32, &shape, &cfg).expect("encode f32");
+            let dec = decode_array(&enc, n).expect("decode f32");
+            assert_eq!(dec.data, raw_f32, "f32 bit-exact mismatch {mode:?} {nodata:?}");
+        }
+    }
+
+    // f64 bit-exact including zero crossings without subnormals (exercises E_min squeeze).
+    let mut f64_raw = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let v: f64 = if i % 9 == 0 {
+            f64::NAN
+        } else if i % 11 == 0 {
+            -0.0
+        } else {
+            ((i as f64) - 60.0) * 0.125
+        };
+        f64_raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let cfg = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        float_mode: FloatMode::TotalOrderTzSqueeze,
+        subchunk_target_elems: 64,
+        ..EncodeConfig::default()
+    };
+    let (enc, _) = encode_array(&f64_raw, Dtype::F64, &shape, &cfg).expect("encode f64");
+    let dec = decode_array(&enc, n).expect("decode f64");
+    assert_eq!(dec.data, f64_raw, "f64 bit-exact mismatch");
+}
+
+#[test]
+fn float_bounded_error_modes_respect_bounds() {
+    let shape = [16, 16];
+    let n = 256;
+    let mut vals = Vec::with_capacity(n);
+    for y in 0..16 {
+        for x in 0..16 {
+            if (x + y) % 13 == 0 {
+                vals.push(f32::NAN);
+            } else {
+                vals.push(280.0 + (y as f32) * 0.37 + (x as f32) * 0.19 - 2.5);
+            }
+        }
+    }
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    // Relative BitRound(keepbits = 10)
+    let cfg_br = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        float_mode: FloatMode::BitRound { keepbits: 10 },
+        ..EncodeConfig::default()
+    };
+    let (enc_br, _) = encode_array(&raw, Dtype::F32, &shape, &cfg_br).unwrap();
+    let dec_br = decode_array(&enc_br, n).unwrap();
+    for i in 0..n {
+        let orig = vals[i];
+        let got = f32::from_le_bytes(dec_br.data[i * 4..i * 4 + 4].try_into().unwrap());
+        if orig.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            let rel = (got - orig).abs() / orig.abs().max(1e-12);
+            assert!(rel <= 2f32.powi(-10), "BitRound relative error too high: {rel}");
+        }
+    }
+
+    // Uniform absolute quantization (step = 0.01)
+    let step = 0.01;
+    let cfg_q = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        float_mode: FloatMode::UniformQuant { step },
+        ..EncodeConfig::default()
+    };
+    let (enc_q, _) = encode_array(&raw, Dtype::F32, &shape, &cfg_q).unwrap();
+    let dec_q = decode_array(&enc_q, n).unwrap();
+    for i in 0..n {
+        let orig = vals[i];
+        let got = f32::from_le_bytes(dec_q.data[i * 4..i * 4 + 4].try_into().unwrap());
+        if orig.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            let err = (got as f64 - orig as f64).abs();
+            assert!(err <= step * 0.5 + 1e-4, "UniformQuant error too high: {err}");
+        }
+    }
+}
+
+#[test]
+fn contiguous_flattenings_and_all_modes_roundtrip() {
+    let shape = [3, 4, 5, 4];
+    let n: usize = shape.iter().product();
+    let mut raw = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let v: i16 = if i % 19 == 0 {
+            -9999
+        } else {
+            ((i as i32 * 31) % 2000 - 1000) as i16
+        };
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+
+    for plan in DimPlan::contiguous_flattenings(4) {
+        for delta in [DeltaPolicy::DeltaOnce, DeltaPolicy::NoDelta, DeltaPolicy::Auto] {
+            for ch in [ChannelMode::Off, ChannelMode::Auto, ChannelMode::Force] {
+                for mask_c in [
+                    MaskCoding::RawBits,
+                    MaskCoding::Rlc,
+                    MaskCoding::XorRlc,
+                    MaskCoding::Auto,
+                ] {
+                    let cfg = EncodeConfig {
+                        nodata: NodataValue::from_int(Dtype::I16, -9999),
+                        order_strategy: OrderStrategy::Fixed(plan.clone()),
+                        delta_policy: delta,
+                        channel_mode: ch,
+                        mask_coding: mask_c,
+                        coef_shift: 4,
+                        k_min: 0,
+                        subchunk_target_elems: 120,
+                        ..EncodeConfig::default()
+                    };
+                    let (enc, _) = encode_array(&raw, Dtype::I16, &shape, &cfg).unwrap();
+                    let dec = decode_array(&enc, n).unwrap();
+                    assert_eq!(dec.data, raw, "failed plan={} delta={delta:?} ch={ch:?}", plan.label());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_shapes_all_nodata_and_constant_subchunks() {
+    // All-nodata
+    let shape = [4, 4];
+    let raw_nd: Vec<u8> = vec![-9999i16; 16]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let cfg = EncodeConfig {
+        nodata: NodataValue::from_int(Dtype::I16, -9999),
+        ..EncodeConfig::default()
+    };
+    let (enc, stats) = encode_array(&raw_nd, Dtype::I16, &shape, &cfg).unwrap();
+    assert_eq!(stats.mode_all_nodata, 1);
+    let dec = decode_array(&enc, 16).unwrap();
+    assert_eq!(dec.data, raw_nd);
+
+    // Constant with partial nodata
+    let mut const_vals = vec![42i16; 16];
+    const_vals[3] = -9999;
+    const_vals[11] = -9999;
+    let raw_c: Vec<u8> = const_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (enc_c, stats_c) = encode_array(&raw_c, Dtype::I16, &shape, &cfg).unwrap();
+    assert_eq!(stats_c.mode_constant, 1);
+    let dec_c = decode_array(&enc_c, 16).unwrap();
+    assert_eq!(dec_c.data, raw_c);
+
+    // Length-1 axes & empty dimension
+    let raw_1: Vec<u8> = 123i16.to_le_bytes().to_vec();
+    let (enc_1, _) = encode_array(&raw_1, Dtype::I16, &[1, 1, 1], &cfg).unwrap();
+    assert_eq!(decode_array(&enc_1, 1).unwrap().data, raw_1);
+
+    let (enc_0, _) = encode_array(&[], Dtype::I16, &[4, 0, 3], &cfg).unwrap();
+    let dec_0 = decode_array(&enc_0, 0).unwrap();
+    assert_eq!(dec_0.shape, vec![4, 0, 3]);
+    assert!(dec_0.data.is_empty());
+}
+
+#[test]
+fn untrusted_input_safety_no_panics_and_element_limit() {
+    let shape = [8, 8];
+    let raw: Vec<u8> = (0..64i16).flat_map(|v| v.to_le_bytes()).collect();
+    let cfg = EncodeConfig::default();
+    let (enc, _) = encode_array(&raw, Dtype::I16, &shape, &cfg).unwrap();
+
+    // Respect max_elements limit before allocating.
+    assert!(matches!(
+        decode_array(&enc, 10),
+        Err(LpcompError::ElementLimitExceeded { .. })
+    ));
+
+    // Every truncated prefix must cleanly return Err (never panic!).
+    for cut in 0..enc.len() {
+        let _ = decode_array(&enc[..cut], 1024);
+    }
+
+    // Mutated random buffers must never panic.
+    let mut rng = Rng::new(0xface_b00c);
+    for _ in 0..200 {
+        let mut bad = enc.clone();
+        let idx = (rng.next_u64() as usize) % bad.len();
+        bad[idx] ^= (rng.next_u64() as u8) | 1;
+        let _ = decode_array(&bad, 4096);
+    }
+}
+
+#[test]
+fn smooth_quadratic_curve_with_jump_and_nodata() {
+    // Mimics Jason-3 orbital altitude: large ramp + 2nd-order curvature + isolated jump + nodata.
+    let n = 1024usize;
+    let mut raw = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let v: i32 = if i >= 400 && i < 410 {
+            i32::MAX
+        } else {
+            let t = i as i64;
+            let jump = if i >= 512 { -5_000_000 } else { 0 };
+            (400_000_000 + t * 5000 + (t * t) / 16 + jump) as i32
+        };
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let cfg = EncodeConfig {
+        nodata: NodataValue::from_int(Dtype::I32, i32::MAX as i64),
+        ..EncodeConfig::default()
+    };
+    let (enc, _) = encode_array(&raw, Dtype::I32, &[n], &cfg).unwrap();
+    let dec = decode_array(&enc, n).unwrap();
+    assert_eq!(dec.data, raw);
+    // Exact 2nd-order difference should achieve strong (>8x) compression on quadratic int32 data.
+    assert!(
+        raw.len() / enc.len() >= 8,
+        "expected >= 8x on quadratic curve, got {:.2}x",
+        raw.len() as f64 / enc.len() as f64
+    );
+}

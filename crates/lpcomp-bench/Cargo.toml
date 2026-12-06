@@ -1,0 +1,13 @@
+[package]
+name = "lpcomp-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Benchmark and ablation harness for LPComp over the 1D-5D sample evaluation suite"
+
+[dependencies]
+lpcomp = { path = "../lpcomp" }
+pco = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"
