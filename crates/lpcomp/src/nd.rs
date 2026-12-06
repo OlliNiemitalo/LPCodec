@@ -66,6 +66,14 @@ pub struct EncodeConfig {
     pub order_sample_subchunks: usize,
     /// Enable bit-exact FPU-free decimal-scale detection on `f32`/`f64` sub-chunks.
     pub enable_decimal_float: bool,
+    /// Enable correlation-aware ND sub-chunk shaping when `subchunk_shape` is `None`.
+    pub enable_corr_aware_subchunk: bool,
+    /// Enable per-layer `Rice(k)+Esc16` alongside `Subexp(k)` (encoder-only choice).
+    pub enable_rice: bool,
+    /// Enable per-slice `FirstAxis`/`LastAxis` delta-coded `k` (encoder-only choice).
+    pub enable_slice_k: bool,
+    /// Enable `sparse_zero` layer coding and `dominant_bg` pre-masking (encoder-only choice).
+    pub enable_sparse_bg: bool,
 }
 
 impl EncodeConfig {
@@ -91,6 +99,10 @@ impl Default for EncodeConfig {
             subchunk_target_elems: 16384,
             order_sample_subchunks: 8,
             enable_decimal_float: true,
+            enable_corr_aware_subchunk: true,
+            enable_rice: true,
+            enable_slice_k: true,
+            enable_sparse_bg: true,
         }
     }
 }
@@ -750,6 +762,8 @@ fn choose_layer_entropy(
     layer: &Layer,
     eff_shape: &[usize],
     eff_width: u32,
+    allow_rice: bool,
+    allow_slice: bool,
 ) -> (bool, SliceKMode, Vec<u32>, u64) {
     let k_hdr = k_header_bits(eff_width, 0);
     let mut hist = DualEntropyHist::new(eff_width);
@@ -784,15 +798,17 @@ fn choose_layer_entropy(
     let mut best_ks = vec![single_sk];
     let mut best_total = mode_hdr_bits + k_hdr as u64 + single_sbody;
 
-    let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
-    if rtotal_single < best_total {
-        best_rice = true;
-        best_mode = SliceKMode::Single;
-        best_ks = vec![single_rk];
-        best_total = rtotal_single;
+    if allow_rice {
+        let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
+        if rtotal_single < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::Single;
+            best_ks = vec![single_rk];
+            best_total = rtotal_single;
+        }
     }
 
-    if can_last {
+    if allow_slice && can_last {
         let outer = layer.vals.len() / last_len;
         let mut sub_ks = vec![0u32; last_len];
         let mut rice_ks = vec![0u32; last_len];
@@ -837,7 +853,7 @@ fn choose_layer_entropy(
             best_ks = sub_ks;
             best_total = sub_total;
         }
-        if rice_total < best_total {
+        if allow_rice && rice_total < best_total {
             best_rice = true;
             best_mode = SliceKMode::LastAxis;
             best_ks = rice_ks;
@@ -845,7 +861,7 @@ fn choose_layer_entropy(
         }
     }
 
-    if can_first {
+    if allow_slice && can_first {
         let inner = layer.vals.len() / first_len;
         let mut sub_ks = vec![0u32; first_len];
         let mut rice_ks = vec![0u32; first_len];
@@ -891,7 +907,7 @@ fn choose_layer_entropy(
             best_ks = sub_ks;
             best_total = sub_total;
         }
-        if rice_total < best_total {
+        if allow_rice && rice_total < best_total {
             best_rice = true;
             best_mode = SliceKMode::FirstAxis;
             best_ks = rice_ks;
@@ -973,7 +989,7 @@ fn encode_subchunk_lp_body(
     nan_payloads: &[u64],
     ulp_errs: &[i64],
     has_nodata: bool,
-    nodata: NodataValue,
+    config: &EncodeConfig,
 ) {
     let m = eff_shape.len();
     let k_hdr_bits = k_header_bits(eff_width, 0);
@@ -992,7 +1008,7 @@ fn encode_subchunk_lp_body(
     }
 
     if let Some(fmeta) = float_meta {
-        let has_nan_nodata = has_nodata && matches!(nodata, NodataValue::FloatNaN);
+        let has_nan_nodata = has_nodata && matches!(config.nodata, NodataValue::FloatNaN);
         fmeta.write(writer, dtype, has_nan_nodata);
         if has_nan_nodata && !fmeta.all_nans_canonical {
             let w = dtype.bit_width();
@@ -1079,7 +1095,14 @@ fn encode_subchunk_lp_body(
             let mut cost_h = coef_bit_cost(coefs_h);
             let mut li = 0;
             while li < trial_h.len() {
-                cost_h += choose_layer_entropy(&trial_h[li], eff_shape, eff_width).3;
+                cost_h += choose_layer_entropy(
+                    &trial_h[li],
+                    eff_shape,
+                    eff_width,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                )
+                .3;
                 li += 1;
             }
 
@@ -1104,7 +1127,14 @@ fn encode_subchunk_lp_body(
             }
             let mut li = 0;
             while li < trial_c.len() {
-                cost_c += choose_layer_entropy(&trial_c[li], eff_shape, eff_width).3;
+                cost_c += choose_layer_entropy(
+                    &trial_c[li],
+                    eff_shape,
+                    eff_width,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                )
+                .3;
                 li += 1;
             }
 
@@ -1300,17 +1330,22 @@ fn encode_subchunk_lp_body(
         let last_len = layer_shape.last().copied().unwrap_or(1);
         let can_last = last_len >= 2 && last_len <= MAX_PER_SLICE_K;
         let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
-        let (use_rice, slice_mode, ks, dense_bits) =
-            choose_layer_entropy(layer, eff_shape, eff_width);
+        let (use_rice, slice_mode, ks, dense_bits) = choose_layer_entropy(
+            layer,
+            eff_shape,
+            eff_width,
+            config.enable_rice,
+            config.enable_slice_k,
+        );
 
-        if n_zero == n_valid {
+        if config.enable_sparse_bg && n_zero == n_valid {
             writer.write_bit(true);
             writer.write_bit(true);
             li += 1;
             continue;
         }
         let mut emitted_sparse = false;
-        if n_zero * 2 > n_valid && n_valid >= 16 {
+        if config.enable_sparse_bg && n_zero * 2 > n_valid && n_valid >= 16 {
             let mut nz_mask = vec![false; layer.vals.len()];
             let mut nz_counts = [0u64; 65];
             let mut i = 0;
@@ -2348,10 +2383,12 @@ fn encode_one_subchunk(
         &nan_payloads,
         &ulp_errs,
         has_nodata,
-        config.nodata,
+        config,
     );
 
-    if let Some((bg_raw, _)) = find_dominant_background(&raw_perm, &valid) {
+    if config.enable_sparse_bg
+        && let Some((bg_raw, _)) = find_dominant_background(&raw_perm, &valid)
+    {
         let mut fg_valid = vec![false; n];
         let mut i = 0;
         while i < n {
@@ -2394,7 +2431,7 @@ fn encode_one_subchunk(
             &nan_payloads,
             &fg_ulps,
             has_nodata,
-            config.nodata,
+            config,
         );
         if bg_trial.bit_len() < best_lp.bit_len() {
             best_lp = bg_trial;
@@ -2715,13 +2752,19 @@ pub fn encode_array(
             }
             s.clone()
         }
-        None => compute_subchunk_shape_corr_aware(
-            data,
-            dtype,
-            shape,
-            config.nodata,
-            config.subchunk_target_elems,
-        ),
+        None => {
+            if config.enable_corr_aware_subchunk {
+                compute_subchunk_shape_corr_aware(
+                    data,
+                    dtype,
+                    shape,
+                    config.nodata,
+                    config.subchunk_target_elems,
+                )
+            } else {
+                compute_subchunk_shape(shape, config.subchunk_target_elems)
+            }
+        }
     };
 
     let full_strides = if num_elems > 0 {

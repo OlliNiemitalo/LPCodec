@@ -325,6 +325,7 @@ pub const fn mantissa_bin(z: u64) -> usize {
 pub struct DualEntropyHist {
     bins: [u64; MANTISSA_HIST_MAX_BINS],
     active_len: usize,
+    max_bin: usize,
     width: u32,
     total: u64,
 }
@@ -335,6 +336,7 @@ impl DualEntropyHist {
         Self {
             bins: [0u64; MANTISSA_HIST_MAX_BINS],
             active_len: mantissa_hist_len(width),
+            max_bin: 0,
             width,
             total: 0,
         }
@@ -342,13 +344,14 @@ impl DualEntropyHist {
 
     #[inline]
     pub fn reset(&mut self, width: u32) {
-        let len = mantissa_hist_len(width);
         let mut i = 0;
-        while i < len {
+        let end = self.max_bin;
+        while i <= end {
             self.bins[i] = 0;
             i += 1;
         }
-        self.active_len = len;
+        self.active_len = mantissa_hist_len(width);
+        self.max_bin = 0;
         self.width = width;
         self.total = 0;
     }
@@ -359,6 +362,9 @@ impl DualEntropyHist {
         let bin = mantissa_bin(z);
         debug_assert!(bin < self.active_len);
         self.bins[bin] += 1;
+        if bin > self.max_bin {
+            self.max_bin = bin;
+        }
         self.total += 1;
     }
 
@@ -368,131 +374,104 @@ impl DualEntropyHist {
     }
 
     /// Compute exact `((subexp_k, subexp_bits), (rice_k, rice_bits))` over all `k in 0..width`
-    /// purely from the accumulated histogram (O(W) time, independent of sample count).
+    /// purely from the accumulated histogram (O(max_d) time, independent of sample count).
     pub fn solve_both(&self) -> ((u32, u64), (u32, u64)) {
         let w = self.width;
-        if self.total == 0 {
+        let m = self.total;
+        if m == 0 || w == 0 {
             return ((0, 0), (0, 0));
         }
 
-        // 1. Collapse sub-bins into exact bit-depth counts `dcounts[0..=w]` (since
-        //    `signed_bit_depth(x) == unsigned_bit_depth(zigzag_encode(x))` identically!).
-        //    Also build `exp_cnt[b]` = count of values with `floor(log2(z)) == b` (b = d - 1).
+        let wu = w as usize;
+        let max_d = if self.max_bin == 0 {
+            0usize
+        } else if self.max_bin == 1 {
+            1
+        } else if self.max_bin < 4 {
+            2
+        } else if self.max_bin < 8 {
+            3
+        } else {
+            ((self.max_bin >> 3) + 3).min(wu)
+        };
+
+        // 1. Collapse sub-bins up to `max_d` into exact bit-depth counts `dcounts` and
+        //    weighted quotient sums `s2, s4, s8` for O(1)-per-k Rice evaluation.
         let mut dcounts = [0u64; 65];
+        let mut s2 = [0u64; 64];
+        let mut s4 = [0u64; 64];
+        let mut s8 = [0u64; 64];
+
         dcounts[0] = self.bins[0];
-        if w >= 1 {
+        if max_d >= 1 {
             dcounts[1] = self.bins[1];
         }
-        if w >= 2 {
+        if max_d >= 2 {
             dcounts[2] = self.bins[2] + self.bins[3];
+            s2[1] = 2 * self.bins[2] + 3 * self.bins[3];
         }
-        if w >= 3 {
-            dcounts[3] = self.bins[4] + self.bins[5] + self.bins[6] + self.bins[7];
+        if max_d >= 3 {
+            let c4 = self.bins[4];
+            let c5 = self.bins[5];
+            let c6 = self.bins[6];
+            let c7 = self.bins[7];
+            dcounts[3] = c4 + c5 + c6 + c7;
+            s2[2] = 2 * (c4 + c5) + 3 * (c6 + c7);
+            s4[2] = 4 * c4 + 5 * c5 + 6 * c6 + 7 * c7;
         }
-        let mut d = 4usize;
-        while d <= w as usize {
-            let base = (d - 3) << 3;
-            dcounts[d] = self.bins[base]
-                + self.bins[base + 1]
-                + self.bins[base + 2]
-                + self.bins[base + 3]
-                + self.bins[base + 4]
-                + self.bins[base + 5]
-                + self.bins[base + 6]
-                + self.bins[base + 7];
-            d += 1;
+        let mut b = 3usize;
+        while b < max_d {
+            let base = (b - 2) << 3;
+            let c0 = self.bins[base];
+            let c1 = self.bins[base + 1];
+            let c2 = self.bins[base + 2];
+            let c3 = self.bins[base + 3];
+            let c4 = self.bins[base + 4];
+            let c5 = self.bins[base + 5];
+            let c6 = self.bins[base + 6];
+            let c7 = self.bins[base + 7];
+            let lo4 = c0 + c1 + c2 + c3;
+            let hi4 = c4 + c5 + c6 + c7;
+            dcounts[b + 1] = lo4 + hi4;
+            s2[b] = 2 * lo4 + 3 * hi4;
+            s4[b] = 4 * (c0 + c1) + 5 * (c2 + c3) + 6 * (c4 + c5) + 7 * (c6 + c7);
+            s8[b] = 8 * c0 + 9 * c1 + 10 * c2 + 11 * c3 + 12 * c4 + 13 * c5 + 14 * c6 + 15 * c7;
+            b += 1;
         }
 
         // Exact O(W) convex Subexp(k) minimization.
         let sub_res = best_signed_subexp_k(&dcounts, w, 0);
 
-        // 2. Prefix sums over bit depths for O(1) below/above counts in Rice(k)+Esc.
-        //    `pref[d]` = count of samples with `unsigned_bit_depth(z) <= d` (i.e. `z < 2^d`).
+        // 2. Prefix sums over bit depths up to `max_d` for O(1) below/above counts in Rice(k)+Esc.
         let mut pref = [0u64; 66];
-        let mut acc = 0u64;
-        let mut i = 0usize;
-        while i <= w as usize {
-            acc += dcounts[i];
-            pref[i] = acc;
-            i += 1;
+        let mut d = 0usize;
+        while d <= max_d {
+            pref[d + 1] = pref[d] + dcounts[d];
+            d += 1;
         }
+        // For k >= max_d, every sample has z < 2^k (q = 0) so cost = m*(1+k) strictly increases.
+        let k_limit = if max_d < wu { max_d + 1 } else { wu };
 
-        // Helper returning the 8 sub-bins `(m = 0..8)` for exponent `b` (`2^b <= z < 2^(b+1)`),
-        // handling small `b < 3` cleanly so the main formula is uniform for all `k in 0..w`.
-        let sub_bin = |b: usize, m: usize| -> u64 {
-            if b >= 3 {
-                self.bins[((b - 2) << 3) | m]
-            } else if b == 2 {
-                // z in 4..8: m = 0,1->4; 2,3->5; 4,5->6; 6,7->7
-                if (m & 1) == 0 { self.bins[4 + (m >> 1)] } else { 0 }
-            } else if b == 1 {
-                // z in 2..4: m = 0->2, m = 4->3
-                if m == 0 {
-                    self.bins[2]
-                } else if m == 4 {
-                    self.bins[3]
-                } else {
-                    0
-                }
-            } else if m == 0 {
-                self.bins[1]
-            } else {
-                0
-            }
-        };
-
-        // Exact O(1)-per-k Rice(k)+Esc evaluation over all `k in 0..w`.
         let esc_len = RICE_ESCAPE_CAP as u64 + w as u64;
         let mut best_rk = 0u32;
         let mut best_rbits = u64::MAX;
-        let wu = w as usize;
 
         let mut k = 0usize;
-        while k < wu {
-            // z < 2^k (depth <= k) => q = 0 => length (1 + k).
-            let c_zero = pref[k];
-            let mut bits = c_zero * (1 + k as u64);
-
-            // b = k (depth k + 1): all values have q = 1 => length (2 + k).
-            bits += dcounts[k + 1] * (2 + k as u64);
-
-            // b = k + 1 (depth k + 2): top4 in 8..16 => q = top4 >> 2 in {2, 3}.
-            if k + 2 <= wu {
-                let b = k + 1;
-                let c_q2 = sub_bin(b, 0) + sub_bin(b, 1) + sub_bin(b, 2) + sub_bin(b, 3);
-                let c_q3 = dcounts[k + 2] - c_q2;
-                bits += c_q2 * (3 + k as u64) + c_q3 * (4 + k as u64);
+        while k < k_limit {
+            let mut sum_q = dcounts[k + 1];
+            if k + 1 < max_d {
+                sum_q += s2[k + 1];
             }
-
-            // b = k + 2 (depth k + 3): q = top4 >> 1 in {4, 5, 6, 7}.
-            if k + 3 <= wu {
-                let b = k + 2;
-                let c_q4 = sub_bin(b, 0) + sub_bin(b, 1);
-                let c_q5 = sub_bin(b, 2) + sub_bin(b, 3);
-                let c_q6 = sub_bin(b, 4) + sub_bin(b, 5);
-                let c_q7 = sub_bin(b, 6) + sub_bin(b, 7);
-                bits += c_q4 * (5 + k as u64)
-                    + c_q5 * (6 + k as u64)
-                    + c_q6 * (7 + k as u64)
-                    + c_q7 * (8 + k as u64);
+            if k + 2 < max_d {
+                sum_q += s4[k + 2];
             }
-
-            // b = k + 3 (depth k + 4): q = 8 + m in {8..15}.
-            if k + 4 <= wu {
-                let b = k + 3;
-                let mut m = 0usize;
-                while m < 8 {
-                    bits += sub_bin(b, m) * (9 + m as u64 + k as u64);
-                    m += 1;
-                }
+            if k + 3 < max_d {
+                sum_q += s8[k + 3];
             }
-
-            // b >= k + 4 (depth >= k + 5): z >= 16 * 2^k => q >= 16 == RICE_ESCAPE_CAP => escape!
-            if k + 5 <= wu {
-                let c_esc = self.total - pref[k + 4];
-                bits += c_esc * esc_len;
-            }
-
+            let non_esc_idx = if k + 4 <= max_d { k + 4 } else { max_d };
+            let n_non_esc = pref[non_esc_idx + 1];
+            let n_esc = m - n_non_esc;
+            let bits = sum_q + n_non_esc * ((k as u64) + 1) + n_esc * esc_len;
             if bits < best_rbits {
                 best_rbits = bits;
                 best_rk = k as u32;

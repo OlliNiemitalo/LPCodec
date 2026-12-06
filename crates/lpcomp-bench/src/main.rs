@@ -1584,6 +1584,573 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ParetoDatasetEntry {
+    name: String,
+    dtype: String,
+    raw_bytes: usize,
+    enc_bytes: usize,
+    ratio: f64,
+    enc_mb_s: f64,
+    dec_mb_s: f64,
+}
+
+#[derive(serde::Serialize)]
+struct ParetoPoint {
+    id: String,
+    label: String,
+    group: String,
+    n_datasets: usize,
+    raw_bytes: usize,
+    enc_bytes: usize,
+    weighted_ratio: f64,
+    geomean_ratio: f64,
+    enc_mb_s: f64,
+    dec_mb_s: f64,
+    // Same metrics restricted to the 27 datasets supported by Pcodec (non-u8/i8) for apple-to-apple baseline comparison.
+    pco27_weighted_ratio: f64,
+    pco27_geomean_ratio: f64,
+    pco27_enc_mb_s: f64,
+    pco27_dec_mb_s: f64,
+    datasets: Vec<ParetoDatasetEntry>,
+}
+
+fn eval_pareto_lpc1(
+    id: &str,
+    label: &str,
+    group: &str,
+    datasets: &[LoadedDataset],
+    configure: impl Fn(&mut lpcomp::EncodeConfig, usize),
+) -> ParetoPoint {
+    let mut tot_raw = 0usize;
+    let mut tot_enc = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+    let mut geo = 0.0f64;
+
+    let mut p27_raw = 0usize;
+    let mut p27_enc = 0usize;
+    let mut p27_enc_s = 0.0f64;
+    let mut p27_dec_s = 0.0f64;
+    let mut p27_geo = 0.0f64;
+    let mut p27_cnt = 0usize;
+
+    let mut per_ds = Vec::with_capacity(datasets.len());
+
+    for ds in datasets {
+        let mut cfg = lpcomp::EncodeConfig {
+            nodata: to_prod_nodata(ds.nodata),
+            ..lpcomp::EncodeConfig::default()
+        };
+        configure(&mut cfg, ds.arr.shape.len());
+
+        let dtype = to_prod_dtype(ds.arr.dtype);
+        let t0 = Instant::now();
+        let (enc, _st) =
+            lpcomp::encode_array(&ds.arr.data, dtype, &ds.arr.shape, &cfg).expect("lpc1 enc");
+        let es = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let dec = lpcomp::decode_array(&enc, 100_000_000).expect("lpc1 dec");
+        let ds_t = t1.elapsed().as_secs_f64();
+        assert_eq!(dec.data, ds.arr.data, "LPC1 mismatch on {}", ds.meta.name);
+
+        let raw_len = ds.arr.data.len();
+        let r = ratio(raw_len, enc.len());
+        tot_raw += raw_len;
+        tot_enc += enc.len();
+        tot_enc_s += es;
+        tot_dec_s += ds_t;
+        geo += r.ln();
+
+        if !matches!(ds.arr.dtype, Dtype::U8 | Dtype::I8) {
+            p27_raw += raw_len;
+            p27_enc += enc.len();
+            p27_enc_s += es;
+            p27_dec_s += ds_t;
+            p27_geo += r.ln();
+            p27_cnt += 1;
+        }
+
+        per_ds.push(ParetoDatasetEntry {
+            name: ds.meta.name.clone(),
+            dtype: ds.arr.dtype.name().to_string(),
+            raw_bytes: raw_len,
+            enc_bytes: enc.len(),
+            ratio: r,
+            enc_mb_s: (raw_len as f64 / 1e6) / es.max(1e-9),
+            dec_mb_s: (raw_len as f64 / 1e6) / ds_t.max(1e-9),
+        });
+    }
+
+    let n = datasets.len().max(1) as f64;
+    let pt = ParetoPoint {
+        id: id.to_string(),
+        label: label.to_string(),
+        group: group.to_string(),
+        n_datasets: datasets.len(),
+        raw_bytes: tot_raw,
+        enc_bytes: tot_enc,
+        weighted_ratio: ratio(tot_raw, tot_enc),
+        geomean_ratio: (geo / n).exp(),
+        enc_mb_s: (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        dec_mb_s: (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+        pco27_weighted_ratio: ratio(p27_raw, p27_enc),
+        pco27_geomean_ratio: if p27_cnt > 0 {
+            (p27_geo / p27_cnt as f64).exp()
+        } else {
+            0.0
+        },
+        pco27_enc_mb_s: (p27_raw as f64 / 1e6) / p27_enc_s.max(1e-9),
+        pco27_dec_mb_s: (p27_raw as f64 / 1e6) / p27_dec_s.max(1e-9),
+        datasets: per_ds,
+    };
+    println!(
+        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (27-ds: {:>5.3}x / {:>5.3}x)",
+        pt.label,
+        pt.group,
+        pt.weighted_ratio,
+        pt.geomean_ratio,
+        pt.enc_mb_s,
+        pt.dec_mb_s,
+        pt.pco27_weighted_ratio,
+        pt.pco27_geomean_ratio,
+    );
+    pt
+}
+
+fn eval_pareto_lpc0(
+    id: &str,
+    label: &str,
+    group: &str,
+    datasets: &[LoadedDataset],
+    configure: impl Fn(&mut EncodeConfig),
+) -> ParetoPoint {
+    let mut tot_raw = 0usize;
+    let mut tot_enc = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+    let mut geo = 0.0f64;
+
+    let mut p27_raw = 0usize;
+    let mut p27_enc = 0usize;
+    let mut p27_enc_s = 0.0f64;
+    let mut p27_dec_s = 0.0f64;
+    let mut p27_geo = 0.0f64;
+    let mut p27_cnt = 0usize;
+
+    let mut per_ds = Vec::with_capacity(datasets.len());
+    for ds in datasets {
+        let mut cfg = base_config(ds.nodata);
+        configure(&mut cfg);
+        let (enc_b, es, ds_t, _) =
+            run_lpcomp_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg);
+        let raw_len = ds.arr.data.len();
+        let r = ratio(raw_len, enc_b);
+        tot_raw += raw_len;
+        tot_enc += enc_b;
+        tot_enc_s += es;
+        tot_dec_s += ds_t;
+        geo += r.ln();
+        if !matches!(ds.arr.dtype, Dtype::U8 | Dtype::I8) {
+            p27_raw += raw_len;
+            p27_enc += enc_b;
+            p27_enc_s += es;
+            p27_dec_s += ds_t;
+            p27_geo += r.ln();
+            p27_cnt += 1;
+        }
+        per_ds.push(ParetoDatasetEntry {
+            name: ds.meta.name.clone(),
+            dtype: ds.arr.dtype.name().to_string(),
+            raw_bytes: raw_len,
+            enc_bytes: enc_b,
+            ratio: r,
+            enc_mb_s: (raw_len as f64 / 1e6) / es.max(1e-9),
+            dec_mb_s: (raw_len as f64 / 1e6) / ds_t.max(1e-9),
+        });
+    }
+    let n = datasets.len().max(1) as f64;
+    let pt = ParetoPoint {
+        id: id.to_string(),
+        label: label.to_string(),
+        group: group.to_string(),
+        n_datasets: datasets.len(),
+        raw_bytes: tot_raw,
+        enc_bytes: tot_enc,
+        weighted_ratio: ratio(tot_raw, tot_enc),
+        geomean_ratio: (geo / n).exp(),
+        enc_mb_s: (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        dec_mb_s: (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+        pco27_weighted_ratio: ratio(p27_raw, p27_enc),
+        pco27_geomean_ratio: if p27_cnt > 0 {
+            (p27_geo / p27_cnt as f64).exp()
+        } else {
+            0.0
+        },
+        pco27_enc_mb_s: (p27_raw as f64 / 1e6) / p27_enc_s.max(1e-9),
+        pco27_dec_mb_s: (p27_raw as f64 / 1e6) / p27_dec_s.max(1e-9),
+        datasets: per_ds,
+    };
+    println!(
+        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (27-ds: {:>5.3}x / {:>5.3}x)",
+        pt.label,
+        pt.group,
+        pt.weighted_ratio,
+        pt.geomean_ratio,
+        pt.enc_mb_s,
+        pt.dec_mb_s,
+        pt.pco27_weighted_ratio,
+        pt.pco27_geomean_ratio,
+    );
+    pt
+}
+
+fn eval_pareto_baseline(
+    id: &str,
+    label: &str,
+    datasets: &[LoadedDataset],
+    run_one: impl Fn(&LoadedDataset) -> Option<baselines::BaselineResult>,
+) -> ParetoPoint {
+    let mut tot_raw = 0usize;
+    let mut tot_enc = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+    let mut geo = 0.0f64;
+    let mut cnt = 0usize;
+
+    let mut p27_raw = 0usize;
+    let mut p27_enc = 0usize;
+    let mut p27_enc_s = 0.0f64;
+    let mut p27_dec_s = 0.0f64;
+    let mut p27_geo = 0.0f64;
+    let mut p27_cnt = 0usize;
+
+    let mut per_ds = Vec::new();
+    for ds in datasets {
+        if let Some(res) = run_one(ds) {
+            let raw_len = ds.arr.data.len();
+            let r = ratio(raw_len, res.bytes);
+            tot_raw += raw_len;
+            tot_enc += res.bytes;
+            tot_enc_s += res.encode_secs;
+            tot_dec_s += res.decode_secs;
+            geo += r.ln();
+            cnt += 1;
+            if !matches!(ds.arr.dtype, Dtype::U8 | Dtype::I8) {
+                p27_raw += raw_len;
+                p27_enc += res.bytes;
+                p27_enc_s += res.encode_secs;
+                p27_dec_s += res.decode_secs;
+                p27_geo += r.ln();
+                p27_cnt += 1;
+            }
+            per_ds.push(ParetoDatasetEntry {
+                name: ds.meta.name.clone(),
+                dtype: ds.arr.dtype.name().to_string(),
+                raw_bytes: raw_len,
+                enc_bytes: res.bytes,
+                ratio: r,
+                enc_mb_s: (raw_len as f64 / 1e6) / res.encode_secs.max(1e-9),
+                dec_mb_s: (raw_len as f64 / 1e6) / res.decode_secs.max(1e-9),
+            });
+        }
+    }
+    let pt = ParetoPoint {
+        id: id.to_string(),
+        label: label.to_string(),
+        group: "baseline".to_string(),
+        n_datasets: cnt,
+        raw_bytes: tot_raw,
+        enc_bytes: tot_enc,
+        weighted_ratio: ratio(tot_raw, tot_enc),
+        geomean_ratio: if cnt > 0 { (geo / cnt as f64).exp() } else { 0.0 },
+        enc_mb_s: (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        dec_mb_s: (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+        pco27_weighted_ratio: ratio(p27_raw, p27_enc),
+        pco27_geomean_ratio: if p27_cnt > 0 {
+            (p27_geo / p27_cnt as f64).exp()
+        } else {
+            0.0
+        },
+        pco27_enc_mb_s: (p27_raw as f64 / 1e6) / p27_enc_s.max(1e-9),
+        pco27_dec_mb_s: (p27_raw as f64 / 1e6) / p27_dec_s.max(1e-9),
+        datasets: per_ds,
+    };
+    println!(
+        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (27-ds: {:>5.3}x / {:>5.3}x)",
+        pt.label,
+        pt.group,
+        pt.weighted_ratio,
+        pt.geomean_ratio,
+        pt.enc_mb_s,
+        pt.dec_mb_s,
+        pt.pco27_weighted_ratio,
+        pt.pco27_geomean_ratio,
+    );
+    pt
+}
+
+fn run_pareto_sweep(datasets: &[LoadedDataset]) {
+    println!("\n=== FULL PARETO SWEEP (Ratio vs Encode/Decode MB/s, 30 datasets, 162.5 MB) ===");
+    println!(
+        "{:30} {:10} | {:>7} {:>7} | {:>6} {:>6} | {}",
+        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "27-ds Pco-shared"
+    );
+    println!("{}", "-".repeat(100));
+
+    let mut points: Vec<ParetoPoint> = Vec::new();
+
+    // 1. External baselines.
+    points.push(eval_pareto_baseline("zstd3", "Zstd-3", datasets, |ds| {
+        Some(bench_zstd_raw(&ds.arr.data, 3))
+    }));
+    points.push(eval_pareto_baseline("zstd9", "Zstd-9", datasets, |ds| {
+        Some(bench_zstd_raw(&ds.arr.data, 9))
+    }));
+    points.push(eval_pareto_baseline(
+        "bitshuf_zstd3",
+        "BitShuf+Zstd-3",
+        datasets,
+        |ds| Some(bench_zstd_bit_shuffle(&ds.arr.data, ds.arr.dtype.byte_width(), 3)),
+    ));
+    points.push(eval_pareto_baseline(
+        "byteshuf_zstd3",
+        "ByteShuf+Zstd-3",
+        datasets,
+        |ds| Some(bench_zstd_byte_shuffle(&ds.arr.data, ds.arr.dtype.byte_width(), 3)),
+    ));
+    points.push(eval_pareto_baseline(
+        "byteshuf_zstd9",
+        "ByteShuf+Zstd-9",
+        datasets,
+        |ds| Some(bench_zstd_byte_shuffle(&ds.arr.data, ds.arr.dtype.byte_width(), 9)),
+    ));
+    points.push(eval_pareto_baseline("pco0", "Pcodec-0", datasets, |ds| {
+        bench_pco(&ds.arr.data, ds.arr.dtype, 0)
+    }));
+    points.push(eval_pareto_baseline("pco8", "Pcodec-8", datasets, |ds| {
+        bench_pco(&ds.arr.data, ds.arr.dtype, 8)
+    }));
+
+    // 2. Cumulative LPC1 feature ladder (all emitting valid LPC1 decoded by the same decoder!).
+    points.push(eval_pareto_lpc1(
+        "ladder_0_min",
+        "0. Minimal (C-ord, Subexp)",
+        "ladder",
+        datasets,
+        |c, nd| {
+            c.order_strategy = lpcomp::OrderStrategy::Fixed(lpcomp::DimPlan::identity(nd));
+            c.enable_corr_aware_subchunk = false;
+            c.enable_decimal_float = false;
+            c.enable_sparse_bg = false;
+            c.enable_slice_k = false;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_1_order",
+        "1. + Auto axis order",
+        "ladder",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+            c.enable_corr_aware_subchunk = false;
+            c.enable_decimal_float = false;
+            c.enable_sparse_bg = false;
+            c.enable_slice_k = false;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_2_dec",
+        "2. + DecimalScale float",
+        "ladder",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+            c.enable_corr_aware_subchunk = false;
+            c.enable_decimal_float = true;
+            c.enable_sparse_bg = false;
+            c.enable_slice_k = false;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_3_sparse",
+        "3. + SparseZero & DomBg",
+        "ladder",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+            c.enable_corr_aware_subchunk = false;
+            c.enable_decimal_float = true;
+            c.enable_sparse_bg = true;
+            c.enable_slice_k = false;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_4_corrsc",
+        "4. + Corr-aware subchunk",
+        "ladder",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+            c.enable_corr_aware_subchunk = true;
+            c.enable_decimal_float = true;
+            c.enable_sparse_bg = true;
+            c.enable_slice_k = false;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_5_slicek",
+        "5. + SliceK (First/Last)",
+        "ladder",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+            c.enable_corr_aware_subchunk = true;
+            c.enable_decimal_float = true;
+            c.enable_sparse_bg = true;
+            c.enable_slice_k = true;
+            c.enable_rice = false;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "ladder_6_rice",
+        "6. + Rice16 [Default]",
+        "ladder",
+        datasets,
+        |_, _| {},
+    ));
+
+    // 3. Effort presets.
+    points.push(eval_pareto_lpc1(
+        "effort_fast",
+        "LPC1 Fast (GreedyCorr)",
+        "effort",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::GreedyCorr;
+        },
+    ));
+    points.push(eval_pareto_lpc1(
+        "effort_best",
+        "LPC1 Best (Exhaustive)",
+        "effort",
+        datasets,
+        |c, _| {
+            c.order_strategy = lpcomp::OrderStrategy::Exhaustive;
+        },
+    ));
+
+    // 4. Leave-one-out feature ablations from LPC1 Default.
+    points.push(eval_pareto_lpc1(
+        "loo_no_order",
+        "LOO: -AutoOrder (C-order)",
+        "loo",
+        datasets,
+        |c, nd| c.order_strategy = lpcomp::OrderStrategy::Fixed(lpcomp::DimPlan::identity(nd)),
+    ));
+    points.push(eval_pareto_lpc1(
+        "loo_no_dec",
+        "LOO: -DecimalScale",
+        "loo",
+        datasets,
+        |c, _| c.enable_decimal_float = false,
+    ));
+    points.push(eval_pareto_lpc1(
+        "loo_no_sparse",
+        "LOO: -SparseZero/DomBg",
+        "loo",
+        datasets,
+        |c, _| c.enable_sparse_bg = false,
+    ));
+    points.push(eval_pareto_lpc1(
+        "loo_no_corrsc",
+        "LOO: -CorrAwareSC",
+        "loo",
+        datasets,
+        |c, _| c.enable_corr_aware_subchunk = false,
+    ));
+    points.push(eval_pareto_lpc1(
+        "loo_no_slicek",
+        "LOO: -SliceK",
+        "loo",
+        datasets,
+        |c, _| c.enable_slice_k = false,
+    ));
+    points.push(eval_pareto_lpc1(
+        "loo_no_rice",
+        "LOO: -Rice16 (Subexp only)",
+        "loo",
+        datasets,
+        |c, _| c.enable_rice = false,
+    ));
+
+    // 5. Sub-chunk size sweep.
+    for &sc in &[4096usize, 8192, 32768, 65536] {
+        points.push(eval_pareto_lpc1(
+            &format!("sc_{sc}"),
+            &format!("LPC1 sc={sc}"),
+            "subchunk",
+            datasets,
+            move |c, _| c.subchunk_target_elems = sc,
+        ));
+    }
+
+    // 6. Rejected/alternative LPC0 design points (for full context).
+    points.push(eval_pareto_lpc0(
+        "alt_q8",
+        "Alt: LPC0 Q8 coefs",
+        "rejected",
+        datasets,
+        |c| c.coef_shift = 8,
+    ));
+    points.push(eval_pareto_lpc0(
+        "alt_freerun_kalman",
+        "Alt: LPC0 FreeRunKalman",
+        "rejected",
+        datasets,
+        |c| c.shadow_mode = ShadowMode::FreeRunKalman,
+    ));
+    points.push(eval_pareto_lpc0(
+        "alt_kalman_ma1",
+        "Alt: LPC0 Kalman MA1(Q4)",
+        "rejected",
+        datasets,
+        |c| c.kalman_ma = KalmanMaMode::Ma1,
+    ));
+
+    let out_path = Path::new("docs/experiments/pareto_results.json");
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&points).expect("serialize pareto json");
+    fs::write(out_path, json).expect("write pareto json");
+    println!("\nSaved {} Pareto points to {}", points.len(), out_path.display());
+}
+
+fn run_efforts_matrix(datasets: &[LoadedDataset]) {
+    println!("\n=== ORDER STRATEGY / EFFORT COMPARISON (30 datasets, 162.5 MB, bit-exact verified) ===");
+    println!(
+        "{:30} {:10} | {:>7} {:>7} | {:>6} {:>6} | {}",
+        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "27-ds Pco-shared"
+    );
+    println!("{}", "-".repeat(100));
+    eval_pareto_lpc1("fast", "Fast (GreedyCorr)", "effort", datasets, |c, _| {
+        c.order_strategy = lpcomp::OrderStrategy::GreedyCorr;
+    });
+    eval_pareto_lpc1("default", "Default (GreedyForward)", "effort", datasets, |c, _| {
+        c.order_strategy = lpcomp::OrderStrategy::GreedyForward;
+    });
+    eval_pareto_lpc1("best", "Best (Exhaustive)", "effort", datasets, |c, _| {
+        c.order_strategy = lpcomp::OrderStrategy::Exhaustive;
+    });
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -1663,6 +2230,8 @@ fn main() {
         "entropy" => run_entropy_ablation(&datasets),
         "pairs" => run_pair_ablation(&datasets),
         "partition" => run_partition_ablation(&datasets),
+        "pareto" => run_pareto_sweep(&datasets),
+        "efforts" => run_efforts_matrix(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);
