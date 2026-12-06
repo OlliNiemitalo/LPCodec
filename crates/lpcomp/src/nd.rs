@@ -28,9 +28,9 @@ use crate::predictor::{
     Ar2Coefs, Ar2State, COEF_DIVISOR, COEF_SHIFT, DeltaAr2State, predict_gain, sanitize_ar2,
 };
 use crate::subexp::{
-    RICE_ESCAPE_CAP, best_rice_esc_k, best_signed_subexp_k, k_header_bits, read_rice_esc,
-    read_signed_subexp, sign_extend, signed_bit_depth, signed_subexp_len, wrap_add, wrap_sub,
-    write_rice_esc, write_signed_subexp, zigzag_encode,
+    DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
+    sign_extend, signed_bit_depth, signed_subexp_len, wrap_add, wrap_sub, write_rice_esc,
+    write_signed_subexp,
 };
 
 pub const MAGIC: [u8; 4] = *b"LPC1";
@@ -743,69 +743,32 @@ fn slice_k_delta_len(dk: i64, k_hdr_bits: u32) -> u64 {
     signed_subexp_len(d, 1.min(w - 1), w) as u64
 }
 
-/// Evaluate optimal Rice+Esc `(best_k, best_body_bits)` for a strided slice of a layer.
-fn best_rice_esc_strided(
-    vals: &[i64],
-    valid: &[bool],
-    start: usize,
-    stride: usize,
-    count: usize,
-    width: u32,
-    k_hint: u32,
-) -> (u32, u64) {
-    let k_lo = k_hint.saturating_sub(2);
-    let k_hi = (k_hint + 1).min(width - 1);
-    let n_cands = (k_hi - k_lo + 1) as usize;
-    let mut totals = [0u64; 4];
-    let esc_len = RICE_ESCAPE_CAP as u64 + width as u64;
-    let cap = RICE_ESCAPE_CAP as u64;
-
-    let mut step = 0;
-    let mut idx = start;
-    while step < count {
-        if valid[idx] {
-            let z = zigzag_encode(vals[idx]);
-            let mut c = 0;
-            while c < n_cands {
-                let k = k_lo + c as u32;
-                let q = z >> k;
-                totals[c] += if q < cap { q + 1 + k as u64 } else { esc_len };
-                c += 1;
-            }
-        }
-        idx += stride;
-        step += 1;
-    }
-    let mut best_k = k_lo;
-    let mut best_bits = totals[0];
-    let mut c = 1;
-    while c < n_cands {
-        if totals[c] < best_bits {
-            best_bits = totals[c];
-            best_k = k_lo + c as u32;
-        }
-        c += 1;
-    }
-    (best_k, best_bits)
-}
-
-/// Evaluate optimal `(use_rice, slice_mode, ks, total_bits)` for one dense residual layer.
+/// Evaluate optimal `(use_rice, slice_mode, ks, total_bits)` for one dense residual layer
+/// using a single-pass `(exponent, 3-bit mantissa)` histogram (`DualEntropyHist`) for BOTH
+/// `Subexp(k)` and `Rice(k)+Esc` (`cap = 16`) with zero second sample scans.
 fn choose_layer_entropy(
     layer: &Layer,
     eff_shape: &[usize],
     eff_width: u32,
 ) -> (bool, SliceKMode, Vec<u32>, u64) {
     let k_hdr = k_header_bits(eff_width, 0);
-    let (counts, n_valid) = layer_counts(&layer.vals, &layer.valid, eff_width);
-    if n_valid == 0 {
+    let mut hist = DualEntropyHist::new(eff_width);
+    let mut i = 0;
+    while i < layer.vals.len() {
+        if layer.valid[i] {
+            hist.push(layer.vals[i]);
+        }
+        i += 1;
+    }
+    if hist.total() == 0 {
         return (false, SliceKMode::Single, vec![0], 0);
     }
+
     let layer_shape = &eff_shape[layer.start_axis..];
     let first_len = layer_shape.first().copied().unwrap_or(1);
     let last_len = layer_shape.last().copied().unwrap_or(1);
     let can_last = last_len >= 2 && last_len <= MAX_PER_SLICE_K;
     let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
-    // 1 bit `use_rice` + mode_hdr_bits
     let mode_hdr_bits: u64 = 1
         + if can_last && can_first {
             2
@@ -815,24 +778,19 @@ fn choose_layer_entropy(
             0
         };
 
-    let (single_k, single_body) = best_signed_subexp_k(&counts, eff_width, 0);
+    let ((single_sk, single_sbody), (single_rk, single_rbody)) = hist.solve_both();
     let mut best_rice = false;
     let mut best_mode = SliceKMode::Single;
-    let mut best_ks = vec![single_k];
-    let mut best_total = mode_hdr_bits + k_hdr as u64 + single_body;
+    let mut best_ks = vec![single_sk];
+    let mut best_total = mode_hdr_bits + k_hdr as u64 + single_sbody;
 
-    // Also test Rice+Esc for Single mode.
-    let (rk_single, rbody_single) =
-        best_rice_esc_k(&layer.vals, &layer.valid, eff_width, single_k);
-    let rtotal_single = mode_hdr_bits + k_hdr as u64 + rbody_single;
+    let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
     if rtotal_single < best_total {
         best_rice = true;
         best_mode = SliceKMode::Single;
-        best_ks = vec![rk_single];
+        best_ks = vec![single_rk];
         best_total = rtotal_single;
     }
-
-    let mut s_counts = [0u64; 65];
 
     if can_last {
         let outer = layer.vals.len() / last_len;
@@ -844,20 +802,17 @@ fn choose_layer_entropy(
         let mut prev_rice_k: Option<u32> = None;
         let mut c = 0;
         while c < last_len {
-            s_counts.fill(0);
-            let mut s_valid = 0usize;
+            hist.reset(eff_width);
             let mut o = 0;
             while o < outer {
                 let idx = o * last_len + c;
                 if layer.valid[idx] {
-                    let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
-                    s_counts[d] += 1;
-                    s_valid += 1;
+                    hist.push(layer.vals[idx]);
                 }
                 o += 1;
             }
-            if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, 0);
+            if hist.total() > 0 {
+                let ((kc, bc), (rk, rb)) = hist.solve_both();
                 sub_ks[c] = kc;
                 let hdr_cost = match prev_sub_k {
                     None => k_hdr as u64,
@@ -866,15 +821,6 @@ fn choose_layer_entropy(
                 prev_sub_k = Some(kc);
                 sub_total += hdr_cost + bc;
 
-                let (rk, rb) = best_rice_esc_strided(
-                    &layer.vals,
-                    &layer.valid,
-                    c,
-                    last_len,
-                    outer,
-                    eff_width,
-                    kc,
-                );
                 rice_ks[c] = rk;
                 let rhdr_cost = match prev_rice_k {
                     None => k_hdr as u64,
@@ -909,21 +855,18 @@ fn choose_layer_entropy(
         let mut prev_rice_k: Option<u32> = None;
         let mut s = 0;
         while s < first_len {
-            s_counts.fill(0);
-            let mut s_valid = 0usize;
+            hist.reset(eff_width);
             let base = s * inner;
             let mut i = 0;
             while i < inner {
                 let idx = base + i;
                 if layer.valid[idx] {
-                    let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
-                    s_counts[d] += 1;
-                    s_valid += 1;
+                    hist.push(layer.vals[idx]);
                 }
                 i += 1;
             }
-            if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, 0);
+            if hist.total() > 0 {
+                let ((kc, bc), (rk, rb)) = hist.solve_both();
                 sub_ks[s] = kc;
                 let hdr_cost = match prev_sub_k {
                     None => k_hdr as u64,
@@ -932,15 +875,6 @@ fn choose_layer_entropy(
                 prev_sub_k = Some(kc);
                 sub_total += hdr_cost + bc;
 
-                let (rk, rb) = best_rice_esc_strided(
-                    &layer.vals,
-                    &layer.valid,
-                    base,
-                    1,
-                    inner,
-                    eff_width,
-                    kc,
-                );
                 rice_ks[s] = rk;
                 let rhdr_cost = match prev_rice_k {
                     None => k_hdr as u64,

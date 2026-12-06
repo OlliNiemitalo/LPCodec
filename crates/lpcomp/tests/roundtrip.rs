@@ -1,9 +1,9 @@
 use lpcomp::bitstream::{BitReader, BitWriter};
 use lpcomp::float_map::soft_ieee_mul_i64;
 use lpcomp::subexp::{
-    best_signed_subexp_k, read_rice_esc, read_signed_subexp, read_unsigned_subexp, rice_esc_len,
-    sign_extend, signed_bit_depth, signed_subexp_len, write_rice_esc, write_signed_subexp,
-    write_unsigned_subexp,
+    DualEntropyHist, best_signed_subexp_k, read_rice_esc, read_signed_subexp, read_unsigned_subexp,
+    rice_esc_len, sign_extend, signed_bit_depth, signed_subexp_len, write_rice_esc,
+    write_signed_subexp, write_unsigned_subexp,
 };
 use lpcomp::{
     DimPlan, Dtype, Effort, EncodeConfig, LpcompError, MAGIC, NodataValue, OrderStrategy,
@@ -118,6 +118,41 @@ fn best_subexp_k_matches_bruteforce() {
             bf_bits = bf_bits.min(bits);
         }
         assert_eq!(opt_bits, bf_bits, "w={w}, opt_k={opt_k}");
+    }
+
+    // Verify DualEntropyHist::solve_both matches exact brute force for BOTH Subexp(k) AND Rice(k)+Esc
+    // across every width (including tiny widths 1..3 and wide 32/64) and mixed scales + outliers!
+    for &w in &[1u32, 2, 3, 4, 8, 16, 32, 64] {
+        let mut vals = Vec::new();
+        let lo = if w == 64 { i64::MIN } else { -(1i64 << (w - 1)) };
+        let hi = if w == 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
+        vals.extend_from_slice(&[0, -1, lo, hi]);
+        for _ in 0..300 {
+            let shift = (rng.next_u64() as u32) % w;
+            let raw = rng.next_u64() >> (64 - w + shift);
+            vals.push(sign_extend(raw, w));
+        }
+        let mut hist = DualEntropyHist::new(w);
+        for &v in &vals {
+            hist.push(v);
+        }
+        let ((sk, sbits), (rk, rbits)) = hist.solve_both();
+
+        let mut bf_sbits = u64::MAX;
+        let mut bf_rbits = u64::MAX;
+        for k in 0..w {
+            let sb: u64 = vals
+                .iter()
+                .map(|&v| signed_subexp_len(signed_bit_depth(v).min(w), k, w) as u64)
+                .sum();
+            let rb: u64 = vals.iter().map(|&v| rice_esc_len(v, k, w)).sum();
+            bf_sbits = bf_sbits.min(sb);
+            bf_rbits = bf_rbits.min(rb);
+        }
+        assert_eq!(sbits, bf_sbits, "DualEntropyHist Subexp mismatch w={w} sk={sk}");
+        assert_eq!(rbits, bf_rbits, "DualEntropyHist Rice+Esc mismatch w={w} rk={rk}");
+        let check_rb: u64 = vals.iter().map(|&v| rice_esc_len(v, rk, w)).sum();
+        assert_eq!(check_rb, bf_rbits, "DualEntropyHist Rice+Esc rk={rk} not optimal w={w}");
     }
 }
 

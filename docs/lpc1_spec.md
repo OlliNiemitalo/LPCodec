@@ -13,7 +13,7 @@
 | `K_MIN` | `0` | Minimum bounded signed/unsigned subexponential parameter |
 | `MAX_CHANNEL_SLICES` | `16` | Maximum trailing axis length for per-slice cross-channel gains `d0[c]` |
 | `MAX_PER_SLICE_K` | `256` | Maximum leading/trailing axis length for delta-coded per-slice `k[c]` |
-| `RICE_ESCAPE_CAP` | `24` | Truncated unary escape cap for bounded signed Golomb-Rice |
+| `RICE_ESCAPE_CAP` | `16` | Truncated unary escape cap for bounded signed Golomb-Rice (`2^4`, enables exact 3-bit mantissa histogram $k$-selection) |
 | `RUN_WIDTH` | `32` | Maximum run-length bit width in mask RLC |
 | Gap reset policy | `ZeroReset` | Reset lag history `(d1, d2)` / `(x1, x2)` to `(0, 0)` across `nodata` |
 
@@ -74,7 +74,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
 5. **Layer residuals (for each layer in `diff_layers` with $\ge 1$ valid element)**:
    - `is_sparse` (1 bit):
      - If `1`: `all_zero` (1 bit). If `1`, all valid elements in this layer are `0`. Else decode `nz_mask = decode_mask(len, layer_shape)`, read `k_nz` ($\lceil \log_2 W_{\text{eff}} \rceil$ bits), and for each `nz_mask[i]` read signed subexp `u` (mapping `u >= 0 -> u + 1`, `u < 0 -> u`; rejecting `u == max_signed` or `!layer.valid[i]`).
-     - If `0`: read `use_rice` (1 bit: `0` = bounded signed Howard & Vitter subexponential, `1` = escape-bounded signed Golomb–Rice with `RICE_ESCAPE_CAP = 24`), then read `slice_mode` (2 bits if both `first_len, last_len in 2..=256` and `layer_shape.len() >= 2`; 1 bit if only one qualifies; 0 bits otherwise):
+     - If `0`: read `use_rice` (1 bit: `0` = bounded signed Howard & Vitter subexponential, `1` = escape-bounded signed Golomb–Rice with `RICE_ESCAPE_CAP = 16`), then read `slice_mode` (2 bits if both `first_len, last_len in 2..=256` and `layer_shape.len() >= 2`; 1 bit if only one qualifies; 0 bits otherwise):
        - `Single`: `k` ($\lceil \log_2 W_{\text{eff}} \rceil$ bits) + coded residuals for valid elements.
        - `LastAxis` / `FirstAxis`: per non-empty slice, first active slice reads `k` in $\lceil \log_2 W_{\text{eff}} \rceil$ bits, subsequent active slices read delta `dk = k - prev_k` via signed subexp (`k = 1`, width `max(2, k_hdr_bits + 1)`), followed by that slice's coded valid residuals.
 6. **Inverse cascade (`p = m - 1` down to `0`)** & **FPU-free value reconstruction**:
@@ -97,8 +97,8 @@ For width $W \in \{1, \dots, 64\}$ and parameter $k \in \{0, \dots, W - 1\}$:
 
 ## 7. Escape-Bounded Signed Golomb–Rice Code (`use_rice = 1`)
 
-For width $W \in \{1, \dots, 64\}$, parameter $k \in \{0, \dots, W - 1\}$, and `RICE_ESCAPE_CAP = 24`:
+For width $W \in \{1, \dots, 64\}$, parameter $k \in \{0, \dots, W - 1\}$, and `RICE_ESCAPE_CAP = 16`:
 - Bijective zig-zag map: $z(x) = ((x \ll 1) \oplus (x \gg 63))$ as `u64` (maps $[-2^{W-1}, 2^{W-1}-1] \leftrightarrow [0, 2^W - 1]$); inverse $x(z) = (z \gg 1) \oplus -(z \mathbin{\&} 1)$.
-- Read truncated unary prefix `u = read_unary_ones_capped(24)`:
-  - If `u < 24`: read `rem = read_bits(k)`, set $z = (u \ll k) \mid \text{rem}$ (rejecting $z \ge 2^W$ when $W < 64$), return $x(z)$.
-  - If `u == 24`: read raw `z = read_bits(W)` (escape — no terminating `0` bit), return $x(z)$.
+- Read truncated unary prefix `u = read_unary_ones_capped(16)`:
+  - If `u < 16`: read `rem = read_bits(k)`, set $z = (u \ll k) \mid \text{rem}$ (rejecting $z \ge 2^W$ when $W < 64$), return $x(z)$.
+  - If `u == 16`: read raw `z = read_bits(W)` (escape — no terminating `0` bit), return $x(z)$.
