@@ -46,7 +46,7 @@ def style_axes(ax: plt.Axes) -> None:
 
 
 def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
-    """Plot 1: LPComp vs External Baselines on the shared 27-dataset Pcodec-supported corpus."""
+    """Plot 1: LPCodec vs External Baselines on the shared 27-dataset Pcodec-supported corpus."""
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5), dpi=180)
     fig.suptitle(
         "Compression Ratio vs. Single-Threaded Throughput (27 Shared Datasets, 150.7 MB, Bit-Exact Verified)",
@@ -64,10 +64,10 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
         ("byteshuf_zstd9", "ByteShuf+Zstd-9", "#0284c7", "^", 65, (-95, -4), (8, -4)),
         ("pco0", "Pcodec-0", "#f59e0b", "D", 70, (-62, 6), (-64, 6)),
         ("pco8", "Pcodec-8", "#d97706", "D", 90, (9, 4), (-64, 9)),
-        ("ladder_0_min", "LPC1 Minimal", "#9ca3af", "o", 65, (8, -12), (9, -4)),
-        ("effort_fast", "LPC1 Fast (no TileK)", "#10b981", "o", 85, (10, -10), (14, -14)),
-        ("ladder_7_tilek", "LPC1 Default (+TileK)", "#047857", "*", 190, (-12, 13), (12, 8)),
-        ("alt_kalman_ma1", "LPC0 Kalman MA1", "#ef4444", "X", 85, (8, -16), (-62, -18)),
+        ("ladder_0_min", "LPCodec1 Minimal", "#9ca3af", "o", 65, (8, -12), (9, -4)),
+        ("effort_fast", "LPCodec1 Fast (no TileK)", "#10b981", "o", 85, (10, -10), (14, -14)),
+        ("ladder_7_tilek", "LPCodec1 Default (+TileK)", "#047857", "*", 190, (-12, 13), (12, 8)),
+        ("alt_kalman_ma1", "LPCodec0 Kalman MA1", "#ef4444", "X", 85, (8, -16), (-62, -18)),
     ]
 
     panels = [
@@ -125,10 +125,10 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
 
 
 def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
-    """Plot 2: Zoomed LPComp Feature Ladder, Effort, Sub-Chunk Sweep, and Rejected Alternatives (all 30 datasets)."""
+    """Plot 2: Zoomed LPCodec Feature Ladder, Effort, Sub-Chunk Sweep, and Rejected Alternatives (all 30 datasets)."""
     fig, axes = plt.subplots(2, 2, figsize=(16, 11), dpi=180)
     fig.suptitle(
-        "LPComp Feature Ablation & Design-Space Pareto View (All 30 Datasets, 162.5 MB, Single-Threaded)",
+        "LPCodec Feature Ablation & Design-Space Pareto View (All 30 Datasets, 162.5 MB, Single-Threaded)",
         fontsize=14,
         fontweight="bold",
         y=0.98,
@@ -160,9 +160,9 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         ("loo_no_slicek", "TileK only (-SliceK)"),
     ]
     rejected_ids = [
-        ("alt_q8", "LPC0 Q8"),
-        ("alt_freerun_kalman", "LPC0 FreeRunKalm"),
-        ("alt_kalman_ma1", "LPC0 Kalman MA1"),
+        ("alt_q8", "LPCodec0 Q8"),
+        ("alt_freerun_kalman", "LPCodec0 FreeRunKalm"),
+        ("alt_kalman_ma1", "LPCodec0 Kalman MA1"),
     ]
 
     # Per-panel hand-tuned label offsets `(dx, dy)` in points to ensure zero text collisions.
@@ -344,12 +344,12 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
                 else None,
             )
 
-        # 4. Rejected LPC0 alternatives.
+        # 4. Rejected LPCodec0 alternatives.
         for idx, (pid, lbl) in enumerate(rejected_ids):
             x, y = pts[pid][xk], pts[pid][yk]
             ax.scatter(
                 x, y, c="#dc2626", marker="X", s=75, zorder=5, edgecolors="white", linewidths=0.7,
-                label="Rejected LPC0 alternatives" if idx == 0 else None,
+                label="Rejected LPCodec0 alternatives" if idx == 0 else None,
             )
             dx, dy = off[pid]
             ax.annotate(
@@ -401,9 +401,9 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
         dec_delta = (base["dec_mb_s"] / loo["dec_mb_s"] - 1.0) * 100.0
         rows.append((label, wgt_saved, geo_saved, enc_delta, dec_delta))
 
-    # Also add rejected Kalman MA1 (measured relative to LPC0 baseline `ladder_5_slicek` equivalent or LPC0 Q4).
-    # Note: compare alt_kalman_ma1 vs alt_freerun_kalman/LPC0 baseline via ratio relative to ladder_5_slicek.
-    lpc0_q4 = pts["alt_q8"]  # Q8 was 2.211x vs Q4 2.212x; better: compare MA1 against LPC0 SliceK (2.212x)!
+    # Also add rejected Kalman MA1 (measured relative to LPCodec0 baseline `ladder_5_slicek` equivalent or LPCodec0 Q4).
+    # Note: compare alt_kalman_ma1 vs alt_freerun_kalman/LPCodec0 baseline via ratio relative to ladder_5_slicek.
+    lpcodec0_q4 = pts["alt_q8"]  # Q8 was 2.211x vs Q4 2.212x; better: compare MA1 against LPCodec0 SliceK (2.212x)!
     ma1 = pts["alt_kalman_ma1"]
     l5 = pts["ladder_5_slicek"]
     rows.append((
@@ -423,7 +423,7 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 6.8), dpi=180, sharey=True)
     fig.suptitle(
-        "Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPC1 Default, 30 Datasets, 162.5 MB)",
+        "Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodec1 Default, 30 Datasets, 162.5 MB)",
         fontsize=13.5,
         fontweight="bold",
         y=0.98,

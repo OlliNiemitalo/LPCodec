@@ -1,9 +1,0 @@
-[package]
-name = "lpcomp-lab"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish = false
-description = "Parameterized LPC0 research and ablation engine (kept outside production lpcomp TCB)"
-
-[dependencies]

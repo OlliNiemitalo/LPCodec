@@ -1,0 +1,9 @@
+[package]
+name = "lpcodec-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Parameterized LPCodec0 research and ablation engine (kept outside production lpcodec TCB)"
+
+[dependencies]

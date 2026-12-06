@@ -3,3 +3,5 @@ unittest
 *~
 tmp
 /target
+__pycache__/
+*.pyc

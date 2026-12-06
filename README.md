@@ -1,32 +1,32 @@
-# LPComp
+# LPCodec
 
 > **Status: Experimental / Work in progress.** The compression method, encoded chunk format, and API are under active development and are not yet frozen. Data encoded with one revision may not decode with another.
 
-LPComp is a linear-predictive array chunk codec targeting multidimensional scientific, remote-sensing, and medical datasets (such as Zarr chunks). Each array chunk is compressed into a self-describing, variable-size byte buffer with a strict uncompressed fallback bound. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
+LPCodec is a linear-predictive array chunk codec targeting multidimensional scientific, remote-sensing, and medical datasets (such as Zarr chunks). Each array chunk is compressed into a self-describing, variable-size byte buffer with a strict uncompressed fallback bound. It is derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 
 The repository contains:
-- **[crates/lpcomp](crates/lpcomp)** — zero-dependency, FPU-free Rust codec implementing the draft **`LPC1`** candidate bitstream ([docs/lpc1_spec.md](docs/lpc1_spec.md), not yet frozen) across arbitrary $n$-D shapes, integer (`i8`–`u64`) and bit-exact floating-point (`f32`, `f64`) dtypes, `NaN`/`nodata` masks, effort presets (`Fast` / `Default` / `Best`), and optional outer bounded-error helpers (`bitround_buffer`, `uniform_quantize_to_i64`);
-- **[crates/lpcomp-lab](crates/lpcomp-lab)** — `publish = false` snapshot of the parameterized `LPC0` research & ablation engine (preserved outside `lpcomp`'s TCB for reproducible ablations and further experiments);
-- **[crates/lpcomp-bench](crates/lpcomp-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D evaluation suite (`--mode prod` for `LPC1` candidate vs. `LPC0` & external baselines, plus `--mode order|flatten|ablations|kalman|headers|entropy`);
+- **[crates/lpcodec](crates/lpcodec)** — zero-dependency, FPU-free Rust codec implementing the draft **`LPCodec1`** candidate bitstream ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), not yet frozen) across arbitrary $n$-D shapes, integer (`i8`–`u64`) and bit-exact floating-point (`f32`, `f64`) dtypes, `NaN`/`nodata` masks, effort presets (`Fast` / `Default` / `Best`), and optional outer bounded-error helpers (`bitround_buffer`, `uniform_quantize_to_i64`);
+- **[crates/lpcodec-lab](crates/lpcodec-lab)** — `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine (preserved outside `lpcodec`'s TCB for reproducible ablations and further experiments);
+- **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D evaluation suite (`--mode prod` for `LPCodec1` candidate vs. `LPCodec0` & external baselines, plus `--mode order|flatten|ablations|kalman|headers|entropy`);
 - **[src/](src)** — frozen 2D `int16` C++/C prototype baseline.
 
 ## Roadmap
 
 - ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction (frozen baseline)
 - ✅ Curated 1D–5D evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
-- ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcomp](crates/lpcomp)), ablation crate ([crates/lpcomp-lab](crates/lpcomp-lab)), and benchmark/ablation CLI ([crates/lpcomp-bench](crates/lpcomp-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
-- ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust, in progress)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream (currently `2.24x` weighted / `2.83x` geomean, `104.1 MB/s` single-threaded decode across all 30 datasets; baseline archived in [docs/experiments/lpc0_pre_freeze.md](docs/experiments/lpc0_pre_freeze.md)):
+- ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcodec](crates/lpcodec)), ablation crate ([crates/lpcodec-lab](crates/lpcodec-lab)), and benchmark/ablation CLI ([crates/lpcodec-bench](crates/lpcodec-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
+- ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust, in progress)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream (currently `2.24x` weighted / `2.83x` geomean, `104.1 MB/s` single-threaded decode across all 30 datasets; baseline archived in [docs/experiments/lpcodec0_pre_freeze.md](docs/experiments/lpcodec0_pre_freeze.md)):
   - Correlation-aware ND sub-chunking, recursive anchor-peeling cascade, greedy (`GreedyCorr`/`GreedyForward`) & exhaustive dimension-order selection, flattened-dimension ablations, cross-channel gains, and delta-coded `FirstAxis`/`LastAxis` per-slice $k$
   - Arbitrary-width integers (`i8`–`u64`) and bit-exact FPU-free floating-point (`f32`/`f64`: `totalOrder` + `tz` + $E_{\min}$ squeeze + `soft_ieee_mul_i64` decimal scale), plus outer `BitRound` / uniform $\Delta$ helpers
   - `NaN`/`nodata` mask coding (`Raw`/`RLC`/`XOR-RLC`), `ZeroReset` vs. Kalman gap/ARMA(2,$q$) ablations, and table-free sparse-zero & dominant-background modes
   - Entropy coding ablations (`Subexp(k)`, `EG(k)`, `Rice(k)+Esc`, `Golomb(m)+Esc`, `DepthHuff`, `DepthH0` bound) and 1-bit `Subexp`/`Rice+Esc` hybrid, plus remaining pre-freeze research directions
-- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Once research converges, freeze `LPC1` ([docs/lpc1_spec.md](docs/lpc1_spec.md)), formalize `spec.rs` in Verus, and prove lossless round-trip reversibility (`decode(encode(x)) == x`), strict `SC_MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
+- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Once research converges, freeze `LPCodec1` ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md)), formalize `spec.rs` in Verus, and prove lossless round-trip reversibility (`decode(encode(x)) == x`), strict `SC_MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
 - ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution via `par::run`, effort presets) while keeping all Verus proofs green
-- ⬜ **Zarr integration & GitHub Releases**: Package `lpcomp` and `lpcomp-zarrs` ([zarrs](https://github.com/zarrs/zarrs) Zarr v3 / numcodecs), plus tagged GitHub Releases with Verus-gated CI, prebuilt CLI/C-ABI artifacts, checksums, and corpus benchmark summaries
+- ⬜ **Zarr integration & GitHub Releases**: Package `lpcodec` and `lpcodec-zarrs` ([zarrs](https://github.com/zarrs/zarrs) Zarr v3 / numcodecs), plus tagged GitHub Releases with Verus-gated CI, prebuilt CLI/C-ABI artifacts, checksums, and corpus benchmark summaries
 
 ## Compression Method
 
-### Multi-Dimensional Rust Codec (`crates/lpcomp`, experimental `LPC0`)
+### Multi-Dimensional Rust Codec (`crates/lpcodec`, experimental `LPCodec0`)
 
 1. **L1-sized ND sub-chunking & axis ordering**:
    - Each array chunk is partitioned into smaller ND rectangular sub-chunks using correlation-aware sizing (keeping smooth axes longer and shrinking uncorrelated axes toward `1`) so predictor parameters, validity masks, and entropy parameters adapt locally while staying cache-resident and independently decodable.
@@ -57,7 +57,7 @@ Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\
    - Each recursive predictor pair $(c_{1,c}, c_{2,c})$ is stabilized by reciprocating any poles outside the unit circle (following [arXiv:2502.12300v1, Appendix A1](https://arxiv.org/html/2502.12300v1#A1)) before quantizing to Q4 fixed-point integers (`COEF_DIVISOR = 16`).
 
 3. **Residual entropy coding**:
-   - Wrapping 16-bit residuals $r[k, c] = (x[k, c] - \hat{x}[k, c]) \bmod 2^{16}$ ($2 \le k < N - 1$) are coded with a bounded signed subexponential code ("Exp-Golomb-like" in `src/lpcomp-core.hpp`, matching Howard & Vitter 1994) parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
+   - Wrapping 16-bit residuals $r[k, c] = (x[k, c] - \hat{x}[k, c]) \bmod 2^{16}$ ($2 \le k < N - 1$) are coded with a bounded signed subexponential code ("Exp-Golomb-like" in `src/lpcodec-core.hpp`, matching Howard & Vitter 1994) parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
    - For each column, the exact bit-optimal $k_c$ is selected from its residual bit-depth histogram.
    - Per-column anchors ($s[0, c]$) and warmup deltas ($x[0, c], x[1, c]$) are coded with $k = 14$, and biased quantized coefficients ($c_{1,c} - 4$, $c_{2,c} + 8$, and $d_{0,c} - 8$ for $c \ge 1$) are coded with $k = 3$.
 
@@ -72,7 +72,7 @@ Decoding reverses the bitstream, prediction, and cumulative delta sum in $O(C)$ 
 Let $M$ be the number of residuals in a coded group (e.g., a layer, slice, or column) at effective signed word width $W \in \{1, \dots, 64\}$, and let $k_{\min} \in \{0, \dots, W - 1\}$ be the minimum allowed subexponential parameter ($W = 16, k_{\min} = 7$ in the legacy C++ baseline; $k_{\min} = 0$ in the Rust codec). Define each residual's exact signed two's-complement bit depth $b \in \{0, \dots, W\}$ by:
 - $b = 0 \iff r = 0$,
 - $b = 1 \iff r = -1$,
-- for $b \ge 2$, the smallest $b \le W$ such that $r \in [-2^{b-1}, 2^{b-1} - 1]$ (computed directly via leading-zero count in `lpcomp::subexp::signed_bit_depth`).
+- for $b \ge 2$, the smallest $b \le W$ such that $r \in [-2^{b-1}, 2^{b-1} - 1]$ (computed directly via leading-zero count in `lpcodec::subexp::signed_bit_depth`).
 
 Let $n_b$ be the histogram count of residuals with bit depth $b$, so $\sum_{b=0}^{W} n_b = M$. (Clamping $b$ below by $k_{\min}$ during histogramming, as in the legacy C++ baseline, is strictly equivalent because the downward recurrence below stops at $k = k_{\min}$; keeping unclamped counts $n_0, \dots, n_W$ lets one histogram evaluate any $k_{\min}$ and lets sparse-zero modes omit $n_0$ without re-scanning.)
 
@@ -96,7 +96,7 @@ Because $n_b \ge 0$, the tail counts $A_k$ are monotonically non-decreasing as $
 
 $$\Delta(k - 1) - \Delta(k) = A_{k-2} - A_k = n_{k-1} + n_k \ge 0.$$
 
-Thus $B(k)$ is discretely convex in $k$. Starting from $B(W - 1) = W M$ and $A_{W - 1} = n_W$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(W - k_{\min})$ additions without multiplications (implemented for general $W \in \{1, \dots, 64\}$ and $k_{\min} \ge 0$ in `lpcomp::subexp::best_signed_subexp_k` — and reused for unsigned run-length $k_{\text{run}}$ in `lpcomp::mask` — with the legacy $W = 16, k_{\min} = 7$ specialization in `bestExpGolombLikeParameter16`).
+Thus $B(k)$ is discretely convex in $k$. Starting from $B(W - 1) = W M$ and $A_{W - 1} = n_W$ and stepping $k$ downward via $B(k - 1) = B(k) + A_k + A_{k-1} - M$, the first $k$ where $B(k - 1) > B(k)$ (equivalently $A_k + A_{k-1} > M$) is guaranteed to be a global minimizer of $B(k)$, allowing immediate early termination in $O(W - k_{\min})$ additions without multiplications (implemented for general $W \in \{1, \dots, 64\}$ and $k_{\min} \ge 0$ in `lpcodec::subexp::best_signed_subexp_k` — and reused for unsigned run-length $k_{\text{run}}$ in `lpcodec::mask` — with the legacy $W = 16, k_{\min} = 7$ specialization in `bestExpGolombLikeParameter16`).
 
 Because the Rust codec stores $k \in \{k_{\min}, \dots, W - 1\}$ in a fixed $\lceil \log_2(W - k_{\min}) \rceil$ header bits (`k_header_bits`) independent of $k$, minimizing $B(k)$ minimizes exact **total** bits (header + residuals) with zero discrepancy, whereas the legacy C++ baseline's reverse-unary $k_c$ header (`1..8` bits) varied by $1$ bit per step and was excluded from the residual-only objective.
 
@@ -118,15 +118,15 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 
 ## API
 
-- **Rust (`crates/lpcomp`)**:
-  - `lpcomp::encode_array(data, dtype, shape, &config)` — encodes a C-contiguous little-endian ND array buffer into `(Vec<u8>, EncodeStats)`
-  - `lpcomp::decode_array(encoded, max_elements)` — decodes an encoded chunk buffer into `DecodedArray { dtype, shape, data }`, enforcing `max_elements` before allocation
-- **C++ (legacy 2D `int16` header-only baseline)**: Include `src/lpcomp-core.hpp` (`namespace lpcomp`):
+- **Rust (`crates/lpcodec`)**:
+  - `lpcodec::encode_array(data, dtype, shape, &config)` — encodes a C-contiguous little-endian ND array buffer into `(Vec<u8>, EncodeStats)`
+  - `lpcodec::decode_array(encoded, max_elements)` — decodes an encoded chunk buffer into `DecodedArray { dtype, shape, data }`, enforcing `max_elements` before allocation
+- **C++ (legacy 2D `int16` header-only baseline)**: Include `src/lpcodec-core.hpp` (`namespace lpcodec`):
   - `maxEncodedBytes(numRows, numCols)` — maximum encoded buffer size in bytes
   - `decodedShape(src, srcBytes, numRows, numCols)` — reads chunk shape `(numRows, numCols)` from an encoded buffer
-  - `LPCompEncoder::encode(src, numRows, numCols, dst, numBitsWritten = nullptr)` — returns encoded byte count
-  - `LPCompDecoder::decode(src, srcBytes, dst, dstCapacity, numRows, numCols)` — returns `true` on success
-- **C wrapper (legacy 2D `int16` baseline)**: Compile `liblpcomp-encoder.o` and `liblpcomp-decoder.o` and include `src/liblpcomp-encoder.h` and `src/liblpcomp-decoder.h` (`lpcomp_max_encoded_bytes`, `lpcomp_encode`, `lpcomp_decoded_shape`, `lpcomp_decode`).
+  - `LPCodecEncoder::encode(src, numRows, numCols, dst, numBitsWritten = nullptr)` — returns encoded byte count
+  - `LPCodecDecoder::decode(src, srcBytes, dst, dstCapacity, numRows, numCols)` — returns `true` on success
+- **C wrapper (legacy 2D `int16` baseline)**: Compile `liblpcodec-encoder.o` and `liblpcodec-decoder.o` and include `src/liblpcodec-encoder.h` and `src/liblpcodec-decoder.h` (`lpcodec_max_encoded_bytes`, `lpcodec_encode`, `lpcodec_decoded_shape`, `lpcodec_decode`).
 
 ## Building and Testing
 
@@ -136,15 +136,15 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 # Run unit and round-trip tests
 cargo test --workspace
 
-# Build and run production LPC1 benchmarks and LPC0 research ablations over ./tmp/sample_data/
-cargo run --release -p lpcomp-bench -- --mode prod
-cargo run --release -p lpcomp-bench -- --mode baselines
-cargo run --release -p lpcomp-bench -- --mode order
-cargo run --release -p lpcomp-bench -- --mode flatten
-cargo run --release -p lpcomp-bench -- --mode ablations
-cargo run --release -p lpcomp-bench -- --mode kalman
-cargo run --release -p lpcomp-bench -- --mode headers
-cargo run --release -p lpcomp-bench -- --mode entropy
+# Build and run production LPCodec1 benchmarks and LPCodec0 research ablations over ./tmp/sample_data/
+cargo run --release -p lpcodec-bench -- --mode prod
+cargo run --release -p lpcodec-bench -- --mode baselines
+cargo run --release -p lpcodec-bench -- --mode order
+cargo run --release -p lpcodec-bench -- --mode flatten
+cargo run --release -p lpcodec-bench -- --mode ablations
+cargo run --release -p lpcodec-bench -- --mode kalman
+cargo run --release -p lpcodec-bench -- --mode headers
+cargo run --release -p lpcodec-bench -- --mode entropy
 ```
 
 ### Legacy C++ 2D `int16` Baseline
@@ -157,12 +157,12 @@ make test
 
 To preserve reproducible compression research and ablations without bloating the verified production codec:
 
-- **During active pre-freeze research**: Format-level ablations live directly in [crates/lpcomp](crates/lpcomp) (`LPC0` experimental bitstream) and [crates/lpcomp-bench](crates/lpcomp-bench).
+- **During active pre-freeze research**: Format-level ablations live directly in [crates/lpcodec](crates/lpcodec) (`LPCodec0` experimental bitstream) and [crates/lpcodec-bench](crates/lpcodec-bench).
 - **At v1 format freeze**:
-  - `crates/lpcomp` (`publish = true`, zero dependencies) is slimmed down to the frozen v1 bitstream (`LPC1`), Verus `spec.rs` proofs, hardcoded winning format constants, and format-compatible encoder effort presets (`GreedyCorr` / `GreedyForward` / `Exhaustive`).
-  - `crates/lpcomp-lab` (`publish = false`) snapshots the parameterized `LPC0` research engine so historical ablations remain runnable and future v2 experiments stay outside the verified Trusted Computing Base.
-  - `crates/lpcomp-bench` (`publish = false`) benchmarks both production `lpcomp` and `lpcomp-lab` against external baselines, with key results archived under `docs/experiments/`.
-  - `crates/lpcomp-zarrs` (`publish = true`) provides the thin `zarrs` adapter, and optional `lpcomp-cli` / `lpcomp-capi` crates produce prebuilt binaries and C-ABI libraries for tagged GitHub Releases (gated on tests + `cargo verus verify`, with `SHA256SUMS.txt` and corpus benchmark summaries in release notes).
+  - `crates/lpcodec` (`publish = true`, zero dependencies) is slimmed down to the frozen v1 bitstream (`LPCodec1`), Verus `spec.rs` proofs, hardcoded winning format constants, and format-compatible encoder effort presets (`GreedyCorr` / `GreedyForward` / `Exhaustive`).
+  - `crates/lpcodec-lab` (`publish = false`) snapshots the parameterized `LPCodec0` research engine so historical ablations remain runnable and future v2 experiments stay outside the verified Trusted Computing Base.
+  - `crates/lpcodec-bench` (`publish = false`) benchmarks both production `lpcodec` and `lpcodec-lab` against external baselines, with key results archived under `docs/experiments/`.
+  - `crates/lpcodec-zarrs` (`publish = true`) provides the thin `zarrs` adapter, and optional `lpcodec-cli` / `lpcodec-capi` crates produce prebuilt binaries and C-ABI libraries for tagged GitHub Releases (gated on tests + `cargo verus verify`, with `SHA256SUMS.txt` and corpus benchmark summaries in release notes).
 
 ## Evaluation Sample Data
 

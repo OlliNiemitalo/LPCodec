@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate visual analysis figures for all 30 LPComp sample datasets.
+"""Generate visual analysis figures for all 30 LPCodec sample datasets.
 
 Reads ./tmp/sample_data/manifest.json and the corresponding .npy arrays,
 renders one tailored 3-panel PNG per dataset plus a corpus overview chart into
@@ -841,13 +841,13 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     ax1.set_xlabel("Lag-1 autocorrelation (ρ) across axes")
     ax1.set_title("Directional predictability (each dot = one axis)")
 
-    fig.suptitle("LPComp 30-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview", fontweight="bold", y=0.965)
+    fig.suptitle("LPCodec 30-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview", fontweight="bold", y=0.965)
     fig.savefig(out_path)
     plt.close(fig)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Visualize LPComp sample datasets.")
+    parser = argparse.ArgumentParser(description="Visualize LPCodec sample datasets.")
     parser.add_argument("--data-dir", type=Path, default=Path("tmp/sample_data"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/images/samples"))
     parser.add_argument("--stats-json", type=Path, default=None, help="Optional path to write computed stats JSON.")

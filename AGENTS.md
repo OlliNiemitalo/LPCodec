@@ -8,7 +8,7 @@ This document captures mathematical derivations, literature connections, invaria
 
 ## 1. Entropy Code: Literature Identity & Properties
 
-The `"Exp-Golomb-like"` code in [src/lpcomp-core.hpp](./src/lpcomp-core.hpp) (`expGolombLikeEncode16` / `expGolombLikeDecode16`) is a **bounded, signed two's-complement variant of Howard & Vitter's subexponential code**:
+The `"Exp-Golomb-like"` code in [src/lpcodec-core.hpp](./src/lpcodec-core.hpp) (`expGolombLikeEncode16` / `expGolombLikeDecode16`) is a **bounded, signed two's-complement variant of Howard & Vitter's subexponential code**:
 
 - **Primary citation:** Paul G. Howard and Jeffrey S. Vitter, *"Fast Progressive Lossless Image Compression"*, Proc. IS&T/SPIE Symposium on Electronic Imaging: Image and Video Compression, Vol. 2186 (1994) / Duke University Technical Report CS-1994-14, Section 4, Table 2. *(Note: their earlier 1993 DCC FELICS paper used only Rice and Golomb codes; the subexponential code was introduced in this 1994 follow-up, and is also covered under that name in Salomon's "Data Compression: The Complete Reference".)*
 
@@ -22,15 +22,15 @@ emitting $u$ in unary ($u$ ones followed by `0`, i.e., $u + 1$ bits) followed by
 
 $$\ell_{\text{HV}}(n, k) = u + b_{\text{HV}} + 1 = \begin{cases} k + 1, & n < 2^k, \\ 2\lfloor \log_2 n \rfloor - k + 2, & n \ge 2^k. \end{cases}$$
 
-In [src/lpcomp-core.hpp](./src/lpcomp-core.hpp), `bitDepth16(x, k)` computes the smallest signed two's-complement bit depth $d \ge k$ such that $x \in [-2^{d-1}, 2^{d-1}-1]$:
+In [src/lpcodec-core.hpp](./src/lpcodec-core.hpp), `bitDepth16(x, k)` computes the smallest signed two's-complement bit depth $d \ge k$ such that $x \in [-2^{d-1}, 2^{d-1}-1]$:
 - **Base bucket ($d = k$, $x \in [-2^{k-1}, 2^{k-1}-1]$, $2^k$ values):** emits `0` + the $k$ LSBs of $x$, length **$k + 1$** (matches $n \in [0, 2^k - 1]$).
 - **Higher buckets ($k < d < W$, $x \in [-2^{d-1}, -2^{d-2}-1] \cup [2^{d-2}, 2^{d-1}-1]$, $2^{d-1}$ values):** setting $b_{\text{HV}} = d - 1$ gives $u = d - k$ ones + `0` + $(d - 1)$ LSBs of $x$, length **$2d - k$** (matches $n \in [2^{d-1}, 2^d - 1]$).
 
-For $d < W$, the codewords in [src/lpcomp-core.hpp](./src/lpcomp-core.hpp) match Table 2 of Howard & Vitter (1994) **bit-for-bit** under the bijection:
+For $d < W$, the codewords in [src/lpcodec-core.hpp](./src/lpcodec-core.hpp) match Table 2 of Howard & Vitter (1994) **bit-for-bit** under the bijection:
 
 $$n(x) = \begin{cases} x \bmod 2^k, & d \le k, \\ 2^{d-1} + (x \bmod 2^{d-1}), & d > k. \end{cases}$$
 
-LPComp incorporates two adaptations over the unbounded unsigned paper version:
+LPCodec incorporates two adaptations over the unbounded unsigned paper version:
 1. **Direct two's-complement suffix (no zig-zag transform):** Whenever $x$ has exact signed bit depth $d \ge 2$, its sign bit satisfies $\text{bit}_{d-1}(x) = \lnot\text{bit}_{d-2}(x)$ (otherwise $x$ would fit in $d - 1$ signed bits). Dropping $\text{bit}_{d-1}$ and transmitting the low $d - 1$ two's-complement bits saves the exact same 1 bit as dropping the leading `1` of unsigned $n$, and lets the decoder recover the sign directly from $\text{bit}_{d-2}$ without zig-zag shifts/XORs.
 2. **Truncated unary prefix at word width $W$ (`maxBitDepth`):** Because $d \le W$, the $d = W$ bucket omits the terminating `0` bit of the unary prefix (length $2W - k - 1$, e.g. $31 - k$ for $W = 16$). This makes the prefix code complete over $W$-bit integers so that $k = W - 1$ degenerates cleanly to fixed $W$-bit raw widths.
 
@@ -61,12 +61,12 @@ In the initial 16-bit C++ prototype, `RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER = 7` 
 Natural and multispectral/hyperspectral satellite imagery (often 10-, 12-, or 14-bit sensor DN stored in `int16`, or smooth 16-bit bands) routinely yields residuals of 2–6 bits/sample. Using a 64-bit bit-buffer (`uint64_t`, providing $64 - 7 = 57$ unaligned bits per refill) removes this bottleneck and supports lowering $k_{\min}$ all the way to `0` or `1`:
 - For $k \ge 1$, the base bucket $d = k$ covers $x \in [-2^{k-1}, 2^{k-1}-1]$ ($2^k$ values, codeword length $k + 1$).
 - At $k = 0$, assigning $d = 0$ exclusively to $x = 0$ (`0`, 1 bit) and $d = 1$ exclusively to $x = -1$ (`10`, 2 bits, 0 suffix bits), with $d \ge 2$ covering $2^{d-1}$ values (`1...10` + $(d-1)$ LSBs, $2d$ bits), matches the $k = 0$ column of Howard & Vitter's Table 2 (`1, 1, 2, 4, 8, ...` bucket sizes) using the exact same `expGolombLikeEncode` formulas.
-- **Implementation pitfall (`CLZ` on `0` and `-1`):** In [src/lpcomp-core.hpp](./src/lpcomp-core.hpp), `bitDepth16`'s `__ARM_FEATURE_CLZ` path computes `value32 ^ 0xffffffff` for negative inputs and calls `__builtin_clz((uint32_t)value32)`. For both `value16 == 0` and `value16 == -1`, `value32` is `0`, which is **undefined behavior** for C/C++ `__builtin_clz(0)` and (even with well-defined Rust `u32::leading_zeros() == 32`) returns `33 - 32 = 1` for both `0` and `-1`. Handling `x == 0` (`d = 0`) vs. `x != 0` via well-defined `leading_zeros(x ^ (x >> (W - 1)))` avoids UB and cleanly separates $d = 0$ (`0`) from $d = 1$ (`-1`) when $k_{\min} = 0$.
+- **Implementation pitfall (`CLZ` on `0` and `-1`):** In [src/lpcodec-core.hpp](./src/lpcodec-core.hpp), `bitDepth16`'s `__ARM_FEATURE_CLZ` path computes `value32 ^ 0xffffffff` for negative inputs and calls `__builtin_clz((uint32_t)value32)`. For both `value16 == 0` and `value16 == -1`, `value32` is `0`, which is **undefined behavior** for C/C++ `__builtin_clz(0)` and (even with well-defined Rust `u32::leading_zeros() == 32`) returns `33 - 32 = 1` for both `0` and `-1`. Handling `x == 0` (`d = 0`) vs. `x != 0` via well-defined `leading_zeros(x ^ (x >> (W - 1)))` avoids UB and cleanly separates $d = 0$ (`0`) from $d = 1$ (`-1`) when $k_{\min} = 0$.
 
 ### 2.2 Comparison with CCSDS 123.0-B-2
 
 Inspection of the CCSDS 123.0-B-2 multispectral/hyperspectral compression standard highlights important architectural trade-offs:
-- **Entropy coding (< 1 bit/sample vs. streaming):** Any symbol-by-symbol prefix code has a floor of $\ge 1\text{ bit/sample}$. CCSDS 123.0-B-2 addresses $< 1\text{ bit/sample}$ regions with its *Hybrid Entropy Coder*, which routes low-entropy samples into 16 variable-to-variable-length (V2V) prefix state tables (~15k lines of precomputed tables). **Catch:** interleaving bands into shared V2V state machines requires flushing state codes and accumulators at the *end* of the bitstream and **decoding strictly backwards from the end of the stream to the beginning**, forcing the decoder to allocate and buffer the entire image's decoded symbols before reconstructing sample 0. LPComp should preserve forward streaming and table-free simplicity; sub-1-bit/sample regions in scientific arrays come predominantly from `NaN`/`nodata` spans or constant blocks, which are better handled directly via mask run-lengths or constant/all-zero block modes.
+- **Entropy coding (< 1 bit/sample vs. streaming):** Any symbol-by-symbol prefix code has a floor of $\ge 1\text{ bit/sample}$. CCSDS 123.0-B-2 addresses $< 1\text{ bit/sample}$ regions with its *Hybrid Entropy Coder*, which routes low-entropy samples into 16 variable-to-variable-length (V2V) prefix state tables (~15k lines of precomputed tables). **Catch:** interleaving bands into shared V2V state machines requires flushing state codes and accumulators at the *end* of the bitstream and **decoding strictly backwards from the end of the stream to the beginning**, forcing the decoder to allocate and buffer the entire image's decoded symbols before reconstructing sample 0. LPCodec should preserve forward streaming and table-free simplicity; sub-1-bit/sample regions in scientific arrays come predominantly from `NaN`/`nodata` spans or constant blocks, which are better handled directly via mask run-lengths or constant/all-zero block modes.
 - **Block OLS vs. Sign-LMS:** CCSDS adapts predictor weights sample-by-sample via sign-LMS (zero header bits for weights, but sequential per-sample feedback dependency in both encoder and decoder). Furthermore, CCSDS has no `nodata` concept: transitions into and out of fill values (e.g., `-9999` or `0` swath borders) inject huge prediction errors that corrupt both the LMS weights and the adaptive entropy accumulators across valid scene boundaries. Block-level OLS over valid-only tuples avoids both the inner-loop feedback dependency and boundary weight corruption.
 
 ---
@@ -168,7 +168,7 @@ A unified ND engine can accommodate both cleanly by supporting two per-axis para
 
 - **Unsigned vs. signed integers:** First-order wrapping differences $(s[k+1] - s[k]) \bmod 2^W$ are identical for unsigned `uW` and two's-complement `iW`. Unsigned `uW` can also be mapped isometrically to `iW` on entry/exit by XORing the sign bit `1 << (W - 1)`.
 - **OLS accumulator & bitstream width scaling:**
-  - In [src/lpcomp-core.hpp](./src/lpcomp-core.hpp), OLS correlation sums (`x0x0 += xj0 * xj0`) use `int64_t`, which is exact for $W \le 16$ ($2^{30} \cdot N \ll 2^{63}$) but overflows on a single sample for $W \in \{32, 64\}$. Accumulate in `i128` or `f64` for $W = 32$, and `f64` for $W = 64$.
+  - In [src/lpcodec-core.hpp](./src/lpcodec-core.hpp), OLS correlation sums (`x0x0 += xj0 * xj0`) use `int64_t`, which is exact for $W \le 16$ ($2^{30} \cdot N \ll 2^{63}$) but overflows on a single sample for $W \in \{32, 64\}$. Accumulate in `i128` or `f64` for $W = 32$, and `f64` for $W = 64$.
   - For $W \in \{32, 64\}$, worst-case subexponential codeword length $2W - k - 1$ can exceed a single 64-bit bit-buffer refill at small $k$ (up to $63$ bits for $W = 32$, $127$ bits for $W = 64$). Emitting/reading the unary prefix separately from the $(d - 1)$-bit binary suffix supports all $W \le 64$ and $k \ge 0$ with standard 64-bit integer operations.
 
 ### 5.2 Floating-Point (`f32`, `f64`): Bit-Exact vs. Bounded-Error Targets
@@ -210,7 +210,7 @@ Bit-exact `f32`/`f64` compression is surprisingly clean if three specific IEEE 7
 When un-groomed `f32`/`f64` arrays contain decimal scaling noise (e.g., `int16` sensor values multiplied by `0.0001`) and a physical error tolerance $\Delta$ is known (similar to Zarr's `FixedScaleOffset` / quantization codecs), quantizing finite values to integers $q = \operatorname{round}((x - x_0) / \Delta)$ feeds directly into the **exact integer ND codec** with zero exponent kinks and zero-crossing cliffs, often yielding $2\text{–}8\times$ higher compression than bit-exact float coding while remaining lossless up to the rounding step $\Delta$. Comparing:
 1. **Bit-exact float** (with `tz` stripping and zero-chasm handling),
 2. **Relative mantissa-bounded float** (`BitRound` + bit-exact float), and
-3. **Uniform scale-quantized float** ($\Delta \to$ integer LPComp)
+3. **Uniform scale-quantized float** ($\Delta \to$ integer LPCodec)
 
 on the [scripts/download_samples.py](./scripts/download_samples.py) benchmark suite (which specifically includes `BitRound`-groomed `cmip6_ocean_thetao_bitround_4d`, zero-crossing `noaa_ssh_sla_3d` / `cris_fs_swir_4d`, positive `cris_fs_lwir_4d`, and 8-decade `cloudnet_lidar_beta_2d`) is a high-value experiment before freezing the float modes.
 
@@ -218,7 +218,7 @@ on the [scripts/download_samples.py](./scripts/download_samples.py) benchmark su
 
 ## 6. Rust Implementation & Formal Verification Architecture
 
-Two verified DEFLATE implementations provide complementary blueprints for implementing and formally verifying LPComp in Rust:
+Two verified DEFLATE implementations provide complementary blueprints for implementing and formally verifying LPCodec in Rust:
 - **[`verilith-zlib`](https://docs.rs/verilith-zlib/latest/verilith_zlib/)** (Rust + [Verus](https://github.com/verus-lang/verus) / Z3 SMT): demonstrates how to ship an ordinary, fast, dependency-free stable-Rust crate (`edition = "2024"`) where all `spec fn`, `proof fn`, `Ghost<...>`, `requires`/`ensures`, and loop `invariant`/`decreases` annotations are **erased at compile time** under normal `cargo build` and checked in CI via `cargo verus verify`.
 - **[`kim-em/lean-zip`](https://github.com/kim-em/lean-zip)** (Lean 4): demonstrates *"the proof is the ratchet"* — proving round-trip correctness against a clean reference specification first, proving fast bit-packed/table-driven code observationally equivalent to the reference, and using the unbroken round-trip theorem as a hard CI gate so agents can aggressively optimize ratio and throughput against benchmarks ([scripts/download_samples.py](./scripts/download_samples.py)) without risking silent data corruption.
 
@@ -236,7 +236,7 @@ Two verified DEFLATE implementations provide complementary blueprints for implem
      - **Encoder round-trip:** for every input array `x`, `spec_decode(exec_encode(x)@) == Some(x@)`. Composing both gives `exec_decode(exec_encode(x)) == Ok(x)` with a minimal, auditable Trusted Computing Base (TCB).
 
 2. **Never verify floating-point heuristics — isolate OLS as an untrusted oracle + verified integer clamp:**
-   - Just as `verilith-zlib` does not prove optimality of its LZ77 hash chains or `huff_lens` tree heuristic (instead validating outputs before emission), LPComp's `f64` Gram accumulation, $2 \times 2$ / $3 \times 3$ linear solves, `stabilize2ndOrderPredictor` (`sqrt`), and `bestExpGolombLikeParameter` **only choose header parameters** `(c1, c2, d0, k)`.
+   - Just as `verilith-zlib` does not prove optimality of its LZ77 hash chains or `huff_lens` tree heuristic (instead validating outputs before emission), LPCodec's `f64` Gram accumulation, $2 \times 2$ / $3 \times 3$ linear solves, `stabilize2ndOrderPredictor` (`sqrt`), and `bestExpGolombLikeParameter` **only choose header parameters** `(c1, c2, d0, k)`.
    - Isolate parameter estimation in unverified Rust (`#[verifier::external_body]`), and pass its output through a **verified integer sanitizer** that clamps `k` into `k_min..=W-1` and `(c1, c2, d0)` into both the encodable range and the discrete Q4 stability triangle. This eliminates **all** floating-point reasoning from the formal proof while guaranteeing that even singular/NaN OLS edge cases cannot violate `decode(encode(x)) == x`.
 
 3. **Shared deterministic `PredictorState` + group tautology (`(u ⊖ û) ⊕ û == u`):**
@@ -260,40 +260,40 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 
 ### 7.1 Workspace Split at the v1 Format Freeze
 
-- **During active pre-freeze research (current phase):** Iterate directly inside `crates/lpcomp` (`LPC0` experimental format) and `crates/lpcomp-bench` with zero duplication overhead until all format-level ablations converge.
-- **At the v1 format freeze (`LPC1`):** Split the workspace cleanly:
-  - `crates/lpcomp` (`publish = true`, zero external dependencies): Implements **only** the frozen v1 bitstream (`LPC1`), `spec.rs`, and Verus proofs. Hardcodes winning format constants (e.g., `k_min = 0`, chosen Q-precision, winning shadow/mask/float rules) so hot loops have zero ablation branches and the verified Trusted Computing Base (TCB) stays minimal. Retains only **format-compatible encoder heuristics** (e.g., effort presets selecting `GreedyCorr`, `GreedyForward`, or `Exhaustive` ordering, sub-chunk sizing, and optional flattening if supported by the v1 header) — all targeting the exact same verified decoder.
-  - `crates/lpcomp-lab` (`publish = false`): Snapshot of the parameterized `LPC0` research engine preserving every historical ablation knob (`coef_shift`, `k_min`, `ShadowMode`, `MaskCoding`, `DeltaPolicy`, `ChannelMode`, experimental float/flattening modes) and serving as the sandbox for future v2 research without touching `lpcomp`'s TCB.
-  - `crates/lpcomp-bench` (`publish = false`): Depends on both `lpcomp` and `lpcomp-lab` plus external baselines (`zstd`, `pco`), supporting `--mode prod` (verified v1 ratio & single/multi-threaded throughput) and `--mode ablations|order|flatten`.
-  - `crates/lpcomp-zarrs` (`publish = true`): Thin Zarr v3 / `zarrs` adapter depending on `lpcomp` + `zarrs`.
-  - Optional `crates/lpcomp-cli` / `crates/lpcomp-capi`: Standalone CLI and C-ABI (`liblpcomp` + `lpcomp.h`) backed by the verified Rust core.
+- **During active pre-freeze research (current phase):** Iterate directly inside `crates/lpcodec` (`LPCodec0` experimental format) and `crates/lpcodec-bench` with zero duplication overhead until all format-level ablations converge.
+- **At the v1 format freeze (`LPCodec1`):** Split the workspace cleanly:
+  - `crates/lpcodec` (`publish = true`, zero external dependencies): Implements **only** the frozen v1 bitstream (`LPCodec1`), `spec.rs`, and Verus proofs. Hardcodes winning format constants (e.g., `k_min = 0`, chosen Q-precision, winning shadow/mask/float rules) so hot loops have zero ablation branches and the verified Trusted Computing Base (TCB) stays minimal. Retains only **format-compatible encoder heuristics** (e.g., effort presets selecting `GreedyCorr`, `GreedyForward`, or `Exhaustive` ordering, sub-chunk sizing, and optional flattening if supported by the v1 header) — all targeting the exact same verified decoder.
+  - `crates/lpcodec-lab` (`publish = false`): Snapshot of the parameterized `LPCodec0` research engine preserving every historical ablation knob (`coef_shift`, `k_min`, `ShadowMode`, `MaskCoding`, `DeltaPolicy`, `ChannelMode`, experimental float/flattening modes) and serving as the sandbox for future v2 research without touching `lpcodec`'s TCB.
+  - `crates/lpcodec-bench` (`publish = false`): Depends on both `lpcodec` and `lpcodec-lab` plus external baselines (`zstd`, `pco`), supporting `--mode prod` (verified v1 ratio & single/multi-threaded throughput) and `--mode ablations|order|flatten`.
+  - `crates/lpcodec-zarrs` (`publish = true`): Thin Zarr v3 / `zarrs` adapter depending on `lpcodec` + `zarrs`.
+  - Optional `crates/lpcodec-cli` / `crates/lpcodec-capi`: Standalone CLI and C-ABI (`liblpcodec` + `lpcodec.h`) backed by the verified Rust core.
   - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
 
 ### 7.2 CI & GitHub Releases
 
-- **PR CI:** Run `cargo test --workspace`, `cargo verus verify` (on `crates/lpcomp`), and `make test` (legacy C++ baseline).
+- **PR CI:** Run `cargo test --workspace`, `cargo verus verify` (on `crates/lpcodec`), and `make test` (legacy C++ baseline).
 - **Tagged GitHub Releases (`v*`, `.github/workflows/release.yml`):**
   1. Gate release builds on the full test suite and `cargo verus verify`.
   2. Cross-compile and attach prebuilt release artifacts (CLI binary and/or C-ABI library + header for Linux/macOS/Windows) with `SHA256SUMS.txt`.
-  3. Attach a generated benchmark table (LPComp v1 vs. Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes.
-  4. Publish only production crates (`lpcomp`, `lpcomp-zarrs`) to crates.io; keep `lpcomp-lab` and `lpcomp-bench` as `publish = false`.
+  3. Attach a generated benchmark table (LPCodec v1 vs. Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes.
+  4. Publish only production crates (`lpcodec`, `lpcodec-zarrs`) to crates.io; keep `lpcodec-lab` and `lpcodec-bench` as `publish = false`.
 
 ---
 
-## 8. Audit & Empirical Findings on the `LPC0` Rust Prototype
+## 8. Audit & Empirical Findings on the `LPCodec0` Rust Prototype
 
-Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162.5 MB, 1D–5D, 100% bit-exact verified) progressed from `2.10x` weighted / `2.51x` geomean to **`2.21x` weighted / `2.79x` geomean** (vs. `1.93x` / `2.36x` for Pcodec level 8, `1.76x` / `2.09x` for ByteShuffle+Zstd3, `1.67x` / `1.93x` for 8 KiB MSB BitShuffle+Zstd3, and `1.52x` / `1.85x` for raw Zstd3; single-threaded `24.4` MB/s encode, `93.4` MB/s decode; full tables archived in [docs/experiments/lpc0_pre_freeze.md](./docs/experiments/lpc0_pre_freeze.md)).
+Corpus-wide runs of [crates/lpcodec](./crates/lpcodec) across all 30 datasets (162.5 MB, 1D–5D, 100% bit-exact verified) progressed from `2.10x` weighted / `2.51x` geomean to **`2.21x` weighted / `2.79x` geomean** (vs. `1.93x` / `2.36x` for Pcodec level 8, `1.76x` / `2.09x` for ByteShuffle+Zstd3, `1.67x` / `1.93x` for 8 KiB MSB BitShuffle+Zstd3, and `1.52x` / `1.85x` for raw Zstd3; single-threaded `24.4` MB/s encode, `93.4` MB/s decode; full tables archived in [docs/experiments/lpcodec0_pre_freeze.md](./docs/experiments/lpcodec0_pre_freeze.md)).
 
 ### 8.1 Bugs, Untrusted-Input Safety & Verus-Readiness Gaps
 
-1. **Zero-dimension stride overflow & tile-allocation DoS on untrusted headers — ✅ fixed in `LPC0`:**
-   - `dtype::checked_num_elements` short-circuits any zero dimension immediately; `encode_array` and `decode_array` short-circuit `num_elems == 0` before computing strides; and `SubchunkGrid` steps ND tiles lazily with clamped `sc_shape[d] = sc_shape[d].max(1).min(shape[d])` (no eager tile `Vec` allocation). Covered by regression tests in `crates/lpcomp/tests/roundtrip.rs`.
-2. **`BitRound` exponent overflow near `MAX` finite floats (`float_map::bitround_raw`) — ✅ fixed in `LPC0`:**
+1. **Zero-dimension stride overflow & tile-allocation DoS on untrusted headers — ✅ fixed in `LPCodec0`:**
+   - `dtype::checked_num_elements` short-circuits any zero dimension immediately; `encode_array` and `decode_array` short-circuit `num_elems == 0` before computing strides; and `SubchunkGrid` steps ND tiles lazily with clamped `sc_shape[d] = sc_shape[d].max(1).min(shape[d])` (no eager tile `Vec` allocation). Covered by regression tests in `crates/lpcodec/tests/roundtrip.rs`.
+2. **`BitRound` exponent overflow near `MAX` finite floats (`float_map::bitround_raw`) — ✅ fixed in `LPCodec0`:**
    - Finite mantissa-rounding carries that reach `exp == exp_mask` are clamped back to the maximum rounded finite bit pattern (never promoting finite values to `±Inf`).
-3. **`DeltaPolicy::Auto` anchor mis-pricing & `SC_MODE_CONSTANT` in bounded-error modes — ✅ fixed in `LPC0`:**
+3. **`DeltaPolicy::Auto` anchor mis-pricing & `SC_MODE_CONSTANT` in bounded-error modes — ✅ fixed in `LPCodec0`:**
    - `DeltaPolicy::Auto` estimates `next_u`'s future bit cost after first-order differentiation along Pass `p + 1`, and `SC_MODE_CONSTANT` checks post-mapped valid values so flat `BitRound` / `UniformQuant` blocks emit constant headers.
-4. **Verus-readiness idioms remaining for `LPC1`:**
-   - Non-recursive `nbits > 56` splits (`write_bits_le56` / `read_bits_le56`) are in place; before freezing `LPC1`, replace remaining iterator/closure chains (`iter().product()`, `zip().filter()`) in core decode/encode paths with explicit `while` loops and factor `UniformQuant` (which executes `(val as f64) * step`) outside the verified integer/bit-exact core so the TCB contains zero hardware FPU instructions.
+4. **Verus-readiness idioms remaining for `LPCodec1`:**
+   - Non-recursive `nbits > 56` splits (`write_bits_le56` / `read_bits_le56`) are in place; before freezing `LPCodec1`, replace remaining iterator/closure chains (`iter().product()`, `zip().filter()`) in core decode/encode paths with explicit `while` loops and factor `UniformQuant` (which executes `(val as f64) * step`) outside the verified integer/bit-exact core so the TCB contains zero hardware FPU instructions.
 
 ### 8.2 Algorithmic & Format Ablations on Corpus Outliers
 
@@ -310,9 +310,9 @@ Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162
 4. **Extended delta-coded per-slice $k$ (`FirstAxis` & `LastAxis`, `MAX_PER_SLICE_K = 256`) — ✅ implemented & validated:**
    - Allowing per-slice `k[c]` on either the layer's trailing axis (`LastAxis`) or leading axis (`FirstAxis`) up to 256 slices — with `k[c] - k[c - 1]` delta-coded via `subexp(k = 1)` — captures heterogeneous variance along spectral/vertical/range-gate axes placed first by `GreedyForward` without inflating header overhead.
    - **Result:** Lifts `tropomi_co_ak_3d` `2.65x` $\to$ **`2.76x`**, `aviris_cuprite_3d` `2.23x` $\to$ **`2.30x`**, `jason3_waveforms_2d` `2.06x` $\to$ **`2.14x`**, and `sentinel2_l2a_4d` `1.92x` $\to$ **`1.94x`**.
-5. **Header entropy-coding audit (`lpcomp-bench --mode headers`) — ✅ verified tight:**
-   - Across all 30 datasets (162.5 MB uncompressed, ~71.7 MB compressed), **all non-payload headers combined total `101.85 KB` (`0.14%` of compressed size)** at `sc = 16384` (Chunk `1.1 KB`, Mode/Bg `3.0 KB`, Float `3.5 KB`, Corner `10.7 KB`, delta-coded `KHdr` `41.8 KB`, subexp `Pass` coefs `44.0 KB`), and only `0.46%` even at `4×` smaller `sc = 4096`. Further header entropy coding (e.g., varint chunk shapes or biased Q4 tables) would save $< 0.03\%$ while complicating `spec.rs` and Verus proofs; the main `LPC1` header simplification is simply dropping `LPC0`'s 17 research-flag bits.
-6. **Benchmark harness fidelity (`lpcomp-bench/src/baselines.rs`) — ✅ fixed:**
+5. **Header entropy-coding audit (`lpcodec-bench --mode headers`) — ✅ verified tight:**
+   - Across all 30 datasets (162.5 MB uncompressed, ~71.7 MB compressed), **all non-payload headers combined total `101.85 KB` (`0.14%` of compressed size)** at `sc = 16384` (Chunk `1.1 KB`, Mode/Bg `3.0 KB`, Float `3.5 KB`, Corner `10.7 KB`, delta-coded `KHdr` `41.8 KB`, subexp `Pass` coefs `44.0 KB`), and only `0.46%` even at `4×` smaller `sc = 4096`. Further header entropy coding (e.g., varint chunk shapes or biased Q4 tables) would save $< 0.03\%$ while complicating `spec.rs` and Verus proofs; the main `LPCodec1` header simplification is simply dropping `LPCodec0`'s 17 research-flag bits.
+6. **Benchmark harness fidelity (`lpcodec-bench/src/baselines.rs`) — ✅ fixed:**
    - Updated `bit_shuffle` to standard Blosc/Zarr 8 KiB-blocked MSB-first bitplanes and added round-trip-verified `bit_unshuffle` to decode timing.
 
 ### 8.3 Pre-Freeze Simplifications Confirmed by Ablation Data
@@ -320,9 +320,9 @@ Corpus-wide runs of [crates/lpcomp](./crates/lpcomp) across all 30 datasets (162
 - **`coef_shift = Q4` (`COEF_DIVISOR = 16`) is now the default** and consistently outperforms `Q5`, `Q6`, and `Q8` (`2.189x` / `2.762x` vs. `2.186x` / `2.756x` at `Q8`) while keeping fixed-point products narrower and coefficient headers smaller.
 - **`ShadowMode::ZeroReset` is now the default**: across all 18 `nodata` datasets it matches or outperforms `FreeRunDamped` and `FreeRunKalman` on 17/18 arrays (`hls_s30_fmask_3d` `10.13x` vs `10.05x`, `cmip6_ocean_thetao_bitround_4d` `11.05x`, `hls_s30_sits_clear_4d` `3.61x` vs `3.60x`) while eliminating `i128` divisions in `DeltaAr2State` / `Ar2State` and lifting aggregate decode throughput from `84.1` $\to$ `91.1 MB/s`.
 
-### 8.4 Kalman Filter Track — Closed for `LPC1` (Reproducible in `LPC0` / `lpcomp-lab`)
+### 8.4 Kalman Filter Track — Closed for `LPCodec1` (Reproducible in `LPCodec0` / `lpcodec-lab`)
 
-Both Kalman state-space extensions were implemented, bit-exact verified across all 30 datasets (162.5 MB), and evaluated via `lpcomp-bench --mode ablations` and `lpcomp-bench --mode kalman` (preserved in `LPC0` / future `lpcomp-lab` for tech-report reproducibility):
+Both Kalman state-space extensions were implemented, bit-exact verified across all 30 datasets (162.5 MB), and evaluated via `lpcodec-bench --mode ablations` and `lpcodec-bench --mode kalman` (preserved in `LPCodec0` / future `lpcodec-lab` for tech-report reproducibility):
 
 1. **Missing-data / gap Kalman (`ShadowMode::FreeRunDamped`, `ShadowMode::FreeRunKalman`):**
    - Open-loop state propagation ($K_t = 0$) through `nodata` gaps, gap-scaled delta re-entry damping (`residual / (gap + 1)`), and closed-form causal AR(2) Kalman back-smoothing on `Ar2State` (`gap == 1` and stationary $\rho_1 = c_1 / (D - c_2)$ for `gap >= 2`).
@@ -334,11 +334,11 @@ Both Kalman state-space extensions were implemented, bit-exact verified across a
      - `AR2(Q4)` baseline: `2.196x` weighted / `2.774x` geomean (`24.1` enc / `89.9` dec MB/s).
      - `MA1(Q4)`: `2.206x` weighted (**`-0.48%` bytes**) / `2.793x` geomean (`8.1` enc / `87.2` dec MB/s). Zero regressions across all 30 arrays; clearest gains where i.i.d. quantization/thermal noise sits on a smooth field (`hls_s30_fmask_3d` `-8.21%`, `cmip6_ocean_thetao_bitround_4d` `-1.87%`, `aviris_cuprite_3d` `-1.56%`, `openneuro_mri_t1w_3d` `-1.49%`, `openneuro_fmri_bold_4d` `-1.03%`, `goes18_abi_radm_4d` `-0.86%`, `janelia_fibsem_3d` `-0.72%`), negligible on noisy SAR (`sentinel1_rtc_4d` `-0.07%`) and confocal (`cells3d_confocal_4d` `-0.30%`).
      - `MA2(Q4)`: `2.206x` weighted (**`0.00%`** incremental gain over `MA1(Q4)`). `MA1(Q6)`: `2.204x` (slightly worse than `Q4`).
-   - **Decision:** Close the Kalman track for `LPC1`. Because the multi-dimensional cascade already exploits neighboring axes and Q4 AR(2) on deltas captures most short-lag spectral roll-off, `-0.48%` total size savings does not justify the `3×` encoder slowdown and extra wire/inner-loop state in `LPC1`. Keep `LPC1` on pure Q4 `AR(2)` + `ZeroReset`, and retain `KalmanMaMode` + `--mode kalman` in `LPC0` / `lpcomp-lab` for reproducibility and tech-report evaluation.
+   - **Decision:** Close the Kalman track for `LPCodec1`. Because the multi-dimensional cascade already exploits neighboring axes and Q4 AR(2) on deltas captures most short-lag spectral roll-off, `-0.48%` total size savings does not justify the `3×` encoder slowdown and extra wire/inner-loop state in `LPCodec1`. Keep `LPCodec1` on pure Q4 `AR(2)` + `ZeroReset`, and retain `KalmanMaMode` + `--mode kalman` in `LPCodec0` / `lpcodec-lab` for reproducibility and tech-report evaluation.
 
-### 8.5 Entropy Coder Ablation (`lpcomp-bench --mode entropy`, 58.1M Residuals Across 30 Datasets)
+### 8.5 Entropy Coder Ablation (`lpcodec-bench --mode entropy`, 58.1M Residuals Across 30 Datasets)
 
-Evaluated 7 entropy coders and information-theoretic bounds on the **exact** residual groups produced by LPComp across all 30 datasets (162.5 MB) in `crates/lpcomp-lab/src/entropy_eval.rs`:
+Evaluated 7 entropy coders and information-theoretic bounds on the **exact** residual groups produced by LPCodec across all 30 datasets (162.5 MB) in `crates/lpcodec-lab/src/entropy_eval.rs`:
 
 | Entropy Coder | Weighted Ratio | Geomean Ratio | Bytes vs. `Subexp` | Notes |
 | :--- | :---: | :---: | :---: | :--- |
@@ -353,13 +353,13 @@ Evaluated 7 entropy coders and information-theoretic bounds on the **exact** res
 
 *(Note: naive plug-in `FullH0` over small float32 groups suffers severe finite-sample bias when $M \ll 2^{24}$; on well-sampled integer datasets such as `janelia_fibsem_3d`, `tessera_embeddings_4d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t1w_3d`, `goes18_abi_radm_4d`, and `cmip6_bitround`, the 1-bit `Subexp`/`Rice+Esc` hybrid sits within `0.07–0.25` bits/sample of theoretical zero-order Shannon entropy $H_0$.)*
 
-- **Decision:** Adopted the **1-bit per-layer `Subexp(k)` / `Rice(k)+Esc` (`RICE_ESCAPE_CAP = 16 = 2^4`) hybrid** in the draft `LPC1` candidate (`crates/lpcomp`, not yet frozen). Because `q = z >> k < 16` depends **solely on the top 4 bits** of `z` (leading `1` + 3-bit mantissa) and `signed_bit_depth(x) == unsigned_bit_depth(zigzag(x))`, a single floating-point-binned `(exponent, 3-bit mantissa)` histogram (`DualEntropyHist`: 48 bins for 8-bit, 112 for 16-bit, 240 for 32-bit, 496 for 64-bit, bounded by `max_bin`) yields **100% exact global optimal `k` for both `Subexp(k)` and `Rice(k)+Esc` in a single sample pass** (`O(max_d)` solve, zero second scan). Verified across all 30 datasets (162.5 MB, 100% bit-exact): lifts `LPC1` to **`2.24x` weighted / `2.83x` geomean** (`2.33x` / `2.82x` on the 27 Pco-shared datasets, `jason3_altitude_1d` `13.09x`, 30/30 equal or better than `LPC0`, zero lookup tables, zero divisions) while lifting throughput to **`25.8–28.3` enc / `105.7` dec MB/s** (`+8%` faster decode than `Subexp`-only!).
+- **Decision:** Adopted the **1-bit per-layer `Subexp(k)` / `Rice(k)+Esc` (`RICE_ESCAPE_CAP = 16 = 2^4`) hybrid** in the draft `LPCodec1` candidate (`crates/lpcodec`, not yet frozen). Because `q = z >> k < 16` depends **solely on the top 4 bits** of `z` (leading `1` + 3-bit mantissa) and `signed_bit_depth(x) == unsigned_bit_depth(zigzag(x))`, a single floating-point-binned `(exponent, 3-bit mantissa)` histogram (`DualEntropyHist`: 48 bins for 8-bit, 112 for 16-bit, 240 for 32-bit, 496 for 64-bit, bounded by `max_bin`) yields **100% exact global optimal `k` for both `Subexp(k)` and `Rice(k)+Esc` in a single sample pass** (`O(max_d)` solve, zero second scan). Verified across all 30 datasets (162.5 MB, 100% bit-exact): lifts `LPCodec1` to **`2.24x` weighted / `2.83x` geomean** (`2.33x` / `2.82x` on the 27 Pco-shared datasets, `jason3_altitude_1d` `13.09x`, 30/30 equal or better than `LPCodec0`, zero lookup tables, zero divisions) while lifting throughput to **`25.8–28.3` enc / `105.7` dec MB/s** (`+8%` faster decode than `Subexp`-only!).
 
-### 8.6 Pair-Coding & Partitioned-$k$ (`TileK`) Ablations — Closed for `LPC1` (Archived in `lpcomp-lab` & Pareto Plots)
+### 8.6 Pair-Coding & Partitioned-$k$ (`TileK`) Ablations — Closed for `LPCodec1` (Archived in `lpcodec-lab` & Pareto Plots)
 
 1. **Pairwise entropy coding of adjacent residuals (`--mode pairs`, synthetic Gaussian/Laplace + 58.1M corpus residuals):**
-   - Pure marginal discretization savings over `LPC1` are small on typical continuous-scale scientific residuals ($\sigma \ge 2$): table-free half-bit pair-packed Rice saves `-0.16%`, $L_1$-diamond pair-sum Rice `-0.07%`, Morton 2D `Subexp` `-0.00%`, and even a zero-header 2D pair Huffman trained on $P(q_0)P(q_1)$ saves only `-0.63%` (`-0.25%` beyond 1D `Q1D_Huff`). Only sub-1-bit regimes ($\sigma \le 0.7$) show large pair gains, where `sparse_zero` RLC already covers sparse layers.
+   - Pure marginal discretization savings over `LPCodec1` are small on typical continuous-scale scientific residuals ($\sigma \ge 2$): table-free half-bit pair-packed Rice saves `-0.16%`, $L_1$-diamond pair-sum Rice `-0.07%`, Morton 2D `Subexp` `-0.00%`, and even a zero-header 2D pair Huffman trained on $P(q_0)P(q_1)$ saves only `-0.63%` (`-0.25%` beyond 1D `Q1D_Huff`). Only sub-1-bit regimes ($\sigma \le 0.7$) show large pair gains, where `sparse_zero` RLC already covers sparse layers.
    - Adjacent-pair mutual information (`Q2D_Joint - Q1D_H0 = -0.91%`, Miller–Madow bias-corrected) reflects local variance clustering rather than marginal discretization.
 2. **Partitioned-$k$ / ND `TileK(64)` (`--mode partition`, `--mode pareto`, `docs/images/pareto/*.png`):**
    - Evaluated 1D flat `BlockK` (`-0.16%`), slice-nested `BlockK` (`-0.30%`), and ND spatial sub-sub-tiles `TileK(64)` (`-0.45%` weighted, `2.237x -> 2.246x`, `2.826x -> 2.848x`, up to `-4.2%` on patchy scenes like `jason3_waveforms_2d` and `goes18_abi_rrqpe_3d`) alongside an end-to-end 32-point Pareto sweep ([pareto_results.json](./docs/experiments/pareto_results.json), [scripts/plot_pareto.py](./scripts/plot_pareto.py)).
-   - **Decision:** Dropped `TileK(64)` from draft `LPC1` (retained in `lpcomp-lab` `--mode partition` and Pareto archive for tech-report comparison). Keeping `LPC1` on `Single`/`FirstAxis`/`LastAxis` preserves strictly contiguous inner decode loops, faster single-threaded throughput (`28.3` enc / `104.8` dec MB/s at `Fast`, `25.8` enc / `105.7` dec MB/s at `Default`, `15.8` enc / `105.7` dec MB/s at `Best`), and a smaller Verus proof surface.
+   - **Decision:** Dropped `TileK(64)` from draft `LPCodec1` (retained in `lpcodec-lab` `--mode partition` and Pareto archive for tech-report comparison). Keeping `LPCodec1` on `Single`/`FirstAxis`/`LastAxis` preserves strictly contiguous inner decode loops, faster single-threaded throughput (`28.3` enc / `104.8` dec MB/s at `Fast`, `25.8` enc / `105.7` dec MB/s at `Default`, `15.8` enc / `105.7` dec MB/s at `Best`), and a smaller Verus proof surface.

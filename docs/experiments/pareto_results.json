@@ -4267,7 +4267,7 @@
   },
   {
     "id": "effort_fast",
-    "label": "LPC1 Fast (GCorr, no TileK)",
+    "label": "LPCodec1 Fast (GCorr, no TileK)",
     "group": "effort",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -4555,7 +4555,7 @@
   },
   {
     "id": "effort_fast_tilek",
-    "label": "LPC1 Fast + TileK(64)",
+    "label": "LPCodec1 Fast + TileK(64)",
     "group": "effort",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -4843,7 +4843,7 @@
   },
   {
     "id": "effort_best",
-    "label": "LPC1 Best (Exhaustive)",
+    "label": "LPCodec1 Best (Exhaustive)",
     "group": "effort",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -7147,7 +7147,7 @@
   },
   {
     "id": "sc_4096",
-    "label": "LPC1 sc=4096",
+    "label": "LPCodec1 sc=4096",
     "group": "subchunk",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -7435,7 +7435,7 @@
   },
   {
     "id": "sc_8192",
-    "label": "LPC1 sc=8192",
+    "label": "LPCodec1 sc=8192",
     "group": "subchunk",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -7723,7 +7723,7 @@
   },
   {
     "id": "sc_32768",
-    "label": "LPC1 sc=32768",
+    "label": "LPCodec1 sc=32768",
     "group": "subchunk",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -8011,7 +8011,7 @@
   },
   {
     "id": "sc_65536",
-    "label": "LPC1 sc=65536",
+    "label": "LPCodec1 sc=65536",
     "group": "subchunk",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -8299,7 +8299,7 @@
   },
   {
     "id": "alt_q8",
-    "label": "Alt: LPC0 Q8 coefs",
+    "label": "Alt: LPCodec0 Q8 coefs",
     "group": "rejected",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -8587,7 +8587,7 @@
   },
   {
     "id": "alt_freerun_kalman",
-    "label": "Alt: LPC0 FreeRunKalman",
+    "label": "Alt: LPCodec0 FreeRunKalman",
     "group": "rejected",
     "n_datasets": 30,
     "raw_bytes": 162459968,
@@ -8875,7 +8875,7 @@
   },
   {
     "id": "alt_kalman_ma1",
-    "label": "Alt: LPC0 Kalman MA1(Q4)",
+    "label": "Alt: LPCodec0 Kalman MA1(Q4)",
     "group": "rejected",
     "n_datasets": 30,
     "raw_bytes": 162459968,

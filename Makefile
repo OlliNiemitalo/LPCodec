@@ -3,19 +3,19 @@ CXXFLAGS := -std=c++11 -O3 -Wall -Wextra -Isrc
 
 .PHONY: all test clean
 
-all: unittest liblpcomp-encoder.o liblpcomp-decoder.o
+all: unittest liblpcodec-encoder.o liblpcodec-decoder.o
 
-unittest: test/unittest.cpp liblpcomp-encoder.o liblpcomp-decoder.o src/lpcomp-core.hpp src/liblpcomp-encoder.h src/liblpcomp-decoder.h
-	$(CXX) $(CXXFLAGS) -o unittest test/unittest.cpp liblpcomp-encoder.o liblpcomp-decoder.o -lm
+unittest: test/unittest.cpp liblpcodec-encoder.o liblpcodec-decoder.o src/lpcodec-core.hpp src/liblpcodec-encoder.h src/liblpcodec-decoder.h
+	$(CXX) $(CXXFLAGS) -o unittest test/unittest.cpp liblpcodec-encoder.o liblpcodec-decoder.o -lm
 
-liblpcomp-encoder.o: src/liblpcomp-encoder.cpp src/liblpcomp-encoder.h src/lpcomp-core.hpp
-	$(CXX) $(CXXFLAGS) -c -o liblpcomp-encoder.o src/liblpcomp-encoder.cpp
+liblpcodec-encoder.o: src/liblpcodec-encoder.cpp src/liblpcodec-encoder.h src/lpcodec-core.hpp
+	$(CXX) $(CXXFLAGS) -c -o liblpcodec-encoder.o src/liblpcodec-encoder.cpp
 
-liblpcomp-decoder.o: src/liblpcomp-decoder.cpp src/liblpcomp-decoder.h src/lpcomp-core.hpp
-	$(CXX) $(CXXFLAGS) -c -o liblpcomp-decoder.o src/liblpcomp-decoder.cpp
+liblpcodec-decoder.o: src/liblpcodec-decoder.cpp src/liblpcodec-decoder.h src/lpcodec-core.hpp
+	$(CXX) $(CXXFLAGS) -c -o liblpcodec-decoder.o src/liblpcodec-decoder.cpp
 
 test: unittest
 	./unittest
 
 clean:
-	-rm -f unittest liblpcomp-encoder.o liblpcomp-decoder.o
+	-rm -f unittest liblpcodec-encoder.o liblpcodec-decoder.o

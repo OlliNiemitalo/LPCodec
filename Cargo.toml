@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/lpcomp",
-    "crates/lpcomp-lab",
-    "crates/lpcomp-bench",
+    "crates/lpcodec",
+    "crates/lpcodec-lab",
+    "crates/lpcodec-bench",
 ]
 
 [workspace.package]

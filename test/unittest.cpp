@@ -1,4 +1,4 @@
-// Unit tests for lpcomp-core.hpp and C wrapper library.
+// Unit tests for lpcodec-core.hpp and C wrapper library.
 
 #include <climits>
 #include <cmath>
@@ -8,11 +8,11 @@
 #include <cstring>
 #include <vector>
 
-#include "lpcomp-core.hpp"
-#include "liblpcomp-encoder.h"
-#include "liblpcomp-decoder.h"
+#include "lpcodec-core.hpp"
+#include "liblpcodec-encoder.h"
+#include "liblpcodec-decoder.h"
 
-using namespace lpcomp;
+using namespace lpcodec;
 
 static size_t totalExpGolombLikeNumBits16(const size_t *bitDepthCounts, int expGolombLikeParameter) {
   size_t numBits = 0;
@@ -182,7 +182,7 @@ static bool testResidualParameterReadWrite() {
   return true;
 }
 
-static bool verifyRoundTrip(LPCompEncoder &encoder, LPCompDecoder &decoder,
+static bool verifyRoundTrip(LPCodecEncoder &encoder, LPCodecDecoder &decoder,
                             const std::vector<int16_t> &src, size_t numRows, size_t numCols,
                             const char *label, size_t *outBytes = nullptr) {
   size_t maxBytes = maxEncodedBytes(numRows, numCols);
@@ -233,8 +233,8 @@ static bool verifyRoundTrip(LPCompEncoder &encoder, LPCompDecoder &decoder,
 }
 
 static bool testChunkShapesAndEdgeCasesForCols(size_t numCols) {
-  LPCompEncoder encoder;
-  LPCompDecoder decoder;
+  LPCodecEncoder encoder;
+  LPCodecDecoder decoder;
 
   const size_t rowCounts[] = {0, 1, 2, 3, 4, 5, 7, 16, 60, 121, 256, 1024, 4096};
   for (size_t numRows : rowCounts) {
@@ -305,8 +305,8 @@ static bool testChunkShapesAndEdgeCases() {
 }
 
 static bool testRandomizedChunks() {
-  LPCompEncoder encoder;
-  LPCompDecoder decoder;
+  LPCodecEncoder encoder;
+  LPCodecDecoder decoder;
   const size_t rowCounts[] = {3, 4, 15, 60, 121, 512, 2048};
   const size_t colCounts[] = {1, 2, 3, 4};
 
@@ -419,13 +419,13 @@ static bool testErrorHandlingAndCWrapper() {
       }
     }
 
-    size_t maxBytes = lpcomp_max_encoded_bytes(numRows, numCols);
+    size_t maxBytes = lpcodec_max_encoded_bytes(numRows, numCols);
     std::vector<uint8_t> encoded(maxBytes, 0);
     size_t bits = 0;
-    size_t nbytes = lpcomp_encode(src.data(), numRows, numCols, encoded.data(), &bits);
+    size_t nbytes = lpcodec_encode(src.data(), numRows, numCols, encoded.data(), &bits);
 
     size_t headerRows = 0, headerCols = 0;
-    if (!lpcomp_decoded_shape(encoded.data(), nbytes, &headerRows, &headerCols) ||
+    if (!lpcodec_decoded_shape(encoded.data(), nbytes, &headerRows, &headerCols) ||
         headerRows != numRows || headerCols != numCols) {
       std::printf("FAIL C wrapper decoded shape (cols=%zu)\n", numCols);
       return false;
@@ -434,24 +434,24 @@ static bool testErrorHandlingAndCWrapper() {
     // Output buffer too small should fail.
     std::vector<int16_t> smallDst(numRows * numCols - 1, 0);
     size_t decodedRows = 0, decodedCols = 0;
-    if (lpcomp_decode(encoded.data(), nbytes, smallDst.data(), smallDst.size(), &decodedRows, &decodedCols) != 0) {
+    if (lpcodec_decode(encoded.data(), nbytes, smallDst.data(), smallDst.size(), &decodedRows, &decodedCols) != 0) {
       std::printf("FAIL C wrapper should reject too-small dst buffer (cols=%zu)\n", numCols);
       return false;
     }
 
     // Truncated input should fail.
     std::vector<int16_t> dst(numRows * numCols, 0);
-    if (lpcomp_decode(encoded.data(), 7, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
+    if (lpcodec_decode(encoded.data(), 7, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
       std::printf("FAIL C wrapper should reject 7-byte input (cols=%zu)\n", numCols);
       return false;
     }
-    if (nbytes > 9 && lpcomp_decode(encoded.data(), nbytes / 2, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
+    if (nbytes > 9 && lpcodec_decode(encoded.data(), nbytes / 2, dst.data(), dst.size(), &decodedRows, &decodedCols) != 0) {
       std::printf("FAIL C wrapper should reject truncated input (cols=%zu)\n", numCols);
       return false;
     }
 
     // Valid decode should succeed and match exactly.
-    if (lpcomp_decode(encoded.data(), nbytes, dst.data(), dst.size(), &decodedRows, &decodedCols) != 1 ||
+    if (lpcodec_decode(encoded.data(), nbytes, dst.data(), dst.size(), &decodedRows, &decodedCols) != 1 ||
         decodedRows != numRows || decodedCols != numCols) {
       std::printf("FAIL C wrapper valid decode (cols=%zu)\n", numCols);
       return false;

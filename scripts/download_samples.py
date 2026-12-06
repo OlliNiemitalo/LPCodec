@@ -41,7 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import netCDF4
 import numpy as np
 
-USER_AGENT = "lpcomp-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcomp)"
+USER_AGENT = "lpcodec-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcodec)"
 DEFAULT_CHECKSUMS_PATH = Path(__file__).resolve().parent / "sample_checksums.json"
 DEFAULT_SOURCES_PATH = Path(__file__).resolve().parent / "sample_sources.json"
 PINNED_SOURCES: Dict[str, Any] = json.loads(DEFAULT_SOURCES_PATH.read_text(encoding="utf-8"))
