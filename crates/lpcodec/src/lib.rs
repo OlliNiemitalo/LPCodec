@@ -15,7 +15,10 @@ pub mod predictor;
 pub mod quant;
 pub mod subexp;
 
-pub use decoder::{ChunkDirectory, DecodedArray, MAGIC, decode_array, decode_one_subchunk, parse_chunk_directory};
+pub use decoder::{
+    ChunkDirectory, DecodedArray, MAGIC, decode_array, decode_one_subchunk, parse_chunk_directory,
+    parse_chunk_directory_prefix,
+};
 pub use dtype::{Dtype, NodataValue};
 pub use error::LpcodecError;
 pub use nd::{

@@ -2426,12 +2426,55 @@ pub open spec fn shape_product_checked_spec(_s: Seq<usize>) -> Option<usize> {
 }
 
 /// Parse and validate an `LPCodecD` chunk header and byte-aligned sub-chunk length directory
-/// without allocating element output buffers (also enables Zarr `decode_partial`).
+/// without allocating element output buffers.
 ///
 /// Formally verified 100% panic-free and overflow-free on arbitrary untrusted byte slices!
 pub fn parse_chunk_directory(
     encoded: &[u8],
     max_elements: usize,
+) -> (res: Result<ChunkDirectory, LpcodecError>)
+    ensures
+        match res {
+            Ok(dir) => {
+                dir.num_elems <= max_elements
+                && dir.plan.wf(dir.shape@.len())
+                && dir.sc_shape@.len() == dir.shape@.len()
+                && dir.data_offset <= encoded@.len()
+            }
+            Err(_) => true,
+        },
+{
+    parse_chunk_directory_inner(encoded, max_elements, true)
+}
+
+/// Parse an `LPCodecD` chunk header and sub-chunk directory from a leading prefix slice
+/// (without requiring the sub-chunk payload bytes to be present in `prefix`).
+///
+/// Enables Zarr v3 `partial_decode` to fetch only the directory prefix in one range request,
+/// then fetch only the intersecting sub-chunk byte ranges in a second batched range request.
+/// When `dir.sc_lens.len() == 1`, `dir.sc_lens[0] == 0` indicates "to end of chunk".
+pub fn parse_chunk_directory_prefix(
+    prefix: &[u8],
+    max_elements: usize,
+) -> (res: Result<ChunkDirectory, LpcodecError>)
+    ensures
+        match res {
+            Ok(dir) => {
+                dir.num_elems <= max_elements
+                && dir.plan.wf(dir.shape@.len())
+                && dir.sc_shape@.len() == dir.shape@.len()
+                && dir.data_offset <= prefix@.len()
+            }
+            Err(_) => true,
+        },
+{
+    parse_chunk_directory_inner(prefix, max_elements, false)
+}
+
+fn parse_chunk_directory_inner(
+    encoded: &[u8],
+    max_elements: usize,
+    require_full_payload: bool,
 ) -> (res: Result<ChunkDirectory, LpcodecError>)
     ensures
         match res {
@@ -2651,11 +2694,15 @@ pub fn parse_chunk_directory(
     let mut off = reader.align_to_byte_offset()?;
 
     let sc_lens: Vec<usize> = if num_subchunks == 1 {
-        if off >= encoded.len() {
-            return Err(LpcodecError::TruncatedInput);
-        }
         let mut single: Vec<usize> = Vec::with_capacity(1);
-        single.push(encoded.len() - off);
+        if require_full_payload {
+            if off >= encoded.len() {
+                return Err(LpcodecError::TruncatedInput);
+            }
+            single.push(encoded.len() - off);
+        } else {
+            single.push(0);
+        }
         single
     } else {
         let entry_w: usize = if use_u32_lens { 4 } else { 2 };
@@ -2711,7 +2758,7 @@ pub fn parse_chunk_directory(
             lens.push(len);
             si += 1;
         }
-        if payload_sum > encoded.len() - dir_end {
+        if require_full_payload && payload_sum > encoded.len() - dir_end {
             return Err(LpcodecError::TruncatedInput);
         }
         off = dir_end;

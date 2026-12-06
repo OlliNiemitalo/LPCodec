@@ -4,6 +4,7 @@ members = [
     "crates/lpcodec",
     "crates/lpcodec-lab",
     "crates/lpcodec-bench",
+    "crates/lpcodec-zarrs",
 ]
 
 [workspace.package]
