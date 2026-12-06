@@ -8,31 +8,31 @@ LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D
 
 Each input chunk is a C-contiguous `int16` buffer of shape $(N, C) = (\text{num\_rows}, \text{num\_cols})$ with elements $s[i, c]$ for $0 \le i < N$, $0 \le c < C$ ($N, C \le 2^{32}-1$). Encoding runs in a single pass over the chunk:
 
-1. **First-order delta transform (along axis 0)**: Each column $c$ is differentiated along axis 0 (rows) using wrapping 16-bit two's-complement arithmetic:
-   - $x[0, c] = s[0, c]$, $x[i, c] = (s[i, c] - s[i-1, c]) \bmod 2^{16}$ for $i \ge 1$
+1. **Anchor + first-order delta transform (along axis 0)**: Each column $c$ stores its initial anchor $s[0, c]$ separately from the LP and computes wrapping 16-bit first differences:
+   - $x[k, c] = (s[k+1, c] - s[k, c]) \bmod 2^{16}$ for $0 \le k < N - 1$
 
 2. **Chained 2nd-order linear prediction**:
-   - Column $0$ is predicted independently from its two previous delta values along axis 0:
-     $$\hat{x}[i, 0] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,0} x[i-1, 0] + c_{2,0} x[i-2, 0] + 8}{16} \right\rfloor\right)$$
-   - Each subsequent column $c \ge 1$ is predicted from its two previous delta values along axis 0 and the current-row delta value of column $c - 1$ (axis 1):
-     $$\hat{x}[i, c] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,c} x[i-1, c] + c_{2,c} x[i-2, c] + d_{0,c} x[i, c-1] + 8}{16} \right\rfloor\right)$$
-   - Correlation sums over $0 \le j < N - 2$ are accumulated in 64-bit integer arithmetic and the resulting $2 \times 2$ (column $0$) and $3 \times 3$ (columns $c \ge 1$) normal equations are solved in `double` precision.
+   - Column $0$ is predicted independently from its two previous deltas along axis 0:
+     $$\hat{x}[k, 0] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,0} x[k-1, 0] + c_{2,0} x[k-2, 0] + 8}{16} \right\rfloor\right)$$
+   - Each subsequent column $c \ge 1$ is predicted from its two previous deltas along axis 0 and the current-row delta of column $c - 1$ (axis 1):
+     $$\hat{x}[k, c] = \operatorname{sat}_{16}\!\left(\left\lfloor \frac{c_{1,c} x[k-1, c] + c_{2,c} x[k-2, c] + d_{0,c} x[k, c-1] + 8}{16} \right\rfloor\right)$$
+   - Correlation sums over $0 \le j < N - 3$ are accumulated in 64-bit integer arithmetic and the resulting $2 \times 2$ (column $0$) and $3 \times 3$ (columns $c \ge 1$) normal equations are solved in `double` precision.
    - Each recursive predictor pair $(c_{1,c}, c_{2,c})$ is stabilized by reciprocating any poles outside the unit circle (following [arXiv:2502.12300v1, Appendix A1](https://arxiv.org/html/2502.12300v1#A1)) before quantizing to Q4 fixed-point integers (`COEF_DIVISOR = 16`).
 
 3. **Residual entropy coding**:
-   - Wrapping 16-bit residuals $r[i, c] = (x[i, c] - \hat{x}[i, c]) \bmod 2^{16}$ are coded with a signed Exp-Golomb-like code parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
+   - Wrapping 16-bit residuals $r[k, c] = (x[k, c] - \hat{x}[k, c]) \bmod 2^{16}$ ($2 \le k < N - 1$) are coded with a signed Exp-Golomb-like code parameterized by a per-column base bit depth $k_c \in \{7, \dots, 15\}$.
    - For each column, the exact bit-optimal $k_c$ is selected from its residual bit-depth histogram.
-   - Warmup values ($x[0, c], x[1, c]$ for each column) are coded with $k = 14$, and biased quantized coefficients ($c_{1,c} - 4$, $c_{2,c} + 8$, and $d_{0,c} - 8$ for $c \ge 1$) are coded with $k = 3$.
+   - Per-column anchors ($s[0, c]$) and warmup deltas ($x[0, c], x[1, c]$) are coded with $k = 14$, and biased quantized coefficients ($c_{1,c} - 4$, $c_{2,c} + 8$, and $d_{0,c} - 8$ for $c \ge 1$) are coded with $k = 3$.
 
 4. **Raw fallback**:
-   - If the linear-prediction encoding is larger than uncompressed `int16` elements (or when $C = 0$ or $N \le 2$), the encoder emits the raw C-contiguous `int16` elements instead.
+   - If the linear-prediction encoding is larger than uncompressed `int16` elements (or when $C = 0$ or $N \le 3$), the encoder emits the raw C-contiguous `int16` elements instead.
    - This guarantees a strict upper bound on encoded buffer size of $\lceil (65 + 16NC) / 8 \rceil = 9 + 2NC$ bytes.
 
-Decoding reverses the bitstream, prediction, and wrapping delta steps in $O(C)$ working memory (independent of $N$).
+Decoding reverses the bitstream, prediction, and cumulative delta sum in $O(C)$ working memory (independent of $N$).
 
 ## Derivation of Bit-Optimal $k$ Selection
 
-Let $M = N - 2$ be the number of residuals in a column, and let $b \in \{k_{\min}, \dots, 16\}$ with $k_{\min} = 7$ be each residual's clamped signed bit depth (the smallest $b \ge k_{\min}$ such that the residual lies in $[-2^{b-1}, 2^{b-1}-1]$). Let $n_b$ be the histogram count of residuals with clamped bit depth $b$, so $\sum_{b=k_{\min}}^{16} n_b = M$.
+Let $M = N - 3$ be the number of residuals in a column, and let $b \in \{k_{\min}, \dots, 16\}$ with $k_{\min} = 7$ be each residual's clamped signed bit depth (the smallest $b \ge k_{\min}$ such that the residual lies in $[-2^{b-1}, 2^{b-1}-1]$). Let $n_b$ be the histogram count of residuals with clamped bit depth $b$, so $\sum_{b=k_{\min}}^{16} n_b = M$.
 
 For a base parameter $k \in \{k_{\min}, \dots, 15\}$, the Exp-Golomb-like code length $\ell(b, k)$ of a residual of bit depth $b$ is:
 
@@ -62,11 +62,11 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 2. `num_cols` (32 bits, unsigned big-endian): chunk width / channel count $C$ along axis 1.
 3. `mode` (1 bit):
    - `0` (`MODE_LP`):
-     - For each column $c = 0, \dots, C-1$: warmup values `x[0, c]`, `x[1, c]` (Exp-Golomb-like, $k = 14$)
+     - For each column $c = 0, \dots, C-1$: anchor `s[0, c]` and warmup deltas `x[0, c]`, `x[1, c]` (Exp-Golomb-like, $k = 14$)
      - For each column $c = 0, \dots, C-1$:
        - Residual parameter $k_c \in \{7, \dots, 15\}$ (reverse-unary, 1–8 bits)
        - Coefficients `c1_c - 4`, `c2_c + 8` (Exp-Golomb-like, $k = 3$), plus `d0_c - 8` (Exp-Golomb-like, $k = 3$) for $c \ge 1$
-     - For $i = 2, \dots, N-1$: C-contiguous row of residuals `r[i, 0], ..., r[i, C-1]` (each with parameter $k_c$)
+     - For $k = 2, \dots, N-2$: C-contiguous row of residuals `r[k, 0], ..., r[k, C-1]` (each with parameter $k_c$)
    - `1` (`MODE_RAW`):
      - For $i = 0, \dots, N-1$ and $c = 0, \dots, C-1$: raw 16-bit `s[i, c]`
 
@@ -84,6 +84,13 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 ```sh
 make test
 ```
+
+## Roadmap
+
+1. Finalize the compression method and support general multi-dimensional integer and floating-point (lossless up to rounding) dtypes.
+2. Port the codec to Rust.
+3. Formally verify lossless reversibility (`decode(encode(x)) == x`).
+4. Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs).
 
 ## License
 

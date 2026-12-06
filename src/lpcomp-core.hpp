@@ -34,8 +34,8 @@ const int D0_MIN = -4096;
 const int D0_MAX = 4095;
 
 // Chunk coding modes (1 bit).
-// MODE_LP: delta + 2nd-order LP along axis 0 (rows) for column 0; for each column c >= 1,
-//          2nd-order LP along axis 0 + cross-column term from column c - 1.
+// MODE_LP: anchor + first-order delta + 2nd-order LP along axis 0 for column 0;
+//          for each column c >= 1, also includes a cross-column term from column c - 1.
 // MODE_RAW: uncompressed C-contiguous int16 element fallback.
 const uint32_t MODE_LP = 0;
 const uint32_t MODE_RAW = 1;
@@ -406,6 +406,7 @@ inline int16_t predict(int16_t ym2, int16_t yc2, int16_t ym1, int16_t yc1, int16
 
 struct ColumnLPParams {
   int param;
+  int16_t anchor;
   int16_t c1;
   int16_t c2;
   int16_t d0; // Unused for column 0
@@ -465,8 +466,8 @@ public:
       return true;
     }
 
-    // MODE_LP requires at least 1 column and NUM_LP_COEFS warmup rows.
-    if (cols == 0 || rows < (size_t)NUM_LP_COEFS) {
+    // MODE_LP requires at least 1 column and (1 + NUM_LP_COEFS) warmup rows.
+    if (cols == 0 || rows < (size_t)(1 + NUM_LP_COEFS)) {
       return false;
     }
 
@@ -477,6 +478,7 @@ public:
     }
 
     for (size_t c = 0; c < cols; c++) {
+      reader.readExpGolombLike(colParams[c].anchor, 14);
       reader.readExpGolombLike(dm2[c], 14);
       reader.readExpGolombLike(dm1[c], 14);
     }
@@ -498,13 +500,14 @@ public:
       }
     }
 
-    // Reconstruct warmup rows directly into dst.
+    // Reconstruct anchor + 2 delta warmup rows directly into dst.
     for (size_t c = 0; c < cols; c++) {
-      dst[c] = dm2[c];
-      dst[cols + c] = wrappingAdd16(dst[c], dm1[c]);
+      dst[c] = colParams[c].anchor;
+      dst[cols + c] = wrappingAdd16(dst[c], dm2[c]);
+      dst[2 * cols + c] = wrappingAdd16(dst[cols + c], dm1[c]);
     }
 
-    for (size_t i = NUM_LP_COEFS; i < rows; i++) {
+    for (size_t i = 1 + (size_t)NUM_LP_COEFS; i < rows; i++) {
       int16_t prevColDelta = 0;
       for (size_t c = 0; c < cols; c++) {
         int16_t res = 0;
@@ -536,9 +539,10 @@ class LPCompEncoder {
 
 public:
   // Losslessly encode a C-contiguous int16 chunk of shape (numRows, numCols).
-  // Column 0 is predicted from its own 2 previous delta values along axis 0; each
-  // column c >= 1 is predicted from its own 2 previous delta values along axis 0
-  // and the current-row delta value of column c - 1.
+  // Each column stores its initial anchor s[0, c] and applies first-order delta coding
+  // along axis 0 (wrapping int16). Column 0 is predicted from its own 2 previous deltas;
+  // each column c >= 1 is predicted from its own 2 previous deltas and the current-row
+  // delta of column c - 1.
   // Arguments:
   //   src = pointer to C-contiguous int16 array containing numRows * numCols elements
   //   numRows = chunk length along axis 0 (must fit in uint32_t)
@@ -553,7 +557,7 @@ public:
     const size_t numElements = numRows * numCols;
     const size_t rawNumBits = HEADER_NUM_BITS + numElements * 16;
 
-    if (numCols == 0 || numRows <= (size_t)NUM_LP_COEFS) {
+    if (numCols == 0 || numRows <= (size_t)(1 + NUM_LP_COEFS)) {
       writer.write((uint32_t)numRows, 32);
       writer.write((uint32_t)numCols, 32);
       writer.write(MODE_RAW, 1);
@@ -566,31 +570,34 @@ public:
       return writer.numBytesWritten();
     }
 
-    if (deltas.size() < numElements) {
-      deltas.resize(numElements);
-      residuals.resize(numElements);
+    const size_t seqLen = numRows - 1;
+    const size_t seqElements = seqLen * numCols;
+    if (deltas.size() < seqElements) {
+      deltas.resize(seqElements);
+      residuals.resize(seqElements);
     }
     if (colParams.size() < numCols) {
       colParams.resize(numCols);
     }
 
-    // First-order delta transform along axis 0, stored column-major for contiguous per-column access.
+    // Store anchor s[0, c] and compute first-order deltas along axis 0, stored column-major.
     for (size_t c = 0; c < numCols; c++) {
-      int16_t *d = &deltas[c * numRows];
-      d[0] = src[c];
-      for (size_t i = 1; i < numRows; i++) {
-        d[i] = wrappingSub16(src[i * numCols + c], src[(i - 1) * numCols + c]);
+      colParams[c].anchor = src[c];
+      int16_t *d = &deltas[c * seqLen];
+      for (size_t k = 0; k < seqLen; k++) {
+        d[k] = wrappingSub16(src[(k + 1) * numCols + c], src[k * numCols + c]);
       }
     }
 
-    const size_t limit = numRows - (size_t)NUM_LP_COEFS;
+    const size_t limit = seqLen - (size_t)NUM_LP_COEFS;
     size_t lpNumBits = HEADER_NUM_BITS;
     int64_t prev22 = 0;
 
     for (size_t c = 0; c < numCols; c++) {
-      const int16_t *d = &deltas[c * numRows];
-      int16_t *res = &residuals[c * numRows];
+      const int16_t *d = &deltas[c * seqLen];
+      int16_t *res = &residuals[c * seqLen];
 
+      lpNumBits += (size_t)valueToExpGolombLikeNumBits16(colParams[c].anchor, 14);
       lpNumBits += (size_t)valueToExpGolombLikeNumBits16(d[0], 14);
       lpNumBits += (size_t)valueToExpGolombLikeNumBits16(d[1], 14);
 
@@ -622,9 +629,9 @@ public:
         colParams[0].d0 = 0;
 
         size_t bitDepthCounts[17 - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER] = {};
-        for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
-          res[i] = wrappingSub16(d[i], predict(d[i - 2], colParams[0].c2, d[i - 1], colParams[0].c1));
-          bitDepthCounts[bitDepth16(res[i], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
+        for (size_t k = NUM_LP_COEFS; k < seqLen; k++) {
+          res[k] = wrappingSub16(d[k], predict(d[k - 2], colParams[0].c2, d[k - 1], colParams[0].c1));
+          bitDepthCounts[bitDepth16(res[k], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
         }
         size_t resBits = 0;
         colParams[0].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
@@ -633,7 +640,7 @@ public:
                    + (size_t)valueToExpGolombLikeNumBits16(wrappingSub16(colParams[0].c2, C2_BIAS), C2_EXPGOLOMBLIKE_PARAMETER)
                    + resBits;
       } else {
-        const int16_t *p = &deltas[(c - 1) * numRows];
+        const int16_t *p = &deltas[(c - 1) * seqLen];
         int64_t y0y0 = 0, y0y1 = 0, y0y2 = 0;
         int64_t p2y2 = 0, y1p2 = 0, y0p2 = 0;
         for (size_t j = 0; j < limit; j++) {
@@ -687,9 +694,9 @@ public:
         colParams[c].d0 = quantizeCoef(d0f, D0_MIN + D0_BIAS, D0_MAX + D0_BIAS);
 
         size_t bitDepthCounts[17 - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER] = {};
-        for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
-          res[i] = wrappingSub16(d[i], predict(d[i - 2], colParams[c].c2, d[i - 1], colParams[c].c1, p[i], colParams[c].d0));
-          bitDepthCounts[bitDepth16(res[i], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
+        for (size_t k = NUM_LP_COEFS; k < seqLen; k++) {
+          res[k] = wrappingSub16(d[k], predict(d[k - 2], colParams[c].c2, d[k - 1], colParams[c].c1, p[k], colParams[c].d0));
+          bitDepthCounts[bitDepth16(res[k], RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER) - RESIDUAL_EXPGOLOMBLIKE_MIN_PARAMETER]++;
         }
         size_t resBits = 0;
         colParams[c].param = bestExpGolombLikeParameter16(bitDepthCounts, resBits, limit);
@@ -707,8 +714,9 @@ public:
     if (lpNumBits <= rawNumBits) {
       writer.write(MODE_LP, 1);
       for (size_t c = 0; c < numCols; c++) {
-        writer.writeExpGolombLike(deltas[c * numRows + 0], 14);
-        writer.writeExpGolombLike(deltas[c * numRows + 1], 14);
+        writer.writeExpGolombLike(colParams[c].anchor, 14);
+        writer.writeExpGolombLike(deltas[c * seqLen + 0], 14);
+        writer.writeExpGolombLike(deltas[c * seqLen + 1], 14);
       }
       for (size_t c = 0; c < numCols; c++) {
         writer.writeResidualExpGolombLikeParameter(colParams[c].param);
@@ -718,9 +726,9 @@ public:
           writer.writeExpGolombLike(wrappingSub16(colParams[c].d0, D0_BIAS), D0_EXPGOLOMBLIKE_PARAMETER);
         }
       }
-      for (size_t i = NUM_LP_COEFS; i < numRows; i++) {
+      for (size_t k = NUM_LP_COEFS; k < seqLen; k++) {
         for (size_t c = 0; c < numCols; c++) {
-          writer.writeExpGolombLike(residuals[c * numRows + i], colParams[c].param);
+          writer.writeExpGolombLike(residuals[c * seqLen + k], colParams[c].param);
         }
       }
     } else {
