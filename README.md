@@ -8,15 +8,15 @@ LPComp is a lossless codec for C-contiguous `int16` array chunks of arbitrary 2D
 
 - ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction (frozen baseline)
 - ✅ Curated 1D–5D evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
-- ⬜ **Rust workspace & benchmark harness**: Bootstrap the Rust crate (Verus-friendly structure with isolated OLS/heuristic oracles) and benchmark compression ratio and throughput across the evaluation corpus against existing Zarr/scientific baselines (e.g., Zstd + shuffle/bitshuffle, Blosc2, pcodec)
+- ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcomp](crates/lpcomp)) and benchmark/ablation CLI ([crates/lpcomp-bench](crates/lpcomp-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
 - ⬜ **Algorithmic research, ND generalization & format finetuning (in Rust)**: Prototype, ablate, and tune all format-level design choices before freezing the bitstream:
-  - ND sub-chunking and sequential dimension cascade (axis ordering, delta-once vs. per-axis delta, homogeneous vs. per-slice/channel modes)
+  - ND sub-chunking and sequential dimension cascade (order-aware sub-chunk shaping, automated dimension-order selection via greedy heuristics & exhaustive combinatorics, flattened-dimension ablations, delta-once vs. per-axis delta, homogeneous vs. per-slice/channel modes)
   - Arbitrary-width integers (`i8`–`u64`) and floating-point (`f32`/`f64`) — both bit-exact lossless (`to_bits()` reversible) and optional bounded-error modes (`keepbits` / uniform $\Delta$ quantization)
   - `NaN`/`nodata` mask coding, latent shadow-state prediction across gaps, and missing-data-safe OLS fitting
-  - Entropy coding and predictor precision (`k_min = 0`, coefficient Q-precision, constant/all-nodata block modes, bit-packing order)
-- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Lock down a minimal decompressor specification (`spec.rs`) and formally verify the reference Rust implementation for lossless round-trip reversibility (`decode(encode(x)) == x`), strict `MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
-- ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution, parameter-fitting refinements) while keeping all Verus proofs green
-- ⬜ **Zarr integration**: Package as a codec usable in [zarrs](https://github.com/zarrs/zarrs) (Zarr v3 / numcodecs)
+  - Entropy coding and predictor precision (`k_min = 0`, coefficient Q-precision, exact 2nd-order difference, constant/sparse/all-nodata block modes, bit-packing order)
+- ⬜ **Freeze v1 bitstream format & formal verification (Verus)**: Snapshot the parameterized research engine into `crates/lpcomp-lab` (`publish = false`), slim `crates/lpcomp` down to the frozen v1 format (`LPC1`) with a minimal decompressor specification (`spec.rs`), and formally verify lossless round-trip reversibility (`decode(encode(x)) == x`), strict `MODE_RAW` size bounds, and decoder safety on arbitrary untrusted inputs (no panics, OOB accesses, or allocation bombs)
+- ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution, effort presets) while keeping all Verus proofs green
+- ⬜ **Zarr integration & GitHub Releases**: Package `lpcomp` and `lpcomp-zarrs` ([zarrs](https://github.com/zarrs/zarrs) Zarr v3 / numcodecs), plus tagged GitHub Releases with Verus-gated CI, prebuilt CLI/C-ABI artifacts, checksums, and corpus benchmark summaries
 
 ## Compression Method
 
@@ -95,9 +95,35 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 
 ## Building and Testing
 
+### Rust Workspace & Benchmarks
+
+```sh
+# Run unit and round-trip tests
+cargo test --workspace
+
+# Build and run benchmarks/ablations over ./tmp/sample_data/ (download first via scripts/download_samples.py)
+cargo run --release -p lpcomp-bench -- --mode baselines
+cargo run --release -p lpcomp-bench -- --mode order
+cargo run --release -p lpcomp-bench -- --mode flatten
+cargo run --release -p lpcomp-bench -- --mode ablations
+```
+
+### Legacy C++ 2D `int16` Baseline
+
 ```sh
 make test
 ```
+
+## Repository & Release Architecture
+
+To preserve reproducible compression research and ablations without bloating the verified production codec:
+
+- **During active pre-freeze research**: Format-level ablations live directly in [crates/lpcomp](crates/lpcomp) (`LPC0` experimental bitstream) and [crates/lpcomp-bench](crates/lpcomp-bench).
+- **At v1 format freeze**:
+  - `crates/lpcomp` (`publish = true`, zero dependencies) is slimmed down to the frozen v1 bitstream (`LPC1`), Verus `spec.rs` proofs, hardcoded winning format constants, and format-compatible encoder effort presets (`GreedyCorr` / `GreedyForward` / `Exhaustive`).
+  - `crates/lpcomp-lab` (`publish = false`) snapshots the parameterized `LPC0` research engine so historical ablations remain runnable and future v2 experiments stay outside the verified Trusted Computing Base.
+  - `crates/lpcomp-bench` (`publish = false`) benchmarks both production `lpcomp` and `lpcomp-lab` against external baselines, with key results archived under `docs/experiments/`.
+  - `crates/lpcomp-zarrs` (`publish = true`) provides the thin `zarrs` adapter, and optional `lpcomp-cli` / `lpcomp-capi` crates produce prebuilt binaries and C-ABI libraries for tagged GitHub Releases (gated on tests + `cargo verus verify`, with `SHA256SUMS.txt` and corpus benchmark summaries in release notes).
 
 ## Evaluation Sample Data
 

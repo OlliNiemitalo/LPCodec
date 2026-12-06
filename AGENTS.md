@@ -251,3 +251,29 @@ Two verified DEFLATE implementations provide complementary blueprints for implem
 5. **Verified fallback combinator (`try_lp` + `emit_raw`) & 25-line parallel TCB (`par::run`):**
    - Following `verilith-zlib`'s `try_dynamic` / `emit_stored` and `lean-zip`'s `inflate_pickSmaller`, prove `emit_all_nodata`, `emit_lp`, and `emit_raw` independently round-trip. Have the top-level sub-chunk encoder run `emit_lp` and, if its output byte length exceeds `emit_raw`, emit `MODE_RAW` instead — proving both `decode(encode(x)) == x` and the strict `max_encoded_bytes` bound without needing to verify the encoder's bit-count estimator.
    - Because ND sub-chunks inside a Zarr chunk are **completely independent** (even simpler than `verilith-zlib/src/par.rs`, which had to carry 32 KiB preset dictionaries across chunks), multithreaded Zarr chunk compression and decompression only need `par.rs`'s ~25-line safe-Rust `std::thread::scope` dispatcher in the TCB (falling back serially if any slot is `None`, and producing **byte-identical** output regardless of thread count).
+
+---
+
+## 7. Repository & Release Architecture: Research Ablations vs. Verified Production Codec
+
+Keeping reproducible experiments alongside a fast, formally verified production codec requires separating **format-level ablation knobs** from **production v1 code**:
+
+### 7.1 Workspace Split at the v1 Format Freeze
+
+- **During active pre-freeze research (current phase):** Iterate directly inside `crates/lpcomp` (`LPC0` experimental format) and `crates/lpcomp-bench` with zero duplication overhead until all format-level ablations converge.
+- **At the v1 format freeze (`LPC1`):** Split the workspace cleanly:
+  - `crates/lpcomp` (`publish = true`, zero external dependencies): Implements **only** the frozen v1 bitstream (`LPC1`), `spec.rs`, and Verus proofs. Hardcodes winning format constants (e.g., `k_min = 0`, chosen Q-precision, winning shadow/mask/float rules) so hot loops have zero ablation branches and the verified Trusted Computing Base (TCB) stays minimal. Retains only **format-compatible encoder heuristics** (e.g., effort presets selecting `GreedyCorr`, `GreedyForward`, or `Exhaustive` ordering, sub-chunk sizing, and optional flattening if supported by the v1 header) — all targeting the exact same verified decoder.
+  - `crates/lpcomp-lab` (`publish = false`): Snapshot of the parameterized `LPC0` research engine preserving every historical ablation knob (`coef_shift`, `k_min`, `ShadowMode`, `MaskCoding`, `DeltaPolicy`, `ChannelMode`, experimental float/flattening modes) and serving as the sandbox for future v2 research without touching `lpcomp`'s TCB.
+  - `crates/lpcomp-bench` (`publish = false`): Depends on both `lpcomp` and `lpcomp-lab` plus external baselines (`zstd`, `pco`), supporting `--mode prod` (verified v1 ratio & single/multi-threaded throughput) and `--mode ablations|order|flatten`.
+  - `crates/lpcomp-zarrs` (`publish = true`): Thin Zarr v3 / `zarrs` adapter depending on `lpcomp` + `zarrs`.
+  - Optional `crates/lpcomp-cli` / `crates/lpcomp-capi`: Standalone CLI and C-ABI (`liblpcomp` + `lpcomp.h`) backed by the verified Rust core.
+  - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
+
+### 7.2 CI & GitHub Releases
+
+- **PR CI:** Run `cargo test --workspace`, `cargo verus verify` (on `crates/lpcomp`), and `make test` (legacy C++ baseline).
+- **Tagged GitHub Releases (`v*`, `.github/workflows/release.yml`):**
+  1. Gate release builds on the full test suite and `cargo verus verify`.
+  2. Cross-compile and attach prebuilt release artifacts (CLI binary and/or C-ABI library + header for Linux/macOS/Windows) with `SHA256SUMS.txt`.
+  3. Attach a generated benchmark table (LPComp v1 vs. Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes.
+  4. Publish only production crates (`lpcomp`, `lpcomp-zarrs`) to crates.io; keep `lpcomp-lab` and `lpcomp-bench` as `publish = false`.
