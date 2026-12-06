@@ -1183,6 +1183,209 @@ fn run_entropy_ablation(datasets: &[LoadedDataset]) {
     );
 }
 
+fn run_pair_ablation(datasets: &[LoadedDataset]) {
+    // Part 1: Pure synthetic i.i.d. rounded continuous distributions (Gaussian & Laplace).
+    println!("\n=== PART 1: SYNTHETIC i.i.d. CONTINUOUS DISTRIBUTIONS (200k samples/scale, bits/sample) ===");
+    println!(
+        "{:10} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>7}",
+        "Dist", "sigma", "H_true", "Subexp", "Rice16", "PHalfR", "PSumR", "PMort", "Q1Huff", "Q2IndH", "Q1_H0", "Q2-R16"
+    );
+    println!("{}", "-".repeat(104));
+
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u01 = || -> f64 {
+        // xorshift64*
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        let x = rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((x >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+    };
+
+    let n_syn = 200_000usize;
+    let sigmas = [0.30, 0.50, 0.70, 1.00, 1.41, 2.00, 2.83, 4.00, 5.66, 8.00, 11.31, 16.00];
+
+    for dist_name in ["Gaussian", "Laplace"] {
+        for &sigma in &sigmas {
+            let mut vals = Vec::with_capacity(n_syn);
+            let mut freq = std::collections::HashMap::<i64, u64>::new();
+            let mut i = 0;
+            while i < n_syn {
+                if dist_name == "Gaussian" {
+                    let u1 = next_u01();
+                    let u2 = next_u01();
+                    let r = (-2.0 * u1.ln()).sqrt();
+                    let theta = 2.0 * std::f64::consts::PI * u2;
+                    let x0 = (sigma * r * theta.cos()).round() as i64;
+                    let x1 = (sigma * r * theta.sin()).round() as i64;
+                    vals.push(x0);
+                    *freq.entry(x0).or_insert(0) += 1;
+                    if vals.len() < n_syn {
+                        vals.push(x1);
+                        *freq.entry(x1).or_insert(0) += 1;
+                    }
+                    i += 2;
+                } else {
+                    // Laplace with std sigma => scale b = sigma / sqrt(2)
+                    let b = sigma / std::f64::consts::SQRT_2;
+                    let u = next_u01() - 0.5;
+                    let x = (-b * u.signum() * (1.0 - 2.0 * u.abs()).ln()).round() as i64;
+                    vals.push(x);
+                    *freq.entry(x).or_insert(0) += 1;
+                    i += 1;
+                }
+            }
+            let nf = vals.len() as f64;
+            let mut h_true = 0.0f64;
+            for &c in freq.values() {
+                let p = (c as f64) / nf;
+                h_true += (c as f64) * (-p.log2());
+            }
+            let pt = lpcomp_lab::evaluate_pair_group(&vals, 16);
+            let bpe = |b: f64| b / nf;
+            println!(
+                "{:10} {:>6.2} | {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} {:>6.3} | {:>+7.3}",
+                dist_name,
+                sigma,
+                bpe(h_true),
+                bpe(pt.subexp_bits as f64),
+                bpe(pt.rice16_bits as f64),
+                bpe(pt.pair_half_rice_bits as f64),
+                bpe(pt.pair_sum_rice_bits as f64),
+                bpe(pt.pair_morton_subexp_bits as f64),
+                bpe(pt.q1d_huff_bits as f64),
+                bpe(pt.q2d_indep_huff_bits as f64),
+                bpe(pt.q1d_h0_bits),
+                bpe(pt.q2d_indep_huff_bits as f64) - bpe(pt.rice16_bits as f64),
+            );
+        }
+    }
+
+    // Part 2: All 30 real datasets (exact residual groups from LPC0/LPC1).
+    println!("\n=== PART 2: PAIR-CODING & 1D/2D ENTROPY DECOMPOSITION ON REAL CORPUS ===");
+    println!(
+        "{:26} {:7} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} | {:>5} {:>5} | {:>6} {:>6}",
+        "Dataset",
+        "Dtype",
+        "LPC1",
+        "+PHlf",
+        "+PSum",
+        "+PMrt",
+        "Q1Huf",
+        "Q2Ind",
+        "Q1_H0",
+        "Q2Jnt",
+        "D2_H0",
+        "Disc%",
+        "Dep%"
+    );
+    println!("{}", "-".repeat(118));
+
+    let mut tot_raw = 0u64;
+    let mut tot_other = 0u64;
+    let mut tot = lpcomp_lab::PairTotals::default();
+
+    for ds in datasets {
+        let cfg = base_config(ds.nodata);
+        let (enc_bytes, pt) =
+            lpcomp_lab::evaluate_pair_coders(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                .expect("pair eval failed");
+        let raw_bits = (ds.arr.data.len() as u64) * 8;
+        let total_sub_bits = (enc_bytes as u64) * 8;
+        let other_bits = total_sub_bits.saturating_sub(pt.subexp_bits);
+
+        let r_of = |res_bits: f64| -> f64 { (raw_bits as f64) / ((other_bits as f64) + res_bits) };
+        let lpc1_tot = (other_bits + pt.lpc1_hybrid_bits) as f64;
+        // Pure marginal discretization gain (Q2D_IndepHuff vs LPC1) and pure pairwise dependence (Q2D_Joint_MM vs Q1D_H0).
+        let disc_pct = (((other_bits as f64) + pt.q2d_indep_huff_bits as f64) / lpc1_tot - 1.0) * 100.0;
+        let dep_pct = ((pt.q2d_joint_h0_mm_bits - pt.q1d_h0_bits) / lpc1_tot) * 100.0;
+
+        tot_raw += raw_bits;
+        tot_other += other_bits;
+        tot.add_assign(&pt);
+
+        println!(
+            "{:26} {:7} | {:>4.2}x {:>4.2}x {:>4.2}x {:>4.2}x | {:>4.2}x {:>4.2}x {:>4.2}x | {:>4.2}x {:>4.2}x | {:>+5.2}% {:>+5.2}%",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            r_of(pt.lpc1_hybrid_bits as f64),
+            r_of(pt.hybrid_pair_half_bits as f64),
+            r_of(pt.hybrid_pair_sum_bits as f64),
+            r_of(pt.hybrid_pair_morton_bits as f64),
+            r_of(pt.q1d_huff_bits as f64),
+            r_of(pt.q2d_indep_huff_bits as f64),
+            r_of(pt.q1d_h0_bits),
+            r_of(pt.q2d_joint_h0_mm_bits),
+            r_of(pt.depth2d_joint_h0_mm_bits),
+            disc_pct,
+            dep_pct,
+        );
+    }
+
+    let w_of = |res_bits: f64| -> f64 { (tot_raw as f64) / ((tot_other as f64) + res_bits) };
+    let base_lpc1 = (tot_other + tot.lpc1_hybrid_bits) as f64;
+    let pct_vs_lpc1 = |res_bits: f64| -> f64 { (((tot_other as f64) + res_bits) / base_lpc1 - 1.0) * 100.0 };
+    let syms = tot.num_symbols.max(1) as f64;
+
+    println!("{}", "-".repeat(118));
+    println!(
+        "{:26} {:7} | {:>4.3}x {:>4.3}x {:>4.3}x {:>4.3}x | {:>4.3}x {:>4.3}x {:>4.3}x | {:>4.3}x {:>4.3}x |",
+        "TOTAL (weighted)",
+        "",
+        w_of(tot.lpc1_hybrid_bits as f64),
+        w_of(tot.hybrid_pair_half_bits as f64),
+        w_of(tot.hybrid_pair_sum_bits as f64),
+        w_of(tot.hybrid_pair_morton_bits as f64),
+        w_of(tot.q1d_huff_bits as f64),
+        w_of(tot.q2d_indep_huff_bits as f64),
+        w_of(tot.q1d_h0_bits),
+        w_of(tot.q2d_joint_h0_mm_bits),
+        w_of(tot.depth2d_joint_h0_mm_bits),
+    );
+    println!(
+        "{:26} {:7} | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% |",
+        "Bytes vs LPC1 (Sub/Rice16)",
+        "",
+        0.0,
+        pct_vs_lpc1(tot.hybrid_pair_half_bits as f64),
+        pct_vs_lpc1(tot.hybrid_pair_sum_bits as f64),
+        pct_vs_lpc1(tot.hybrid_pair_morton_bits as f64),
+        pct_vs_lpc1(tot.q1d_huff_bits as f64),
+        pct_vs_lpc1(tot.q2d_indep_huff_bits as f64),
+        pct_vs_lpc1(tot.q1d_h0_bits),
+        pct_vs_lpc1(tot.q2d_joint_h0_mm_bits),
+        pct_vs_lpc1(tot.depth2d_joint_h0_mm_bits),
+    );
+    println!(
+        "\nDecomposed savings in bits/symbol (across {} symbols, {} groups):",
+        tot.num_symbols, tot.num_groups
+    );
+    println!(
+        "  1. Table-free pair codes vs LPC1: PairHalfRice {:+.4} b/s, PairSumRice {:+.4} b/s, PairMorton {:+.4} b/s",
+        (tot.hybrid_pair_half_bits as f64 - tot.lpc1_hybrid_bits as f64) / syms,
+        (tot.hybrid_pair_sum_bits as f64 - tot.lpc1_hybrid_bits as f64) / syms,
+        (tot.hybrid_pair_morton_bits as f64 - tot.lpc1_hybrid_bits as f64) / syms,
+    );
+    println!(
+        "  2. 1D discretization + shape gap (0-hdr): Q1D_Huff {:+.4} b/s, Q2D_IndepHuff {:+.4} b/s, Q1D_H0(rANS limit) {:+.4} b/s",
+        (tot.q1d_huff_bits as f64 - tot.lpc1_hybrid_bits as f64) / syms,
+        (tot.q2d_indep_huff_bits as f64 - tot.lpc1_hybrid_bits as f64) / syms,
+        (tot.q1d_h0_bits - tot.lpc1_hybrid_bits as f64) / syms,
+    );
+    println!(
+        "  3. Pure pair discretization gain (Q2D_IndepHuff - Q1D_Huff): {:+.4} b/s ({:+.2}% total bytes)",
+        (tot.q2d_indep_huff_bits as f64 - tot.q1d_huff_bits as f64) / syms,
+        (tot.q2d_indep_huff_bits as f64 - tot.q1d_huff_bits as f64) / base_lpc1 * 100.0,
+    );
+    println!(
+        "  4. Pure adjacent-pair mutual information (Miller-Madow): Q2D_Joint - Q1D_H0 = {:+.4} b/s ({:+.2}%), Depth2D - Depth1D = {:+.4} b/s ({:+.2}%)",
+        (tot.q2d_joint_h0_mm_bits - tot.q1d_h0_bits) / syms,
+        (tot.q2d_joint_h0_mm_bits - tot.q1d_h0_bits) / base_lpc1 * 100.0,
+        (tot.depth2d_joint_h0_mm_bits - tot.depth1d_h0_bits) / syms,
+        (tot.depth2d_joint_h0_mm_bits - tot.depth1d_h0_bits) / base_lpc1 * 100.0,
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -1260,6 +1463,7 @@ fn main() {
         "kalman" => run_kalman_ablation(&datasets),
         "headers" => run_header_audit(&datasets),
         "entropy" => run_entropy_ablation(&datasets),
+        "pairs" => run_pair_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

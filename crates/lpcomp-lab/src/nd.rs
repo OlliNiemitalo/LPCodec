@@ -3,7 +3,7 @@ use crate::dtype::{
     Dtype, NodataValue, checked_num_elements, int_raw_to_signed, int_signed_to_raw,
     read_raw_element, write_raw_element,
 };
-use crate::entropy_eval::{EntropyTotals, evaluate_group};
+use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals};
 use crate::error::LpcompError;
 use crate::float_map::{
     FloatEncodingKind, FloatMode, FloatTransformMeta, canonical_nan_bits, float_forward,
@@ -1126,7 +1126,7 @@ fn encode_subchunk_lp_body(
     has_nodata: bool,
     config: &EncodeConfig,
     bd: &mut BitBreakdown,
-    mut entropy_acc: Option<&mut EntropyTotals>,
+    mut entropy_acc: Option<&mut EvalAcc>,
 ) {
     let m = eff_shape.len();
     let shift = config.coef_shift;
@@ -1697,7 +1697,7 @@ fn encode_subchunk_lp_body(
                     }
                     bd.residual_bits += writer.bit_len() - br;
                     if let Some(ref mut acc) = entropy_acc {
-                        acc.add_assign(&evaluate_group(&group_vals, eff_width));
+                        acc.record_group(&group_vals, eff_width);
                     }
                     continue;
                 }
@@ -1760,7 +1760,7 @@ fn encode_subchunk_lp_body(
                     }
                     bd.residual_bits += writer.bit_len() - br;
                     if let Some(ref mut acc) = entropy_acc {
-                        acc.add_assign(&evaluate_group(&group_vals, eff_width));
+                        acc.record_group(&group_vals, eff_width);
                     }
                 }
             }
@@ -1805,7 +1805,7 @@ fn encode_subchunk_lp_body(
                     }
                     bd.residual_bits += writer.bit_len() - br;
                     if let Some(ref mut acc) = entropy_acc {
-                        acc.add_assign(&evaluate_group(&group_vals, eff_width));
+                        acc.record_group(&group_vals, eff_width);
                     }
                 }
             }
@@ -1826,7 +1826,7 @@ fn encode_subchunk_lp_body(
                 }
                 bd.residual_bits += writer.bit_len() - br;
                 if let Some(ref mut acc) = entropy_acc {
-                    acc.add_assign(&evaluate_group(&group_vals, eff_width));
+                    acc.record_group(&group_vals, eff_width);
                 }
             }
         }
@@ -2564,7 +2564,7 @@ fn encode_one_subchunk(
     dtype: Dtype,
     config: &EncodeConfig,
     bd: &mut BitBreakdown,
-    entropy_acc: Option<&mut EntropyTotals>,
+    entropy_acc: Option<&mut EvalAcc>,
 ) -> u64 {
     let n = raw_orig.len();
     let eff_shape = plan.effective_shape(sc_shape);
@@ -2682,7 +2682,7 @@ fn encode_one_subchunk(
     // than raw, otherwise fall back to raw (which is exact, hence also satisfies error bound 0!).
     let mut best_lp = BitWriter::with_capacity_bytes(n * dtype.byte_width() + 32);
     let mut best_bd = BitBreakdown::default();
-    let mut best_ent = entropy_acc.is_some().then(EntropyTotals::default);
+    let mut best_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
     encode_subchunk_lp_body(
         &mut best_lp,
         vals,
@@ -2726,7 +2726,7 @@ fn encode_one_subchunk(
         };
         let mut bg_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
         let mut bg_bd = BitBreakdown::default();
-        let mut bg_ent = entropy_acc.is_some().then(EntropyTotals::default);
+        let mut bg_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
         encode_subchunk_lp_body(
             &mut bg_trial,
             fg_vals,
@@ -3122,9 +3122,27 @@ pub fn evaluate_entropy_coders(
     shape: &[usize],
     config: &EncodeConfig,
 ) -> Result<(usize, EntropyTotals), LpcompError> {
-    let mut totals = EntropyTotals::default();
-    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut totals))?;
-    Ok((enc.len(), totals))
+    let mut acc = EvalAcc::Entropy(EntropyTotals::default());
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    match acc {
+        EvalAcc::Entropy(t) => Ok((enc.len(), t)),
+        _ => unreachable!(),
+    }
+}
+
+/// Evaluate pair-coding schemes & 1D/2D information-theoretic bounds on the exact residual groups.
+pub fn evaluate_pair_coders(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+) -> Result<(usize, PairTotals), LpcompError> {
+    let mut acc = EvalAcc::Pairs(PairTotals::default());
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    match acc {
+        EvalAcc::Pairs(t) => Ok((enc.len(), t)),
+        _ => unreachable!(),
+    }
 }
 
 fn encode_array_inner(
@@ -3132,7 +3150,7 @@ fn encode_array_inner(
     dtype: Dtype,
     shape: &[usize],
     config: &EncodeConfig,
-    mut entropy_acc: Option<&mut EntropyTotals>,
+    mut entropy_acc: Option<&mut EvalAcc>,
 ) -> Result<(Vec<u8>, EncodeStats), LpcompError> {
     if !(1..=12).contains(&config.coef_shift) {
         return Err(LpcompError::InvalidConfig("coef_shift must be in 1..=12"));
