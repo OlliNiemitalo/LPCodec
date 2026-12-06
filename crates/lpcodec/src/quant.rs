@@ -9,6 +9,228 @@ use crate::dtype::{
 };
 use crate::error::LpcodecError;
 
+/// Accuracy / bounded-error tolerance for `LPCodecD` encoding.
+///
+/// `Tolerance::Lossless` (the default) guarantees exact bit-for-bit identity (`decode(encode(x)) == x`).
+/// `Absolute` and `Relative` enable noise-floor-calibrated bounded-error compression using `LPCodecD`'s
+/// native FPU-free integer `int_step`, `DecimalScale`, and trailing-zero (`tz`) wire paths while
+/// preserving `nodata`, `NaN` (including non-canonical payloads), and `±Inf` bit-exact.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tolerance {
+    /// 100% bit-exact lossless (`decode_array(encode_array(x)) == Ok(x)`).
+    Lossless,
+    /// Uniform absolute maximum error `|x_hat - x| <= max_error` in stored array units.
+    /// Supported on all 12 dtypes (`I8..U64`, `F16`, `BF16`, `F32`, `F64`).
+    Absolute { max_error: f64 },
+    /// Multiplicative / constant-SNR relative bound on floating-point arrays (`F16`/`BF16`/`F32`/`F64`):
+    /// rounds mantissas to `keepbits` bits so `|x_hat - x| <= 2^(-keepbits - 1) * |x|`.
+    Relative { keepbits: u32 },
+}
+
+impl Default for Tolerance {
+    #[inline]
+    fn default() -> Self {
+        Self::Lossless
+    }
+}
+
+impl Tolerance {
+    #[inline]
+    pub const fn lossless() -> Self {
+        Self::Lossless
+    }
+
+    #[inline]
+    pub const fn absolute(max_error: f64) -> Self {
+        Self::Absolute { max_error }
+    }
+
+    /// Derive an absolute tolerance from a known additive noise standard deviation `sigma`
+    /// in stored array units using quantization step `Δ = step_over_sigma * sigma`
+    /// (`max_error = 0.5 * Δ`). A conservative default is `step_over_sigma = 0.5`
+    /// (adding `Δ^2 / 12 = σ^2 / 48`, i.e., ~1% to RMS noise).
+    #[inline]
+    pub fn from_noise_sigma(sigma: f64, step_over_sigma: f64) -> Self {
+        Self::Absolute {
+            max_error: 0.5 * step_over_sigma * sigma,
+        }
+    }
+
+    /// Convert a physical-unit maximum error (e.g. `0.001` reflectance or `0.01 m` SSH)
+    /// into stored array units using the CF `scale_factor` (`stored_err = phys_err / |scale_factor|`).
+    #[inline]
+    pub fn from_cf_physical_error(phys_max_error: f64, scale_factor: f64) -> Self {
+        Self::Absolute {
+            max_error: phys_max_error / scale_factor.abs(),
+        }
+    }
+
+    #[inline]
+    pub const fn relative_keepbits(keepbits: u32) -> Self {
+        Self::Relative { keepbits }
+    }
+
+    /// Derive the minimum `keepbits` (`>= 0`) guaranteeing `|x_hat - x| / |x| <= max_rel_error`
+    /// under IEEE 754 round-to-nearest-even, using the exact worst-case bound
+    /// `eps_max(p) = 1 / (2^(p + 1) + 1)` (e.g. `33.3%` at `p = 0`, `20%` at `p = 1`, `11.1%` at `p = 2`).
+    #[inline]
+    pub fn relative_max_error(max_rel_error: f64) -> Self {
+        if !(max_rel_error > 0.0) || !max_rel_error.is_finite() {
+            return Self::Lossless;
+        }
+        if max_rel_error >= 1.0 / 3.0 {
+            return Self::Relative { keepbits: 0 };
+        }
+        let kb = ((1.0 / max_rel_error - 1.0).log2() - 1.0).ceil().max(0.0) as u32;
+        Self::Relative { keepbits: kb }
+    }
+
+    /// Derive `keepbits` guaranteeing `|10 * log10(x_hat / x)| <= max_db_error` (e.g., lidar/SAR).
+    #[inline]
+    pub fn relative_db(max_db_error: f64) -> Self {
+        if !(max_db_error > 0.0) || !max_db_error.is_finite() {
+            return Self::Lossless;
+        }
+        let rel_err = 10.0_f64.powf(max_db_error / 10.0) - 1.0;
+        Self::relative_max_error(rel_err)
+    }
+
+    /// Largest odd integer quantization step `q_step >= 1` guaranteeing
+    /// `|round_div(v, q_step) * q_step - v| <= floor(q_step / 2) <= max_error`.
+    #[inline]
+    pub fn int_step_for_max_error(max_error: f64, dtype: Dtype) -> u64 {
+        if !(max_error >= 1.0) || !max_error.is_finite() {
+            return 1;
+        }
+        let k = max_error.floor();
+        let max_step: u64 = match dtype.bit_width() {
+            8 => 255,
+            16 => 65535,
+            32 => u32::MAX as u64,
+            _ => u64::MAX,
+        };
+        if k >= (max_step as f64) * 0.5 {
+            max_step
+        } else {
+            ((k as u64).saturating_mul(2).saturating_add(1)).min(max_step)
+        }
+    }
+}
+
+/// Deterministic effective signed bit width `eff_width in 1..=W` for an integer dtype quantized
+/// by `int_step >= 1`. Zero extra wire bits needed to transmit `eff_width`!
+#[inline]
+pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> u32 {
+    let w = dtype.bit_width();
+    if int_step <= 1 {
+        return w;
+    }
+    let step = int_step as u128;
+    if dtype.is_unsigned_int() {
+        let max_u: u128 = if w == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << w) - 1
+        };
+        let max_qu = (max_u + (step / 2)) / step;
+        // Centered signed range is [-mid, max_qu - mid] with mid = max_qu / 2 -> needs max_qu + 1 values.
+        let need = max_qu + 1;
+        let bits = if need <= 1 {
+            1
+        } else {
+            128 - (need - 1).leading_zeros()
+        };
+        bits.clamp(1, w)
+    } else {
+        let half: u128 = 1u128 << (w - 1);
+        let max_abs_q = (half + (step / 2)) / step;
+        // Signed range [-max_abs_q, max_abs_q] fits in `b` signed bits iff `max_abs_q < 2^(b-1)`
+        // (and `-2^(b-1)` fits when `max_abs_q == 2^(b-1)` only if positive side <= 2^(b-1)-1).
+        let pos_max = (half - 1 + (step / 2)) / step;
+        let bits = if max_abs_q == 0 {
+            1
+        } else {
+            let b_neg = 128 - (max_abs_q - 1).leading_zeros() + 1;
+            let b_pos = if pos_max == 0 {
+                1
+            } else {
+                128 - pos_max.leading_zeros() + 1
+            };
+            b_neg.max(b_pos)
+        };
+        bits.clamp(1, w)
+    }
+}
+
+/// Pure-integer round-to-nearest-even division for `u128` (`step >= 1`).
+#[inline]
+fn round_div_u128(n: u128, step: u128) -> u128 {
+    let q = n / step;
+    let r = n % step;
+    let twice_r = r.saturating_mul(2);
+    if twice_r > step || (twice_r == step && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// Pure-integer forward quantization of one integer element into signed `eff_width`-bit space.
+#[inline]
+pub fn int_quant_forward(dtype: Dtype, raw: u64, int_step: u64) -> i64 {
+    if int_step <= 1 {
+        return crate::dtype::int_raw_to_signed(dtype, raw);
+    }
+    let w = dtype.bit_width();
+    let step = int_step as u128;
+    if dtype.is_unsigned_int() {
+        let max_u: u128 = if w == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << w) - 1
+        };
+        let max_qu = (max_u + (step / 2)) / step;
+        let mid = max_qu / 2;
+        let qu = round_div_u128(raw as u128, step);
+        (qu as i128 - mid as i128) as i64
+    } else {
+        let v = crate::dtype::int_raw_to_signed(dtype, raw) as i128;
+        if v >= 0 {
+            round_div_u128(v as u128, step) as i64
+        } else {
+            -(round_div_u128((-v) as u128, step) as i128) as i64
+        }
+    }
+}
+
+/// Pure-integer (zero FPU) inverse dequantization from signed `eff_width`-bit `q` back to raw LE bits.
+#[inline]
+pub fn int_quant_inverse(dtype: Dtype, q: i64, int_step: u64) -> u64 {
+    if int_step <= 1 {
+        return crate::dtype::int_signed_to_raw(dtype, q);
+    }
+    let w = dtype.bit_width();
+    let step = int_step as u128;
+    if dtype.is_unsigned_int() {
+        let max_u: u128 = if w == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << w) - 1
+        };
+        let max_qu = (max_u + (step / 2)) / step;
+        let mid = max_qu / 2;
+        let qu = ((q as i128) + (mid as i128)).clamp(0, max_qu as i128) as u128;
+        qu.saturating_mul(step).min(max_u) as u64
+    } else {
+        let min_s: i128 = -(1i128 << (w - 1));
+        let max_s: i128 = (1i128 << (w - 1)) - 1;
+        let v = (q as i128)
+            .saturating_mul(int_step as i128)
+            .clamp(min_s, max_s) as i64;
+        crate::dtype::int_signed_to_raw(dtype, v)
+    }
+}
+
 #[inline]
 const fn mantissa_bits(dtype: Dtype) -> u32 {
     match dtype {
@@ -32,7 +254,9 @@ const fn exp_bits(dtype: Dtype) -> u32 {
 }
 
 /// Round one IEEE 754 float's mantissa to `keepbits` bits (round-to-nearest-even),
-/// clamping carries near `MAX` to the maximum rounded finite value (never promoting finite -> Inf)
+/// anchoring rounding to the leading 1-bit on subnormals so the relative error bound
+/// `1 / (2^(keepbits + 1) + 1)` holds on subnormals as well as normals, clamping carries
+/// near `MAX` to the maximum rounded finite value (never promoting finite -> Inf),
 /// and preserving `NaN`, `±Inf`, and `±0.0` bit-for-bit.
 #[inline]
 pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
@@ -42,11 +266,22 @@ pub fn bitround_raw(dtype: Dtype, raw: u64, keepbits: u32) -> u64 {
         return raw;
     }
     let exp_mask = (1u64 << e_bits) - 1;
+    let mag_mask = (1u64 << (dtype.bit_width() - 1)) - 1;
     let exp = (raw >> m) & exp_mask;
-    if exp == exp_mask || (raw & ((1u64 << (dtype.bit_width() - 1)) - 1)) == 0 {
+    if exp == exp_mask || (raw & mag_mask) == 0 {
         return raw;
     }
-    let drop = m - keepbits;
+    let drop = if exp == 0 {
+        // Subnormal: anchor drop to leading 1-bit of mantissa so small subnormals never underflow to 0.
+        let mant = raw & ((1u64 << m) - 1);
+        let top = 63 - mant.leading_zeros();
+        if top <= keepbits {
+            return raw;
+        }
+        top - keepbits
+    } else {
+        m - keepbits
+    };
     let half = 1u64 << (drop - 1);
     let mask = !((1u64 << drop) - 1);
     let lsb = (raw >> drop) & 1;

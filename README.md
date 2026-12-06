@@ -149,6 +149,7 @@ cargo run --release -p lpcodec-bench -- --mode entropy
 cargo run --release -p lpcodec-bench -- --mode pairs
 cargo run --release -p lpcodec-bench -- --mode partition
 cargo run --release -p lpcodec-bench -- --mode pareto
+cargo run --release -p lpcodec-bench -- --mode tolerance
 ```
 
 ### Legacy C++ 2D `int16` Baseline

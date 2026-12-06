@@ -16,10 +16,12 @@
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dtype::{
     Dtype, NodataValue, bf16_bits_to_f64, checked_num_elements, f16_bits_to_f64, int_raw_to_signed,
-    int_signed_to_raw, read_raw_element, write_raw_element,
+    read_raw_element, write_raw_element,
 };
 use crate::error::LpcodecError;
-use crate::float_map::{FloatTransformMeta, canonical_nan_bits, float_forward, float_inverse};
+use crate::float_map::{
+    FloatTransformMeta, canonical_nan_bits, float_forward_with_tolerance, float_inverse,
+};
 use crate::mask::{decode_mask, encode_mask};
 use crate::ols::{Ar2Gram, fit_cross_gain};
 use crate::order::{
@@ -29,10 +31,13 @@ use crate::order::{
 use crate::predictor::{
     Ar2Coefs, Ar2State, COEF_DIVISOR, COEF_SHIFT, DeltaAr2State, predict_gain, sanitize_ar2,
 };
+use crate::quant::{
+    Tolerance, bitround_raw, int_quant_eff_width, int_quant_forward, int_quant_inverse,
+};
 use crate::subexp::{
     DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
-    sign_extend, signed_bit_depth, signed_subexp_len, wrap_add, wrap_sub, write_rice_esc,
-    write_signed_subexp,
+    read_unsigned_subexp, sign_extend, signed_bit_depth, signed_subexp_len, wrap_add, wrap_sub,
+    write_rice_esc, write_signed_subexp, write_unsigned_subexp,
 };
 
 pub const MAGIC: [u8; 8] = *b"LPCodecD";
@@ -66,6 +71,8 @@ pub struct EncodeConfig {
     pub subchunk_target_elems: usize,
     /// Number of representative sub-chunks sampled by automatic axis-order selectors (`0` = all).
     pub order_sample_subchunks: usize,
+    /// Accuracy / bounded-error tolerance (defaults to `Tolerance::Lossless`, 100% bit-exact).
+    pub tolerance: Tolerance,
     /// Enable bit-exact FPU-free decimal-scale detection on `f32`/`f64` sub-chunks.
     pub enable_decimal_float: bool,
     /// Enable correlation-aware ND sub-chunk shaping when `subchunk_shape` is `None`.
@@ -100,6 +107,7 @@ impl Default for EncodeConfig {
             subchunk_shape: None,
             subchunk_target_elems: 16384,
             order_sample_subchunks: 8,
+            tolerance: Tolerance::Lossless,
             enable_decimal_float: true,
             enable_corr_aware_subchunk: true,
             enable_rice: true,
@@ -171,6 +179,7 @@ fn probe_axis_correlations(
     shape: &[usize],
     strides: &[usize],
     nodata: NodataValue,
+    tolerance: Tolerance,
 ) -> Vec<f64> {
     let ndim = shape.len();
     let mut rhos = vec![0.0f64; ndim];
@@ -186,43 +195,47 @@ fn probe_axis_correlations(
         .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
         .collect();
 
+    let int_step = if !dtype.is_float() {
+        match tolerance {
+            Tolerance::Absolute { max_error } => Tolerance::int_step_for_max_error(max_error, dtype),
+            _ => 1,
+        }
+    } else {
+        1
+    };
+
     let read_f64 = |idx: usize| -> Option<f64> {
-        let raw = read_raw_element(data, dtype, idx);
+        let mut raw = read_raw_element(data, dtype, idx);
         if nodata.is_nodata_raw(dtype, raw) {
             return None;
         }
-        let v = match dtype {
-            Dtype::F16 => {
-                let f = f16_bits_to_f64(raw as u16);
-                if !f.is_finite() {
-                    return None;
-                }
-                f
+        if dtype.is_float() {
+            if let Tolerance::Relative { keepbits } = tolerance {
+                raw = bitround_raw(dtype, raw, keepbits);
             }
-            Dtype::BF16 => {
-                let f = bf16_bits_to_f64(raw as u16);
-                if !f.is_finite() {
-                    return None;
-                }
-                f
+            let f = match dtype {
+                Dtype::F16 => f16_bits_to_f64(raw as u16),
+                Dtype::BF16 => bf16_bits_to_f64(raw as u16),
+                Dtype::F32 => f32::from_bits(raw as u32) as f64,
+                Dtype::F64 => f64::from_bits(raw),
+                _ => 0.0,
+            };
+            if !f.is_finite() {
+                return None;
             }
-            Dtype::F32 => {
-                let f = f32::from_bits(raw as u32) as f64;
-                if !f.is_finite() {
-                    return None;
-                }
-                f
+            if let Tolerance::Absolute { max_error } = tolerance
+                && max_error > 0.0
+                && max_error.is_finite()
+            {
+                let qstep = 2.0 * max_error;
+                return Some((f / qstep).round() * qstep);
             }
-            Dtype::F64 => {
-                let f = f64::from_bits(raw);
-                if !f.is_finite() {
-                    return None;
-                }
-                f
-            }
-            _ => int_raw_to_signed(dtype, raw) as f64,
-        };
-        Some(v)
+            Some(f)
+        } else if int_step > 1 {
+            Some(int_quant_forward(dtype, raw, int_step) as f64)
+        } else {
+            Some(int_raw_to_signed(dtype, raw) as f64)
+        }
     };
 
     let mut coord = vec![0usize; ndim];
@@ -300,6 +313,24 @@ pub fn compute_subchunk_shape_corr_aware(
     nodata: NodataValue,
     target_elems: usize,
 ) -> Vec<usize> {
+    compute_subchunk_shape_corr_aware_with_tolerance(
+        data,
+        dtype,
+        shape,
+        nodata,
+        target_elems,
+        Tolerance::Lossless,
+    )
+}
+
+fn compute_subchunk_shape_corr_aware_with_tolerance(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    target_elems: usize,
+    tolerance: Tolerance,
+) -> Vec<usize> {
     let ndim = shape.len();
     if ndim <= 1 || target_elems == usize::MAX || shape.contains(&0) {
         return compute_subchunk_shape(shape, target_elems);
@@ -310,7 +341,7 @@ pub fn compute_subchunk_shape_corr_aware(
     }
 
     let strides = compute_strides(shape);
-    let rhos = probe_axis_correlations(data, dtype, shape, &strides, nodata);
+    let rhos = probe_axis_correlations(data, dtype, shape, &strides, nodata, tolerance);
 
     let mut weights = vec![1.0f64; ndim];
     let mut d = 0;
@@ -1002,6 +1033,7 @@ fn encode_subchunk_lp_body(
     dtype: Dtype,
     eff_width: u32,
     float_meta: Option<FloatTransformMeta>,
+    int_step: u64,
     nan_payloads: &[u64],
     ulp_errs: &[i64],
     has_nodata: bool,
@@ -1055,6 +1087,12 @@ fn encode_subchunk_lp_body(
                 j += 1;
             }
         }
+    } else if int_step > 1 {
+        writer.write_bit(true);
+        let w = dtype.bit_width();
+        write_unsigned_subexp(writer, int_step - 2, 2.min(w - 1), w);
+    } else {
+        writer.write_bit(false);
     }
 
     let mut undiff: Option<Layer> = Some(Layer {
@@ -1560,7 +1598,7 @@ fn decode_subchunk_lp_body(
         (None, nodata_valid.clone())
     };
 
-    let (eff_width, float_meta, nan_payloads, ulp_errs) = if dtype.is_float() {
+    let (eff_width, float_meta, int_step, nan_payloads, ulp_errs) = if dtype.is_float() {
         let has_nan_nodata = has_nodata && matches!(nodata, NodataValue::FloatNaN);
         let fmeta = FloatTransformMeta::read(reader, dtype, has_nan_nodata)?;
         let mut payloads = Vec::new();
@@ -1597,9 +1635,19 @@ fn decode_subchunk_lp_body(
                 i += 1;
             }
         }
-        (fmeta.eff_width, Some(fmeta), payloads, uerrs)
+        (fmeta.eff_width, Some(fmeta), 1u64, payloads, uerrs)
     } else {
-        (dtype.bit_width(), None, Vec::new(), Vec::new())
+        let has_int_step = reader.read_bit()?;
+        let int_step = if has_int_step {
+            let w = dtype.bit_width();
+            let m2 = read_unsigned_subexp(reader, 2.min(w - 1), w)?;
+            m2.checked_add(2)
+                .ok_or(LpcodecError::InvalidHeader("int_step overflow"))?
+        } else {
+            1u64
+        };
+        let eff_w = int_quant_eff_width(dtype, int_step);
+        (eff_w, None, int_step, Vec::new(), Vec::new())
     };
 
     let k_hdr_bits = k_header_bits(eff_width, 0);
@@ -2064,7 +2112,7 @@ fn decode_subchunk_lp_body(
             } else if !valid[i] {
                 out.push(bg_raw.unwrap_or(nodata_bits));
             } else {
-                out.push(int_signed_to_raw(dtype, reconstructed.vals[i]));
+                out.push(int_quant_inverse(dtype, reconstructed.vals[i], int_step));
             }
             i += 1;
         }
@@ -2263,11 +2311,13 @@ fn map_subchunk_values(
     dtype: Dtype,
     nodata: NodataValue,
     enable_decimal: bool,
+    tolerance: Tolerance,
 ) -> (
     Vec<i64>,
     Vec<bool>,
     u32,
     Option<FloatTransformMeta>,
+    u64,
     Vec<u64>,
     Vec<i64>,
 ) {
@@ -2278,22 +2328,33 @@ fn map_subchunk_values(
         i += 1;
     }
     if dtype.is_float() {
-        let (meta, vals, nan_payloads, ulp_errs) =
-            float_forward(raw, &valid, dtype, nodata, enable_decimal);
+        let (meta, vals, nan_payloads, ulp_errs) = float_forward_with_tolerance(
+            raw,
+            &valid,
+            dtype,
+            nodata,
+            enable_decimal,
+            tolerance,
+        );
         let eff_width = meta.eff_width;
-        (vals, valid, eff_width, Some(meta), nan_payloads, ulp_errs)
+        (vals, valid, eff_width, Some(meta), 1, nan_payloads, ulp_errs)
     } else {
+        let int_step = match tolerance {
+            Tolerance::Absolute { max_error } => Tolerance::int_step_for_max_error(max_error, dtype),
+            _ => 1,
+        };
+        let eff_width = int_quant_eff_width(dtype, int_step);
         let mut vals = Vec::with_capacity(raw.len());
         let mut i = 0;
         while i < raw.len() {
             vals.push(if valid[i] {
-                int_raw_to_signed(dtype, raw[i])
+                int_quant_forward(dtype, raw[i], int_step)
             } else {
                 0
             });
             i += 1;
         }
-        (vals, valid, dtype.bit_width(), None, Vec::new(), Vec::new())
+        (vals, valid, eff_width, None, int_step, Vec::new(), Vec::new())
     }
 }
 
@@ -2311,8 +2372,14 @@ fn encode_one_subchunk(
     let eff_shape = plan.effective_shape(sc_shape);
     let raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
 
-    let (vals, valid, eff_width, float_meta, nan_payloads, ulp_errs) =
-        map_subchunk_values(&raw_perm, dtype, config.nodata, config.enable_decimal_float);
+    let (vals, valid, eff_width, float_meta, int_step, nan_payloads, ulp_errs) =
+        map_subchunk_values(
+            &raw_perm,
+            dtype,
+            config.nodata,
+            config.enable_decimal_float,
+            config.tolerance,
+        );
 
     let mut num_valid = 0usize;
     let mut first_valid_idx = 0usize;
@@ -2329,6 +2396,61 @@ fn encode_one_subchunk(
     let has_nodata = num_valid < n;
     // Exact byte size of `SC_MODE_RAW`: 1 mode/align byte (`0x02`) + `n * bw` raw little-endian bytes.
     let raw_byte_len = 1 + n * dtype.byte_width();
+
+    // Reconstructed raw bits for constant/dominant-background checks under bounded-error tolerances.
+    let eff_raw_perm_owned: Vec<u64>;
+    let eff_raw_perm: &[u64] = match config.tolerance {
+        Tolerance::Lossless => &raw_perm,
+        Tolerance::Relative { keepbits } if dtype.is_float() => {
+            eff_raw_perm_owned = raw_perm
+                .iter()
+                .enumerate()
+                .map(|(idx, &r)| {
+                    if valid[idx] {
+                        bitround_raw(dtype, r, keepbits)
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            &eff_raw_perm_owned
+        }
+        Tolerance::Absolute { .. } if !dtype.is_float() && int_step > 1 => {
+            eff_raw_perm_owned = vals
+                .iter()
+                .enumerate()
+                .map(|(idx, &q)| {
+                    if valid[idx] {
+                        int_quant_inverse(dtype, q, int_step)
+                    } else {
+                        raw_perm[idx]
+                    }
+                })
+                .collect();
+            &eff_raw_perm_owned
+        }
+        Tolerance::Absolute { .. } if dtype.is_float() => {
+            if let Some(fmeta) = float_meta {
+                if let Ok(inv) = float_inverse(
+                    &vals,
+                    &valid,
+                    dtype,
+                    config.nodata,
+                    fmeta,
+                    &nan_payloads,
+                    &ulp_errs,
+                ) {
+                    eff_raw_perm_owned = inv;
+                    &eff_raw_perm_owned
+                } else {
+                    &raw_perm
+                }
+            } else {
+                &raw_perm
+            }
+        }
+        _ => &raw_perm,
+    };
 
     // 1. ALL_NODATA shortcut.
     if num_valid == 0 {
@@ -2352,13 +2474,13 @@ fn encode_one_subchunk(
         }
     }
 
-    // 2. CONSTANT shortcut.
+    // 2. CONSTANT shortcut (fires on quantized values too so flat noisy sub-chunks collapse!).
     if num_valid > 0 {
-        let first_raw = raw_perm[first_valid_idx];
+        let first_raw = eff_raw_perm[first_valid_idx];
         let mut is_const = true;
         let mut i = 0;
         while i < n {
-            if valid[i] && raw_perm[i] != first_raw {
+            if valid[i] && eff_raw_perm[i] != first_raw {
                 is_const = false;
                 break;
             }
@@ -2404,6 +2526,7 @@ fn encode_one_subchunk(
         dtype,
         eff_width,
         float_meta,
+        int_step,
         &nan_payloads,
         &ulp_errs,
         has_nodata,
@@ -2411,35 +2534,36 @@ fn encode_one_subchunk(
     );
 
     if config.enable_sparse_bg
-        && let Some((bg_raw, _)) = find_dominant_background(&raw_perm, &valid)
+        && let Some((bg_raw, _)) = find_dominant_background(eff_raw_perm, &valid)
     {
         let mut fg_valid = vec![false; n];
         let mut i = 0;
         while i < n {
-            fg_valid[i] = valid[i] && raw_perm[i] != bg_raw;
+            fg_valid[i] = valid[i] && eff_raw_perm[i] != bg_raw;
             i += 1;
         }
-        let (fg_vals, fg_eff_w, fg_fmeta, fg_ulps) = if dtype.is_float() {
-            let (mut fm, fv, _, fu) = float_forward(
+        let (fg_vals, fg_eff_w, fg_fmeta, fg_int_step, fg_ulps) = if dtype.is_float() {
+            let (mut fm, fv, _, fu) = float_forward_with_tolerance(
                 &raw_perm,
                 &fg_valid,
                 dtype,
                 NodataValue::None,
                 config.enable_decimal_float,
+                config.tolerance,
             );
             fm.all_nans_canonical = float_meta.map_or(true, |m| m.all_nans_canonical);
             let ew = fm.eff_width;
-            (fv, ew, Some(fm), fu)
+            (fv, ew, Some(fm), 1u64, fu)
         } else {
             let mut fv = vec![0i64; n];
             let mut i = 0;
             while i < n {
                 if fg_valid[i] {
-                    fv[i] = int_raw_to_signed(dtype, raw_perm[i]);
+                    fv[i] = int_quant_forward(dtype, raw_perm[i], int_step);
                 }
                 i += 1;
             }
-            (fv, dtype.bit_width(), None, Vec::new())
+            (fv, eff_width, None, int_step, Vec::new())
         };
         let mut bg_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
         bg_trial.write_bits(SC_MODE_LP, 2);
@@ -2453,6 +2577,7 @@ fn encode_one_subchunk(
             dtype,
             fg_eff_w,
             fg_fmeta,
+            fg_int_step,
             &nan_payloads,
             &fg_ulps,
             has_nodata,
@@ -2464,6 +2589,19 @@ fn encode_one_subchunk(
     }
 
     let lp_bytes = best_lp.finish();
+    // Safety net: if a float tolerance sub-chunk still needed a non-empty ULP side-stream
+    // (e.g. mixed `±Inf` or overly fine tolerance), ensure we never exceed Lossless LP size.
+    if dtype.is_float()
+        && !matches!(config.tolerance, Tolerance::Lossless)
+        && float_meta.is_some_and(|fm| fm.is_decimal_scale && !fm.all_ulp_zero)
+    {
+        let mut ll_cfg = config.clone();
+        ll_cfg.tolerance = Tolerance::Lossless;
+        let (ll_mode, ll_bytes) = encode_one_subchunk(raw_orig, sc_shape, plan, dtype, &ll_cfg);
+        if ll_bytes.len() < lp_bytes.len() {
+            return (ll_mode, ll_bytes);
+        }
+    }
     if lp_bytes.len() <= raw_byte_len {
         (SC_MODE_LP, lp_bytes)
     } else {
@@ -2713,8 +2851,13 @@ fn select_order_exhaustive(
         let mapped: Vec<_> = raw_samples
             .iter()
             .map(|(r, s)| {
-                let (v, m, w, _, _, _) =
-                    map_subchunk_values(r, dtype, config.nodata, config.enable_decimal_float);
+                let (v, m, w, _, _, _, _) = map_subchunk_values(
+                    r,
+                    dtype,
+                    config.nodata,
+                    config.enable_decimal_float,
+                    config.tolerance,
+                );
                 (v, m, s.clone(), w)
             })
             .collect();
@@ -2750,6 +2893,23 @@ pub fn encode_array(
     if shape.len() > 15 {
         return Err(LpcodecError::InvalidConfig("ndim must be <= 15"));
     }
+    match config.tolerance {
+        Tolerance::Lossless => {}
+        Tolerance::Absolute { max_error } => {
+            if !max_error.is_finite() || max_error < 0.0 {
+                return Err(LpcodecError::InvalidConfig(
+                    "Tolerance::Absolute requires finite max_error >= 0",
+                ));
+            }
+        }
+        Tolerance::Relative { .. } => {
+            if !dtype.is_float() {
+                return Err(LpcodecError::InvalidConfig(
+                    "Tolerance::Relative requires a floating-point dtype",
+                ));
+            }
+        }
+    }
     let num_elems = checked_num_elements(shape)?;
     let expected_bytes = num_elems
         .checked_mul(dtype.byte_width())
@@ -2771,12 +2931,13 @@ pub fn encode_array(
         }
         None => {
             if config.enable_corr_aware_subchunk {
-                compute_subchunk_shape_corr_aware(
+                compute_subchunk_shape_corr_aware_with_tolerance(
                     data,
                     dtype,
                     shape,
                     config.nodata,
                     config.subchunk_target_elems,
+                    config.tolerance,
                 )
             } else {
                 compute_subchunk_shape(shape, config.subchunk_target_elems)
@@ -2813,11 +2974,12 @@ pub fn encode_array(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, _, _, _, _) = map_subchunk_values(
+                    let (vals, valid, _, _, _, _, _) = map_subchunk_values(
                         &raw,
                         dtype,
                         config.nodata,
                         config.enable_decimal_float,
+                        config.tolerance,
                     );
                     if valid.iter().any(|&v| v) {
                         samples.push((vals, valid, clipped));
@@ -2834,11 +2996,12 @@ pub fn encode_array(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, eff_w, _, _, _) = map_subchunk_values(
+                    let (vals, valid, eff_w, _, _, _, _) = map_subchunk_values(
                         &raw,
                         dtype,
                         config.nodata,
                         config.enable_decimal_float,
+                        config.tolerance,
                     );
                     if valid.iter().any(|&v| v) {
                         raw_samples.push((raw, clipped.clone()));

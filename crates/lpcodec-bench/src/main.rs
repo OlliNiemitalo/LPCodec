@@ -2151,6 +2151,384 @@ fn run_efforts_matrix(datasets: &[LoadedDataset]) {
     });
 }
 
+fn verify_and_time_tolerance(
+    ds: &LoadedDataset,
+    tol: lpcodec::Tolerance,
+) -> (usize, f64, f64, f64, f64) {
+    let pd = to_prod_dtype(ds.arr.dtype);
+    let nd = to_prod_nodata(ds.nodata);
+    let cfg = lpcodec::EncodeConfig {
+        nodata: nd,
+        tolerance: tol,
+        ..lpcodec::EncodeConfig::default()
+    };
+    let t0 = Instant::now();
+    let (enc, _st) = lpcodec::encode_array(&ds.arr.data, pd, &ds.arr.shape, &cfg)
+        .expect("tolerance encode failed");
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let n_elems: usize = ds.arr.shape.iter().product();
+    let t1 = Instant::now();
+    let dec = lpcodec::decode_array(&enc, n_elems).expect("tolerance decode failed");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    assert_eq!(dec.dtype, pd);
+    assert_eq!(dec.shape, ds.arr.shape);
+
+    // Exhaustively verify error bound & exact nodata/NaN/Inf preservation on EVERY element!
+    let mut max_abs_err = 0.0f64;
+    let mut max_rel_err = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut n_valid = 0u64;
+
+    for i in 0..n_elems {
+        let r0 = lpcodec::dtype::read_raw_element(&ds.arr.data, pd, i);
+        let r1 = lpcodec::dtype::read_raw_element(&dec.data, pd, i);
+        if nd.is_nodata_raw(pd, r0) {
+            assert_eq!(r1, r0, "nodata mismatch on {} idx={}", ds.meta.name, i);
+            continue;
+        }
+        if matches!(tol, lpcodec::Tolerance::Lossless) {
+            assert_eq!(r1, r0, "lossless mismatch on {} idx={}", ds.meta.name, i);
+            continue;
+        }
+        if pd.is_float() {
+            let v0 = match pd {
+                lpcodec::Dtype::F32 => f32::from_bits(r0 as u32) as f64,
+                lpcodec::Dtype::F64 => f64::from_bits(r0),
+                _ => 0.0,
+            };
+            let v1 = match pd {
+                lpcodec::Dtype::F32 => f32::from_bits(r1 as u32) as f64,
+                lpcodec::Dtype::F64 => f64::from_bits(r1),
+                _ => 0.0,
+            };
+            if !v0.is_finite() {
+                assert_eq!(r1, r0, "non-finite mismatch on {} idx={}", ds.meta.name, i);
+                continue;
+            }
+            let err = (v1 - v0).abs();
+            if err > max_abs_err {
+                max_abs_err = err;
+            }
+            if v0 != 0.0 {
+                let rel = err / v0.abs();
+                if rel > max_rel_err {
+                    max_rel_err = rel;
+                }
+            }
+            sum_sq += err * err;
+            n_valid += 1;
+        } else {
+            let err = if pd.is_unsigned_int() {
+                r1.abs_diff(r0) as f64
+            } else {
+                let v0 = lpcodec::dtype::int_raw_to_signed(pd, r0) as i128;
+                let v1 = lpcodec::dtype::int_raw_to_signed(pd, r1) as i128;
+                (v1 - v0).abs() as f64
+            };
+            if err > max_abs_err {
+                max_abs_err = err;
+            }
+            sum_sq += err * err;
+            n_valid += 1;
+        }
+    }
+
+    match tol {
+        lpcodec::Tolerance::Absolute { max_error } => {
+            assert!(
+                max_abs_err <= max_error * (1.0 + 1e-12),
+                "{}: max_abs_err {} exceeded bound {}",
+                ds.meta.name,
+                max_abs_err,
+                max_error
+            );
+        }
+        lpcodec::Tolerance::Relative { keepbits } => {
+            let bound = 2.0_f64.powi(-(keepbits as i32) - 1) * (1.0 + 1e-6);
+            assert!(
+                max_rel_err <= bound,
+                "{}: max_rel_err {} exceeded bound {}",
+                ds.meta.name,
+                max_rel_err,
+                bound
+            );
+        }
+        lpcodec::Tolerance::Lossless => {}
+    }
+
+    let rmse = if n_valid > 0 {
+        (sum_sq / (n_valid as f64)).sqrt()
+    } else {
+        0.0
+    };
+    (enc.len(), enc_s, dec_s, max_abs_err, rmse)
+}
+
+/// Primary-source physical noise-floor calibration for each dataset:
+/// returns `(regime_label, conservative_tol_0.5sigma, moderate_tol_1.0sigma)`.
+fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::Tolerance, lpcodec::Tolerance) {
+    use lpcodec::Tolerance;
+    match name {
+        // Categorical / already noise-matched / already bit-groomed: keep Lossless at 0.5σ!
+        "hls_s30_fmask_3d" => ("Cat(mask)", Tolerance::Lossless, Tolerance::Lossless),
+        "jason3_altitude_1d" => ("Matched(0.6)", Tolerance::Lossless, Tolerance::Lossless),
+        "cmip6_ocean_thetao_bitround_4d" => (
+            "Groomed(BR11)",
+            Tolerance::Lossless,
+            Tolerance::Relative { keepbits: 9 },
+        ),
+        "goes18_abi_radm_4d" => (
+            "Add(σ=1.8)",
+            Tolerance::Lossless,
+            Tolerance::Absolute { max_error: 1.0 },
+        ),
+        "tessera_embeddings_4d" => (
+            "Quant(i8)",
+            Tolerance::Lossless,
+            Tolerance::Absolute { max_error: 1.0 },
+        ),
+        // Additive over-scaled CF integers (int16/uint16/int32)
+        "jason3_range_ocean_1d" => (
+            "Add(σ=3829)",
+            Tolerance::from_noise_sigma(3829.0, 0.5),
+            Tolerance::from_noise_sigma(3829.0, 1.0),
+        ),
+        "jason3_waveforms_2d" => (
+            "AddFlr(σ=15)",
+            Tolerance::from_noise_sigma(15.0, 0.5),
+            Tolerance::from_noise_sigma(15.0, 1.0),
+        ),
+        "aviris_cuprite_3d" => (
+            "Add(σ=14.5)",
+            Tolerance::from_noise_sigma(14.5, 0.5),
+            Tolerance::from_noise_sigma(14.5, 1.0),
+        ),
+        "goes18_abi_limb_3d" => (
+            "Add(σ=258)",
+            Tolerance::from_noise_sigma(258.0, 0.5),
+            Tolerance::from_noise_sigma(258.0, 1.0),
+        ),
+        "goes18_abi_rrqpe_3d" => (
+            "Add(σ=65)",
+            Tolerance::from_noise_sigma(65.0, 0.5),
+            Tolerance::from_noise_sigma(65.0, 1.0),
+        ),
+        "hls_s30_ard_4d" | "hls_s30_sits_4d" | "hls_s30_sits_clear_4d" | "sentinel2_l2a_4d" => (
+            "Add(σ=15DN)",
+            Tolerance::from_noise_sigma(15.0, 0.5),
+            Tolerance::from_noise_sigma(15.0, 1.0),
+        ),
+        "janelia_fibsem_3d" => (
+            "Add(σ=3.6)",
+            Tolerance::Absolute { max_error: 1.0 },
+            Tolerance::Absolute { max_error: 2.0 },
+        ),
+        "openneuro_mri_t1w_3d" | "openneuro_fmri_bold_4d" => (
+            "Add(σ=8.5)",
+            Tolerance::from_noise_sigma(8.5, 0.5),
+            Tolerance::from_noise_sigma(8.5, 1.0),
+        ),
+        "cells3d_confocal_4d" => (
+            "ShotFlr(133)",
+            Tolerance::from_noise_sigma(133.0, 0.5),
+            Tolerance::from_noise_sigma(133.0, 1.0),
+        ),
+        // Additive floats (in-file uncertainty / physical precision)
+        "cloudnet_radar_z_2d" => (
+            "Add(0.15dBZ)",
+            Tolerance::from_noise_sigma(0.15, 0.5),
+            Tolerance::from_noise_sigma(0.15, 1.0),
+        ),
+        "tropomi_co_2d" => (
+            "Add(9.8e-4)",
+            Tolerance::from_noise_sigma(9.8e-4, 0.5),
+            Tolerance::from_noise_sigma(9.8e-4, 1.0),
+        ),
+        "tropomi_co_qa_2d" => (
+            "Add(0.01QA)",
+            Tolerance::Absolute { max_error: 0.005 },
+            Tolerance::Absolute { max_error: 0.01 },
+        ),
+        "tropomi_co_ak_3d" => (
+            "Add(0.005)",
+            Tolerance::from_noise_sigma(0.005, 0.5),
+            Tolerance::from_noise_sigma(0.005, 1.0),
+        ),
+        "noaa_ssh_sla_3d" => (
+            "Add(0.008m)",
+            Tolerance::from_noise_sigma(0.008, 0.5),
+            Tolerance::from_noise_sigma(0.008, 1.0),
+        ),
+        "cmip6_ocean_thetao_4d" => (
+            "Add(0.004C)",
+            Tolerance::from_noise_sigma(0.004, 0.5),
+            Tolerance::from_noise_sigma(0.004, 1.0),
+        ),
+        "cris_fs_lwir_4d" => (
+            "Add(NEdN=.072)",
+            Tolerance::from_noise_sigma(0.072, 0.5),
+            Tolerance::from_noise_sigma(0.072, 1.0),
+        ),
+        "cris_fs_swir_4d" => (
+            "Add(NEdN=.0084)",
+            Tolerance::from_noise_sigma(0.0084, 0.5),
+            Tolerance::from_noise_sigma(0.0084, 1.0),
+        ),
+        "wb2_ifs_ens_5d" => (
+            "Add(0.1m/s)",
+            Tolerance::from_noise_sigma(0.1, 0.5),
+            Tolerance::from_noise_sigma(0.1, 1.0),
+        ),
+        // Multiplicative / constant-dB floats (lidar backscatter, SAR speckle, positive scales)
+        "cloudnet_lidar_beta_2d" => (
+            "Rel(0.5dB)",
+            Tolerance::Relative { keepbits: 7 },
+            Tolerance::Relative { keepbits: 5 },
+        ),
+        "sentinel1_rtc_4d" => (
+            "Rel(SAR 1.5dB)",
+            Tolerance::Relative { keepbits: 5 },
+            Tolerance::Relative { keepbits: 4 },
+        ),
+        "tessera_scales_3d" => (
+            "Rel(scale)",
+            Tolerance::Relative { keepbits: 10 },
+            Tolerance::Relative { keepbits: 7 },
+        ),
+        _ => ("Lossless", Tolerance::Lossless, Tolerance::Lossless),
+    }
+}
+
+fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodecD, 30 datasets, 162.5 MB) ==="
+    );
+    println!(
+        "Every element verified: exact nodata/NaN/Inf + strict |x_hat - x| <= bound\n"
+    );
+    println!(
+        "{:28} {:7} {:14} | {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>6}",
+        "Dataset",
+        "Dtype",
+        "NoiseRegime",
+        "Lossls",
+        "0.5σ",
+        "1.0σ",
+        "BR(7)",
+        "0.5Enc",
+        "0.5Dec",
+        "0.5RMSE"
+    );
+    println!("{}", "-".repeat(118));
+
+    let mut sum_raw = 0usize;
+    let mut sum_ll = 0usize;
+    let mut sum_c = 0usize;
+    let mut sum_m = 0usize;
+    let mut geo_ll = 0.0f64;
+    let mut geo_c = 0.0f64;
+    let mut geo_m = 0.0f64;
+    let mut enc_ll_s = 0.0f64;
+    let mut dec_ll_s = 0.0f64;
+    let mut enc_c_s = 0.0f64;
+    let mut dec_c_s = 0.0f64;
+    let mut enc_m_s = 0.0f64;
+    let mut dec_m_s = 0.0f64;
+
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+        let (regime, tol_c, tol_m) = physical_noise_tolerances(&ds.meta.name);
+
+        let (b_ll, e_ll, d_ll, _, _) = verify_and_time_tolerance(ds, lpcodec::Tolerance::Lossless);
+        let (b_c, e_c, d_c, _, rmse_c) = verify_and_time_tolerance(ds, tol_c);
+        let (b_m, e_m, d_m, _, _) = verify_and_time_tolerance(ds, tol_m);
+
+        let br7_str = if ds.arr.dtype.is_float() {
+            let (b_br, _, _, _, _) =
+                verify_and_time_tolerance(ds, lpcodec::Tolerance::Relative { keepbits: 7 });
+            format!("{:5.2}x", ratio(raw_len, b_br))
+        } else {
+            "   n/a".into()
+        };
+
+        let r_ll = ratio(raw_len, b_ll);
+        let r_c = ratio(raw_len, b_c);
+        let r_m = ratio(raw_len, b_m);
+
+        sum_raw += raw_len;
+        sum_ll += b_ll;
+        sum_c += b_c;
+        sum_m += b_m;
+        geo_ll += r_ll.ln();
+        geo_c += r_c.ln();
+        geo_m += r_m.ln();
+        enc_ll_s += e_ll;
+        dec_ll_s += d_ll;
+        enc_c_s += e_c;
+        dec_c_s += d_c;
+        enc_m_s += e_m;
+        dec_m_s += d_m;
+
+        println!(
+            "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>6} | {:>6.1} {:>6.1} | {:>8.2e}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            regime,
+            r_ll,
+            r_c,
+            r_m,
+            br7_str,
+            (raw_len as f64 / 1e6) / e_c.max(1e-9),
+            (raw_len as f64 / 1e6) / d_c.max(1e-9),
+            rmse_c,
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    let mb = sum_raw as f64 / 1e6;
+    println!("{}", "-".repeat(118));
+    println!(
+        "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>6} | {:>6.1} {:>6.1} |",
+        "TOTAL (weighted)",
+        "",
+        "",
+        ratio(sum_raw, sum_ll),
+        ratio(sum_raw, sum_c),
+        ratio(sum_raw, sum_m),
+        "",
+        mb / enc_c_s.max(1e-9),
+        mb / dec_c_s.max(1e-9),
+    );
+    println!(
+        "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x |",
+        "GEOMEAN ratio",
+        "",
+        "",
+        (geo_ll / n).exp(),
+        (geo_c / n).exp(),
+        (geo_m / n).exp(),
+    );
+    println!(
+        "\nThroughput summary (MB/s): Lossless {:.1} enc / {:.1} dec | 0.5σ {:.1} enc / {:.1} dec | 1.0σ {:.1} enc / {:.1} dec",
+        mb / enc_ll_s.max(1e-9),
+        mb / dec_ll_s.max(1e-9),
+        mb / enc_c_s.max(1e-9),
+        mb / dec_c_s.max(1e-9),
+        mb / enc_m_s.max(1e-9),
+        mb / dec_m_s.max(1e-9),
+    );
+    println!(
+        "Total compressed size: Lossless {:.1} MB -> 0.5σ {:.1} MB ({:.2}x smaller!) -> 1.0σ {:.1} MB ({:.2}x smaller!)",
+        sum_ll as f64 / 1e6,
+        sum_c as f64 / 1e6,
+        sum_ll as f64 / sum_c as f64,
+        sum_m as f64 / 1e6,
+        sum_ll as f64 / sum_m as f64,
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -2232,6 +2610,7 @@ fn main() {
         "partition" => run_partition_ablation(&datasets),
         "pareto" => run_pareto_sweep(&datasets),
         "efforts" => run_efforts_matrix(&datasets),
+        "tolerance" => run_tolerance_benchmark(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

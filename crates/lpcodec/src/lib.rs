@@ -17,4 +17,6 @@ pub use nd::{
     compute_subchunk_shape_corr_aware, decode_array, encode_array,
 };
 pub use order::{DimPlan, OrderStrategy};
-pub use quant::{bitround_buffer, uniform_dequantize_from_i64, uniform_quantize_to_i64};
+pub use quant::{
+    Tolerance, bitround_buffer, bitround_raw, uniform_dequantize_from_i64, uniform_quantize_to_i64,
+};

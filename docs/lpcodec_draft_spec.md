@@ -63,12 +63,17 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
 1. **Validity & dominant-background masks**:
    - `has_nodata` (1 bit); if `1`, `nodata_valid = decode_mask(N, eff_shape)`, else all `true`.
    - `has_bg` (1 bit); if `1`, `bg_raw` ($W$ bits) followed by foreground mask `valid = decode_mask(N, eff_shape)` (must satisfy `valid[i] => nodata_valid[i]`). Otherwise `valid = nodata_valid`.
-2. **Float transform metadata (only when `dtype` is `F16`, `BF16`, `F32`, or `F64`)**:
-   - `is_decimal_scale` (1 bit):
-     - `0` (`TotalOrderTzSqueeze`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, $\le M$), `e_min` (`5` bits for `F16`, `8` bits for `BF16`/`F32`, `11` bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$.
-     - `1` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit).
-   - If `has_nodata && nodata == FloatNaN`: `all_nans_canonical` (1 bit); if `0`, raw $W$-bit payloads for each `!nodata_valid[i]`.
-   - If `is_decimal_scale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.
+2. **Value transform metadata**:
+   - **When `dtype` is float (`F16`, `BF16`, `F32`, `F64`)**:
+     - `is_decimal_scale` (1 bit):
+       - `0` (`TotalOrderTzSqueeze`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, $\le M$), `e_min` (`5` bits for `F16`, `8` bits for `BF16`/`F32`, `11` bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$. Used both for lossless floats and `Tolerance::Relative { keepbits }`.
+       - `1` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit). Used both for bit-exact decimal-scaled floats and `Tolerance::Absolute { max_error }`.
+     - If `has_nodata && nodata == FloatNaN`: `all_nans_canonical` (1 bit); if `0`, raw $W$-bit payloads for each `!nodata_valid[i]`.
+     - If `is_decimal_scale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.
+   - **When `dtype` is integer (`I8`..`U64`)**:
+     - `has_int_step` (1 bit):
+       - `0`: lossless (`int_step = 1`, $W_{\text{eff}} = W$).
+       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting overflow), and deterministically derive $W_{\text{eff}} = \text{int\_quant\_eff\_width}(\text{dtype}, \text{int\_step}) \in 1..=W$. On decode, valid elements reconstruct via pure-integer `int_quant_inverse(dtype, q, int_step)` (`sat(q * int_step)` for signed; centered `qu * int_step` for unsigned, preserving `0 -> 0` exact).
 3. **Pass headers (`p = 0..m`)**:
    Maintain deterministic undifferentiated validity `cur_undiff_valid` (initially `Some(valid)`) and list `diff_layers`. For each pass `p` with `L_p >= 2`:
    - If `p + 1 == m && L_p <= 16 && !diff_layers.is_empty()`: `is_channel` (1 bit).

@@ -1,4 +1,8 @@
 use lpcodec::bitstream::{BitReader, BitWriter};
+use lpcodec::dtype::{
+    bf16_bits_to_f64, f16_bits_to_f64, f64_to_bf16_bits, f64_to_f16_bits, int_raw_to_signed,
+    read_raw_element, write_raw_element,
+};
 use lpcodec::float_map::soft_ieee_mul_i64;
 use lpcodec::subexp::{
     DualEntropyHist, best_signed_subexp_k, read_rice_esc, read_signed_subexp, read_unsigned_subexp,
@@ -7,7 +11,7 @@ use lpcodec::subexp::{
 };
 use lpcodec::{
     DimPlan, Dtype, Effort, EncodeConfig, LpcodecError, MAGIC, NodataValue, OrderStrategy,
-    bitround_buffer, decode_array, encode_array, uniform_dequantize_from_i64,
+    Tolerance, bitround_buffer, decode_array, encode_array, uniform_dequantize_from_i64,
     uniform_quantize_to_i64,
 };
 
@@ -482,5 +486,315 @@ fn f16_and_bf16_exhaustive_all_65536_bit_patterns_and_directory_safety() {
         decode_array(&bad_nd.finish(), 64),
         Err(LpcodecError::InvalidHeader(_))
     ));
+}
+
+#[test]
+fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
+    let mut rng = Rng::new(0x701e_a0ce);
+    let shape = [32usize, 32usize];
+    let n = 32 * 32;
+
+    // 1. All 8 integer dtypes with `Tolerance::Absolute` (including extremes, zero, and nodata).
+    let int_cases: &[(Dtype, f64)] = &[
+        (Dtype::I8, 2.0),
+        (Dtype::U8, 3.5),
+        (Dtype::I16, 15.0),
+        (Dtype::U16, 25.0),
+        (Dtype::I32, 500.0),
+        (Dtype::U32, 1000.0),
+        (Dtype::I64, 10_000.0),
+        (Dtype::U64, 10_000.0),
+    ];
+    for &(dtype, max_err) in int_cases {
+        let bw = dtype.byte_width();
+        let mut raw = vec![0u8; n * bw];
+        let nd = NodataValue::from_int(dtype, if dtype.is_unsigned_int() { 255 } else { -128 });
+        for y in 0..32 {
+            for x in 0..32 {
+                let idx = y * 32 + x;
+                let r = if idx == 0 {
+                    0u64 // exact zero must remain exact zero!
+                } else if idx == 7 {
+                    match nd {
+                        NodataValue::Bits(b) => b,
+                        _ => 0,
+                    }
+                } else {
+                    let base =
+                        (y as i64) * 3 + (x as i64) * 2 + ((rng.next_u64() % 10) as i64 - 5);
+                    let scaled = base * (max_err as i64).max(1);
+                    if dtype.is_unsigned_int() {
+                        (scaled.unsigned_abs()) & if bw == 8 { u64::MAX } else { (1u64 << (bw * 8)) - 1 }
+                    } else {
+                        lpcodec::dtype::int_signed_to_raw(dtype, scaled)
+                    }
+                };
+                write_raw_element(&mut raw, dtype, idx, r);
+            }
+        }
+        let cfg = EncodeConfig {
+            nodata: nd,
+            tolerance: Tolerance::Absolute { max_error: max_err },
+            ..EncodeConfig::default()
+        };
+        let (enc_tol, _) = encode_array(&raw, dtype, &shape, &cfg).unwrap();
+        let dec = decode_array(&enc_tol, n).unwrap();
+        assert_eq!(dec.dtype, dtype);
+        assert_eq!(dec.shape, shape);
+
+        // Verify strict per-element error bound & exact nodata preservation.
+        for i in 0..n {
+            let r0 = read_raw_element(&raw, dtype, i);
+            let r1 = read_raw_element(&dec.data, dtype, i);
+            if nd.is_nodata_raw(dtype, r0) {
+                assert_eq!(r1, r0, "nodata corrupted on {:?}", dtype);
+            } else if dtype.is_unsigned_int() {
+                let diff = r1.abs_diff(r0) as f64;
+                assert!(
+                    diff <= max_err,
+                    "{:?} idx={} r0={} r1={} diff={} > {}",
+                    dtype,
+                    i,
+                    r0,
+                    r1,
+                    diff,
+                    max_err
+                );
+            } else {
+                let v0 = int_raw_to_signed(dtype, r0) as i128;
+                let v1 = int_raw_to_signed(dtype, r1) as i128;
+                let diff = (v1 - v0).abs() as f64;
+                assert!(
+                    diff <= max_err,
+                    "{:?} idx={} v0={} v1={} diff={} > {}",
+                    dtype,
+                    i,
+                    v0,
+                    v1,
+                    diff,
+                    max_err
+                );
+            }
+        }
+
+        // Tolerance::Relative must be cleanly rejected on integer dtypes.
+        let bad_cfg = EncodeConfig {
+            tolerance: Tolerance::Relative { keepbits: 5 },
+            ..EncodeConfig::default()
+        };
+        assert!(encode_array(&raw, dtype, &shape, &bad_cfg).is_err());
+    }
+
+    // 2. All 4 float dtypes with `Tolerance::Absolute` and `Tolerance::Relative`,
+    //    including ±0.0, ±Inf, non-canonical NaNs, and smooth + noisy values.
+    let float_cases: &[(Dtype, f64, u32)] = &[
+        (Dtype::F16, 0.25, 5),
+        (Dtype::BF16, 0.5, 4),
+        (Dtype::F32, 0.01, 7),
+        (Dtype::F64, 0.005, 9),
+    ];
+    for &(dtype, max_err, keepbits) in float_cases {
+        let bw = dtype.byte_width();
+        let mut raw = vec![0u8; n * bw];
+        let to_raw = |v: f64| -> u64 {
+            match dtype {
+                Dtype::F16 => f64_to_f16_bits(v) as u64,
+                Dtype::BF16 => f64_to_bf16_bits(v) as u64,
+                Dtype::F32 => (v as f32).to_bits() as u64,
+                Dtype::F64 => v.to_bits(),
+                _ => 0,
+            }
+        };
+        let to_f64 = |r: u64| -> f64 {
+            match dtype {
+                Dtype::F16 => f16_bits_to_f64(r as u16),
+                Dtype::BF16 => bf16_bits_to_f64(r as u16),
+                Dtype::F32 => f32::from_bits(r as u32) as f64,
+                Dtype::F64 => f64::from_bits(r),
+                _ => 0.0,
+            }
+        };
+
+        for y in 0..32 {
+            for x in 0..32 {
+                let idx = y * 32 + x;
+                let r = if idx == 3 {
+                    // Non-canonical NaN payload!
+                    match dtype {
+                        Dtype::F16 => 0x7E2A,
+                        Dtype::BF16 => 0x7FD5,
+                        Dtype::F32 => 0x7FC1_2345,
+                        Dtype::F64 => 0x7FF8_0000_1234_5678,
+                        _ => 0,
+                    }
+                } else if idx == 5 {
+                    to_raw(f64::INFINITY)
+                } else if idx == 6 {
+                    to_raw(f64::NEG_INFINITY)
+                } else if idx == 8 {
+                    to_raw(-0.0)
+                } else {
+                    let v = -10.0
+                        + 0.4 * (y as f64)
+                        + 0.25 * (x as f64)
+                        + (((rng.next_u64() % 1000) as f64) - 500.0) * 1e-4;
+                    to_raw(v)
+                };
+                write_raw_element(&mut raw, dtype, idx, r);
+            }
+        }
+
+        // Absolute tolerance check.
+        let cfg_abs = EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: Tolerance::Absolute { max_error: max_err },
+            ..EncodeConfig::default()
+        };
+        let (enc_abs, _) = encode_array(&raw, dtype, &shape, &cfg_abs).unwrap();
+        let dec_abs = decode_array(&enc_abs, n).unwrap();
+        assert_eq!(dec_abs.dtype, dtype);
+        for i in 0..n {
+            let r0 = read_raw_element(&raw, dtype, i);
+            let r1 = read_raw_element(&dec_abs.data, dtype, i);
+            let v0 = to_f64(r0);
+            let v1 = to_f64(r1);
+            if !v0.is_finite() {
+                assert_eq!(r1, r0, "{:?} non-finite idx={}", dtype, i);
+            } else {
+                let err = (v1 - v0).abs();
+                assert!(
+                    err <= max_err,
+                    "{:?} abs idx={} v0={} v1={} err={} > {}",
+                    dtype,
+                    i,
+                    v0,
+                    v1,
+                    err,
+                    max_err
+                );
+            }
+        }
+
+        // Relative tolerance check (including exact tight bound 1/(2^(p+1)+1)).
+        let cfg_rel = EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: Tolerance::Relative { keepbits },
+            ..EncodeConfig::default()
+        };
+        let (enc_rel, _) = encode_array(&raw, dtype, &shape, &cfg_rel).unwrap();
+        let dec_rel = decode_array(&enc_rel, n).unwrap();
+        let rel_bound = 1.0 / ((1u64 << (keepbits + 1)) as f64 + 1.0) * (1.0 + 1e-6);
+        for i in 0..n {
+            let r0 = read_raw_element(&raw, dtype, i);
+            let r1 = read_raw_element(&dec_rel.data, dtype, i);
+            let v0 = to_f64(r0);
+            let v1 = to_f64(r1);
+            if !v0.is_finite() || v0 == 0.0 {
+                assert_eq!(r1, r0, "{:?} special idx={}", dtype, i);
+            } else {
+                let rel = (v1 - v0).abs() / v0.abs();
+                assert!(
+                    rel <= rel_bound,
+                    "{:?} rel idx={} v0={} v1={} rel={} > {}",
+                    dtype,
+                    i,
+                    v0,
+                    v1,
+                    rel,
+                    rel_bound
+                );
+            }
+        }
+    }
+
+    // 3. Regression tests for the 5 LSB-audit fixes:
+    //    (a) Exact tight `relative_max_error` / `relative_db` including `keepbits = 0`:
+    assert_eq!(Tolerance::relative_max_error(1.0 / 3.0), Tolerance::Relative { keepbits: 0 });
+    assert_eq!(Tolerance::relative_max_error(0.20), Tolerance::Relative { keepbits: 1 });
+    assert_eq!(Tolerance::relative_db(0.5), Tolerance::Relative { keepbits: 2 });
+    assert_eq!(Tolerance::relative_db(1.5), Tolerance::Relative { keepbits: 0 });
+
+    //    (b) Subnormal relative error bound + `keepbits = 0` across F16/BF16/F32/F64:
+    for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32, Dtype::F64] {
+        let m = match dtype {
+            Dtype::F16 => 10u32,
+            Dtype::BF16 => 7,
+            Dtype::F32 => 23,
+            Dtype::F64 => 52,
+            _ => 0,
+        };
+        let to_f64 = |r: u64| -> f64 {
+            match dtype {
+                Dtype::F16 => f16_bits_to_f64(r as u16),
+                Dtype::BF16 => bf16_bits_to_f64(r as u16),
+                Dtype::F32 => f32::from_bits(r as u32) as f64,
+                Dtype::F64 => f64::from_bits(r),
+                _ => 0.0,
+            }
+        };
+        let subnormals: Vec<u64> = vec![
+            1,
+            3,
+            (1u64 << (m - 1)) - 1,
+            1u64 << (m - 1),
+            (1u64 << m) - 1,
+            (1u64 << (dtype.bit_width() - 1)) | 1,
+            (1u64 << (dtype.bit_width() - 1)) | ((1u64 << m) - 1),
+        ];
+        for kb in [0u32, 1, 2, 4] {
+            let bound = 1.0 / ((1u64 << (kb + 1)) as f64 + 1.0) * (1.0 + 1e-6);
+            for &r in &subnormals {
+                let r_hat = lpcodec::bitround_raw(dtype, r, kb);
+                let x = to_f64(r);
+                let x_hat = to_f64(r_hat);
+                assert!(x_hat != 0.0, "subnormal underflowed to 0 for {:?} kb={}", dtype, kb);
+                let rel = (x_hat - x).abs() / x.abs();
+                assert!(rel <= bound, "subnormal {:?} kb={} rel={} > {}", dtype, kb, rel, bound);
+            }
+        }
+    }
+
+    //    (c) Decimal midpoint crack regression (`float64` `1e-4` grid with `max_error = 0.002`
+    //        including `-0.034`, plus overly fine `max_error = 2e-5` never worse than Lossless):
+    let mut ssh_bytes = Vec::with_capacity(2048 * 8);
+    for i in 0..2048i64 {
+        let noise = ((rng.next_u64() % 101) as i64) - 50;
+        let v = if i % 17 == 0 {
+            -340.0 * 1e-4 // exact -0.034 decimal midpoint!
+        } else {
+            (-340 + (i % 120) - 60 + noise) as f64 * 1e-4
+        };
+        ssh_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let (enc_ll, _) = encode_array(&ssh_bytes, Dtype::F64, &[32, 64], &EncodeConfig::default()).unwrap();
+    let cfg_mid = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.002 },
+        ..EncodeConfig::default()
+    };
+    let (enc_mid, _) = encode_array(&ssh_bytes, Dtype::F64, &[32, 64], &cfg_mid).unwrap();
+    let dec_mid = decode_array(&enc_mid, 2048).unwrap();
+    for i in 0..2048 {
+        let v0 = f64::from_bits(read_raw_element(&ssh_bytes, Dtype::F64, i));
+        let v1 = f64::from_bits(read_raw_element(&dec_mid.data, Dtype::F64, i));
+        assert!((v1 - v0).abs() <= 0.002);
+    }
+    assert!(
+        enc_mid.len() * 2 < enc_ll.len(),
+        "midpoint crack leaked ULP bits: mid={} vs ll={}",
+        enc_mid.len(),
+        enc_ll.len()
+    );
+
+    let cfg_fine = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 2e-5 },
+        ..EncodeConfig::default()
+    };
+    let (enc_fine, _) = encode_array(&ssh_bytes, Dtype::F64, &[32, 64], &cfg_fine).unwrap();
+    assert!(
+        enc_fine.len() <= enc_ll.len(),
+        "fine Absolute regressed vs Lossless: fine={} > ll={}",
+        enc_fine.len(),
+        enc_ll.len()
+    );
 }
 
