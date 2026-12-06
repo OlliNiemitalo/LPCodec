@@ -1386,6 +1386,204 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
     );
 }
 
+fn run_partition_ablation(datasets: &[LoadedDataset]) {
+    println!("\n=== PART 1: PARTITIONED-k (SUB-SUB-CHUNKS FOR k) AT sc = 16384 ===");
+    println!(
+        "{:26} {:7} | {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>6}",
+        "Dataset",
+        "Dtype",
+        "LPC1",
+        "B64",
+        "B128",
+        "B256",
+        "BAuto",
+        "NoAZ",
+        "PerCd",
+        "Slc+B",
+        "Tile",
+        "Best%"
+    );
+    println!("{}", "-".repeat(112));
+
+    let mut tot_raw = 0u64;
+    let mut tot_other = 0u64;
+    let mut tot = lpcomp_lab::PartitionTotals::default();
+    let mut geo_lpc1 = 0.0f64;
+    let mut geo_bauto = 0.0f64;
+    let mut geo_percd = 0.0f64;
+    let mut geo_slcb = 0.0f64;
+    let mut geo_tile = 0.0f64;
+    let mut geo_best = 0.0f64;
+
+    for ds in datasets {
+        let cfg = base_config(ds.nodata);
+        let (enc_bytes, pt) =
+            lpcomp_lab::evaluate_partition_coders(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                .expect("partition eval failed");
+        let raw_bits = (ds.arr.data.len() as u64) * 8;
+        let total_lpc0_bits = (enc_bytes as u64) * 8;
+        let other_bits = total_lpc0_bits.saturating_sub(pt.lpc0_layer_bits);
+
+        let r_of = |layer_bits: u64| -> f64 { (raw_bits as f64) / ((other_bits + layer_bits) as f64) };
+        let lpc1_tot = (other_bits + pt.lpc1_bits) as f64;
+        let best_pct = (((other_bits + pt.best_block_or_tile_bits) as f64) / lpc1_tot - 1.0) * 100.0;
+
+        let rl1 = r_of(pt.lpc1_bits);
+        let rba = r_of(pt.block_auto_shared_bits);
+        let rpc = r_of(pt.block_auto_per_coder_bits);
+        let rsb = r_of(pt.slice_block_auto_bits);
+        let rtl = r_of(pt.tile_auto_shared_bits);
+        let rbt = r_of(pt.best_block_or_tile_bits);
+
+        tot_raw += raw_bits;
+        tot_other += other_bits;
+        tot.add_assign(&pt);
+        geo_lpc1 += rl1.ln();
+        geo_bauto += rba.ln();
+        geo_percd += rpc.ln();
+        geo_slcb += rsb.ln();
+        geo_tile += rtl.ln();
+        geo_best += rbt.ln();
+
+        println!(
+            "{:26} {:7} | {:>4.2}x | {:>4.2}x {:>4.2}x {:>4.2}x {:>4.2}x | {:>4.2}x {:>4.2}x {:>4.2}x {:>4.2}x | {:>+5.2}%",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            rl1,
+            r_of(pt.fixed_block_bits[1]),
+            r_of(pt.fixed_block_bits[2]),
+            r_of(pt.fixed_block_bits[3]),
+            rba,
+            r_of(pt.block_auto_no_az_bits),
+            rpc,
+            rsb,
+            rtl,
+            best_pct,
+        );
+    }
+
+    let n = datasets.len().max(1) as f64;
+    let w_of = |layer_bits: u64| -> f64 { (tot_raw as f64) / ((tot_other + layer_bits) as f64) };
+    let base_lpc1 = (tot_other + tot.lpc1_bits) as f64;
+    let pct = |layer_bits: u64| -> f64 { (((tot_other + layer_bits) as f64) / base_lpc1 - 1.0) * 100.0 };
+
+    println!("{}", "-".repeat(112));
+    println!(
+        "{:26} {:7} | {:>4.3}x | {:>4.3}x {:>4.3}x {:>4.3}x {:>4.3}x | {:>4.3}x {:>4.3}x {:>4.3}x {:>4.3}x | {:>+5.2}%",
+        "TOTAL (weighted)",
+        "",
+        w_of(tot.lpc1_bits),
+        w_of(tot.fixed_block_bits[1]),
+        w_of(tot.fixed_block_bits[2]),
+        w_of(tot.fixed_block_bits[3]),
+        w_of(tot.block_auto_shared_bits),
+        w_of(tot.block_auto_no_az_bits),
+        w_of(tot.block_auto_per_coder_bits),
+        w_of(tot.slice_block_auto_bits),
+        w_of(tot.tile_auto_shared_bits),
+        pct(tot.best_block_or_tile_bits),
+    );
+    println!(
+        "{:26} {:7} | {:>4.3}x | {:>5} {:>5} {:>5} {:>4.3}x | {:>5} {:>4.3}x {:>4.3}x {:>4.3}x |",
+        "GEOMEAN ratio",
+        "",
+        (geo_lpc1 / n).exp(),
+        "",
+        "",
+        "",
+        (geo_bauto / n).exp(),
+        "",
+        (geo_percd / n).exp(),
+        (geo_slcb / n).exp(),
+        (geo_tile / n).exp(),
+    );
+    println!(
+        "{:26} {:7} | {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}%",
+        "Bytes vs LPC1",
+        "",
+        0.0,
+        pct(tot.fixed_block_bits[1]),
+        pct(tot.fixed_block_bits[2]),
+        pct(tot.fixed_block_bits[3]),
+        pct(tot.block_auto_shared_bits),
+        pct(tot.block_auto_no_az_bits),
+        pct(tot.block_auto_per_coder_bits),
+        pct(tot.slice_block_auto_bits),
+        pct(tot.tile_auto_shared_bits),
+        pct(tot.best_block_or_tile_bits),
+    );
+    println!(
+        "Fixed-B bytes vs LPC1: B32 {:+.2}%, B64 {:+.2}%, B128 {:+.2}%, B256 {:+.2}%, B512 {:+.2}%, B1024 {:+.2}% | TilePerCoder {:+.2}% | Best(Slc+B/Tile) {:.3}x (geo {:.3}x)",
+        pct(tot.fixed_block_bits[0]),
+        pct(tot.fixed_block_bits[1]),
+        pct(tot.fixed_block_bits[2]),
+        pct(tot.fixed_block_bits[3]),
+        pct(tot.fixed_block_bits[4]),
+        pct(tot.fixed_block_bits[5]),
+        pct(tot.tile_auto_per_coder_bits),
+        w_of(tot.best_block_or_tile_bits),
+        (geo_best / n).exp(),
+    );
+
+    // Part 2: Decoupling LP sub-chunk size vs k sub-sub-chunk size!
+    println!("\n=== PART 2: DECOUPLING LP SUB-CHUNK SIZE vs k SUB-SUB-CHUNK SIZE (30 datasets, 162.5 MB) ===");
+    println!(
+        "{:>10} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8}",
+        "sc_target",
+        "LPC1 Wgt",
+        "LPC1 Geo",
+        "BAuto W",
+        "BAuto G",
+        "Slc+B W",
+        "Slc+B G",
+        "Tile W",
+        "Tile G"
+    );
+    println!("{}", "-".repeat(92));
+    for &sc_target in &[4096usize, 8192, 16384, 32768, 65536] {
+        let mut s_raw = 0u64;
+        let mut s_other = 0u64;
+        let mut s_tot = lpcomp_lab::PartitionTotals::default();
+        let mut g_l1 = 0.0f64;
+        let mut g_ba = 0.0f64;
+        let mut g_sb = 0.0f64;
+        let mut g_tl = 0.0f64;
+        for ds in datasets {
+            let mut cfg = base_config(ds.nodata);
+            cfg.subchunk_target_elems = sc_target;
+            let (enc_bytes, pt) = lpcomp_lab::evaluate_partition_coders(
+                &ds.arr.data,
+                ds.arr.dtype,
+                &ds.arr.shape,
+                &cfg,
+            )
+            .expect("partition sc sweep failed");
+            let raw_bits = (ds.arr.data.len() as u64) * 8;
+            let other = ((enc_bytes as u64) * 8).saturating_sub(pt.lpc0_layer_bits);
+            s_raw += raw_bits;
+            s_other += other;
+            s_tot.add_assign(&pt);
+            g_l1 += ((raw_bits as f64) / ((other + pt.lpc1_bits) as f64)).ln();
+            g_ba += ((raw_bits as f64) / ((other + pt.block_auto_shared_bits) as f64)).ln();
+            g_sb += ((raw_bits as f64) / ((other + pt.slice_block_auto_bits) as f64)).ln();
+            g_tl += ((raw_bits as f64) / ((other + pt.tile_auto_shared_bits) as f64)).ln();
+        }
+        let w = |b: u64| (s_raw as f64) / ((s_other + b) as f64);
+        println!(
+            "{:>10} | {:>7.3}x {:>7.3}x | {:>7.3}x {:>7.3}x | {:>7.3}x {:>7.3}x | {:>7.3}x {:>7.3}x",
+            sc_target,
+            w(s_tot.lpc1_bits),
+            (g_l1 / n).exp(),
+            w(s_tot.block_auto_shared_bits),
+            (g_ba / n).exp(),
+            w(s_tot.slice_block_auto_bits),
+            (g_sb / n).exp(),
+            w(s_tot.tile_auto_shared_bits),
+            (g_tl / n).exp(),
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -1464,6 +1662,7 @@ fn main() {
         "headers" => run_header_audit(&datasets),
         "entropy" => run_entropy_ablation(&datasets),
         "pairs" => run_pair_ablation(&datasets),
+        "partition" => run_partition_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

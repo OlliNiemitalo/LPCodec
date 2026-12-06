@@ -230,11 +230,12 @@ fn huffman_lengths(counts: &[u64]) -> Vec<u32> {
     lens
 }
 
-/// Unified accumulator for either 1D entropy-coder or 2D pair-coding evaluations.
+/// Unified accumulator for 1D entropy-coder, 2D pair-coding, or layer-partitioning evaluations.
 #[derive(Debug, Clone)]
 pub enum EvalAcc {
     Entropy(EntropyTotals),
     Pairs(PairTotals),
+    Partition(PartitionTotals),
 }
 
 impl EvalAcc {
@@ -242,6 +243,7 @@ impl EvalAcc {
         match self {
             EvalAcc::Entropy(_) => EvalAcc::Entropy(EntropyTotals::default()),
             EvalAcc::Pairs(_) => EvalAcc::Pairs(PairTotals::default()),
+            EvalAcc::Partition(_) => EvalAcc::Partition(PartitionTotals::default()),
         }
     }
 
@@ -249,6 +251,28 @@ impl EvalAcc {
         match self {
             EvalAcc::Entropy(t) => t.add_assign(&evaluate_group(vals, width)),
             EvalAcc::Pairs(t) => t.add_assign(&evaluate_pair_group(vals, width)),
+            EvalAcc::Partition(_) => {}
+        }
+    }
+
+    pub fn record_layer(
+        &mut self,
+        vals: &[i64],
+        valid: &[bool],
+        layer_shape: &[usize],
+        width: u32,
+        lpc0_layer_bits: u64,
+        sparse_bits_opt: Option<u64>,
+    ) {
+        if let EvalAcc::Partition(t) = self {
+            t.add_assign(&evaluate_layer_partition(
+                vals,
+                valid,
+                layer_shape,
+                width,
+                lpc0_layer_bits,
+                sparse_bits_opt,
+            ));
         }
     }
 
@@ -256,6 +280,7 @@ impl EvalAcc {
         match (self, other) {
             (EvalAcc::Entropy(a), EvalAcc::Entropy(b)) => a.add_assign(b),
             (EvalAcc::Pairs(a), EvalAcc::Pairs(b)) => a.add_assign(b),
+            (EvalAcc::Partition(a), EvalAcc::Partition(b)) => a.add_assign(b),
             _ => {}
         }
     }
@@ -868,6 +893,669 @@ pub fn evaluate_pair_group(vals: &[i64], width: u32) -> PairTotals {
         q2d_joint_h0_mm_bits: best_q2d_joint_h0_mm,
         depth1d_h0_bits: depth1d_h0,
         depth2d_joint_h0_mm_bits: depth2d_joint_h0_mm,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partitioned-k ("sub-sub-chunks for k") ablation using exact DualEntropyHist
+// ---------------------------------------------------------------------------
+
+const HIST_MAX_BINS: usize = 496;
+
+#[inline]
+fn hist_len(width: u32) -> usize {
+    if width <= 3 {
+        1usize << width
+    } else {
+        ((width as usize) - 2) * 8
+    }
+}
+
+#[inline]
+fn hist_bin(x: i64, width: u32) -> usize {
+    let z = zigzag_encode(x);
+    let z = if width < 64 {
+        z & ((1u64 << width) - 1)
+    } else {
+        z
+    };
+    if z < 8 {
+        z as usize
+    } else {
+        let b = 63 - z.leading_zeros();
+        let m = ((z >> (b - 3)) & 7) as usize;
+        (((b as usize) - 2) << 3) | m
+    }
+}
+
+struct FastDualHist {
+    bins: [u64; HIST_MAX_BINS],
+    len: usize,
+    width: u32,
+    total: u64,
+}
+
+impl FastDualHist {
+    fn new(width: u32) -> Self {
+        Self {
+            bins: [0u64; HIST_MAX_BINS],
+            len: hist_len(width),
+            width,
+            total: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.bins[..self.len].fill(0);
+        self.total = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, x: i64) {
+        let idx = hist_bin(x, self.width);
+        self.bins[idx] += 1;
+        self.total += 1;
+    }
+
+    #[inline]
+    fn is_all_zero(&self) -> bool {
+        self.total > 0 && self.bins[0] == self.total
+    }
+
+    /// Returns `((k_sub, bits_sub), (k_rice, bits_rice))` — 100% bit-exact for `CAP = 16`.
+    fn solve_both(&self) -> ((u32, u64), (u32, u64)) {
+        let w = self.width as usize;
+        let m = self.total;
+        if m == 0 || w == 0 {
+            return ((0, 0), (0, 0));
+        }
+
+        let mut dcounts = [0u64; 65];
+        let mut s2 = [0u64; 64];
+        let mut s4 = [0u64; 64];
+        let mut s8 = [0u64; 64];
+
+        dcounts[0] = self.bins[0];
+        if w >= 1 {
+            dcounts[1] = self.bins[1];
+        }
+        if w >= 2 {
+            dcounts[2] = self.bins[2] + self.bins[3];
+            s2[1] = 2 * self.bins[2] + 3 * self.bins[3];
+        }
+        if w >= 3 {
+            let c4 = self.bins[4];
+            let c5 = self.bins[5];
+            let c6 = self.bins[6];
+            let c7 = self.bins[7];
+            dcounts[3] = c4 + c5 + c6 + c7;
+            s2[2] = 2 * (c4 + c5) + 3 * (c6 + c7);
+            s4[2] = 4 * c4 + 5 * c5 + 6 * c6 + 7 * c7;
+        }
+        let mut b = 3usize;
+        while b < w {
+            let base = (b - 2) << 3;
+            let c0 = self.bins[base];
+            let c1 = self.bins[base + 1];
+            let c2 = self.bins[base + 2];
+            let c3 = self.bins[base + 3];
+            let c4 = self.bins[base + 4];
+            let c5 = self.bins[base + 5];
+            let c6 = self.bins[base + 6];
+            let c7 = self.bins[base + 7];
+            let lo4 = c0 + c1 + c2 + c3;
+            let hi4 = c4 + c5 + c6 + c7;
+            dcounts[b + 1] = lo4 + hi4;
+            s2[b] = 2 * lo4 + 3 * hi4;
+            s4[b] = 4 * (c0 + c1) + 5 * (c2 + c3) + 6 * (c4 + c5) + 7 * (c6 + c7);
+            s8[b] = 8 * c0 + 9 * c1 + 10 * c2 + 11 * c3 + 12 * c4 + 13 * c5 + 14 * c6 + 15 * c7;
+            b += 1;
+        }
+
+        let (k_sub, bits_sub) = best_signed_subexp_k(&dcounts, self.width, 0);
+
+        let mut pref = [0u64; 66];
+        let mut d = 0usize;
+        while d <= w {
+            pref[d + 1] = pref[d] + dcounts[d];
+            d += 1;
+        }
+
+        let esc_len = PAIR_RICE_CAP + (w as u64);
+        let mut best_k_rice = (w - 1) as u32;
+        let mut best_bits_rice = u64::MAX;
+        let mut k = 0usize;
+        while k < w {
+            let mut sum_q = dcounts[k + 1];
+            if k + 1 < w {
+                sum_q += s2[k + 1];
+            }
+            if k + 2 < w {
+                sum_q += s4[k + 2];
+            }
+            if k + 3 < w {
+                sum_q += s8[k + 3];
+            }
+            let non_esc_idx = if k + 4 <= w { k + 4 } else { w };
+            let n_non_esc = pref[non_esc_idx + 1];
+            let n_esc = m - n_non_esc;
+            let total_bits = sum_q + n_non_esc * ((k as u64) + 1) + n_esc * esc_len;
+            if total_bits < best_bits_rice {
+                best_bits_rice = total_bits;
+                best_k_rice = k as u32;
+            }
+            k += 1;
+        }
+
+        ((k_sub, bits_sub), (best_k_rice, best_bits_rice))
+    }
+}
+
+/// Exact bit length of a single signed subexponential codeword (used to price delta-coded `k`).
+#[inline]
+fn signed_subexp_sym_len(v: i64, k: u32, width: u32) -> u64 {
+    let d = signed_bit_depth(v).min(width);
+    if d <= k {
+        (k + 1) as u64
+    } else if d < width {
+        (2 * d - k) as u64
+    } else {
+        (2 * width - k - 1) as u64
+    }
+}
+
+/// Exact bit cost of delta-coding a sequence of non-negative integer symbols `syms` (`0..=max_sym`).
+fn delta_k_header_bits(syms: &[u32], k_hdr_bits: u32) -> u64 {
+    if syms.is_empty() {
+        return 0;
+    }
+    let k_delta_w = (k_hdr_bits + 1).max(2);
+    let k_delta_param = 1.min(k_delta_w - 1);
+    let mut bits = k_hdr_bits as u64;
+    let mut i = 1usize;
+    while i < syms.len() {
+        let delta = syms[i] as i64 - syms[i - 1] as i64;
+        bits += signed_subexp_sym_len(delta, k_delta_param, k_delta_w);
+        i += 1;
+    }
+    bits
+}
+
+/// Partitioned-k evaluation totals across layers.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionTotals {
+    pub num_layers: u64,
+    pub num_symbols: u64,
+    /// Exact bits emitted by `LPC0` for all layers (anchors `other_bits` cleanly).
+    pub lpc0_layer_bits: u64,
+    /// Exact current draft `LPC1` (`Subexp/Rice16` + `Single/FirstAxis/LastAxis` + `sparse_zero`).
+    pub lpc1_bits: u64,
+    /// `LPC1` + fixed 1D contiguous block size `B` (with AllZero sentinel, layer-wide coder).
+    pub fixed_block_bits: [u64; 6], // B = [32, 64, 128, 256, 512, 1024]
+    /// `LPC1` + adaptive 1D `BlockK(B in {32..1024})` with AllZero sentinel, layer-wide coder.
+    pub block_auto_shared_bits: u64,
+    /// `LPC1` + adaptive 1D `BlockK(B in {32..1024})` WITHOUT AllZero sentinel (isolates AllZero).
+    pub block_auto_no_az_bits: u64,
+    /// `LPC1` + adaptive 1D `BlockK(B in {32..1024})` with per-block `Subexp/Rice16` + AllZero.
+    pub block_auto_per_coder_bits: u64,
+    /// Slice-aware partitioning: `BlockK` applied *inside* `FirstAxis`/`LastAxis` slices too!
+    pub slice_block_auto_bits: u64,
+    /// ND spatial sub-sub-tiles (`TileK(B in {64, 256, 1024})`, AllZero sentinel, layer-wide coder).
+    pub tile_auto_shared_bits: u64,
+    /// ND spatial sub-sub-tiles with per-tile `Subexp/Rice16` + AllZero.
+    pub tile_auto_per_coder_bits: u64,
+    /// Best per layer of `Slice+Block` vs `TileK` (with 1-bit selector).
+    pub best_block_or_tile_bits: u64,
+}
+
+impl PartitionTotals {
+    pub fn add_assign(&mut self, other: &Self) {
+        self.num_layers += other.num_layers;
+        self.num_symbols += other.num_symbols;
+        self.lpc0_layer_bits += other.lpc0_layer_bits;
+        self.lpc1_bits += other.lpc1_bits;
+        for i in 0..6 {
+            self.fixed_block_bits[i] += other.fixed_block_bits[i];
+        }
+        self.block_auto_shared_bits += other.block_auto_shared_bits;
+        self.block_auto_no_az_bits += other.block_auto_no_az_bits;
+        self.block_auto_per_coder_bits += other.block_auto_per_coder_bits;
+        self.slice_block_auto_bits += other.slice_block_auto_bits;
+        self.tile_auto_shared_bits += other.tile_auto_shared_bits;
+        self.tile_auto_per_coder_bits += other.tile_auto_per_coder_bits;
+        self.best_block_or_tile_bits += other.best_block_or_tile_bits;
+    }
+}
+
+pub const PARTITION_BLOCK_SIZES: [usize; 6] = [32, 64, 128, 256, 512, 1024];
+
+/// Evaluate 1D contiguous block partitioning on a stream of valid residuals `valid_vals`,
+/// returning `(shared_with_az, shared_no_az, per_coder_with_az)` total bits (including coder & k headers).
+fn eval_flat_blocks(
+    valid_vals: &[i64],
+    block_size: usize,
+    width: u32,
+    hist: &mut FastDualHist,
+) -> (u64, u64, u64) {
+    let n = valid_vals.len();
+    if n == 0 {
+        return (0, 0, 0);
+    }
+    let k_hdr_plain = k_header_bits(width, 0);
+    // With AllZero sentinel: symbol `0` = all zero, `1..=width` = k + 1 => alphabet `width + 1`.
+    let k_hdr_az = k_header_bits(width + 1, 0);
+    let nblocks = n.div_ceil(block_size);
+
+    let mut syms_sub_az = Vec::with_capacity(nblocks);
+    let mut syms_rice_az = Vec::with_capacity(nblocks);
+    let mut syms_sub_no_az = Vec::with_capacity(nblocks);
+    let mut syms_rice_no_az = Vec::with_capacity(nblocks);
+    let mut syms_per_az = Vec::with_capacity(nblocks);
+
+    let mut body_sub_az = 0u64;
+    let mut body_rice_az = 0u64;
+    let mut body_sub_no_az = 0u64;
+    let mut body_rice_no_az = 0u64;
+    let mut body_per_az = 0u64;
+    let mut per_coder_flags = 0u64;
+
+    let mut pos = 0usize;
+    while pos < n {
+        let end = (pos + block_size).min(n);
+        hist.reset();
+        let mut i = pos;
+        while i < end {
+            hist.push(valid_vals[i]);
+            i += 1;
+        }
+        let ((ks, bs), (kr, br)) = hist.solve_both();
+        syms_sub_no_az.push(ks);
+        syms_rice_no_az.push(kr);
+        body_sub_no_az += bs;
+        body_rice_no_az += br;
+
+        if hist.is_all_zero() {
+            syms_sub_az.push(0);
+            syms_rice_az.push(0);
+            syms_per_az.push(0);
+        } else {
+            syms_sub_az.push(ks + 1);
+            syms_rice_az.push(kr + 1);
+            body_sub_az += bs;
+            body_rice_az += br;
+            per_coder_flags += 1;
+            if br < bs {
+                syms_per_az.push(kr + 1);
+                body_per_az += br;
+            } else {
+                syms_per_az.push(ks + 1);
+                body_per_az += bs;
+            }
+        }
+        pos = end;
+    }
+
+    let sub_az = 1 + delta_k_header_bits(&syms_sub_az, k_hdr_az) + body_sub_az;
+    let rice_az = 1 + delta_k_header_bits(&syms_rice_az, k_hdr_az) + body_rice_az;
+    let sub_no_az = 1 + delta_k_header_bits(&syms_sub_no_az, k_hdr_plain) + body_sub_no_az;
+    let rice_no_az = 1 + delta_k_header_bits(&syms_rice_no_az, k_hdr_plain) + body_rice_no_az;
+    let per_az = delta_k_header_bits(&syms_per_az, k_hdr_az) + per_coder_flags + body_per_az;
+
+    (sub_az.min(rice_az), sub_no_az.min(rice_no_az), per_az)
+}
+
+/// Evaluate ND spatial sub-sub-tiling of target tile volume `tile_target` on `(vals, valid, layer_shape)`.
+fn eval_nd_tiles(
+    vals: &[i64],
+    valid: &[bool],
+    layer_shape: &[usize],
+    tile_target: usize,
+    width: u32,
+    hist: &mut FastDualHist,
+) -> (u64, u64) {
+    let nd = layer_shape.len();
+    let total_elems: usize = layer_shape.iter().product();
+    if nd < 2 || total_elems <= tile_target {
+        return (u64::MAX / 4, u64::MAX / 4);
+    }
+    let tile_shape = crate::nd::compute_subchunk_shape(layer_shape, tile_target);
+    if tile_shape == layer_shape {
+        return (u64::MAX / 4, u64::MAX / 4);
+    }
+
+    // Row-major strides of layer_shape.
+    let mut strides = vec![1usize; nd];
+    for d in (0..nd.saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * layer_shape[d + 1];
+    }
+
+    let grid: Vec<usize> = (0..nd)
+        .map(|d| layer_shape[d].div_ceil(tile_shape[d]))
+        .collect();
+    let n_tiles: usize = grid.iter().product();
+
+    let k_hdr_az = k_header_bits(width + 1, 0);
+    let mut syms_sub_az = Vec::with_capacity(n_tiles);
+    let mut syms_rice_az = Vec::with_capacity(n_tiles);
+    let mut syms_per_az = Vec::with_capacity(n_tiles);
+    let mut body_sub_az = 0u64;
+    let mut body_rice_az = 0u64;
+    let mut body_per_az = 0u64;
+    let mut per_coder_flags = 0u64;
+
+    let mut tile_coord = vec![0usize; nd];
+    let mut local_coord = vec![0usize; nd];
+    let mut origin = vec![0usize; nd];
+    let mut ext = vec![0usize; nd];
+
+    for _ in 0..n_tiles {
+        let mut tile_elems = 1usize;
+        for d in 0..nd {
+            origin[d] = tile_coord[d] * tile_shape[d];
+            ext[d] = (layer_shape[d] - origin[d]).min(tile_shape[d]);
+            tile_elems *= ext[d];
+        }
+        hist.reset();
+        local_coord.fill(0);
+        for _ in 0..tile_elems {
+            let mut idx = 0usize;
+            for d in 0..nd {
+                idx += (origin[d] + local_coord[d]) * strides[d];
+            }
+            if valid[idx] {
+                hist.push(vals[idx]);
+            }
+            // Increment local_coord.
+            for d in (0..nd).rev() {
+                local_coord[d] += 1;
+                if local_coord[d] < ext[d] {
+                    break;
+                }
+                local_coord[d] = 0;
+            }
+        }
+        if hist.total > 0 {
+            if hist.is_all_zero() {
+                syms_sub_az.push(0);
+                syms_rice_az.push(0);
+                syms_per_az.push(0);
+            } else {
+                let ((ks, bs), (kr, br)) = hist.solve_both();
+                syms_sub_az.push(ks + 1);
+                syms_rice_az.push(kr + 1);
+                body_sub_az += bs;
+                body_rice_az += br;
+                per_coder_flags += 1;
+                if br < bs {
+                    syms_per_az.push(kr + 1);
+                    body_per_az += br;
+                } else {
+                    syms_per_az.push(ks + 1);
+                    body_per_az += bs;
+                }
+            }
+        }
+        // Increment tile_coord.
+        for d in (0..nd).rev() {
+            tile_coord[d] += 1;
+            if tile_coord[d] < grid[d] {
+                break;
+            }
+            tile_coord[d] = 0;
+        }
+    }
+
+    let sub_az = 1 + delta_k_header_bits(&syms_sub_az, k_hdr_az) + body_sub_az;
+    let rice_az = 1 + delta_k_header_bits(&syms_rice_az, k_hdr_az) + body_rice_az;
+    let per_az = delta_k_header_bits(&syms_per_az, k_hdr_az) + per_coder_flags + body_per_az;
+    (sub_az.min(rice_az), per_az)
+}
+
+/// Evaluate all partitioned-k ("sub-sub-chunk") variants on one ND residual layer.
+pub fn evaluate_layer_partition(
+    vals: &[i64],
+    valid: &[bool],
+    layer_shape: &[usize],
+    width: u32,
+    lpc0_layer_bits: u64,
+    sparse_bits_opt: Option<u64>,
+) -> PartitionTotals {
+    let mut valid_vals = Vec::with_capacity(vals.len());
+    let mut n_zero = 0usize;
+    for (&v, &ok) in vals.iter().zip(valid.iter()) {
+        if ok {
+            valid_vals.push(v);
+            if v == 0 {
+                n_zero += 1;
+            }
+        }
+    }
+    let n_valid = valid_vals.len();
+    if n_valid == 0 {
+        return PartitionTotals {
+            num_layers: 1,
+            lpc0_layer_bits,
+            lpc1_bits: lpc0_layer_bits,
+            fixed_block_bits: [lpc0_layer_bits; 6],
+            block_auto_shared_bits: lpc0_layer_bits,
+            block_auto_no_az_bits: lpc0_layer_bits,
+            block_auto_per_coder_bits: lpc0_layer_bits,
+            slice_block_auto_bits: lpc0_layer_bits,
+            tile_auto_shared_bits: lpc0_layer_bits,
+            tile_auto_per_coder_bits: lpc0_layer_bits,
+            best_block_or_tile_bits: lpc0_layer_bits,
+            num_symbols: 0,
+        };
+    }
+
+    // All-zero layer shortcut (2 bits in LPC0 and LPC1).
+    if n_zero == n_valid {
+        return PartitionTotals {
+            num_layers: 1,
+            num_symbols: n_valid as u64,
+            lpc0_layer_bits,
+            lpc1_bits: 2,
+            fixed_block_bits: [2; 6],
+            block_auto_shared_bits: 2,
+            block_auto_no_az_bits: 2,
+            block_auto_per_coder_bits: 2,
+            slice_block_auto_bits: 2,
+            tile_auto_shared_bits: 2,
+            tile_auto_per_coder_bits: 2,
+            best_block_or_tile_bits: 2,
+        };
+    }
+
+    let mut hist = FastDualHist::new(width);
+    let k_hdr = k_header_bits(width, 0);
+    let first_len = layer_shape.first().copied().unwrap_or(1);
+    let last_len = layer_shape.last().copied().unwrap_or(1);
+    let can_last = last_len >= 2 && last_len <= 256;
+    let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= 256;
+    let slice_sel_bits: u64 = if can_last && can_first {
+        2
+    } else if can_last || can_first {
+        1
+    } else {
+        0
+    };
+
+    // 1. Single (whole layer, 1 k).
+    hist.reset();
+    for &v in &valid_vals {
+        hist.push(v);
+    }
+    let ((_, s_sub), (_, s_rice)) = hist.solve_both();
+    let single_bits = 1 + slice_sel_bits + (k_hdr as u64) + s_sub.min(s_rice);
+
+    // 2. LastAxis & FirstAxis (exact LPC1 slice modes).
+    let mut best_slice_bits = single_bits;
+    let mut best_slice_with_subblocks = u64::MAX / 4;
+
+    if can_last {
+        let outer = vals.len() / last_len;
+        let mut ks_s = Vec::with_capacity(last_len);
+        let mut ks_r = Vec::with_capacity(last_len);
+        let mut bs_tot = 0u64;
+        let mut br_tot = 0u64;
+        // Also evaluate sub-blocking inside each slice when slice len > 128.
+        let mut slice_sub_buf = Vec::new();
+        let mut sub_b128_tot = 0u64;
+        let mut sub_b256_tot = 0u64;
+        let try_sub = outer > 128;
+        for c in 0..last_len {
+            hist.reset();
+            if try_sub {
+                slice_sub_buf.clear();
+            }
+            for o in 0..outer {
+                let idx = o * last_len + c;
+                if valid[idx] {
+                    hist.push(vals[idx]);
+                    if try_sub {
+                        slice_sub_buf.push(vals[idx]);
+                    }
+                }
+            }
+            if hist.total > 0 {
+                let ((ks, bs), (kr, br)) = hist.solve_both();
+                ks_s.push(ks);
+                ks_r.push(kr);
+                bs_tot += bs;
+                br_tot += br;
+                if try_sub {
+                    let (b128, _, _) = eval_flat_blocks(&slice_sub_buf, 128, width, &mut hist);
+                    let (b256, _, _) = eval_flat_blocks(&slice_sub_buf, 256, width, &mut hist);
+                    sub_b128_tot += b128;
+                    sub_b256_tot += b256;
+                }
+            }
+        }
+        let sub_cost = 1 + slice_sel_bits + delta_k_header_bits(&ks_s, k_hdr) + bs_tot;
+        let rice_cost = 1 + slice_sel_bits + delta_k_header_bits(&ks_r, k_hdr) + br_tot;
+        best_slice_bits = best_slice_bits.min(sub_cost).min(rice_cost);
+        if try_sub {
+            best_slice_with_subblocks = best_slice_with_subblocks
+                .min(2 + slice_sel_bits + sub_b128_tot)
+                .min(2 + slice_sel_bits + sub_b256_tot);
+        }
+    }
+
+    if can_first {
+        let inner = vals.len() / first_len;
+        let mut ks_s = Vec::with_capacity(first_len);
+        let mut ks_r = Vec::with_capacity(first_len);
+        let mut bs_tot = 0u64;
+        let mut br_tot = 0u64;
+        let mut slice_sub_buf = Vec::new();
+        let mut sub_b128_tot = 0u64;
+        let mut sub_b256_tot = 0u64;
+        let try_sub = inner > 128;
+        for s in 0..first_len {
+            let base = s * inner;
+            hist.reset();
+            if try_sub {
+                slice_sub_buf.clear();
+            }
+            for i in 0..inner {
+                if valid[base + i] {
+                    hist.push(vals[base + i]);
+                    if try_sub {
+                        slice_sub_buf.push(vals[base + i]);
+                    }
+                }
+            }
+            if hist.total > 0 {
+                let ((ks, bs), (kr, br)) = hist.solve_both();
+                ks_s.push(ks);
+                ks_r.push(kr);
+                bs_tot += bs;
+                br_tot += br;
+                if try_sub {
+                    let (b128, _, _) = eval_flat_blocks(&slice_sub_buf, 128, width, &mut hist);
+                    let (b256, _, _) = eval_flat_blocks(&slice_sub_buf, 256, width, &mut hist);
+                    sub_b128_tot += b128;
+                    sub_b256_tot += b256;
+                }
+            }
+        }
+        let sub_cost = 1 + slice_sel_bits + delta_k_header_bits(&ks_s, k_hdr) + bs_tot;
+        let rice_cost = 1 + slice_sel_bits + delta_k_header_bits(&ks_r, k_hdr) + br_tot;
+        best_slice_bits = best_slice_bits.min(sub_cost).min(rice_cost);
+        if try_sub {
+            best_slice_with_subblocks = best_slice_with_subblocks
+                .min(2 + slice_sel_bits + sub_b128_tot)
+                .min(2 + slice_sel_bits + sub_b256_tot);
+        }
+    }
+
+    // Sparse-zero competitor (1-bit sparse flag already paid by dense modes below).
+    let with_sparse = |dense_bits: u64| -> u64 {
+        let d = 1 + dense_bits;
+        match sparse_bits_opt {
+            Some(sb) => d.min(sb),
+            None => d,
+        }
+    };
+
+    let lpc1_bits = with_sparse(best_slice_bits);
+
+    // 3. 1D contiguous BlockK for B in [32, 64, 128, 256, 512, 1024].
+    let mut fixed_block_bits = [0u64; 6];
+    let mut best_auto_shared = best_slice_bits + 1; // +1 bit: not partitioned
+    let mut best_auto_no_az = best_slice_bits + 1;
+    let mut best_auto_per_coder = best_slice_bits + 1;
+
+    for (bi, &bsize) in PARTITION_BLOCK_SIZES.iter().enumerate() {
+        if n_valid > bsize {
+            let (sh_az, sh_no_az, per_az) = eval_flat_blocks(&valid_vals, bsize, width, &mut hist);
+            // Fixed-B scheme: 1 bit flag (slice mode vs block(B)).
+            fixed_block_bits[bi] = with_sparse((best_slice_bits + 1).min(sh_az + 1));
+            // Adaptive-B scheme: 1 bit flag + 3-bit B index (6 choices).
+            best_auto_shared = best_auto_shared.min(sh_az + 4);
+            best_auto_no_az = best_auto_no_az.min(sh_no_az + 4);
+            best_auto_per_coder = best_auto_per_coder.min(per_az + 4);
+        } else {
+            fixed_block_bits[bi] = lpc1_bits;
+        }
+    }
+
+    let block_auto_shared_bits = with_sparse(best_auto_shared);
+    let block_auto_no_az_bits = with_sparse(best_auto_no_az);
+    let block_auto_per_coder_bits = with_sparse(best_auto_per_coder);
+    let slice_block_auto_bits = with_sparse(best_auto_shared.min(best_slice_with_subblocks + 2));
+
+    // 4. ND spatial sub-sub-tiles (`TileK` for target sizes 64, 256, 1024).
+    let mut best_tile_shared = best_slice_bits + 1;
+    let mut best_tile_per_coder = best_slice_bits + 1;
+    for &tsize in &[64usize, 256, 1024] {
+        let (t_sh, t_per) = eval_nd_tiles(vals, valid, layer_shape, tsize, width, &mut hist);
+        if t_sh < u64::MAX / 8 {
+            // 1 bit flag + 2-bit tile-size index.
+            best_tile_shared = best_tile_shared.min(t_sh + 3);
+            best_tile_per_coder = best_tile_per_coder.min(t_per + 3);
+        }
+    }
+    let tile_auto_shared_bits = with_sparse(best_tile_shared);
+    let tile_auto_per_coder_bits = with_sparse(best_tile_per_coder);
+    let best_block_or_tile_bits = with_sparse(
+        (best_auto_shared.min(best_slice_with_subblocks + 2) + 1).min(best_tile_shared + 1),
+    );
+
+    PartitionTotals {
+        num_layers: 1,
+        num_symbols: n_valid as u64,
+        lpc0_layer_bits,
+        lpc1_bits,
+        fixed_block_bits,
+        block_auto_shared_bits,
+        block_auto_no_az_bits,
+        block_auto_per_coder_bits,
+        slice_block_auto_bits,
+        tile_auto_shared_bits,
+        tile_auto_per_coder_bits,
+        best_block_or_tile_bits,
     }
 }
 

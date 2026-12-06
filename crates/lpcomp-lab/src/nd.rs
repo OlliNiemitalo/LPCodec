@@ -3,7 +3,7 @@ use crate::dtype::{
     Dtype, NodataValue, checked_num_elements, int_raw_to_signed, int_signed_to_raw,
     read_raw_element, write_raw_element,
 };
-use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals};
+use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals, PartitionTotals};
 use crate::error::LpcompError;
 use crate::float_map::{
     FloatEncodingKind, FloatMode, FloatTransformMeta, canonical_nan_bits, float_forward,
@@ -1624,6 +1624,8 @@ fn encode_subchunk_lp_body(
         if !any_valid {
             continue;
         }
+        let layer_b0 = writer.bit_len();
+        let mut sparse_bits_opt: Option<u64> = None;
         let layer_shape = &eff_shape[layer.start_axis..];
         let first_len = layer_shape.first().copied().unwrap_or(1);
         let last_len = layer_shape.last().copied().unwrap_or(1);
@@ -1652,6 +1654,16 @@ fn encode_subchunk_lp_body(
                 writer.write_bit(true);
                 writer.write_bit(true);
                 bd.k_hdr_bits += 2;
+                if let Some(ref mut acc) = entropy_acc {
+                    acc.record_layer(
+                        &layer.vals,
+                        &layer.valid,
+                        layer_shape,
+                        eff_width,
+                        (writer.bit_len() - layer_b0) as u64,
+                        Some(2),
+                    );
+                }
                 continue;
             }
             if n_zero * 2 > n_valid && n_valid >= 16 {
@@ -1674,6 +1686,7 @@ fn encode_subchunk_lp_body(
                 encode_mask(&mut mask_trial, &nz_mask, layer_shape, config.mask_coding);
                 let sparse_bits =
                     2u64 + mask_trial.bit_len() as u64 + k_hdr_bits as u64 + nz_body_bits;
+                sparse_bits_opt = Some(sparse_bits);
                 if sparse_bits < 1u64 + dense_bits {
                     writer.write_bit(true);
                     writer.write_bit(false);
@@ -1698,6 +1711,14 @@ fn encode_subchunk_lp_body(
                     bd.residual_bits += writer.bit_len() - br;
                     if let Some(ref mut acc) = entropy_acc {
                         acc.record_group(&group_vals, eff_width);
+                        acc.record_layer(
+                            &layer.vals,
+                            &layer.valid,
+                            layer_shape,
+                            eff_width,
+                            (writer.bit_len() - layer_b0) as u64,
+                            sparse_bits_opt,
+                        );
                     }
                     continue;
                 }
@@ -1829,6 +1850,16 @@ fn encode_subchunk_lp_body(
                     acc.record_group(&group_vals, eff_width);
                 }
             }
+        }
+        if let Some(ref mut acc) = entropy_acc {
+            acc.record_layer(
+                &layer.vals,
+                &layer.valid,
+                layer_shape,
+                eff_width,
+                (writer.bit_len() - layer_b0) as u64,
+                sparse_bits_opt,
+            );
         }
     }
 }
@@ -3141,6 +3172,21 @@ pub fn evaluate_pair_coders(
     let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
     match acc {
         EvalAcc::Pairs(t) => Ok((enc.len(), t)),
+        _ => unreachable!(),
+    }
+}
+
+/// Evaluate partitioned-k ("sub-sub-chunks for k") schemes on all ND residual layers.
+pub fn evaluate_partition_coders(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+) -> Result<(usize, PartitionTotals), LpcompError> {
+    let mut acc = EvalAcc::Partition(PartitionTotals::default());
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    match acc {
+        EvalAcc::Partition(t) => Ok((enc.len(), t)),
         _ => unreachable!(),
     }
 }
