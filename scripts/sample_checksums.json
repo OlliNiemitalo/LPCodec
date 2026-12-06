@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "description": "Expected SHA-256 checksums for default-mode sample arrays produced by scripts/download_samples.py. `data_sha256` hashes raw little-endian C-contiguous array bytes (source- and container-agnostic); `npy_sha256` hashes the saved .npy file.",
+  "arrays": {
+    "aviris_cuprite_3d": {
+      "group": "aviris_cuprite",
+      "shape": [
+        128,
+        128,
+        224
+      ],
+      "dtype": "int16",
+      "data_sha256": "b8230c30d31ac9cfc78d88915a2119d21fd661a5c7a1417b9d0981ffb63b698f",
+      "npy_sha256": "83f9513077d3bf15aba81a575b896adfdb898616d04b4ac21b644ba80e83d4cf"
+    },
+    "cells3d_confocal_4d": {
+      "group": "microscopy",
+      "shape": [
+        60,
+        2,
+        128,
+        128
+      ],
+      "dtype": "uint16",
+      "data_sha256": "27ba90d611f7b5d310aae612fd83fe40ba89cd53834356b0b9f98a790aa7eccc",
+      "npy_sha256": "0a2da8111e842d125d163ad227e421bc85a73dfdefe9945b62ce1b4452b30833"
+    },
+    "cloudnet_lidar_beta_2d": {
+      "group": "cloudnet",
+      "shape": [
+        2880,
+        370
+      ],
+      "dtype": "float32",
+      "data_sha256": "fc10e322658cf0197204f80ff1e2a44ac018fed5ec90c7cbcc3ce25be8aad6ef",
+      "npy_sha256": "913dfb9c61a249370efb10f0fb169b2a2d951260c22e05189c3c507c71edad90"
+    },
+    "cloudnet_radar_z_2d": {
+      "group": "cloudnet",
+      "shape": [
+        2880,
+        370
+      ],
+      "dtype": "float32",
+      "data_sha256": "2c81c2c564a290de499342f6cb21d9e799d3f936c9c7a9ec6123f207785eeb82",
+      "npy_sha256": "94afca432db01d63d350c8f7e444698b4cd242a072a6a05d62a447b07286427b"
+    },
+    "cmip6_ocean_thetao_4d": {
+      "group": "cmip6_ocean",
+      "shape": [
+        6,
+        40,
+        64,
+        128
+      ],
+      "dtype": "float32",
+      "data_sha256": "d0c3c6ab92be2497774ee181ece243538b70be8114ac6740caf664bb66f6c4e6",
+      "npy_sha256": "0103d48af7841777a5a056e29444527778e369543c2098951ab20b7d0301dc27"
+    },
+    "cmip6_ocean_thetao_bitround_4d": {
+      "group": "cmip6_ocean",
+      "shape": [
+        6,
+        40,
+        64,
+        128
+      ],
+      "dtype": "float32",
+      "data_sha256": "0a1600ff9dc7acd4673746cfcccdcc47bdef8bbbab8cf95df6bf2f444f8a7119",
+      "npy_sha256": "60b91546a9f127a907a563685f54053055063c8f93e19fa3b473c0efde3f6cde"
+    },
+    "cris_fs_lwir_4d": {
+      "group": "cris_fs",
+      "shape": [
+        4,
+        30,
+        9,
+        717
+      ],
+      "dtype": "float32",
+      "data_sha256": "3c01aa357df65d51e9b4a59b30774c8c6a3a4b5cf5bfba60995f457f42cf7fec",
+      "npy_sha256": "963a3e097deecf03789852deef3206594f31120ba316012694f97f7e960db8cd"
+    },
+    "cris_fs_swir_4d": {
+      "group": "cris_fs",
+      "shape": [
+        4,
+        30,
+        9,
+        637
+      ],
+      "dtype": "float32",
+      "data_sha256": "fa6c335f76039858799eb293a34dbefa36359f725cbc2a4a8309464c7b74c5a8",
+      "npy_sha256": "9cd42fd05fef10d14da367689cbe46162c70409ddebe0dac67d29a6733d0c2dc"
+    },
+    "goes18_abi_limb_3d": {
+      "group": "goes18_limb",
+      "shape": [
+        6,
+        512,
+        512
+      ],
+      "dtype": "int16",
+      "data_sha256": "2b53a50387049ea0eb3549e0cf44c2082755f36bff5a2d02270275ee02cb666c",
+      "npy_sha256": "2f5bd9ca79b6790f89751cf2245c89549f38c6c5e102c3ad75a97a9d6df6db35"
+    },
+    "goes18_abi_radm_4d": {
+      "group": "goes18_radm",
+      "shape": [
+        6,
+        6,
+        256,
+        256
+      ],
+      "dtype": "int16",
+      "data_sha256": "8c8db0fcec04f30e00fdf2cd1b014c17cb95be8fcb98be1d6967bfb1e368fa0b",
+      "npy_sha256": "4660fd7c3a8121bcbc068fa51beddef9c598bb9d932bf4a3481fcb0dc7a1afed"
+    },
+    "goes18_abi_rrqpe_3d": {
+      "group": "goes18_rrqpe",
+      "shape": [
+        6,
+        512,
+        512
+      ],
+      "dtype": "uint16",
+      "data_sha256": "4886a22aee95013d3be724d1f190c00c56d1249817b29d12be0ca2a1cfa60770",
+      "npy_sha256": "0561b3602e64cc1c8d09fdc6bdfdd1c88f33ac73df0d512d2d44cbc5cdb68cd3"
+    },
+    "hls_s30_ard_4d": {
+      "group": "hls_s30",
+      "shape": [
+        6,
+        6,
+        256,
+        256
+      ],
+      "dtype": "int16",
+      "data_sha256": "77ad46006cffe9be67656662d0caaf86ce66ec3e4ac18eb92884b01e9a363f76",
+      "npy_sha256": "be5822e87164b5cb13e02d178d04a5fdbcbfdbf91238bcf6b6427de0aac5ee4a"
+    },
+    "hls_s30_fmask_3d": {
+      "group": "hls_s30",
+      "shape": [
+        6,
+        256,
+        256
+      ],
+      "dtype": "uint8",
+      "data_sha256": "9a3a014bab8c679fdf30a11eb543b18b931301eba8054125bae8d221e0732138",
+      "npy_sha256": "92525e1e8b808f2fc52a8aeb0f8910bc19b665765786d52154967707dd26dedc"
+    },
+    "hls_s30_sits_4d": {
+      "group": "hls_s30_sits",
+      "shape": [
+        20,
+        4,
+        128,
+        128
+      ],
+      "dtype": "int16",
+      "data_sha256": "1b0018050532bd7c809a5a68bff0c42d1227e268dd12b2ef7019efdb83781b94",
+      "npy_sha256": "5deaa4430bc3958c064a0949ba4b76fb5c2fa3bc9473a36e48586e1c241fb635"
+    },
+    "hls_s30_sits_clear_4d": {
+      "group": "hls_s30_sits",
+      "shape": [
+        20,
+        4,
+        128,
+        128
+      ],
+      "dtype": "int16",
+      "data_sha256": "79e8b371f75585740d0ba41955828a525ed5a1b623716083557d635ac729cfa7",
+      "npy_sha256": "c6f69704e1d72f496b4e9bdeed3b632286a8697013bbcde99fb6a848ed0b9610"
+    },
+    "janelia_fibsem_3d": {
+      "group": "microscopy",
+      "shape": [
+        128,
+        128,
+        128
+      ],
+      "dtype": "uint8",
+      "data_sha256": "61555905f96097f20c14537099071e1fc20f6116f0edd7fbacf53535987eb415",
+      "npy_sha256": "3dc2d7c647886cba190dd3f83135db3a07c2779fe9919c41f2ddb91a2430f039"
+    },
+    "jason3_altitude_1d": {
+      "group": "jason3",
+      "shape": [
+        35167
+      ],
+      "dtype": "int32",
+      "data_sha256": "50d5c0fcd770658ee3412d1bcf92fc56272c5f7c0fa1e10b0168736c78284b4f",
+      "npy_sha256": "88b610510ff7a891601d99bf0c1ba92aa574d1f830aaf396c67ec4866704a6e7"
+    },
+    "jason3_range_ocean_1d": {
+      "group": "jason3",
+      "shape": [
+        35167
+      ],
+      "dtype": "int32",
+      "data_sha256": "f83e1a00c4198f6a9d5ab6c0617b81040d7e609724cba3d3066fd7e9d69fe922",
+      "npy_sha256": "f8bfb47cc4d1fa61f3ac3af99afda69e309b2218f3133d51cae6575ac199eec4"
+    },
+    "jason3_waveforms_2d": {
+      "group": "jason3",
+      "shape": [
+        4096,
+        104
+      ],
+      "dtype": "int32",
+      "data_sha256": "1f2f49bac27b907aaf5cbe2dc12f432695223b0b062a9c88143ebd69d55cfd9d",
+      "npy_sha256": "883354dce50f51d3654afbc11c461686396b8e6fb92ffad266fbfaaf89ff1f7c"
+    },
+    "noaa_ssh_sla_3d": {
+      "group": "noaa_ssh",
+      "shape": [
+        8,
+        129,
+        257
+      ],
+      "dtype": "float64",
+      "data_sha256": "74d0c42d2d1f06cdb457f439c18ad38e55fb86a60e7dc4b79b4b1558631e2f0b",
+      "npy_sha256": "b7a0c09afdc2aaf804563f91999e42f5098c5c6560fd2e3db20e2ed4481058c0"
+    },
+    "openneuro_fmri_bold_4d": {
+      "group": "medical_mri",
+      "shape": [
+        24,
+        64,
+        64,
+        40
+      ],
+      "dtype": "int16",
+      "data_sha256": "7ce9a1ececa4e572054840b73127abd7836eaa4fc8a7767ba9b56a0905295357",
+      "npy_sha256": "eeb9a06863a1f690d8501d3f8b44c85b05072c91df89c0eca285487d86f57046"
+    },
+    "openneuro_mri_t1w_3d": {
+      "group": "medical_mri",
+      "shape": [
+        128,
+        160,
+        160
+      ],
+      "dtype": "int16",
+      "data_sha256": "6c5780b9a125e8f1b92f2cb4a6826e8b6d5b60af6f43819d39c2938ef477e6b2",
+      "npy_sha256": "3af5d4d4f8e167fab8eb2e34b50cbbfe48d06837b841ea7ea2192c4123632541"
+    },
+    "sentinel1_rtc_4d": {
+      "group": "sentinel1_rtc",
+      "shape": [
+        6,
+        2,
+        256,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "96f921b84aabdad1e663b2e991ca412ca5b32b5ced7afe72fa965c7c239a26ba",
+      "npy_sha256": "cd44ae3c84d2008347aa981759c1b96366e5a7c1e6cc60c035582f17d0814366"
+    },
+    "sentinel2_l2a_4d": {
+      "group": "sentinel2",
+      "shape": [
+        8,
+        4,
+        256,
+        256
+      ],
+      "dtype": "uint16",
+      "data_sha256": "d2bdefe386fc1e0b8245ec32cffdc00466cc3d892976973b7c3108b6705c4376",
+      "npy_sha256": "2d96303722ed839f7af387f7750e4a485c3c1a10d06a2f4c4ecf7d1553cfec67"
+    },
+    "tessera_embeddings_4d": {
+      "group": "tessera",
+      "shape": [
+        8,
+        64,
+        128,
+        128
+      ],
+      "dtype": "int8",
+      "data_sha256": "cd4ffa9eaf2800200b83e37ff45e144e77d8303690e6a49fd367dbdc6f0e81e0",
+      "npy_sha256": "d73934dacd913720beaf962b5924bcd90738281715f9628fd8a6e4e239076151"
+    },
+    "tessera_scales_3d": {
+      "group": "tessera",
+      "shape": [
+        8,
+        64,
+        128
+      ],
+      "dtype": "float32",
+      "data_sha256": "627ee663aaab552dbc72a950eee4ef3286de06703f654e09a737ebcb39f4b15f",
+      "npy_sha256": "a9d6b2155c1a9afab0ef11c2699d21a067074c5effdeb65f6bccfc43eb9cb2bc"
+    },
+    "tropomi_co_2d": {
+      "group": "tropomi_co",
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "data_sha256": "a387d4ec311a4c4b494c209beeda3e0ca937d5b08cff1f68aa09d9d1d4e6c8ca",
+      "npy_sha256": "34b29dd8e789ffc3faca7bd05be22d8ec0e0ccefc21a48756bb86a39b728acdc"
+    },
+    "tropomi_co_ak_3d": {
+      "group": "tropomi_co",
+      "shape": [
+        128,
+        215,
+        50
+      ],
+      "dtype": "float32",
+      "data_sha256": "d7813de9e5127c4e3e349a6488154cce2474cf58576d54c939795fa5067c6f3a",
+      "npy_sha256": "ae285c82d5ed0486376a44d8e86d405314344f0c8fb1815b60fea48843223118"
+    },
+    "tropomi_co_qa_2d": {
+      "group": "tropomi_co",
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "data_sha256": "1f81bf0292da65e703eb001b58fcb4f3ebc5dc646d7ed4279b1fe00144efce28",
+      "npy_sha256": "81df9261e6742d1a2db3050e83b87c1f1894778d42efac4a06423e1796c9a4cf"
+    },
+    "wb2_ifs_ens_5d": {
+      "group": "wb2_ifs_ens",
+      "shape": [
+        4,
+        16,
+        4,
+        64,
+        32
+      ],
+      "dtype": "float32",
+      "data_sha256": "1df9f77f257ba00c1bb52d2d82d4fc9651ee0b251191ffa67b6049bc7ffbaa8a",
+      "npy_sha256": "50161d3be8a059520cf8e355304481f5066e4159f70729f9a533be6c45a73e9f"
+    }
+  }
+}

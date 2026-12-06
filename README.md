@@ -93,6 +93,59 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 make test
 ```
 
+## Evaluation Sample Data
+
+To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer and floating-point dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
+
+Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots.
+
+```sh
+# Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
+python3 scripts/download_samples.py --list
+
+# Incrementally download and verify the full 1D-5D suite (18 groups, 30 arrays, ~103 MB uncompressed)
+python3 scripts/download_samples.py
+
+# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical), or dimensionality
+python3 scripts/download_samples.py --domain sits embeddings microscopy medical
+python3 scripts/download_samples.py --only cloudnet tropomi_co aviris_cuprite hls_s30_sits
+python3 scripts/download_samples.py --ndim 3 4 5
+
+# Verify downloaded arrays (or data obtained from alternate mirrors) against repo checksums
+python3 scripts/download_samples.py --verify
+```
+
+**Incremental & verifiable design:**
+- `manifest.json` is atomically committed after each completed group, so interrupted runs resume cleanly by re-running the same command.
+- Each group records a `recipe_hash`; newly added or amended groups are automatically downloaded on re-run without re-fetching unchanged groups.
+- [scripts/sample_checksums.json](scripts/sample_checksums.json) stores expected `shape`, `dtype`, `.npy` file SHA-256 (`npy_sha256`), and source/container-agnostic raw little-endian byte SHA-256 (`data_sha256`) so users who switch to alternate mirrors can still verify bit-exact data identity.
+
+Dependencies: Python 3.9+ standard library, `numpy`, and `netCDF4`.
+
+### Diversity Coverage
+
+| Domain | Dim | Array(s) | Dtype | `nodata` / Structural Regime | Anonymous Source |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **EO** | 1D | `jason3_altitude_1d`, `jason3_range_ocean_1d` | `int32` | `0%` smooth orbit & `24%` choppy 1D gaps | NOAA NCEI Jason-3 SGDR |
+| **EO** | 2D | `jason3_waveforms_2d` | `int32` | `0%` (21-bit radar return pulses) | NOAA NCEI Jason-3 SGDR |
+| **EO** | 2D | `cloudnet_radar_z_2d`, `cloudnet_lidar_beta_2d` | `float32` | `75–78%` clear-sky `NaN` (zero-crossing & 8-decade positive) | FMI / ACTRIS Cloudnet (Finland) |
+| **EO** | 2D/3D | `tropomi_co_2d`, `tropomi_co_qa_2d`, `tropomi_co_ak_3d` | `float32` | `36%`/`51%` heavily peppered `NaN` (mean run ~5–11) + `28%` column-invariant 3D | ESA Sentinel-5P TROPOMI (`meeo-s5p`, AWS Open Data) |
+| **EO** | 3D | `goes18_abi_limb_3d` | `int16` | `19%` circular outer-space limb (`4095`), 6×10-min series | NOAA GOES-18 (AWS Open Data) |
+| **EO** | 3D | `goes18_abi_rrqpe_3d` | `uint16` | `76%` exact `0` sparse precipitation + `6%` limb fill, 6×10-min | NOAA GOES-18 (AWS Open Data) |
+| **EO** | 3D | `noaa_ssh_sla_3d` | `float64` | `16%` complex coastline `NaN`, 8-day zero-crossing series | NOAA CoastWatch ERDDAP |
+| **EO** | 3D | `aviris_cuprite_3d` | `int16` | `8%` dead $\text{H}_2\text{O}$ absorption bands (`0`, 224 bands) | NASA AVIRIS via HuggingFace (`danaroth/cuprite`) |
+| **EO** | 4D | `goes18_abi_radm_4d` | `int16` | `0%` (6×1-min × 6 IR bands, 12/14-bit counts) | NOAA GOES-18 (AWS Open Data) |
+| **EO** | 4D | `cris_fs_lwir_4d`, `cris_fs_swir_4d` | `float32` | `0%` (positive LWIR & zero-crossing SWIR, 637–717 ch) | NOAA-20 JPSS CrIS (AWS Open Data) |
+| **EO** | 4D | `cmip6_ocean_thetao_4d`, `cmip6_ocean_thetao_bitround_4d` | `float32` | `29%` depth-varying bathymetry `NaN` (`20%→72%`) + `BitRound(11)` (`min_tz=12`) | CMIP6 NASA-GISS (`cmip6-pds`, AWS Open Data) |
+| **EO** | 5D | `wb2_ifs_ens_5d` | `float32` | `0%` (`init_time × member × lead × lon × lat`, zero-crossing) | Google Cloud WeatherBench2 (Zarr) |
+| **SITS** | 3D/4D | `hls_s30_ard_4d`, `hls_s30_fmask_3d` | `int16`/`uint8` | `10%` diagonal swath edges (`-9999` / `255`), 6 dates | NASA HLS S30 (Microsoft Planetary Computer) |
+| **SITS** | 4D | `hls_s30_sits_4d`, `hls_s30_sits_clear_4d` | `int16` | 20-date seasonal SITS: raw all-weather & `39%` Fmask dynamic cloud holes ($\rho_t=0.99$) | NASA HLS S30 (Microsoft Planetary Computer) |
+| **SITS** | 4D | `sentinel2_l2a_4d` | `uint16` | `0%` 8-date × 4-band 10m multispectral series | Element84 `sentinel-cogs` (AWS Open Data) |
+| **SITS** | 4D | `sentinel1_rtc_4d` | `float32` | `0%` 6-pass UTM-aligned dual-pol SAR speckle ($\rho_t=0.98$, $\rho_{xy}\approx 0.74$) | Copernicus Sentinel-1 RTC (Planetary Computer) |
+| **Embeddings** | 3D/4D | `tessera_embeddings_4d`, `tessera_scales_3d` | `int8`/`float32` | 8-year (2017–2024) 128-D neural embeddings ($\rho_{xy}\approx 0.94$, $\rho_t=0.69$, $\rho_c=0.03$) | Cambridge TESSERA v1 (Source Cooperative) |
+| **Microscopy** | 3D/4D | `janelia_fibsem_3d`, `cells3d_confocal_4d` | `uint8`/`uint16` | Isotropic 3D volume EM & 4D 2-ch confocal fluorescence ($\rho_c=-0.21$) | HHMI Janelia OpenOrganelle & Allen Cell |
+| **Medical** | 3D/4D | `openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d` | `int16` | 3D structural brain MRI & 4D 24-TR BOLD fMRI time series ($\rho_t=0.999$) | OpenNeuro (AWS Open Data) |
+
 ## License
 
 CC0 1.0 Universal (see [LICENSE](LICENSE)).
