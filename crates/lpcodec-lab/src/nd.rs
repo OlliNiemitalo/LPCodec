@@ -6,8 +6,8 @@ use crate::dtype::{
 use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals, PartitionTotals};
 use crate::error::LpcodecError;
 use crate::float_map::{
-    FloatEncodingKind, FloatMode, FloatTransformMeta, canonical_nan_bits, float_forward,
-    float_inverse,
+    FloatEncodingKind, FloatMode, FloatTransformMeta, SignMagGate, canonical_nan_bits,
+    float_forward, float_forward_sign_mag, float_inverse, screen_sign_mag_gate,
 };
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
 use crate::ols::{Ar2Gram, fit_arma2_fibers, fit_cross_gain};
@@ -20,8 +20,8 @@ use crate::predictor::{
     sanitize_ma2,
 };
 use crate::subexp::{
-    best_signed_subexp_k, k_header_bits, read_signed_subexp, sign_extend, signed_bit_depth,
-    wrap_add, wrap_sub, write_signed_subexp,
+    DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
+    sign_extend, signed_bit_depth, wrap_add, wrap_sub, write_rice_esc, write_signed_subexp,
 };
 
 const MAGIC: [u8; 8] = *b"LPCodec0";
@@ -124,6 +124,10 @@ pub struct EncodeConfig {
     pub sparse_zero: bool,
     /// Enable dominant-background sub-chunk pre-masking inside LP mode (eliminates background LP ringing).
     pub dominant_bg: bool,
+    /// Enable 1-bit per-layer `Subexp(k)` / `Rice(k)+Esc16` hybrid (`LPCodecD` parity).
+    pub enable_rice: bool,
+    /// Enable log-magnitude correlation fallback during `CorrelationAware` sub-chunk sizing on zero-crossing floats.
+    pub mag_corr_probe: bool,
     /// Enable 1-sample gap midpoint interpolation during OLS Gram accumulation.
     pub ols_interp_1gap: bool,
     /// Number of representative sub-chunks sampled by `GreedyCorr` / `GreedyForward` / `Exhaustive`.
@@ -149,6 +153,8 @@ impl Default for EncodeConfig {
             channel_mode: ChannelMode::Auto,
             sparse_zero: true,
             dominant_bg: true,
+            enable_rice: false,
+            mag_corr_probe: false,
             ols_interp_1gap: true,
             order_sample_subchunks: 8,
         }
@@ -217,6 +223,7 @@ pub struct EncodeStats {
     pub mode_constant: usize,
     pub mode_raw: usize,
     pub mode_lp: usize,
+    pub mode_sign_mag: usize,
     pub bits: BitBreakdown,
 }
 
@@ -252,76 +259,9 @@ pub fn compute_subchunk_shape(shape: &[usize], target_elems: usize) -> Vec<usize
     sc
 }
 
-/// Fast strided robust lag-1 correlation probe (median absolute difference ratio) to guide
-/// correlation-aware sub-chunk shaping without being distorted by unmasked clouds or absorption lines.
-fn probe_axis_correlations(
-    data: &[u8],
-    dtype: Dtype,
-    shape: &[usize],
-    strides: &[usize],
-    nodata: NodataValue,
-) -> Vec<f64> {
-    let ndim = shape.len();
+fn mad_rho_from_samples(global_vals: &mut [f64], axis_diffs: &mut [Vec<f64>]) -> Vec<f64> {
+    let ndim = axis_diffs.len();
     let mut rhos = vec![0.0f64; ndim];
-    let num_elems: usize = shape.iter().product();
-    if ndim <= 1 || num_elems == 0 {
-        return rhos;
-    }
-
-    const MAX_PROBES: usize = 4096;
-    let step = (num_elems / MAX_PROBES).max(1);
-
-    let mut global_vals: Vec<f64> = Vec::with_capacity(MAX_PROBES.min(num_elems));
-    let mut axis_diffs: Vec<Vec<f64>> = (0..ndim)
-        .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
-        .collect();
-
-    let read_f64 = |idx: usize| -> Option<f64> {
-        let raw = read_raw_element(data, dtype, idx);
-        if nodata.is_nodata_raw(dtype, raw) {
-            return None;
-        }
-        let v = match dtype {
-            Dtype::F32 => {
-                let f = f32::from_bits(raw as u32) as f64;
-                if !f.is_finite() {
-                    return None;
-                }
-                f
-            }
-            Dtype::F64 => {
-                let f = f64::from_bits(raw);
-                if !f.is_finite() {
-                    return None;
-                }
-                f
-            }
-            _ => int_raw_to_signed(dtype, raw) as f64,
-        };
-        Some(v)
-    };
-
-    let mut coord = vec![0usize; ndim];
-    let mut idx = 0usize;
-    while idx < num_elems {
-        if let Some(x) = read_f64(idx) {
-            global_vals.push(x);
-            let mut rem = idx;
-            for d in 0..ndim {
-                coord[d] = rem / strides[d];
-                rem %= strides[d];
-            }
-            for d in 0..ndim {
-                if coord[d] + 1 < shape[d]
-                    && let Some(y) = read_f64(idx + strides[d])
-                {
-                    axis_diffs[d].push((y - x).abs());
-                }
-            }
-        }
-        idx += step;
-    }
-
     if global_vals.len() < 4 {
         return rhos;
     }
@@ -329,7 +269,6 @@ fn probe_axis_correlations(
     let med = global_vals[global_vals.len() / 2];
     let mut abs_dev: Vec<f64> = global_vals.iter().map(|&v| (v - med).abs()).collect();
     abs_dev.sort_by(|a, b| a.total_cmp(b));
-    // Fall back to IQR/2 if median absolute deviation is zero (e.g. sparse/majority-constant array).
     let mad_global = {
         let m = abs_dev[abs_dev.len() / 2];
         if m > 0.0 {
@@ -348,7 +287,6 @@ fn probe_axis_correlations(
     if !(mad_global > 0.0) || !mad_global.is_finite() {
         return vec![1.0; ndim];
     }
-
     for d in 0..ndim {
         let diffs = &mut axis_diffs[d];
         if diffs.len() < 4 {
@@ -356,12 +294,120 @@ fn probe_axis_correlations(
             continue;
         }
         diffs.sort_by(|a, b| a.total_cmp(b));
-        // Use 60th percentile (slightly above median so sparse 50%-zero fields still distinguish axes,
-        // while remaining completely immune to <= 35% bright cloud/outlier transitions).
         let diff_scale = diffs[(diffs.len() * 6) / 10];
         let ratio = diff_scale / mad_global;
-        // For Gaussian AR(1): MAD(y - x) / MAD(x) = sqrt(2 * (1 - rho)) => rho = 1 - 0.5 * ratio^2.
         rhos[d] = (1.0 - 0.5 * ratio * ratio).clamp(0.0, 1.0);
+    }
+    rhos
+}
+
+/// Fast strided robust lag-1 correlation probe (median absolute difference ratio) to guide
+/// correlation-aware sub-chunk shaping without being distorted by unmasked clouds or absorption lines.
+fn probe_axis_correlations(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    strides: &[usize],
+    nodata: NodataValue,
+    mag_corr_probe: bool,
+) -> Vec<f64> {
+    let ndim = shape.len();
+    let num_elems: usize = shape.iter().product();
+    if ndim <= 1 || num_elems == 0 {
+        return vec![0.0f64; ndim];
+    }
+
+    const MAX_PROBES: usize = 4096;
+    let step = (num_elems / MAX_PROBES).max(1);
+
+    let mut global_vals: Vec<f64> = Vec::with_capacity(MAX_PROBES.min(num_elems));
+    let mut axis_diffs: Vec<Vec<f64>> = (0..ndim)
+        .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
+        .collect();
+
+    let want_mag = mag_corr_probe && dtype.is_float();
+    let mag_mask = if dtype.is_float() {
+        (1u64 << (dtype.bit_width() - 1)) - 1
+    } else {
+        0
+    };
+    let mut global_mags: Vec<f64> = if want_mag {
+        Vec::with_capacity(MAX_PROBES.min(num_elems))
+    } else {
+        Vec::new()
+    };
+    let mut axis_mag_diffs: Vec<Vec<f64>> = if want_mag {
+        (0..ndim)
+            .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut n_neg = 0usize;
+    let mut n_pos = 0usize;
+
+    let read_val_and_mag = |idx: usize| -> Option<(f64, f64)> {
+        let raw = read_raw_element(data, dtype, idx);
+        if nodata.is_nodata_raw(dtype, raw) {
+            return None;
+        }
+        match dtype {
+            Dtype::F32 => {
+                let f = f32::from_bits(raw as u32) as f64;
+                if !f.is_finite() {
+                    return None;
+                }
+                Some((f, (raw & mag_mask) as f64))
+            }
+            Dtype::F64 => {
+                let f = f64::from_bits(raw);
+                if !f.is_finite() {
+                    return None;
+                }
+                Some((f, (raw & mag_mask) as f64))
+            }
+            _ => Some((int_raw_to_signed(dtype, raw) as f64, 0.0)),
+        }
+    };
+
+    let mut coord = vec![0usize; ndim];
+    let mut idx = 0usize;
+    while idx < num_elems {
+        if let Some((x, mx)) = read_val_and_mag(idx) {
+            global_vals.push(x);
+            if want_mag {
+                global_mags.push(mx);
+                if x < 0.0 {
+                    n_neg += 1;
+                } else if x > 0.0 {
+                    n_pos += 1;
+                }
+            }
+            let mut rem = idx;
+            for d in 0..ndim {
+                coord[d] = rem / strides[d];
+                rem %= strides[d];
+            }
+            for d in 0..ndim {
+                if coord[d] + 1 < shape[d]
+                    && let Some((y, my)) = read_val_and_mag(idx + strides[d])
+                {
+                    axis_diffs[d].push((y - x).abs());
+                    if want_mag {
+                        axis_mag_diffs[d].push((my - mx).abs());
+                    }
+                }
+            }
+        }
+        idx += step;
+    }
+
+    let mut rhos = mad_rho_from_samples(&mut global_vals, &mut axis_diffs);
+    if want_mag && n_neg * 10 >= global_mags.len() && n_pos * 10 >= global_mags.len() {
+        let mag_rhos = mad_rho_from_samples(&mut global_mags, &mut axis_mag_diffs);
+        for d in 0..ndim {
+            rhos[d] = rhos[d].max(mag_rhos[d]);
+        }
     }
     rhos
 }
@@ -375,6 +421,17 @@ pub fn compute_subchunk_shape_corr_aware(
     nodata: NodataValue,
     target_elems: usize,
 ) -> Vec<usize> {
+    compute_subchunk_shape_corr_aware_inner(data, dtype, shape, nodata, target_elems, false)
+}
+
+fn compute_subchunk_shape_corr_aware_inner(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    target_elems: usize,
+    mag_corr_probe: bool,
+) -> Vec<usize> {
     let ndim = shape.len();
     if ndim <= 1 || target_elems == usize::MAX || shape.contains(&0) {
         return compute_subchunk_shape(shape, target_elems);
@@ -385,7 +442,7 @@ pub fn compute_subchunk_shape_corr_aware(
     }
 
     let strides = compute_strides(shape);
-    let rhos = probe_axis_correlations(data, dtype, shape, &strides, nodata);
+    let rhos = probe_axis_correlations(data, dtype, shape, &strides, nodata, mag_corr_probe);
 
     // Compute per-axis desired relative length scale from |rho_d|.
     let mut weights = vec![1.0f64; ndim];
@@ -945,110 +1002,230 @@ enum SliceKMode {
 }
 
 /// Evaluate the bit cost of encoding one layer with single `k`, per-slice `k` on the last axis,
-/// or per-slice `k` on the layer's leading axis (`layer.start_axis`).
+/// or per-slice `k` on the layer's leading axis (`layer.start_axis`), and (when `allow_rice`)
+/// `Subexp(k)` vs `Rice(k)+Esc16`.
 fn choose_layer_entropy(
     layer: &Layer,
     eff_shape: &[usize],
     eff_width: u32,
     k_min_eff: u32,
     allow_per_slice_k: bool,
-) -> (SliceKMode, Vec<u32>, u64) {
+    allow_rice: bool,
+) -> (bool, SliceKMode, Vec<u32>, u64) {
     let k_hdr = k_header_bits(eff_width, k_min_eff);
-    let (counts, n_valid) = layer_counts(&layer.vals, &layer.valid, eff_width);
-    if n_valid == 0 {
-        return (SliceKMode::Single, vec![k_min_eff], 0);
-    }
+    let rice_hdr_bits: u64 = if allow_rice { 1 } else { 0 };
     let layer_shape = &eff_shape[layer.start_axis..];
     let first_len = layer_shape.first().copied().unwrap_or(1);
     let last_len = layer_shape.last().copied().unwrap_or(1);
     let can_last = allow_per_slice_k && last_len >= 2 && last_len <= MAX_PER_SLICE_K;
     let can_first =
         allow_per_slice_k && layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
-    let mode_hdr_bits: u64 = if can_last && can_first {
-        2
-    } else if can_last || can_first {
-        1
-    } else {
-        0
-    };
+    let mode_hdr_bits: u64 = rice_hdr_bits
+        + if can_last && can_first {
+            2
+        } else if can_last || can_first {
+            1
+        } else {
+            0
+        };
 
-    let (single_k, single_body) = best_signed_subexp_k(&counts, eff_width, k_min_eff);
+    if !allow_rice {
+        let (counts, n_valid) = layer_counts(&layer.vals, &layer.valid, eff_width);
+        if n_valid == 0 {
+            return (false, SliceKMode::Single, vec![k_min_eff], 0);
+        }
+        let (single_k, single_body) = best_signed_subexp_k(&counts, eff_width, k_min_eff);
+        let mut best_mode = SliceKMode::Single;
+        let mut best_ks = vec![single_k];
+        let mut best_total = mode_hdr_bits + k_hdr as u64 + single_body;
+
+        let mut s_counts = [0u64; 65];
+        if can_last {
+            let outer = layer.vals.len() / last_len;
+            let mut slice_ks = vec![k_min_eff; last_len];
+            let mut total = mode_hdr_bits;
+            let mut prev_k: Option<u32> = None;
+            for c in 0..last_len {
+                s_counts.fill(0);
+                let mut s_valid = 0usize;
+                for o in 0..outer {
+                    let idx = o * last_len + c;
+                    if layer.valid[idx] {
+                        let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
+                        s_counts[d] += 1;
+                        s_valid += 1;
+                    }
+                }
+                if s_valid > 0 {
+                    let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
+                    slice_ks[c] = kc;
+                    let hdr_cost = match prev_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    };
+                    prev_k = Some(kc);
+                    total += hdr_cost + bc;
+                }
+            }
+            if total < best_total {
+                best_mode = SliceKMode::LastAxis;
+                best_ks = slice_ks;
+                best_total = total;
+            }
+        }
+
+        if can_first {
+            let inner = layer.vals.len() / first_len;
+            let mut slice_ks = vec![k_min_eff; first_len];
+            let mut total = mode_hdr_bits;
+            let mut prev_k: Option<u32> = None;
+            for s in 0..first_len {
+                s_counts.fill(0);
+                let mut s_valid = 0usize;
+                let base = s * inner;
+                for i in 0..inner {
+                    let idx = base + i;
+                    if layer.valid[idx] {
+                        let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
+                        s_counts[d] += 1;
+                        s_valid += 1;
+                    }
+                }
+                if s_valid > 0 {
+                    let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
+                    slice_ks[s] = kc;
+                    let hdr_cost = match prev_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    };
+                    prev_k = Some(kc);
+                    total += hdr_cost + bc;
+                }
+            }
+            if total < best_total {
+                best_mode = SliceKMode::FirstAxis;
+                best_ks = slice_ks;
+                best_total = total;
+            }
+        }
+
+        return (false, best_mode, best_ks, best_total);
+    }
+
+    // `allow_rice == true`: evaluate both Subexp(k) and Rice(k)+Esc16 via DualEntropyHist.
+    let mut hist = DualEntropyHist::new(eff_width);
+    for (&v, &ok) in layer.vals.iter().zip(layer.valid.iter()) {
+        if ok {
+            hist.push(v);
+        }
+    }
+    if hist.total() == 0 {
+        return (false, SliceKMode::Single, vec![k_min_eff], 0);
+    }
+    let ((sk, sb), (rk, rb)) = hist.solve_both(k_min_eff);
+    let mut best_rice = rb < sb;
     let mut best_mode = SliceKMode::Single;
-    let mut best_ks = vec![single_k];
-    let mut best_total = mode_hdr_bits + k_hdr as u64 + single_body;
-
-    let mut s_counts = [0u64; 65];
+    let mut best_ks = vec![if best_rice { rk } else { sk }];
+    let mut best_total = mode_hdr_bits + k_hdr as u64 + sb.min(rb);
 
     if can_last {
         let outer = layer.vals.len() / last_len;
-        let mut slice_ks = vec![k_min_eff; last_len];
-        let mut total = mode_hdr_bits;
-        let mut prev_k: Option<u32> = None;
+        let mut sub_ks = vec![k_min_eff; last_len];
+        let mut rice_ks = vec![k_min_eff; last_len];
+        let mut sub_tot = mode_hdr_bits;
+        let mut rice_tot = mode_hdr_bits;
+        let mut prev_sk: Option<u32> = None;
+        let mut prev_rk: Option<u32> = None;
         for c in 0..last_len {
-            s_counts.fill(0);
-            let mut s_valid = 0usize;
+            hist.reset(eff_width);
             for o in 0..outer {
                 let idx = o * last_len + c;
                 if layer.valid[idx] {
-                    let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
-                    s_counts[d] += 1;
-                    s_valid += 1;
+                    hist.push(layer.vals[idx]);
                 }
             }
-            if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
-                slice_ks[c] = kc;
-                let hdr_cost = match prev_k {
+            if hist.total() > 0 {
+                let ((ck_s, cb_s), (ck_r, cb_r)) = hist.solve_both(k_min_eff);
+                sub_ks[c] = ck_s;
+                rice_ks[c] = ck_r;
+                let sh = match prev_sk {
                     None => k_hdr as u64,
-                    Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    Some(pk) => slice_k_delta_len(ck_s as i64 - pk as i64, k_hdr),
                 };
-                prev_k = Some(kc);
-                total += hdr_cost + bc;
+                let rh = match prev_rk {
+                    None => k_hdr as u64,
+                    Some(pk) => slice_k_delta_len(ck_r as i64 - pk as i64, k_hdr),
+                };
+                prev_sk = Some(ck_s);
+                prev_rk = Some(ck_r);
+                sub_tot += sh + cb_s;
+                rice_tot += rh + cb_r;
             }
         }
-        if total < best_total {
+        if sub_tot < best_total {
+            best_rice = false;
             best_mode = SliceKMode::LastAxis;
-            best_ks = slice_ks;
-            best_total = total;
+            best_ks = sub_ks;
+            best_total = sub_tot;
+        }
+        if rice_tot < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::LastAxis;
+            best_ks = rice_ks;
+            best_total = rice_tot;
         }
     }
 
     if can_first {
         let inner = layer.vals.len() / first_len;
-        let mut slice_ks = vec![k_min_eff; first_len];
-        let mut total = mode_hdr_bits;
-        let mut prev_k: Option<u32> = None;
+        let mut sub_ks = vec![k_min_eff; first_len];
+        let mut rice_ks = vec![k_min_eff; first_len];
+        let mut sub_tot = mode_hdr_bits;
+        let mut rice_tot = mode_hdr_bits;
+        let mut prev_sk: Option<u32> = None;
+        let mut prev_rk: Option<u32> = None;
         for s in 0..first_len {
-            s_counts.fill(0);
-            let mut s_valid = 0usize;
+            hist.reset(eff_width);
             let base = s * inner;
             for i in 0..inner {
                 let idx = base + i;
                 if layer.valid[idx] {
-                    let d = signed_bit_depth(layer.vals[idx]).min(eff_width) as usize;
-                    s_counts[d] += 1;
-                    s_valid += 1;
+                    hist.push(layer.vals[idx]);
                 }
             }
-            if s_valid > 0 {
-                let (kc, bc) = best_signed_subexp_k(&s_counts, eff_width, k_min_eff);
-                slice_ks[s] = kc;
-                let hdr_cost = match prev_k {
+            if hist.total() > 0 {
+                let ((ck_s, cb_s), (ck_r, cb_r)) = hist.solve_both(k_min_eff);
+                sub_ks[s] = ck_s;
+                rice_ks[s] = ck_r;
+                let sh = match prev_sk {
                     None => k_hdr as u64,
-                    Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    Some(pk) => slice_k_delta_len(ck_s as i64 - pk as i64, k_hdr),
                 };
-                prev_k = Some(kc);
-                total += hdr_cost + bc;
+                let rh = match prev_rk {
+                    None => k_hdr as u64,
+                    Some(pk) => slice_k_delta_len(ck_r as i64 - pk as i64, k_hdr),
+                };
+                prev_sk = Some(ck_s);
+                prev_rk = Some(ck_r);
+                sub_tot += sh + cb_s;
+                rice_tot += rh + cb_r;
             }
         }
-        if total < best_total {
+        if sub_tot < best_total {
+            best_rice = false;
             best_mode = SliceKMode::FirstAxis;
-            best_ks = slice_ks;
-            best_total = total;
+            best_ks = sub_ks;
+            best_total = sub_tot;
+        }
+        if rice_tot < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::FirstAxis;
+            best_ks = rice_ks;
+            best_total = rice_tot;
         }
     }
 
-    (best_mode, best_ks, best_total)
+    (best_rice, best_mode, best_ks, best_total)
 }
 
 /// Helper to copy all bits written to `src` into `dst`.
@@ -1123,6 +1300,7 @@ fn encode_subchunk_lp_body(
     float_meta: Option<FloatTransformMeta>,
     nan_payloads: &[u64],
     ulp_errs: &[i64],
+    float_signs: &[bool],
     has_nodata: bool,
     config: &EncodeConfig,
     bd: &mut BitBreakdown,
@@ -1191,6 +1369,16 @@ fn encode_subchunk_lp_body(
                 }
             }
             bd.residual_bits += writer.bit_len() - br;
+        }
+        if fmeta.kind == FloatEncodingKind::SignSplitCenteredMag {
+            let bs = writer.bit_len();
+            let n_fg_valid = eff_valid.iter().filter(|&&v| v).count();
+            if n_fg_valid == eff_valid.len() {
+                encode_mask(writer, float_signs, eff_shape, config.mask_coding);
+            } else if n_fg_valid > 0 {
+                encode_mask(writer, float_signs, &[n_fg_valid], config.mask_coding);
+            }
+            bd.mask_bits += writer.bit_len() - bs;
         }
     }
 
@@ -1322,7 +1510,17 @@ fn encode_subchunk_lp_body(
                 + ma_bit_cost(ma_h, ma_order, shift)
                 + trial_h
                     .iter()
-                    .map(|l| choose_layer_entropy(l, eff_shape, eff_width, k_min_eff, true).2)
+                    .map(|l| {
+                        choose_layer_entropy(
+                            l,
+                            eff_shape,
+                            eff_width,
+                            k_min_eff,
+                            true,
+                            config.enable_rice,
+                        )
+                        .3
+                    })
                     .sum::<u64>();
 
             let gains = fit_channel_gains(&diff_layers, axis_len, shift);
@@ -1344,7 +1542,17 @@ fn encode_subchunk_lp_body(
             let cost_c: u64 = gain_hdr
                 + trial_c
                     .iter()
-                    .map(|l| choose_layer_entropy(l, eff_shape, eff_width, k_min_eff, true).2)
+                    .map(|l| {
+                        choose_layer_entropy(
+                            l,
+                            eff_shape,
+                            eff_width,
+                            k_min_eff,
+                            true,
+                            config.enable_rice,
+                        )
+                        .3
+                    })
                     .sum::<u64>();
 
             if cost_c < cost_h {
@@ -1635,8 +1843,14 @@ fn encode_subchunk_lp_body(
             && first_len >= 2
             && first_len <= MAX_PER_SLICE_K;
 
-        let (slice_mode, ks, dense_bits) =
-            choose_layer_entropy(layer, eff_shape, eff_width, k_min_eff, allow_per_slice_k);
+        let (use_rice, slice_mode, ks, dense_bits) = choose_layer_entropy(
+            layer,
+            eff_shape,
+            eff_width,
+            k_min_eff,
+            allow_per_slice_k,
+            config.enable_rice,
+        );
 
         if config.sparse_zero {
             let mut n_valid = 0usize;
@@ -1739,6 +1953,18 @@ fn encode_subchunk_lp_body(
             writer.write_bit(slice_mode != SliceKMode::Single);
             bd.k_hdr_bits += 1;
         }
+        if config.enable_rice {
+            writer.write_bit(use_rice);
+            bd.k_hdr_bits += 1;
+        }
+
+        let write_sym = |w: &mut BitWriter, val: i64, k: u32| {
+            if use_rice {
+                write_rice_esc(w, val, k, eff_width);
+            } else {
+                write_signed_subexp(w, val, k, eff_width);
+            }
+        };
 
         match slice_mode {
             SliceKMode::LastAxis => {
@@ -1773,7 +1999,7 @@ fn encode_subchunk_lp_body(
                     for o in 0..outer {
                         let idx = o * last_len + c;
                         if layer.valid[idx] {
-                            write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                            write_sym(writer, layer.vals[idx], kc);
                             if entropy_acc.is_some() {
                                 group_vals.push(layer.vals[idx]);
                             }
@@ -1818,7 +2044,7 @@ fn encode_subchunk_lp_body(
                     for i in 0..inner {
                         let idx = base + i;
                         if layer.valid[idx] {
-                            write_signed_subexp(writer, layer.vals[idx], kc, eff_width);
+                            write_sym(writer, layer.vals[idx], kc);
                             if entropy_acc.is_some() {
                                 group_vals.push(layer.vals[idx]);
                             }
@@ -1839,7 +2065,7 @@ fn encode_subchunk_lp_body(
                 let mut group_vals = Vec::new();
                 for (&v, &ok) in layer.vals.iter().zip(layer.valid.iter()) {
                     if ok {
-                        write_signed_subexp(writer, v, k, eff_width);
+                        write_sym(writer, v, k);
                         if entropy_acc.is_some() {
                             group_vals.push(v);
                         }
@@ -1879,6 +2105,7 @@ fn decode_subchunk_lp_body(
     allow_per_slice_k: bool,
     allow_sparse_zero: bool,
     allow_dominant_bg: bool,
+    allow_rice: bool,
 ) -> Result<Vec<u64>, LpcodecError> {
     let m = eff_shape.len();
     let has_nodata = reader.read_bit()?;
@@ -1903,7 +2130,7 @@ fn decode_subchunk_lp_body(
         (None, nodata_valid.clone())
     };
 
-    let (eff_width, float_meta, nan_payloads, ulp_errs) = if dtype.is_float() {
+    let (eff_width, float_meta, nan_payloads, ulp_errs, float_signs) = if dtype.is_float() {
         let has_nan_nodata = has_nodata && matches!(nodata, NodataValue::FloatNaN);
         let fmeta = FloatTransformMeta::read(reader, dtype, has_nan_nodata)?;
         let mut payloads = Vec::new();
@@ -1929,9 +2156,21 @@ fn decode_subchunk_lp_body(
                 }
             }
         }
-        (fmeta.eff_width, Some(fmeta), payloads, uerrs)
+        let fsigns = if fmeta.kind == FloatEncodingKind::SignSplitCenteredMag {
+            let n_fg_valid = valid.iter().filter(|&&v| v).count();
+            if n_fg_valid == n {
+                decode_mask(reader, n, eff_shape)?
+            } else if n_fg_valid > 0 {
+                decode_mask(reader, n_fg_valid, &[n_fg_valid])?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        (fmeta.eff_width, Some(fmeta), payloads, uerrs, fsigns)
     } else {
-        (dtype.bit_width(), None, Vec::new(), Vec::new())
+        (dtype.bit_width(), None, Vec::new(), Vec::new(), Vec::new())
     };
 
     let k_min_eff = k_min.min(eff_width - 1);
@@ -2137,6 +2376,19 @@ fn decode_subchunk_lp_body(
             SliceKMode::Single
         };
 
+        let use_rice = if allow_rice {
+            reader.read_bit()?
+        } else {
+            false
+        };
+        let read_sym = |r: &mut BitReader<'_>, k: u32| -> Result<i64, LpcodecError> {
+            if use_rice {
+                read_rice_esc(r, k, eff_width)
+            } else {
+                read_signed_subexp(r, k, eff_width)
+            }
+        };
+
         match slice_mode {
             SliceKMode::LastAxis => {
                 let outer = layer.vals.len() / last_len;
@@ -2172,7 +2424,7 @@ fn decode_subchunk_lp_body(
                     for o in 0..outer {
                         let idx = o * last_len + c;
                         if layer.valid[idx] {
-                            layer.vals[idx] = read_signed_subexp(reader, kc, eff_width)?;
+                            layer.vals[idx] = read_sym(reader, kc)?;
                         }
                     }
                 }
@@ -2212,7 +2464,7 @@ fn decode_subchunk_lp_body(
                     for i in 0..inner {
                         let idx = base + i;
                         if layer.valid[idx] {
-                            layer.vals[idx] = read_signed_subexp(reader, kc, eff_width)?;
+                            layer.vals[idx] = read_sym(reader, kc)?;
                         }
                     }
                 }
@@ -2224,7 +2476,7 @@ fn decode_subchunk_lp_body(
                 }
                 for i in 0..layer.vals.len() {
                     if layer.valid[i] {
-                        layer.vals[i] = read_signed_subexp(reader, k, eff_width)?;
+                        layer.vals[i] = read_sym(reader, k)?;
                     }
                 }
             }
@@ -2325,6 +2577,7 @@ fn decode_subchunk_lp_body(
                 fmeta,
                 &[],
                 &ulp_errs,
+                &float_signs,
             )?;
             let canonical = canonical_nan_bits(dtype);
             let default_nd = match nodata {
@@ -2359,6 +2612,7 @@ fn decode_subchunk_lp_body(
                 fmeta,
                 &nan_payloads,
                 &ulp_errs,
+                &float_signs,
             )?
         }
     } else {
@@ -2551,7 +2805,7 @@ impl<'a> SubchunkGrid<'a> {
     }
 }
 
-/// Prepare a sub-chunk's `(vals, valid, eff_width, float_meta, nan_payloads, ulp_errs)` in order.
+/// Prepare a sub-chunk's `(vals, valid, eff_width, float_meta, nan_payloads, ulp_errs, float_signs)` in order.
 #[allow(clippy::type_complexity)]
 fn map_subchunk_values(
     raw: &[u64],
@@ -2565,27 +2819,80 @@ fn map_subchunk_values(
     Option<FloatTransformMeta>,
     Vec<u64>,
     Vec<i64>,
+    Vec<bool>,
 ) {
     let valid: Vec<bool> = raw
         .iter()
         .map(|&r| !nodata.is_nodata_raw(dtype, r))
         .collect();
     if dtype.is_float() {
-        let (meta, vals, nan_payloads, ulp_errs) =
+        let (meta, vals, nan_payloads, ulp_errs, float_signs) =
             float_forward(raw, &valid, dtype, nodata, float_mode);
         let eff_width = meta.eff_width;
-        (vals, valid, eff_width, Some(meta), nan_payloads, ulp_errs)
+        (
+            vals,
+            valid,
+            eff_width,
+            Some(meta),
+            nan_payloads,
+            ulp_errs,
+            float_signs,
+        )
     } else {
         let vals: Vec<i64> = raw
             .iter()
             .zip(valid.iter())
             .map(|(&r, &ok)| if ok { int_raw_to_signed(dtype, r) } else { 0 })
             .collect();
-        (vals, valid, dtype.bit_width(), None, Vec::new(), Vec::new())
+        (vals, valid, dtype.bit_width(), None, Vec::new(), Vec::new(), Vec::new())
     }
 }
 
-/// Encode one sub-chunk under `plan` into `writer`, returning which mode won (`0..=3`).
+/// Map a sub-chunk specifically for `GreedyCorr` / `GreedyForward` axis-order probing so
+/// zero-crossing sub-chunks under `AdaptiveSignMag` / `AdaptiveSignMagFast` order axes on centered magnitudes.
+fn map_subchunk_for_order_probe(
+    raw: &[u64],
+    dtype: Dtype,
+    nodata: NodataValue,
+    float_mode: FloatMode,
+) -> (Vec<i64>, Vec<bool>, u32) {
+    if dtype.is_float()
+        && matches!(
+            float_mode,
+            FloatMode::AdaptiveSignMag | FloatMode::AdaptiveSignMagFast
+        )
+    {
+        let valid: Vec<bool> = raw
+            .iter()
+            .map(|&r| !nodata.is_nodata_raw(dtype, r))
+            .collect();
+        if screen_sign_mag_gate(raw, &valid, dtype) != SignMagGate::OnlyTotalOrder {
+            let (_, vals, _, _, _) =
+                float_forward(raw, &valid, dtype, nodata, FloatMode::SignSplitCenteredMag);
+            let or_mag = raw
+                .iter()
+                .zip(valid.iter())
+                .fold(0u64, |acc, (&r, &ok)| {
+                    if ok {
+                        acc | (r & ((1u64 << (dtype.bit_width() - 1)) - 1))
+                    } else {
+                        acc
+                    }
+                });
+            let m = if dtype == Dtype::F32 { 23 } else { 52 };
+            let tz = if or_mag == 0 {
+                m
+            } else {
+                or_mag.trailing_zeros().min(m)
+            };
+            return (vals, valid, dtype.bit_width() - 1 - tz);
+        }
+    }
+    let (vals, valid, eff_w, _, _, _, _) = map_subchunk_values(raw, dtype, nodata, float_mode);
+    (vals, valid, eff_w)
+}
+
+/// Encode one sub-chunk under `plan` into `writer`, returning `(mode, used_sign_mag)`.
 #[allow(clippy::too_many_arguments)]
 fn encode_one_subchunk(
     writer: &mut BitWriter,
@@ -2596,12 +2903,12 @@ fn encode_one_subchunk(
     config: &EncodeConfig,
     bd: &mut BitBreakdown,
     entropy_acc: Option<&mut EvalAcc>,
-) -> u64 {
+) -> (u64, bool) {
     let n = raw_orig.len();
     let eff_shape = plan.effective_shape(sc_shape);
     let raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
 
-    let (vals, valid, eff_width, float_meta, nan_payloads, ulp_errs) =
+    let (vals, valid, eff_width, float_meta, nan_payloads, ulp_errs, float_signs) =
         map_subchunk_values(&raw_perm, dtype, config.nodata, config.float_mode);
 
     let num_valid = valid.iter().filter(|&&v| v).count();
@@ -2636,26 +2943,43 @@ fn encode_one_subchunk(
                 }
             }
             bd.sc_mode_bits += writer.bit_len() - b0;
-            return SC_MODE_ALL_NODATA;
+            return (SC_MODE_ALL_NODATA, false);
         }
     }
 
-    // 2. CONSTANT mode (checked on post-mapped valid values so flat BitRound/UniformQuant blocks qualify too).
+    // 2. CONSTANT mode (for bit-exact modes, check raw_perm directly so +x/-x in SignSplitCenteredMag
+    // is never conflated; for bounded-error BitRound/UniformQuant, check post-mapped vals).
     if num_valid > 0 {
         let first_idx = valid.iter().position(|&v| v).unwrap();
-        let first_val = vals[first_idx];
-        let is_const = vals
-            .iter()
-            .zip(valid.iter())
-            .all(|(&v, &ok)| !ok || v == first_val);
+        let is_const = if dtype.is_float() && !config.float_mode.is_bit_exact() {
+            let first_val = vals[first_idx];
+            vals.iter()
+                .zip(valid.iter())
+                .all(|(&v, &ok)| !ok || v == first_val)
+        } else {
+            let first_raw = raw_perm[first_idx];
+            raw_perm
+                .iter()
+                .zip(valid.iter())
+                .all(|(&r, &ok)| !ok || r == first_raw)
+        };
         if is_const {
             let const_raw = if let Some(fmeta) = float_meta {
                 if config.float_mode.is_bit_exact() {
                     raw_perm[first_idx]
                 } else {
-                    float_inverse(&[first_val], &[true], dtype, config.nodata, fmeta, &[], &[])
-                        .map(|v| v[0])
-                        .unwrap_or(raw_perm[first_idx])
+                    float_inverse(
+                        &[vals[first_idx]],
+                        &[true],
+                        dtype,
+                        config.nodata,
+                        fmeta,
+                        &[],
+                        &[],
+                        &[false],
+                    )
+                    .map(|v| v[0])
+                    .unwrap_or(raw_perm[first_idx])
                 }
             } else {
                 raw_perm[first_idx]
@@ -2703,17 +3027,17 @@ fn encode_one_subchunk(
                 }
                 writer.write_bits(const_raw, dtype.bit_width());
                 bd.corner_bits += dtype.bit_width() as usize;
-                return SC_MODE_CONSTANT;
+                return (SC_MODE_CONSTANT, false);
             }
         }
     }
 
-    // 3. LP mode (plus optional dominant-background pre-masked LP) vs RAW fallback.
-    // Note: for bounded-error float modes (`BitRound`/`UniformQuant`), always emit LP if smaller
-    // than raw, otherwise fall back to raw (which is exact, hence also satisfies error bound 0!).
+    // 3. LP mode (plus optional SignSplitCenteredMag comparison & dominant-background LP) vs RAW fallback.
     let mut best_lp = BitWriter::with_capacity_bytes(n * dtype.byte_width() + 32);
     let mut best_bd = BitBreakdown::default();
     let mut best_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
+    let mut best_is_sign_mag =
+        float_meta.is_some_and(|m| m.kind == FloatEncodingKind::SignSplitCenteredMag);
     encode_subchunk_lp_body(
         &mut best_lp,
         vals,
@@ -2726,11 +3050,55 @@ fn encode_one_subchunk(
         float_meta,
         &nan_payloads,
         &ulp_errs,
+        &float_signs,
         has_nodata,
         config,
         &mut best_bd,
         best_ent.as_mut(),
     );
+
+    // Per-subchunk adaptive SignSplitCenteredMag trial when primary candidate was TotalOrderTzSqueeze.
+    let try_sign_mag = dtype.is_float()
+        && float_meta.is_some_and(|m| m.kind == FloatEncodingKind::TotalOrderTzSqueeze)
+        && match config.float_mode {
+            FloatMode::AdaptiveSignMag => true,
+            FloatMode::AdaptiveSignMagFast => {
+                screen_sign_mag_gate(&raw_perm, &valid, dtype) == SignMagGate::TryBoth
+            }
+            _ => false,
+        };
+    if try_sign_mag {
+        let all_canon = float_meta.map_or(true, |m| m.all_nans_canonical);
+        let (sm_meta, sm_vals, sm_signs) =
+            float_forward_sign_mag(&raw_perm, &valid, dtype, all_canon);
+        let mut sm_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
+        let mut sm_bd = BitBreakdown::default();
+        let mut sm_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
+        encode_subchunk_lp_body(
+            &mut sm_trial,
+            sm_vals,
+            &valid,
+            valid.clone(),
+            None,
+            &eff_shape,
+            dtype,
+            sm_meta.eff_width,
+            Some(sm_meta),
+            &nan_payloads,
+            &[],
+            &sm_signs,
+            has_nodata,
+            config,
+            &mut sm_bd,
+            sm_ent.as_mut(),
+        );
+        if sm_trial.bit_len() < best_lp.bit_len() {
+            best_lp = sm_trial;
+            best_bd = sm_bd;
+            best_ent = sm_ent;
+            best_is_sign_mag = true;
+        }
+    }
 
     if config.dominant_bg
         && (config.float_mode.is_bit_exact() || !dtype.is_float())
@@ -2741,19 +3109,19 @@ fn encode_one_subchunk(
             .zip(valid.iter())
             .map(|(&r, &ok)| ok && r != bg_raw)
             .collect();
-        let (fg_vals, fg_eff_w, fg_fmeta, fg_ulps) = if dtype.is_float() {
-            let (mut fm, fv, _, fu) =
+        let (fg_vals, fg_eff_w, fg_fmeta, fg_ulps, fg_signs) = if dtype.is_float() {
+            let (mut fm, fv, _, fu, fs) =
                 float_forward(&raw_perm, &fg_valid, dtype, NodataValue::None, config.float_mode);
             fm.all_nans_canonical = float_meta.map_or(true, |m| m.all_nans_canonical);
             let ew = fm.eff_width;
-            (fv, ew, Some(fm), fu)
+            (fv, ew, Some(fm), fu, fs)
         } else {
             let fv: Vec<i64> = raw_perm
                 .iter()
                 .zip(fg_valid.iter())
                 .map(|(&r, &ok)| if ok { int_raw_to_signed(dtype, r) } else { 0 })
                 .collect();
-            (fv, dtype.bit_width(), None, Vec::new())
+            (fv, dtype.bit_width(), None, Vec::new(), Vec::new())
         };
         let mut bg_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
         let mut bg_bd = BitBreakdown::default();
@@ -2762,7 +3130,7 @@ fn encode_one_subchunk(
             &mut bg_trial,
             fg_vals,
             &valid,
-            fg_valid,
+            fg_valid.clone(),
             Some(bg_raw),
             &eff_shape,
             dtype,
@@ -2770,6 +3138,7 @@ fn encode_one_subchunk(
             fg_fmeta,
             &nan_payloads,
             &fg_ulps,
+            &fg_signs,
             has_nodata,
             config,
             &mut bg_bd,
@@ -2779,6 +3148,51 @@ fn encode_one_subchunk(
             best_lp = bg_trial;
             best_bd = bg_bd;
             best_ent = bg_ent;
+            best_is_sign_mag =
+                fg_fmeta.is_some_and(|m| m.kind == FloatEncodingKind::SignSplitCenteredMag);
+        }
+
+        // Also allow AdaptiveSignMag on foreground elements if primary fg was TotalOrderTzSqueeze.
+        let try_fg_sm = dtype.is_float()
+            && fg_fmeta.is_some_and(|m| m.kind == FloatEncodingKind::TotalOrderTzSqueeze)
+            && match config.float_mode {
+                FloatMode::AdaptiveSignMag => true,
+                FloatMode::AdaptiveSignMagFast => {
+                    screen_sign_mag_gate(&raw_perm, &fg_valid, dtype) == SignMagGate::TryBoth
+                }
+                _ => false,
+            };
+        if try_fg_sm {
+            let all_canon = float_meta.map_or(true, |m| m.all_nans_canonical);
+            let (sm_meta, sm_vals, sm_signs) =
+                float_forward_sign_mag(&raw_perm, &fg_valid, dtype, all_canon);
+            let mut sm_bg_trial = BitWriter::with_capacity_bytes(best_lp.byte_len() + 32);
+            let mut sm_bg_bd = BitBreakdown::default();
+            let mut sm_bg_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
+            encode_subchunk_lp_body(
+                &mut sm_bg_trial,
+                sm_vals,
+                &valid,
+                fg_valid,
+                Some(bg_raw),
+                &eff_shape,
+                dtype,
+                sm_meta.eff_width,
+                Some(sm_meta),
+                &nan_payloads,
+                &[],
+                &sm_signs,
+                has_nodata,
+                config,
+                &mut sm_bg_bd,
+                sm_bg_ent.as_mut(),
+            );
+            if sm_bg_trial.bit_len() < best_lp.bit_len() {
+                best_lp = sm_bg_trial;
+                best_bd = sm_bg_bd;
+                best_ent = sm_bg_ent;
+                best_is_sign_mag = true;
+            }
         }
     }
 
@@ -2791,7 +3205,7 @@ fn encode_one_subchunk(
             acc.add_assign(ent);
         }
         copy_bitwriter(writer, best_lp);
-        SC_MODE_LP
+        (SC_MODE_LP, best_is_sign_mag)
     } else {
         let b0 = writer.bit_len();
         writer.write_bits(SC_MODE_RAW, 2);
@@ -2802,7 +3216,7 @@ fn encode_one_subchunk(
         }
         writer.write_aligned_bytes(&raw_bytes);
         bd.raw_bits += writer.bit_len() - b0;
-        SC_MODE_RAW
+        (SC_MODE_RAW, false)
     }
 }
 
@@ -3107,8 +3521,8 @@ fn select_order_exhaustive(
         let mapped: Vec<_> = raw_samples
             .iter()
             .map(|(r, s)| {
-                let (v, m, w, _, _, _) =
-                    map_subchunk_values(r, dtype, config.nodata, config.float_mode);
+                let (v, m, w) =
+                    map_subchunk_for_order_probe(r, dtype, config.nodata, config.float_mode);
                 (v, m, s.clone(), w)
             })
             .collect();
@@ -3225,12 +3639,13 @@ fn encode_array_inner(
         }
         None => match config.subchunk_policy {
             SubchunkPolicy::Symmetric => compute_subchunk_shape(shape, config.subchunk_target_elems),
-            SubchunkPolicy::CorrelationAware => compute_subchunk_shape_corr_aware(
+            SubchunkPolicy::CorrelationAware => compute_subchunk_shape_corr_aware_inner(
                 data,
                 dtype,
                 shape,
                 config.nodata,
                 config.subchunk_target_elems,
+                config.mag_corr_probe,
             ),
         },
     };
@@ -3265,8 +3680,8 @@ fn encode_array_inner(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, _, _, _, _) =
-                        map_subchunk_values(&raw, dtype, config.nodata, config.float_mode);
+                    let (vals, valid, _) =
+                        map_subchunk_for_order_probe(&raw, dtype, config.nodata, config.float_mode);
                     if valid.iter().any(|&v| v) {
                         samples.push((vals, valid, clipped));
                     }
@@ -3282,8 +3697,8 @@ fn encode_array_inner(
                     let (origin, clipped) = grid.tile_at(idx);
                     let raw =
                         extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                    let (vals, valid, eff_w, _, _, _) =
-                        map_subchunk_values(&raw, dtype, config.nodata, config.float_mode);
+                    let (vals, valid, eff_w) =
+                        map_subchunk_for_order_probe(&raw, dtype, config.nodata, config.float_mode);
                     if valid.iter().any(|&v| v) {
                         raw_samples.push((raw, clipped.clone()));
                         mapped_samples.push((vals, valid, clipped, eff_w));
@@ -3328,6 +3743,7 @@ fn encode_array_inner(
     writer.write_bit(allow_per_slice_k);
     writer.write_bit(config.sparse_zero);
     writer.write_bit(config.dominant_bg);
+    writer.write_bit(config.enable_rice);
 
     for &d in shape {
         writer.write_bits(d as u64, 32);
@@ -3351,6 +3767,7 @@ fn encode_array_inner(
         mode_constant: 0,
         mode_raw: 0,
         mode_lp: 0,
+        mode_sign_mag: 0,
         bits: BitBreakdown {
             chunk_hdr_bits: writer.bit_len(),
             ..BitBreakdown::default()
@@ -3365,7 +3782,7 @@ fn encode_array_inner(
     let mut clipped = vec![0usize; ndim];
     while grid.next_tile(&mut origin, &mut clipped) {
         let raw = extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-        let mode = encode_one_subchunk(
+        let (mode, used_sm) = encode_one_subchunk(
             &mut writer,
             &raw,
             &clipped,
@@ -3375,6 +3792,9 @@ fn encode_array_inner(
             &mut stats.bits,
             entropy_acc.as_deref_mut(),
         );
+        if used_sm {
+            stats.mode_sign_mag += 1;
+        }
         match mode {
             SC_MODE_ALL_NODATA => stats.mode_all_nodata += 1,
             SC_MODE_CONSTANT => stats.mode_constant += 1,
@@ -3417,6 +3837,7 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     let allow_per_slice_k = reader.read_bit()?;
     let allow_sparse_zero = reader.read_bit()?;
     let allow_dominant_bg = reader.read_bit()?;
+    let allow_rice = reader.read_bit()?;
 
     let mut shape = Vec::with_capacity(ndim);
     for _ in 0..ndim {
@@ -3554,6 +3975,7 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                     allow_per_slice_k,
                     allow_sparse_zero,
                     allow_dominant_bg,
+                    allow_rice,
                 )?;
                 unpermute_slice(&perm_raw, &clipped, &plan.perm)
             }

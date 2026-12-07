@@ -455,6 +455,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w.write_bit(false);
     w.write_bit(false);
     w.write_bit(false);
+    w.write_bit(false); // allow_rice
     // shape = [0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]
     w.write_bits(0, 32);
     w.write_bits(0xffff_ffff, 32);
@@ -488,6 +489,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w2.write_bit(false);
     w2.write_bit(false);
     w2.write_bit(false);
+    w2.write_bit(false); // allow_rice
     w2.write_bits(100_000, 32);
     w2.write_bits(1, 32);
     w2.write_bits(0, 4);
@@ -614,3 +616,113 @@ fn steady_state_kalman_arma_beats_ar2_on_noisy_random_walk() {
         );
     }
 }
+
+#[test]
+fn sign_split_centered_mag_and_rice_bit_exact_and_speckle_gain() {
+    // 1. Edge-case bit-exactness: +0.0, -0.0, alternating +1.0/-1.0 (constant magnitude, non-constant sign!),
+    //    subnormals, +-Inf, canonical & non-canonical NaNs, and >50% dominant_bg = +0.0.
+    let shape = [6, 8, 2];
+    let n: usize = shape.iter().product();
+    let mut f32_raw = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let bits: u32 = match i % 16 {
+            0..=8 => 0.0f32.to_bits(),        // >50% exact +0.0 triggers dominant_bg!
+            9 => (-0.0f32).to_bits(),         // -0.0 must stay distinct from +0.0!
+            10 => 1.0f32.to_bits(),
+            11 => (-1.0f32).to_bits(),
+            12 => 1u32,                       // smallest positive subnormal
+            13 => 0x8000_0001u32,             // smallest negative subnormal
+            14 => 0x7fc0_abcd_u32,            // non-canonical payload NaN
+            _ => f32::NEG_INFINITY.to_bits(),
+        };
+        f32_raw.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    // Also test a pure alternating +1.0 / -1.0 block to ensure CONSTANT mode never conflates signs.
+    let alt_raw: Vec<u8> = (0..64)
+        .map(|i| if i % 2 == 0 { 1.0f32 } else { -1.0f32 })
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+
+    for mode in [
+        FloatMode::SignSplitCenteredMag,
+        FloatMode::AdaptiveSignMag,
+        FloatMode::AdaptiveSignMagFast,
+    ] {
+        for enable_rice in [false, true] {
+            for nodata in [NodataValue::None, NodataValue::FloatNaN] {
+                let cfg = EncodeConfig {
+                    nodata,
+                    float_mode: mode,
+                    enable_rice,
+                    mag_corr_probe: true,
+                    subchunk_target_elems: 32,
+                    ..EncodeConfig::default()
+                };
+                let (enc, _) = encode_array(&f32_raw, Dtype::F32, &shape, &cfg).unwrap();
+                let dec = decode_array(&enc, n).unwrap();
+                assert_eq!(dec.data, f32_raw, "f32 edge mismatch {mode:?} rice={enable_rice}");
+
+                let (enc_alt, st_alt) = encode_array(&alt_raw, Dtype::F32, &[32, 2], &cfg).unwrap();
+                assert_eq!(st_alt.mode_constant, 0, "+1/-1 must not use constant mode");
+                let dec_alt = decode_array(&enc_alt, 64).unwrap();
+                assert_eq!(dec_alt.data, alt_raw, "+1/-1 roundtrip mismatch {mode:?}");
+            }
+        }
+    }
+
+    // 2. Zero-mean complex Gaussian speckle (f32 and f64): SignSplitCenteredMag must beat
+    //    TotalOrderTzSqueeze substantially (> 6% fewer bytes) while remaining 100% bit-exact.
+    let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+    let sp_shape = [64, 64, 2];
+    let sp_n = 64 * 64 * 2;
+    let mut sp_f32 = Vec::with_capacity(sp_n * 4);
+    let mut sp_f64 = Vec::with_capacity(sp_n * 8);
+    for _ in 0..sp_n {
+        // Sum of 4 uniform [-1, 1) draws -> smooth zero-mean bell curve with occasional near-zero values.
+        let mut g = 0.0f64;
+        for _ in 0..4 {
+            let u = (rng.next_u64() as f64) / (u64::MAX as f64) * 2.0 - 1.0;
+            g += u;
+        }
+        let val = g * 0.0123456789;
+        sp_f32.extend_from_slice(&(val as f32).to_bits().to_le_bytes());
+        sp_f64.extend_from_slice(&val.to_bits().to_le_bytes());
+    }
+
+    let cfg_base = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        float_mode: FloatMode::TotalOrderDecimal,
+        enable_rice: true,
+        subchunk_target_elems: 4096,
+        ..EncodeConfig::default()
+    };
+    let cfg_sm = EncodeConfig {
+        float_mode: FloatMode::AdaptiveSignMagFast,
+        mag_corr_probe: true,
+        ..cfg_base.clone()
+    };
+
+    let (b_f32_base, _) = encode_array(&sp_f32, Dtype::F32, &sp_shape, &cfg_base).unwrap();
+    let (b_f32_sm, st_f32_sm) = encode_array(&sp_f32, Dtype::F32, &sp_shape, &cfg_sm).unwrap();
+    assert_eq!(decode_array(&b_f32_sm, sp_n).unwrap().data, sp_f32);
+    assert!(st_f32_sm.mode_sign_mag > 0);
+    assert!(
+        (b_f32_sm.len() as f64) < (b_f32_base.len() as f64) * 0.94,
+        "expected >6% savings on f32 speckle: sm={} vs base={}",
+        b_f32_sm.len(),
+        b_f32_base.len()
+    );
+
+    let (b_f64_base, _) = encode_array(&sp_f64, Dtype::F64, &sp_shape, &cfg_base).unwrap();
+    let (b_f64_sm, st_f64_sm) = encode_array(&sp_f64, Dtype::F64, &sp_shape, &cfg_sm).unwrap();
+    assert_eq!(decode_array(&b_f64_sm, sp_n).unwrap().data, sp_f64);
+    assert!(st_f64_sm.mode_sign_mag > 0);
+    assert!(
+        (b_f64_sm.len() as f64) < (b_f64_base.len() as f64) * 0.97,
+        "expected >3% savings on f64 speckle: sm={} vs base={}",
+        b_f64_sm.len(),
+        b_f64_base.len()
+    );
+}
+

@@ -4,12 +4,15 @@ use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct NpyArray {
+    /// Underlying real scalar dtype (for complex arrays: `F32` for `complex64`, `F64` for `complex128`).
     pub dtype: Dtype,
+    pub is_complex: bool,
     pub shape: Vec<usize>,
     pub data: Vec<u8>,
 }
 
-/// Minimal NumPy `.npy` (v1.0 / v2.0 / v3.0) reader for C-contiguous little-endian arrays.
+/// Minimal NumPy `.npy` (v1.0 / v2.0 / v3.0) reader for C-contiguous little-endian arrays
+/// (including `complex64` `<c8` and `complex128` `<c16`).
 pub fn read_npy(path: &Path) -> Result<NpyArray, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
@@ -38,15 +41,23 @@ pub fn read_npy(path: &Path) -> Result<NpyArray, String> {
 
     let descr = extract_quoted_field(hdr, "'descr'")
         .ok_or_else(|| format!("missing descr in {hdr}"))?;
-    let dtype = Dtype::from_numpy_name(&descr)
-        .ok_or_else(|| format!("unsupported numpy dtype: {descr}"))?;
+    let (dtype, is_complex) = match descr.as_str() {
+        "<c8" | "c8" | "complex64" => (Dtype::F32, true),
+        "<c16" | "c16" | "complex128" => (Dtype::F64, true),
+        _ => {
+            let dt = Dtype::from_numpy_name(&descr)
+                .ok_or_else(|| format!("unsupported numpy dtype: {descr}"))?;
+            (dt, false)
+        }
+    };
 
     if hdr.contains("'fortran_order': True") {
         return Err("Fortran-order .npy arrays are not supported".into());
     }
 
     let shape = extract_shape(hdr).ok_or_else(|| format!("missing shape in {hdr}"))?;
-    let expected = shape.iter().product::<usize>() * dtype.byte_width();
+    let elem_bytes = dtype.byte_width() * if is_complex { 2 } else { 1 };
+    let expected = shape.iter().product::<usize>() * elem_bytes;
     let payload = &bytes[data_start..];
     if payload.len() != expected {
         return Err(format!(
@@ -58,6 +69,7 @@ pub fn read_npy(path: &Path) -> Result<NpyArray, String> {
 
     Ok(NpyArray {
         dtype,
+        is_complex,
         shape,
         data: payload.to_vec(),
     })

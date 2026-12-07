@@ -214,3 +214,234 @@ pub fn k_header_bits(width: u32, k_min: u32) -> u32 {
         32 - (range - 1).leading_zeros()
     }
 }
+
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD` parity).
+pub const RICE_ESCAPE_CAP: u32 = 16;
+
+/// Bijective signed -> unsigned zig-zag map on `W`-bit sign-extended `i64`.
+#[inline]
+pub const fn zigzag_encode(x: i64) -> u64 {
+    ((x << 1) ^ (x >> 63)) as u64
+}
+
+/// Inverse of `zigzag_encode`.
+#[inline]
+pub const fn zigzag_decode(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ -((z & 1) as i64)
+}
+
+/// Encode a `width`-bit signed integer with escape-bounded Golomb-Rice (`k in 0..width`).
+#[inline]
+pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    let z = zigzag_encode(value);
+    let q = z >> k;
+    if q < RICE_ESCAPE_CAP as u64 {
+        let q32 = q as u32;
+        if q32 > 0 {
+            writer.write_ones(q32);
+        }
+        writer.write_bit(false);
+        writer.write_bits(z, k);
+    } else {
+        writer.write_ones(RICE_ESCAPE_CAP);
+        writer.write_bits(z, width);
+    }
+}
+
+/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
+#[inline]
+pub fn read_rice_esc(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> Result<i64, LpcodecError> {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
+    let z = if u < RICE_ESCAPE_CAP {
+        let rem = reader.read_bits(k)?;
+        let z = ((u as u64) << k) | rem;
+        if width < 64 && z >= (1u64 << width) {
+            return Err(LpcodecError::InvalidHeader("rice value exceeds width"));
+        }
+        z
+    } else {
+        reader.read_bits(width)?
+    };
+    Ok(zigzag_decode(z))
+}
+
+/// Maximum bin count of the exact `(exponent, 3-bit mantissa)` histogram (`W <= 64`: `8 + 61*8 = 496`).
+pub const MANTISSA_HIST_MAX_BINS: usize = 496;
+
+#[inline]
+pub const fn mantissa_hist_len(width: u32) -> usize {
+    if width <= 3 {
+        1usize << width
+    } else {
+        (width as usize - 2) << 3
+    }
+}
+
+#[inline]
+pub const fn mantissa_bin(z: u64) -> usize {
+    if z < 8 {
+        z as usize
+    } else {
+        let b = 63 - z.leading_zeros();
+        let m = ((z >> (b - 3)) & 7) as usize;
+        ((b as usize - 2) << 3) | m
+    }
+}
+
+/// Single-pass `(exponent, 3-bit mantissa)` histogram yielding exact optimal `k` and bit counts
+/// for both `Subexp(k)` and `Rice(k)+Esc16` across `k in k_min..width`.
+pub struct DualEntropyHist {
+    bins: [u64; MANTISSA_HIST_MAX_BINS],
+    active_len: usize,
+    max_bin: usize,
+    width: u32,
+    total: u64,
+}
+
+impl DualEntropyHist {
+    #[inline]
+    pub fn new(width: u32) -> Self {
+        Self {
+            bins: [0u64; MANTISSA_HIST_MAX_BINS],
+            active_len: mantissa_hist_len(width),
+            max_bin: 0,
+            width,
+            total: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self, width: u32) {
+        for b in &mut self.bins[..=self.max_bin] {
+            *b = 0;
+        }
+        self.active_len = mantissa_hist_len(width);
+        self.max_bin = 0;
+        self.width = width;
+        self.total = 0;
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: i64) {
+        let z = zigzag_encode(value);
+        let bin = mantissa_bin(z).min(self.active_len.saturating_sub(1));
+        self.bins[bin] += 1;
+        if bin > self.max_bin {
+            self.max_bin = bin;
+        }
+        self.total += 1;
+    }
+
+    #[inline]
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn solve_both(&self, k_min: u32) -> ((u32, u64), (u32, u64)) {
+        let w = self.width;
+        let k_min_eff = k_min.min(w.saturating_sub(1));
+        let m = self.total;
+        if m == 0 || w == 0 {
+            return ((k_min_eff, 0), (k_min_eff, 0));
+        }
+
+        let wu = w as usize;
+        let max_d = if self.max_bin == 0 {
+            0usize
+        } else if self.max_bin == 1 {
+            1
+        } else if self.max_bin < 4 {
+            2
+        } else if self.max_bin < 8 {
+            3
+        } else {
+            ((self.max_bin >> 3) + 3).min(wu)
+        };
+
+        let mut dcounts = [0u64; 65];
+        let mut s2 = [0u64; 64];
+        let mut s4 = [0u64; 64];
+        let mut s8 = [0u64; 64];
+
+        dcounts[0] = self.bins[0];
+        if max_d >= 1 {
+            dcounts[1] = self.bins[1];
+        }
+        if max_d >= 2 {
+            dcounts[2] = self.bins[2] + self.bins[3];
+            s2[1] = 2 * self.bins[2] + 3 * self.bins[3];
+        }
+        if max_d >= 3 {
+            let c4 = self.bins[4];
+            let c5 = self.bins[5];
+            let c6 = self.bins[6];
+            let c7 = self.bins[7];
+            dcounts[3] = c4 + c5 + c6 + c7;
+            s2[2] = 2 * (c4 + c5) + 3 * (c6 + c7);
+            s4[2] = 4 * c4 + 5 * c5 + 6 * c6 + 7 * c7;
+        }
+        let mut b = 3usize;
+        while b < max_d {
+            let base = (b - 2) << 3;
+            let c0 = self.bins[base];
+            let c1 = self.bins[base + 1];
+            let c2 = self.bins[base + 2];
+            let c3 = self.bins[base + 3];
+            let c4 = self.bins[base + 4];
+            let c5 = self.bins[base + 5];
+            let c6 = self.bins[base + 6];
+            let c7 = self.bins[base + 7];
+            let lo4 = c0 + c1 + c2 + c3;
+            let hi4 = c4 + c5 + c6 + c7;
+            dcounts[b + 1] = lo4 + hi4;
+            s2[b] = 2 * lo4 + 3 * hi4;
+            s4[b] = 4 * (c0 + c1) + 5 * (c2 + c3) + 6 * (c4 + c5) + 7 * (c6 + c7);
+            s8[b] = 8 * c0 + 9 * c1 + 10 * c2 + 11 * c3 + 12 * c4 + 13 * c5 + 14 * c6 + 15 * c7;
+            b += 1;
+        }
+
+        let sub_res = best_signed_subexp_k(&dcounts, w, k_min_eff);
+
+        let mut pref = [0u64; 66];
+        for d in 0..=max_d {
+            pref[d + 1] = pref[d] + dcounts[d];
+        }
+        let k_start = k_min_eff as usize;
+        let k_limit = (if max_d < wu { max_d + 1 } else { wu }).max(k_start + 1).min(wu);
+
+        let esc_len = RICE_ESCAPE_CAP as u64 + w as u64;
+        let mut best_rk = k_min_eff;
+        let mut best_rbits = u64::MAX;
+
+        for k in k_start..k_limit {
+            let mut sum_q = dcounts[k + 1];
+            if k + 1 < max_d {
+                sum_q += s2[k + 1];
+            }
+            if k + 2 < max_d {
+                sum_q += s4[k + 2];
+            }
+            if k + 3 < max_d {
+                sum_q += s8[k + 3];
+            }
+            let non_esc_idx = (k + 4).min(max_d);
+            let n_non_esc = pref[non_esc_idx + 1];
+            let n_esc = m - n_non_esc;
+            let bits = sum_q + n_non_esc * ((k as u64) + 1) + n_esc * esc_len;
+            if bits < best_rbits {
+                best_rbits = bits;
+                best_rk = k as u32;
+            }
+        }
+
+        (sub_res, (best_rk, best_rbits))
+    }
+}

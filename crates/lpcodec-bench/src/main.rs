@@ -77,6 +77,7 @@ fn load_datasets(
     data_dir: &Path,
     only: &[String],
     ndims: &[usize],
+    want_complex: bool,
 ) -> Result<Vec<LoadedDataset>, String> {
     let manifest_path = data_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
@@ -93,6 +94,9 @@ fn load_datasets(
             continue;
         }
         let arr = read_npy(&data_dir.join(&entry.file))?;
+        if arr.is_complex != want_complex {
+            continue;
+        }
         let nodata = entry.nodata_value(arr.dtype);
         out.push(LoadedDataset {
             meta: entry,
@@ -2529,6 +2533,598 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     );
 }
 
+fn split_complex_planes(raw: &[u8], comp_bw: usize) -> (Vec<u8>, Vec<u8>) {
+    let elem_bw = comp_bw * 2;
+    let n = raw.len() / elem_bw;
+    let mut re = Vec::with_capacity(n * comp_bw);
+    let mut im = Vec::with_capacity(n * comp_bw);
+    for i in 0..n {
+        let base = i * elem_bw;
+        re.extend_from_slice(&raw[base..base + comp_bw]);
+        im.extend_from_slice(&raw[base + comp_bw..base + elem_bw]);
+    }
+    (re, im)
+}
+
+fn estimate_component_noise_sigma(plane: &[u8], dtype: Dtype, shape: &[usize]) -> f64 {
+    // Estimate high-frequency noise floor via MAD of 2nd-order finite differences along last axis
+    // divided by sqrt(6) * 0.67448975 (standard Donoho-Johnstone / 2nd-diff noise estimator).
+    let bw = dtype.byte_width();
+    let n_last = *shape.last().unwrap_or(&0);
+    if n_last < 3 {
+        return 0.0;
+    }
+    let n_total = plane.len() / bw;
+    let n_fibers = n_total / n_last;
+    let mut d2_abs: Vec<f64> = Vec::new();
+    let stride_f = (n_fibers / 2048).max(1);
+    for f in (0..n_fibers).step_by(stride_f) {
+        let base = f * n_last;
+        for j in 0..(n_last - 2) {
+            let read_f = |idx: usize| -> f64 {
+                let off = idx * bw;
+                match dtype {
+                    Dtype::F32 => f32::from_le_bytes(plane[off..off + 4].try_into().unwrap()) as f64,
+                    Dtype::F64 => f64::from_le_bytes(plane[off..off + 8].try_into().unwrap()),
+                    _ => 0.0,
+                }
+            };
+            let a = read_f(base + j);
+            let b = read_f(base + j + 1);
+            let c = read_f(base + j + 2);
+            if a.is_finite() && b.is_finite() && c.is_finite() && (a != 0.0 || b != 0.0 || c != 0.0) {
+                d2_abs.push((c - 2.0 * b + a).abs());
+            }
+        }
+    }
+    if d2_abs.is_empty() {
+        return 0.0;
+    }
+    d2_abs.sort_by(|a, b| a.total_cmp(b));
+    let mad = d2_abs[d2_abs.len() / 2];
+    mad / (0.6744897501960817 * 6.0f64.sqrt())
+}
+
+fn run_prod_lpcodecd_verified(
+    data: &[u8],
+    dtype: lpcodec::Dtype,
+    shape: &[usize],
+    cfg: &lpcodec::EncodeConfig,
+    check_exact: bool,
+) -> (usize, f64, f64, lpcodec::EncodeStats, Vec<u8>) {
+    let t0 = Instant::now();
+    let (enc, stats) = lpcodec::encode_array(data, dtype, shape, cfg).expect("LPCodecD encode failed");
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let n_elems: usize = shape.iter().product();
+    let t1 = Instant::now();
+    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodecD decode failed");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    assert_eq!(dec.dtype, dtype);
+    assert_eq!(dec.shape, shape);
+    if check_exact {
+        assert_eq!(dec.data, data, "LPCodecD BIT-EXACT ROUNDTRIP FAILURE!");
+    }
+    (enc.len(), enc_s, dec_s, stats, dec.data)
+}
+
+fn run_complex_benchmark(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodecD vs External Baselines, bit-exact lossless) ==="
+    );
+    println!(
+        "{:32} {:10} {:>7} | {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>6} {:>6} {:16}",
+        "Dataset",
+        "Dtype",
+        "Raw MB",
+        "Zstd3",
+        "BShfC",
+        "BShfE",
+        "BitSC",
+        "PcoInt",
+        "PcoSpl",
+        "LPC-F",
+        "LPC-D",
+        "LPC-B",
+        "Planar",
+        "Split",
+        "SpFrst",
+        "EncMBs",
+        "DecMBs",
+        "LPC-D Plan"
+    );
+    println!("{}", "-".repeat(178));
+
+    let mut tot_raw = 0usize;
+    let mut tot_zstd = 0usize;
+    let mut tot_bshfc = 0usize;
+    let mut tot_bshfe = 0usize;
+    let mut tot_bitsc = 0usize;
+    let mut tot_pco_int = 0usize;
+    let mut tot_pco_spl = 0usize;
+    let mut tot_lpc_f = 0usize;
+    let mut tot_lpc_d = 0usize;
+    let mut tot_lpc_b = 0usize;
+    let mut tot_lpc_pl = 0usize;
+    let mut tot_lpc_sp = 0usize;
+    let mut tot_lpc_sf = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+
+    for ds in datasets {
+        let raw = &ds.arr.data;
+        let raw_len = raw.len();
+        let comp_bw = ds.arr.dtype.byte_width();
+        let prod_dt = match ds.arr.dtype {
+            Dtype::F32 => lpcodec::Dtype::F32,
+            Dtype::F64 => lpcodec::Dtype::F64,
+            other => panic!("unexpected complex component dtype {other:?}"),
+        };
+        let prod_nodata = lpcodec::NodataValue::FloatNaN;
+        let (re_plane, im_plane) = split_complex_planes(raw, comp_bw);
+        let mut planar_buf = Vec::with_capacity(raw_len);
+        planar_buf.extend_from_slice(&re_plane);
+        planar_buf.extend_from_slice(&im_plane);
+
+        // External baselines
+        let b_zstd = bench_zstd_raw(raw, 3).bytes;
+        let b_bshfc = bench_zstd_byte_shuffle(raw, comp_bw, 3).bytes;
+        let b_bshfe = bench_zstd_byte_shuffle(raw, comp_bw * 2, 3).bytes;
+        let b_bitsc = bench_zstd_bit_shuffle(raw, comp_bw, 3).bytes;
+        let b_pco_int = bench_pco(raw, ds.arr.dtype, 8).unwrap().bytes;
+        let b_pco_spl = bench_pco(&re_plane, ds.arr.dtype, 8).unwrap().bytes
+            + bench_pco(&im_plane, ds.arr.dtype, 8).unwrap().bytes;
+
+        // Adapter 1: trailing (..., 2) interleaved [re, im] axis
+        let mut shape_inter = ds.arr.shape.clone();
+        shape_inter.push(2);
+
+        let mut cfg_f = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Fast);
+        cfg_f.nodata = prod_nodata;
+        let (b_lpc_f, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
+
+        let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
+        cfg_d.nodata = prod_nodata;
+        let (b_lpc_d, enc_s, dec_s, stats_d, _) =
+            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
+
+        let mut cfg_b = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Best);
+        cfg_b.nodata = prod_nodata;
+        let (b_lpc_b, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
+
+        // Adapter 2: leading (2, ...) planar [re, im] axis
+        let mut shape_planar = Vec::with_capacity(ds.arr.shape.len() + 1);
+        shape_planar.push(2);
+        shape_planar.extend_from_slice(&ds.arr.shape);
+        let (b_lpc_pl, _, _, _, _) =
+            run_prod_lpcodecd_verified(&planar_buf, prod_dt, &shape_planar, &cfg_d, true);
+
+        // Adapter 3: Split independent Re + Im LPCodecD chunks
+        let (b_re, _, _, _, _) =
+            run_prod_lpcodecd_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
+        let (b_im, _, _, _, _) =
+            run_prod_lpcodecd_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
+        let b_lpc_sp = b_re + b_im;
+
+        // Adapter 4: trailing (..., 2) with forced spatial-first, component-last dim_order
+        let forced_perm: Vec<usize> = (0..shape_inter.len()).collect();
+        let mut cfg_sf = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
+        cfg_sf.nodata = prod_nodata;
+        cfg_sf.order_strategy =
+            lpcodec::OrderStrategy::Fixed(lpcodec::DimPlan::from_perm(forced_perm).unwrap());
+        let (b_lpc_sf, _, _, _, _) =
+            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_sf, true);
+
+        let enc_mbs = (raw_len as f64 / 1e6) / enc_s.max(1e-9);
+        let dec_mbs = (raw_len as f64 / 1e6) / dec_s.max(1e-9);
+        let plan_str = format!("{:?}", stats_d.chosen_plan.perm());
+        println!(
+            "{:32} {:10} {:>7.2} | {:>5.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x | {:>6.1} {:>6.1} {:16}",
+            ds.meta.name,
+            ds.meta.dtype,
+            raw_len as f64 / (1024.0 * 1024.0),
+            ratio(raw_len, b_zstd),
+            ratio(raw_len, b_bshfc),
+            ratio(raw_len, b_bshfe),
+            ratio(raw_len, b_bitsc),
+            ratio(raw_len, b_pco_int),
+            ratio(raw_len, b_pco_spl),
+            ratio(raw_len, b_lpc_f),
+            ratio(raw_len, b_lpc_d),
+            ratio(raw_len, b_lpc_b),
+            ratio(raw_len, b_lpc_pl),
+            ratio(raw_len, b_lpc_sp),
+            ratio(raw_len, b_lpc_sf),
+            enc_mbs,
+            dec_mbs,
+            plan_str,
+        );
+
+        tot_raw += raw_len;
+        tot_zstd += b_zstd;
+        tot_bshfc += b_bshfc;
+        tot_bshfe += b_bshfe;
+        tot_bitsc += b_bitsc;
+        tot_pco_int += b_pco_int;
+        tot_pco_spl += b_pco_spl;
+        tot_lpc_f += b_lpc_f;
+        tot_lpc_d += b_lpc_d;
+        tot_lpc_b += b_lpc_b;
+        tot_lpc_pl += b_lpc_pl;
+        tot_lpc_sp += b_lpc_sp;
+        tot_lpc_sf += b_lpc_sf;
+        tot_enc_s += enc_s;
+        tot_dec_s += dec_s;
+    }
+
+    println!("{}", "-".repeat(178));
+    println!(
+        "{:32} {:10} {:>7.2} | {:>5.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x | {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x {:>6.2}x | {:>6.1} {:>6.1}",
+        "WEIGHTED TOTAL",
+        "",
+        tot_raw as f64 / (1024.0 * 1024.0),
+        ratio(tot_raw, tot_zstd),
+        ratio(tot_raw, tot_bshfc),
+        ratio(tot_raw, tot_bshfe),
+        ratio(tot_raw, tot_bitsc),
+        ratio(tot_raw, tot_pco_int),
+        ratio(tot_raw, tot_pco_spl),
+        ratio(tot_raw, tot_lpc_f),
+        ratio(tot_raw, tot_lpc_d),
+        ratio(tot_raw, tot_lpc_b),
+        ratio(tot_raw, tot_lpc_pl),
+        ratio(tot_raw, tot_lpc_sp),
+        ratio(tot_raw, tot_lpc_sf),
+        (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+    );
+
+    // Bounded-error Tolerance baselines on the (..., 2) adapter and Split Re+Im adapter
+    println!(
+        "\n=== COMPLEX DATA BOUNDED-ERROR TOLERANCE BASELINES (LPCodecD (...,2) vs Split Re+Im) ==="
+    );
+    println!(
+        "{:32} {:>10} | {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>8} {:>8}",
+        "Dataset",
+        "est sigma",
+        "Lossless",
+        "Keep11",
+        "Keep7",
+        "0.1 dB",
+        "0.5 dB",
+        "Abs 0.5s",
+        "Abs 1.0s",
+        "Spl 1.0s"
+    );
+    println!("{}", "-".repeat(128));
+    for ds in datasets {
+        let raw = &ds.arr.data;
+        let raw_len = raw.len();
+        let comp_bw = ds.arr.dtype.byte_width();
+        let prod_dt = match ds.arr.dtype {
+            Dtype::F32 => lpcodec::Dtype::F32,
+            Dtype::F64 => lpcodec::Dtype::F64,
+            _ => unreachable!(),
+        };
+        let (re_plane, im_plane) = split_complex_planes(raw, comp_bw);
+        let sigma_re = estimate_component_noise_sigma(&re_plane, ds.arr.dtype, &ds.arr.shape);
+        let sigma_im = estimate_component_noise_sigma(&im_plane, ds.arr.dtype, &ds.arr.shape);
+        let sigma = 0.5 * (sigma_re + sigma_im);
+
+        let mut shape_inter = ds.arr.shape.clone();
+        shape_inter.push(2);
+
+        let run_tol = |tol: lpcodec::Tolerance| -> f64 {
+            let mut cfg = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
+            cfg.nodata = lpcodec::NodataValue::FloatNaN;
+            cfg.tolerance = tol;
+            let (b, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg, false);
+            ratio(raw_len, b)
+        };
+
+        let r_lossless = run_tol(lpcodec::Tolerance::Lossless);
+        let r_k11 = run_tol(lpcodec::Tolerance::Relative { keepbits: 11 });
+        let r_k7 = run_tol(lpcodec::Tolerance::Relative { keepbits: 7 });
+        let r_db01 = run_tol(lpcodec::Tolerance::relative_db(0.1));
+        let r_db05 = run_tol(lpcodec::Tolerance::relative_db(0.5));
+        let r_abs05 = run_tol(lpcodec::Tolerance::from_noise_sigma(sigma, 0.5));
+        let r_abs10 = run_tol(lpcodec::Tolerance::from_noise_sigma(sigma, 1.0));
+
+        let mut cfg_sp = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
+        cfg_sp.nodata = lpcodec::NodataValue::FloatNaN;
+        cfg_sp.tolerance = lpcodec::Tolerance::from_noise_sigma(sigma, 1.0);
+        let (b_re, _, _, _, _) =
+            run_prod_lpcodecd_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
+        let (b_im, _, _, _, _) =
+            run_prod_lpcodecd_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
+        let r_spl10 = ratio(raw_len, b_re + b_im);
+
+        println!(
+            "{:32} {:>10.3e} | {:>7.2}x {:>7.2}x {:>7.2}x {:>7.2}x {:>7.2}x {:>7.2}x | {:>7.2}x {:>7.2}x",
+            ds.meta.name,
+            sigma,
+            r_lossless,
+            r_k11,
+            r_k7,
+            r_db01,
+            r_db05,
+            r_abs05,
+            r_abs10,
+            r_spl10,
+        );
+    }
+
+    // Prototype ablation in `lpcodec-lab`: SignSplitCenteredMag + Rice16 + MagProbe (100% bit-exact verified)
+    println!(
+        "\n=== COMPLEX PROTOTYPE ABLATION (lpcodec-lab SignSplitCenteredMag + Rice16 + MagProbe, bit-exact verified) ==="
+    );
+    println!(
+        "{:30} | {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>8} {:>13} {:14}",
+        "Dataset",
+        "PcoInt",
+        "PcoSpl",
+        "LPC-D",
+        "LabBase",
+        "SignMag",
+        "AdpFast",
+        "AdpExct",
+        "AdpF+MP",
+        "SM/SCs",
+        "Enc/Dec MB/s",
+        "AdpF+MP SC/Plan"
+    );
+    println!("{}", "-".repeat(164));
+
+    let mut pr_raw = 0usize;
+    let mut pr_pco_i = 0usize;
+    let mut pr_pco_s = 0usize;
+    let mut pr_lpcd = 0usize;
+    let mut pr_base = 0usize;
+    let mut pr_sm = 0usize;
+    let mut pr_af = 0usize;
+    let mut pr_ae = 0usize;
+    let mut pr_afmp = 0usize;
+    let mut pr_afmp_es = 0.0f64;
+    let mut pr_afmp_ds = 0.0f64;
+
+    for ds in datasets {
+        let raw = &ds.arr.data;
+        let raw_len = raw.len();
+        let comp_bw = ds.arr.dtype.byte_width();
+        let prod_dt = match ds.arr.dtype {
+            Dtype::F32 => lpcodec::Dtype::F32,
+            Dtype::F64 => lpcodec::Dtype::F64,
+            _ => unreachable!(),
+        };
+        let (re_plane, im_plane) = split_complex_planes(raw, comp_bw);
+        let b_pco_i = bench_pco(raw, ds.arr.dtype, 8).unwrap().bytes;
+        let b_pco_s = bench_pco(&re_plane, ds.arr.dtype, 8).unwrap().bytes
+            + bench_pco(&im_plane, ds.arr.dtype, 8).unwrap().bytes;
+
+        let mut shape_inter = ds.arr.shape.clone();
+        shape_inter.push(2);
+
+        let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
+        cfg_d.nodata = lpcodec::NodataValue::FloatNaN;
+        let (b_lpcd, _, _, _, _) =
+            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
+
+        let lab_base = EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            float_mode: FloatMode::TotalOrderDecimal,
+            enable_rice: true,
+            ..EncodeConfig::default()
+        };
+        let (b_base, _, _, _) =
+            run_lpcodec_verified(raw, ds.arr.dtype, &shape_inter, &lab_base);
+
+        let lab_sm = EncodeConfig {
+            float_mode: FloatMode::SignSplitCenteredMag,
+            ..lab_base.clone()
+        };
+        let (b_sm, _, _, _) = run_lpcodec_verified(raw, ds.arr.dtype, &shape_inter, &lab_sm);
+
+        let lab_af = EncodeConfig {
+            float_mode: FloatMode::AdaptiveSignMagFast,
+            ..lab_base.clone()
+        };
+        let (b_af, _, _, _) = run_lpcodec_verified(raw, ds.arr.dtype, &shape_inter, &lab_af);
+
+        let lab_ae = EncodeConfig {
+            float_mode: FloatMode::AdaptiveSignMag,
+            ..lab_base.clone()
+        };
+        let (b_ae, _, _, _) = run_lpcodec_verified(raw, ds.arr.dtype, &shape_inter, &lab_ae);
+
+        let lab_afmp = EncodeConfig {
+            float_mode: FloatMode::AdaptiveSignMagFast,
+            mag_corr_probe: true,
+            ..lab_base.clone()
+        };
+        let (b_afmp, es_afmp, ds_afmp, st_afmp) =
+            run_lpcodec_verified(raw, ds.arr.dtype, &shape_inter, &lab_afmp);
+
+        println!(
+            "{:30} | {:>6.3}x {:>6.3}x {:>6.3}x | {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x | {:>3}/{:<4} {:>5.1}/{:<6.1} {:?}/{:?}",
+            ds.meta.name,
+            ratio(raw_len, b_pco_i),
+            ratio(raw_len, b_pco_s),
+            ratio(raw_len, b_lpcd),
+            ratio(raw_len, b_base),
+            ratio(raw_len, b_sm),
+            ratio(raw_len, b_af),
+            ratio(raw_len, b_ae),
+            ratio(raw_len, b_afmp),
+            st_afmp.mode_sign_mag,
+            st_afmp.num_subchunks,
+            (raw_len as f64 / 1e6) / es_afmp.max(1e-9),
+            (raw_len as f64 / 1e6) / ds_afmp.max(1e-9),
+            st_afmp.subchunk_shape,
+            st_afmp.chosen_plan.perm,
+        );
+
+        pr_raw += raw_len;
+        pr_pco_i += b_pco_i;
+        pr_pco_s += b_pco_s;
+        pr_lpcd += b_lpcd;
+        pr_base += b_base;
+        pr_sm += b_sm;
+        pr_af += b_af;
+        pr_ae += b_ae;
+        pr_afmp += b_afmp;
+        pr_afmp_es += es_afmp;
+        pr_afmp_ds += ds_afmp;
+    }
+    println!("{}", "-".repeat(164));
+    println!(
+        "{:30} | {:>6.3}x {:>6.3}x {:>6.3}x | {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x | {:>8} {:>5.1}/{:<6.1}",
+        "WEIGHTED TOTAL (28.00 MiB)",
+        ratio(pr_raw, pr_pco_i),
+        ratio(pr_raw, pr_pco_s),
+        ratio(pr_raw, pr_lpcd),
+        ratio(pr_raw, pr_base),
+        ratio(pr_raw, pr_sm),
+        ratio(pr_raw, pr_af),
+        ratio(pr_raw, pr_ae),
+        ratio(pr_raw, pr_afmp),
+        "",
+        (pr_raw as f64 / 1e6) / pr_afmp_es.max(1e-9),
+        (pr_raw as f64 / 1e6) / pr_afmp_ds.max(1e-9),
+    );
+}
+
+fn run_signmag_corpus_ablation(datasets: &[LoadedDataset]) {
+    println!(
+        "\n=== 30-DATASET CORPUS SIGN-MAG PROTOTYPE ABLATION (162.5 MB, bit-exact verified) ==="
+    );
+    println!(
+        "{:32} {:7} {:>7} | {:>8} {:>8} {:>8} {:>8} | {:>9}",
+        "Dataset (float arrays shown)",
+        "Dtype",
+        "Raw MB",
+        "LabBase",
+        "AdpFast",
+        "AdpF+MP",
+        "AdpExct",
+        "SM/SCs"
+    );
+    println!("{}", "-".repeat(104));
+
+    let mut tot_raw = 0usize;
+    let mut b_tot = [0usize; 4];
+    let mut es_tot = [0.0f64; 4];
+    let mut ds_tot = [0.0f64; 4];
+    let mut geo = [0.0f64; 4];
+
+    for ds in datasets {
+        let raw = &ds.arr.data;
+        let raw_len = raw.len();
+        let cfgs = [
+            EncodeConfig {
+                nodata: ds.nodata,
+                float_mode: FloatMode::TotalOrderDecimal,
+                enable_rice: true,
+                ..EncodeConfig::default()
+            },
+            EncodeConfig {
+                nodata: ds.nodata,
+                float_mode: FloatMode::AdaptiveSignMagFast,
+                enable_rice: true,
+                mag_corr_probe: false,
+                ..EncodeConfig::default()
+            },
+            EncodeConfig {
+                nodata: ds.nodata,
+                float_mode: FloatMode::AdaptiveSignMagFast,
+                enable_rice: true,
+                mag_corr_probe: true,
+                ..EncodeConfig::default()
+            },
+            EncodeConfig {
+                nodata: ds.nodata,
+                float_mode: FloatMode::AdaptiveSignMag,
+                enable_rice: true,
+                mag_corr_probe: true,
+                ..EncodeConfig::default()
+            },
+        ];
+
+        let mut lens = [0usize; 4];
+        let mut sm_cnt = (0usize, 0usize);
+        for (k, cfg) in cfgs.iter().enumerate() {
+            let (b, es, decs, st) = run_lpcodec_verified(raw, ds.arr.dtype, &ds.arr.shape, cfg);
+            lens[k] = b;
+            b_tot[k] += b;
+            es_tot[k] += es;
+            ds_tot[k] += decs;
+            geo[k] += ratio(raw_len, b).ln();
+            if k == 2 {
+                sm_cnt = (st.mode_sign_mag, st.num_subchunks);
+            }
+        }
+        tot_raw += raw_len;
+
+        if ds.arr.dtype.is_float() {
+            println!(
+                "{:32} {:7} {:>7.2} | {:>7.3}x {:>7.3}x {:>7.3}x {:>7.3}x | {:>4}/{:<4}",
+                ds.meta.name,
+                ds.arr.dtype.name(),
+                raw_len as f64 / 1e6,
+                ratio(raw_len, lens[0]),
+                ratio(raw_len, lens[1]),
+                ratio(raw_len, lens[2]),
+                ratio(raw_len, lens[3]),
+                sm_cnt.0,
+                sm_cnt.1,
+            );
+        }
+    }
+
+    let n = datasets.len().max(1) as f64;
+    println!("{}", "-".repeat(104));
+    println!(
+        "{:32} {:7} {:>7.1} | {:>7.3}x {:>7.3}x {:>7.3}x {:>7.3}x |",
+        "ALL 30 DATASETS (weighted)",
+        "",
+        tot_raw as f64 / 1e6,
+        ratio(tot_raw, b_tot[0]),
+        ratio(tot_raw, b_tot[1]),
+        ratio(tot_raw, b_tot[2]),
+        ratio(tot_raw, b_tot[3]),
+    );
+    println!(
+        "{:32} {:7} {:>7} | {:>7.3}x {:>7.3}x {:>7.3}x {:>7.3}x |",
+        "ALL 30 DATASETS (geomean)",
+        "",
+        "",
+        (geo[0] / n).exp(),
+        (geo[1] / n).exp(),
+        (geo[2] / n).exp(),
+        (geo[3] / n).exp(),
+    );
+    println!(
+        "{:32} {:7} {:>7} | {:>6.1}M {:>6.1}M {:>6.1}M {:>6.1}M | (Enc MB/s)",
+        "Encode throughput",
+        "",
+        "",
+        (tot_raw as f64 / 1e6) / es_tot[0].max(1e-9),
+        (tot_raw as f64 / 1e6) / es_tot[1].max(1e-9),
+        (tot_raw as f64 / 1e6) / es_tot[2].max(1e-9),
+        (tot_raw as f64 / 1e6) / es_tot[3].max(1e-9),
+    );
+    println!(
+        "{:32} {:7} {:>7} | {:>6.1}M {:>6.1}M {:>6.1}M {:>6.1}M | (Dec MB/s)",
+        "Decode throughput",
+        "",
+        "",
+        (tot_raw as f64 / 1e6) / ds_tot[0].max(1e-9),
+        (tot_raw as f64 / 1e6) / ds_tot[1].max(1e-9),
+        (tot_raw as f64 / 1e6) / ds_tot[2].max(1e-9),
+        (tot_raw as f64 / 1e6) / ds_tot[3].max(1e-9),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir = PathBuf::from("tmp/sample_data");
@@ -2573,7 +3169,8 @@ fn main() {
         i += 1;
     }
 
-    let datasets = load_datasets(&data_dir, &only, &ndims).unwrap_or_else(|e| {
+    let want_complex = mode == "complex";
+    let datasets = load_datasets(&data_dir, &only, &ndims, want_complex).unwrap_or_else(|e| {
         eprintln!("Error loading datasets: {e}");
         std::process::exit(1);
     });
@@ -2611,6 +3208,8 @@ fn main() {
         "pareto" => run_pareto_sweep(&datasets),
         "efforts" => run_efforts_matrix(&datasets),
         "tolerance" => run_tolerance_benchmark(&datasets),
+        "complex" => run_complex_benchmark(&datasets),
+        "signmag" => run_signmag_corpus_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);
             run_order_ablation(&datasets);

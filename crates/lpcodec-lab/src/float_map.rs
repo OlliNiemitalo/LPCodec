@@ -1,7 +1,7 @@
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dtype::{Dtype, NodataValue};
 use crate::error::LpcodecError;
-use crate::subexp::{wrap_add, wrap_sub};
+use crate::subexp::{sign_extend, wrap_add, wrap_sub};
 
 /// Floating-point encoding mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,6 +15,15 @@ pub enum FloatMode {
     /// `TotalOrderTzSqueeze` plus automatic FPU-free bit-exact decimal/scale-factor decomposition
     /// (`q * scale_bits + ulp_err`, falling back seamlessly to `TotalOrderTzSqueeze`).
     TotalOrderDecimal,
+    /// Bit-exact sign-bitplane split + median-centered `(W - 1 - tz)`-bit magnitude
+    /// (with `DecimalScale` pre-check).
+    SignSplitCenteredMag,
+    /// Exact per-subchunk byte-minimum between `TotalOrderDecimal`/`TotalOrderTzSqueeze`
+    /// and `SignSplitCenteredMag` (bit-exact).
+    AdaptiveSignMag,
+    /// Fast-gated per-subchunk adaptive selection: O(N) zero-crossing screen runs a single pass on
+    /// single-sign and high-zero-crossing blocks, and evaluates both only on mixed blocks (bit-exact).
+    AdaptiveSignMagFast,
     /// Relative bounded-error: round mantissa to `keepbits` significant bits (nearest-even),
     /// then encode bit-exactly with `TotalOrderTzSqueeze`.
     BitRound { keepbits: u32 },
@@ -31,6 +40,9 @@ impl FloatMode {
                 | Self::TotalOrderTz
                 | Self::TotalOrderTzSqueeze
                 | Self::TotalOrderDecimal
+                | Self::SignSplitCenteredMag
+                | Self::AdaptiveSignMag
+                | Self::AdaptiveSignMagFast
         )
     }
 }
@@ -174,6 +186,8 @@ pub enum FloatEncodingKind {
     UniformQuant,
     /// Bit-exact FPU-free decimal/scale-factor decomposition (`soft_ieee_mul(q, scale_bits) + ulp_err`).
     DecimalScale,
+    /// Bit-exact sign-bitplane split + median-centered `(W - 1 - tz)`-bit magnitude (`mag_s - mag_ref`).
+    SignSplitCenteredMag,
 }
 
 /// Metadata stored in a sub-chunk header for float mapping.
@@ -184,11 +198,12 @@ pub struct FloatTransformMeta {
     pub tz: u32,
     /// Minimum non-zero biased exponent squeezed out (`0` means no squeeze; `>= 1` squeezes `[0, e_min)`).
     pub e_min: u32,
-    /// Effective bit width of the integer stream fed to LPCodec (`W - tz` or `q_width`).
+    /// Effective bit width of the integer stream fed to LPCodec (`W - tz`, `W - 1 - tz`, or `q_width`).
     pub eff_width: u32,
     /// Whether all `NaN` nodata entries have canonical quiet-NaN bit patterns.
     pub all_nans_canonical: bool,
-    /// Scale bits (`f32`/`f64` raw bits for `DecimalScale`, `f64` bits for `UniformQuant`).
+    /// Scale/reference bits (`f32`/`f64` raw bits for `DecimalScale`, `f64` bits for `UniformQuant`,
+    /// or `mag_ref` in `0..2^eff_width` for `SignSplitCenteredMag`).
     pub scale_bits: u64,
     /// For `DecimalScale`: true when every valid element has `ulp_err == 0` (0 ULP stream bits).
     pub all_ulp_zero: bool,
@@ -214,6 +229,12 @@ impl FloatTransformMeta {
                 writer.write_bits(self.scale_bits, dtype.bit_width());
                 writer.write_bits((self.eff_width - 1) as u64, 6);
                 writer.write_bit(self.all_ulp_zero);
+            }
+            FloatEncodingKind::SignSplitCenteredMag => {
+                writer.write_bits(3, 2);
+                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                writer.write_bits(self.tz as u64, tz_bits);
+                writer.write_bits(self.scale_bits, self.eff_width);
             }
         }
         if has_nodata_nan {
@@ -276,7 +297,24 @@ impl FloatTransformMeta {
                     all_ulp_zero,
                 )
             }
-            _ => return Err(LpcodecError::InvalidHeader("invalid float encoding kind")),
+            3 => {
+                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                let tz = reader.read_bits(tz_bits)? as u32;
+                if tz > mantissa_bits(dtype) {
+                    return Err(LpcodecError::InvalidHeader("tz exceeds mantissa width"));
+                }
+                let eff_width = dtype.bit_width() - 1 - tz;
+                let mag_ref = reader.read_bits(eff_width)?;
+                (
+                    FloatEncodingKind::SignSplitCenteredMag,
+                    tz,
+                    0,
+                    eff_width,
+                    mag_ref,
+                    true,
+                )
+            }
+            _ => unreachable!(),
         };
         let all_nans_canonical = if has_nodata_nan {
             reader.read_bit()?
@@ -488,10 +526,145 @@ fn detect_decimal_scale(
     Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero))
 }
 
+/// Fast O(N) zero-crossing screen used by `FloatMode::AdaptiveSignMagFast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignMagGate {
+    OnlyTotalOrder,
+    OnlySignMag,
+    TryBoth,
+}
+
+pub fn screen_sign_mag_gate(raw_vals: &[u64], valid: &[bool], dtype: Dtype) -> SignMagGate {
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let e_bits = exp_bits(dtype);
+    let mag_mask = (1u64 << (w - 1)) - 1;
+    let exp_mask = (1u64 << e_bits) - 1;
+
+    let mut n_valid = 0usize;
+    let mut n_neg = 0usize;
+    let mut n_adj = 0usize;
+    let mut n_flips = 0usize;
+    let mut prev_sign: Option<u64> = None;
+    let mut min_nz_exp = u32::MAX;
+    let mut max_nz_exp = 0u32;
+
+    for (&raw, &ok) in raw_vals.iter().zip(valid.iter()) {
+        if !ok {
+            prev_sign = None;
+            continue;
+        }
+        n_valid += 1;
+        let sign = (raw >> (w - 1)) & 1;
+        if sign != 0 {
+            n_neg += 1;
+        }
+        if let Some(ps) = prev_sign {
+            n_adj += 1;
+            if ps != sign {
+                n_flips += 1;
+            }
+        }
+        prev_sign = Some(sign);
+        let mag = raw & mag_mask;
+        if mag != 0 {
+            let e = ((mag >> m) & exp_mask) as u32;
+            if e > 0 {
+                min_nz_exp = min_nz_exp.min(e);
+                max_nz_exp = max_nz_exp.max(e);
+            }
+        }
+    }
+
+    if n_valid < 8 {
+        return SignMagGate::OnlyTotalOrder;
+    }
+    let n_pos = n_valid - n_neg;
+    if n_neg == 0 || n_pos == 0 {
+        if min_nz_exp < u32::MAX && max_nz_exp.saturating_sub(min_nz_exp) >= 10 {
+            return SignMagGate::TryBoth;
+        }
+        return SignMagGate::OnlyTotalOrder;
+    }
+    let min_side = n_neg.min(n_pos);
+    // High zero-crossing rate (> 20% adjacent sign flips with >= 12.5% on each side, e.g. SAR & k-space):
+    // `SignSplitCenteredMag` wins 100% of blocks -> skip `TotalOrder` trial completely.
+    if min_side * 8 >= n_valid && n_adj >= 16 && n_flips * 5 > n_adj {
+        return SignMagGate::OnlySignMag;
+    }
+    SignMagGate::TryBoth
+}
+
+/// Forward `SignSplitCenteredMag` mapping on valid elements of a sub-chunk.
+///
+/// Returns `(meta, mapped_signed_d_mag, valid_signs_in_order)`.
+pub fn float_forward_sign_mag(
+    raw_vals: &[u64],
+    valid: &[bool],
+    dtype: Dtype,
+    all_nans_canonical: bool,
+) -> (FloatTransformMeta, Vec<i64>, Vec<bool>) {
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let mag_mask = (1u64 << (w - 1)) - 1;
+
+    let mut or_mag = 0u64;
+    let mut n_valid = 0usize;
+    for (&raw, &is_v) in raw_vals.iter().zip(valid.iter()) {
+        if is_v {
+            or_mag |= raw & mag_mask;
+            n_valid += 1;
+        }
+    }
+    let tz = if or_mag == 0 {
+        m
+    } else {
+        or_mag.trailing_zeros().min(m)
+    };
+    let eff_width = w - 1 - tz;
+
+    let mut mags_s = Vec::with_capacity(n_valid);
+    let mut signs = Vec::with_capacity(n_valid);
+    for (&raw, &is_v) in raw_vals.iter().zip(valid.iter()) {
+        if is_v {
+            signs.push(((raw >> (w - 1)) & 1) != 0);
+            mags_s.push((raw & mag_mask) >> tz);
+        }
+    }
+
+    let mag_ref = if mags_s.is_empty() {
+        0u64
+    } else {
+        let mid = mags_s.len() / 2;
+        let (_, &mut med, _) = mags_s.select_nth_unstable(mid);
+        med
+    };
+
+    let mut mapped = vec![0i64; raw_vals.len()];
+    for (i, (&raw, &is_v)) in raw_vals.iter().zip(valid.iter()).enumerate() {
+        if is_v {
+            let mag_s = (raw & mag_mask) >> tz;
+            mapped[i] = sign_extend(mag_s.wrapping_sub(mag_ref), eff_width);
+        }
+    }
+
+    let meta = FloatTransformMeta {
+        kind: FloatEncodingKind::SignSplitCenteredMag,
+        tz,
+        e_min: 0,
+        eff_width,
+        all_nans_canonical,
+        scale_bits: mag_ref,
+        all_ulp_zero: true,
+    };
+    (meta, mapped, signs)
+}
+
 /// Forward float -> signed integer mapping for a sub-chunk.
 ///
-/// Produces `(meta, mapped_signed_values, non_canonical_nan_bits, ulp_errors)`.
+/// Produces `(meta, mapped_signed_values, non_canonical_nan_bits, ulp_errors, valid_signs)`.
 /// `ulp_errors` is non-empty only when `meta.kind == DecimalScale && !meta.all_ulp_zero`.
+/// `valid_signs` is non-empty only when `meta.kind == SignSplitCenteredMag`.
 /// Invalid positions in `mapped_signed_values` are filled with 0.
 pub fn float_forward(
     raw_vals: &[u64],
@@ -499,7 +672,7 @@ pub fn float_forward(
     dtype: Dtype,
     nodata: NodataValue,
     mode: FloatMode,
-) -> (FloatTransformMeta, Vec<i64>, Vec<u64>, Vec<i64>) {
+) -> (FloatTransformMeta, Vec<i64>, Vec<u64>, Vec<i64>, Vec<bool>) {
     let w = dtype.bit_width();
     let m = mantissa_bits(dtype);
     let e_bits = exp_bits(dtype);
@@ -527,9 +700,14 @@ pub fn float_forward(
     }
 
     // Optional bit-exact FPU-free decimal-scale decomposition.
-    if matches!(mode, FloatMode::TotalOrderDecimal)
-        && let Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero)) =
-            detect_decimal_scale(raw_vals, valid, dtype)
+    if matches!(
+        mode,
+        FloatMode::TotalOrderDecimal
+            | FloatMode::SignSplitCenteredMag
+            | FloatMode::AdaptiveSignMag
+            | FloatMode::AdaptiveSignMagFast
+    ) && let Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero)) =
+        detect_decimal_scale(raw_vals, valid, dtype)
     {
         let meta = FloatTransformMeta {
             kind: FloatEncodingKind::DecimalScale,
@@ -540,7 +718,16 @@ pub fn float_forward(
             scale_bits,
             all_ulp_zero,
         };
-        return (meta, qvals, nan_payloads, ulp_errs);
+        return (meta, qvals, nan_payloads, ulp_errs, Vec::new());
+    }
+
+    if matches!(mode, FloatMode::SignSplitCenteredMag)
+        || (matches!(mode, FloatMode::AdaptiveSignMagFast)
+            && screen_sign_mag_gate(raw_vals, valid, dtype) == SignMagGate::OnlySignMag)
+    {
+        let (meta, mapped, signs) =
+            float_forward_sign_mag(raw_vals, valid, dtype, all_nans_canonical);
+        return (meta, mapped, nan_payloads, Vec::new(), signs);
     }
 
     // Optional uniform quantization mode.
@@ -588,7 +775,7 @@ pub fn float_forward(
                 scale_bits: step.to_bits(),
                 all_ulp_zero: true,
             };
-            return (meta, qvals, nan_payloads, Vec::new());
+            return (meta, qvals, nan_payloads, Vec::new(), Vec::new());
         }
     }
 
@@ -602,6 +789,8 @@ pub fn float_forward(
         mode,
         FloatMode::TotalOrderTzSqueeze
             | FloatMode::TotalOrderDecimal
+            | FloatMode::AdaptiveSignMag
+            | FloatMode::AdaptiveSignMagFast
             | FloatMode::BitRound { .. }
             | FloatMode::UniformQuant { .. }
     );
@@ -683,7 +872,7 @@ pub fn float_forward(
         scale_bits: 0,
         all_ulp_zero: true,
     };
-    (meta, mapped, nan_payloads, Vec::new())
+    (meta, mapped, nan_payloads, Vec::new(), Vec::new())
 }
 
 /// Inverse signed integer -> raw IEEE 754 bits mapping for a sub-chunk.
@@ -695,6 +884,7 @@ pub fn float_inverse(
     meta: FloatTransformMeta,
     nan_payloads: &[u64],
     ulp_errs: &[i64],
+    signs: &[bool],
 ) -> Result<Vec<u64>, LpcodecError> {
     let w = dtype.bit_width();
     let m = mantissa_bits(dtype);
@@ -756,6 +946,35 @@ pub fn float_inverse(
                         Dtype::F64 => x.to_bits(),
                         _ => 0,
                     };
+                }
+            }
+            return Ok(out);
+        }
+        FloatEncodingKind::SignSplitCenteredMag => {
+            let w_mag = meta.eff_width;
+            let mag_mask_s = if w_mag >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << w_mag) - 1
+            };
+            let mut sign_idx = 0usize;
+            for (i, (&val, &is_v)) in mapped.iter().zip(valid.iter()).enumerate() {
+                if !is_v {
+                    out[i] = if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical
+                    {
+                        let b = *nan_payloads
+                            .get(nan_idx)
+                            .ok_or(LpcodecError::TruncatedInput)?;
+                        nan_idx += 1;
+                        b
+                    } else {
+                        nodata_bits
+                    };
+                } else {
+                    let sign = *signs.get(sign_idx).ok_or(LpcodecError::TruncatedInput)? as u64;
+                    sign_idx += 1;
+                    let mag_s = (val as u64).wrapping_add(meta.scale_bits) & mag_mask_s;
+                    out[i] = (sign << (w - 1)) | (mag_s << meta.tz);
                 }
             }
             return Ok(out);

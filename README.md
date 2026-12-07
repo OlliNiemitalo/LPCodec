@@ -6,7 +6,8 @@ LPCodec is a linear-predictive array chunk codec targeting multidimensional scie
 
 The repository contains:
 - **[crates/lpcodec](crates/lpcodec)** — Verus-verified Rust codec (`1,629 verified, 0 errors`, zero `assume`/`admit`/`unsafe`/`uninterp`, zero erased `requires` on any public function/method, 100% FPU-free decoding, and untrusted-hint-isolated encoding; zero runtime third-party codec dependencies; build-time `vstd` macros erase cleanly under `rustc`) implementing the working draft **`LPCodecD`** bitstream ([docs/lpcodec_draft_spec.md](docs/lpcodec_draft_spec.md), intentionally pre-freeze; ready to promote to `LPCodec1` once Zarr/numcodecs integration feedback settles) across arbitrary $n$-D shapes, integer (`i8`–`u64`) and bit-exact floating-point (`f16`, `bf16`, `f32`, `f64`) dtypes, `NaN`/`nodata` masks, byte-aligned independent sub-chunks with length directory and verified partial-decode planner/gatherer, effort presets (`Fast` / `Default` / `Best`), and verified `Tolerance` (`Lossless` / `Absolute` / `Relative`);
-- **[crates/lpcodec-zarrs](crates/lpcodec-zarrs)** — Zarr v3 (`zarrs 0.23`) `ArrayToBytes` codec adapter (`"lpcodec.draft"`) with automatic plugin registration (`Array::open`), all 12 dtypes, `fill_value` $\leftrightarrow$ `NodataValue` mapping, JSON tolerance configuration, and sub-chunk `ArrayPartialDecoderTraits` (`partial_decode` probes the header/directory with a 16 KiB initial prefix read — which on chunks `< 16 KiB` may overlap early payload bytes — and then delegates tile planning, intersecting sub-chunk decoding, and gathering to `lpcodec`'s Verus-verified `plan_partial_decode` and `gather_partial_decode`);
+- **[crates/lpcodec-zarrs](crates/lpcodec-zarrs)** — Zarr v3 (`zarrs 0.23`) `ArrayToBytes` codec adapter (`"lpcodec.draft"`) with automatic plugin registration (`Array::open`), all 12 dtypes, `fill_value` $\leftrightarrow$ `NodataValue` mapping, JSON tolerance configuration, and sub-chunk `ArrayPartialDecoderTraits` (`partial_decode` probes the header/directory with a 16 KiB initial prefix read — falling back cleanly to a cached full-chunk read on strict `ByteRange` stores when a chunk is `< 16 KiB` — and then delegates tile planning, intersecting sub-chunk decoding, and gathering to `lpcodec`'s Verus-verified `plan_partial_decode` and `gather_partial_decode`);
+- **[crates/lpcodec-py](crates/lpcodec-py)** — zero-`unsafe` PyO3 (`abi3-py311`) Python, `numcodecs` (`LPCodec`), and Zarr-Python v3 (`LpcodecCodec`, `ArrayBytesCodec` + `ArrayBytesCodecPartialDecodeMixin`) bindings with entry-point auto-discovery (`zarr.codecs` & `numcodecs.codecs`), GIL-released encode/decode/partial-decode, all 12 dtypes (`bfloat16` via `ml_dtypes`), and bidirectional Rust `zarrs` $\leftrightarrow$ Python `zarr` v3 interoperability tests;
 - **[crates/lpcodec-lab](crates/lpcodec-lab)** — `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine (preserved outside `lpcodec`'s TCB for reproducible ablations and further experiments);
 - **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D development suite (`--mode prod` for `LPCodecD` vs. `LPCodec0` & external baselines, plus `--mode order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts`);
 - **[src/](src)** — frozen 2D `int16` C++/C prototype baseline.
@@ -29,8 +30,9 @@ The repository contains:
     - **All-mode encoder totality, size bound & bit-exact lossless round-trip**: `encode_array` is proved **total across all three tolerance modes** on `valid_encode_input` (every well-shaped array with `data.len() < u32::MAX` — i.e., up to `u32::MAX - 1` bytes — on 64-bit across all 12 dtypes, 0D–15D shapes, all `Effort`/`OrderStrategy` settings, and auto/explicit `subchunk_shape`), satisfies the proved worst-case compressed size bound `encoded.len() <= 153 + 5 * num_subchunks + data.len()` (`<= 154 + data.len()` for single sub-chunk, `<= 153` for empty; 153 bytes is tight for an empty 15-D `U64` chunk with explicit 64-bit nodata), and under `Tolerance::Lossless` composes unconditionally with `decode_array` (`lemma_encode_decode_lossless_roundtrip` proves `dec_res.is_ok()` and exact bit-for-bit recovery).
     - **Verified bounded-error modes (`Tolerance::Relative` & `Tolerance::Absolute`)**: While the production encoder calls floating-point heuristics (`ols.rs`, axis/scale selection) to propose candidate parameters, all proposals are treated as untrusted hints (`ensures: true`) and validated/reconstructed in verified integer arithmetic so **accuracy and bitstream validity never depend on trusting floating-point heuristics**. Proves exact scaled-integer relative bound `|x_hat - x| * (2^(keepbits + 1) + 1) <= |x|` across `F16`/`BF16`/`F32`/`F64` normals and subnormals up to `MAX_FINITE`, and exact real-number absolute bounds tied directly to `max_error`'s IEEE-754 bits (`f64::to_bits`): `|x_hat - x| <= max_error` in `2^(-1074)` dyadic units across `F16`/`BF16`/`F32`/`F64`, and `|v_hat - v| <= int_step / 2 <= max_error` (plus `0 -> 0` exact) across `I8..U64` for every encoder-admissible `int_step` (`int_step_valid_for_dtype_spec`). *(Phase 2 allocator decision: `decode_array` / `decode_one_subchunk` enforce caller-bounded element counts and Rust's `isize::MAX` layout guards while keeping ordinary `Vec` allocation rather than adding an unconditional `Err(AllocationFailed)` escape hatch that would weaken decoder completeness; process OOM aborts via Rust's global allocator.)*
     - **Regression & TCB audit checks** (enforced in [.github/workflows/ci.yml](.github/workflows/ci.yml) when held fixed in CI/review): (1) [crates/lpcodec/src/theorem_audit.rs](crates/lpcodec/src/theorem_audit.rs) checks 6 sentinels using self-contained local `audit_*` domain and error-inequality definitions (4 `.unwrap()` end-to-end round-trip/tolerance sentinels, 1 end-to-end prefix/partial-decode equivalence sentinel, and 1 zero-`requires` corrupt-input decoder sentinel covering all 6 public decoder entry points), with [scripts/verify_verus_report.py](scripts/verify_verus_report.py) verifying in CI from Verus's `--time --output-json` report that all 6 sentinels ran and succeeded in SMT; (2) [crates/lpcodec/tests/verification_harness_audit.rs](crates/lpcodec/tests/verification_harness_audit.rs) checks source files for forbidden bypass primitives (`assume`, `admit`, `unsafe`, `uninterp`, `exec_allows_no_decreases_clause`, etc.), zero `requires` on `pub fn`, and the exact `external_body` allowlist (pinning `f64_to_bits_exec`'s signature, `ensures` clause, and body), alongside runtime corrupt-input fuzzing; and (3) pinned `32f6837` `LPCodecD` golden fixtures (including `U8`/`U16`/`I16` `int_step`, multi-subchunk directory, `F32`/`F64` `TzSqueeze`, and `F64` `DecimalScale` + ULP residuals) detect wire-format drift.
-  - ✅ **Zarr v3 (`zarrs 0.23`) integration ([crates/lpcodec-zarrs](crates/lpcodec-zarrs))**: Full `ArrayToBytesCodecTraits` + `inventory` V3 plugin (`"lpcodec.draft"`), all 12 dtypes, automatic `fill_value` $\leftrightarrow$ `NodataValue` mapping, JSON tolerance settings (`Lossless`, `Absolute`, `RelativeKeepbits`, `RelativeMaxError`, `RelativeDb`, `NoiseSigma`), and thin `LpcodecPartialDecoder` I/O adapter (probing the chunk directory via a 16 KiB initial prefix read — widening if needed, and noting that chunks `< 16 KiB` may overlap payload bytes in that initial probe — before delegating tile planning, intersecting-subchunk decoding, and gathering to `lpcodec`'s verified `plan_partial_decode` and `gather_partial_decode`; `zarrs` I/O traits and endianness conversion sit outside Verus)
-  - ⬜ Collect any remaining Python/`numcodecs`/Zarr v3 integration feedback, then freeze the bitstream as **`LPCodec1`**
+  - ✅ **Zarr v3 (`zarrs 0.23`) integration ([crates/lpcodec-zarrs](crates/lpcodec-zarrs))**: Full `ArrayToBytesCodecTraits` + `inventory` V3 plugin (`"lpcodec.draft"`), all 12 dtypes, automatic `fill_value` $\leftrightarrow$ `NodataValue` mapping, JSON tolerance settings (`Lossless`, `Absolute`, `RelativeKeepbits`, `RelativeMaxError`, `RelativeDb`, `NoiseSigma`), and thin `LpcodecPartialDecoder` I/O adapter (probing the chunk directory via a 16 KiB initial prefix read — widening if needed, and falling back to a single cached full-chunk read on strict `ByteRange` stores when a chunk is `< 16 KiB` — before delegating tile planning, intersecting-subchunk decoding, and gathering to `lpcodec`'s verified `plan_partial_decode` and `gather_partial_decode`; `zarrs` I/O traits and endianness conversion sit outside Verus)
+  - ✅ **Python / `numcodecs` / Zarr-Python v3 integration ([crates/lpcodec-py](crates/lpcodec-py))**: Zero-`unsafe` PyO3 (`abi3-py311`) extension exposing NumPy `encode`/`decode`/partial-decode APIs, `numcodecs` `LPCodec` (Zarr v2 & direct buffers, `numcodecs.codecs` entry point), and Zarr-Python v3 `LpcodecCodec` (`ArrayBytesCodec` + `ArrayBytesCodecPartialDecodeMixin` with `zarr.codecs` entry-point auto-discovery and coalesced sub-chunk range reads), verified with bidirectional Rust `zarrs` $\leftrightarrow$ Python `zarr` v3 interoperability tests
+  - ⬜ Freeze the bitstream as **`LPCodec1`** (final pre-freeze audit of [docs/lpcodec_draft_spec.md](docs/lpcodec_draft_spec.md), bump magic `b"LPCodecD"` $\to$ `b"LPCodec1"` and Zarr v3 codec identifier)
 - ⬜ **Throughput & encoder optimization (under the proof ratchet)**: Optimize speed and format-compatible encoder heuristics (wide 64-bit bit-buffer refills, SIMD, multithreaded sub-chunk execution via `par::run`, Zarr partial chunk reads via the sub-chunk directory) while keeping all Verus proofs green
 - ⬜ **Final held-out report evaluation & GitHub Releases**: Compare frozen `LPCodec1` against **Zstd**, **Blosc Zstd (byte/bit shuffle)**, **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out example datasets from publications/repositories for those codecs (never tuned against during development), and ship Verus-gated GitHub Releases with prebuilt CLI/C-ABI artifacts, checksums, and benchmark summaries
 
@@ -131,6 +133,10 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 - **Rust (`crates/lpcodec`)**:
   - `lpcodec::encode_array(data, dtype, shape, &config)` — encodes a C-contiguous little-endian ND array buffer into `(Vec<u8>, EncodeStats)`
   - `lpcodec::decode_array(encoded, max_elements)` — decodes an encoded chunk buffer into `DecodedArray { dtype, shape, data }`, enforcing `max_elements` before allocation
+- **Python (`crates/lpcodec-py`)**:
+  - `lpcodec.encode(array, ...)` / `lpcodec.decode(buf, max_elements=...)` — ND NumPy array compression across all 12 dtypes (including `ml_dtypes.bfloat16`)
+  - `lpcodec.LpcodecCodec` — Zarr-Python v3 `ArrayBytesCodec` + `ArrayBytesCodecPartialDecodeMixin` (`zarr.create_array(..., serializer=LpcodecCodec(), compressors=None)`; auto-discovered via `zarr.codecs` entry points)
+  - `lpcodec.LPCodec` — `numcodecs` codec (`codec_id = "lpcodec.draft"`; compatible with Zarr v2 and direct buffers)
 - **C++ (legacy 2D `int16` header-only baseline)**: Include `src/lpcodec-core.hpp` (`namespace lpcodec`):
   - `maxEncodedBytes(numRows, numCols)` — maximum encoded buffer size in bytes
   - `decodedShape(src, srcBytes, numRows, numCols)` — reads chunk shape `(numRows, numCols)` from an encoded buffer
@@ -145,6 +151,10 @@ Bits are packed MSB-first into bytes, with zero-padding in any unused trailing b
 ```sh
 # Run unit and round-trip tests
 cargo test --workspace
+
+# Build and test Python, numcodecs, Zarr v3, and Rust zarrs <-> Python zarr interop
+VIRTUAL_ENV="$PWD/tmp/pyvenv" tmp/pyvenv/bin/maturin develop --manifest-path crates/lpcodec-py/Cargo.toml
+tmp/pyvenv/bin/pytest -v crates/lpcodec-py/tests
 
 # Run Verus formal verification on crates/lpcodec (requires cargo-verus in PATH)
 cargo verus verify -p lpcodec
@@ -163,6 +173,8 @@ cargo run --release -p lpcodec-bench -- --mode pairs
 cargo run --release -p lpcodec-bench -- --mode partition
 cargo run --release -p lpcodec-bench -- --mode pareto
 cargo run --release -p lpcodec-bench -- --mode tolerance
+cargo run --release -p lpcodec-bench -- --mode complex
+cargo run --release -p lpcodec-bench -- --mode signmag
 ```
 
 ### Legacy C++ 2D `int16` Baseline
@@ -184,17 +196,17 @@ To preserve reproducible compression research and ablations without bloating the
 
 ## Evaluation Sample Data & Final Benchmark Protocol
 
-To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer and floating-point dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public **development** datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
+To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](scripts/download_samples.py) incrementally downloads a curated suite of anonymous public **development** datasets into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` arrays plus a self-describing `manifest.json`.
 
 > **Final Held-Out Report Evaluation (Do Not Tune During Development):** At report-writing time (after `LPCodec1` is frozen), we will conduct a final held-out evaluation comparing `LPCodec` against **Zstd**, **Blosc Zstd** (with byte/bit shuffle), **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, using example datasets drawn from publications and repositories for those codecs. **Do not optimize or tune LPCodec for those held-out datasets during research and development** — keep them strictly unseen until final evaluation.
 
-Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 30 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation).
+Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 33 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation) and [docs/experiments/complex_adapter_baselines.md](docs/experiments/complex_adapter_baselines.md) for adapter-based complex SAR/MRI compression baselines and complex-pole diagnostics.
 
 ```sh
 # Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
 python3 scripts/download_samples.py --list
 
-# Incrementally download and verify the full 1D-5D suite (18 groups, 30 arrays, ~155 MB uncompressed)
+# Incrementally download and verify the full 1D-5D suite (20 groups, 33 arrays, ~183 MB uncompressed)
 python3 scripts/download_samples.py
 
 # Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical), or dimensionality
@@ -221,6 +233,7 @@ Dependencies: Python 3.9+ standard library, `numpy`, and `netCDF4`.
 | **EO** | 2D | `jason3_waveforms_2d` | `int32` | `0%` (21-bit radar return pulses, `4096 × 104`) | NOAA NCEI Jason-3 SGDR |
 | **EO** | 2D | `cloudnet_radar_z_2d`, `cloudnet_lidar_beta_2d` | `float32` | `75–78%` clear-sky `NaN` (`T=2880` time-height curtain) | FMI / ACTRIS Cloudnet (Finland) |
 | **EO** | 2D/3D | `tropomi_co_2d`, `tropomi_co_qa_2d`, `tropomi_co_ak_3d` | `float32` | `36%`/`51%` heavily peppered `NaN` (mean run ~5–11) + `28%` column-invariant 3D | ESA Sentinel-5P TROPOMI (`meeo-s5p`, AWS Open Data) |
+| **EO** | 2D | `umbra_sar_slc_2d` | `complex64` | `0%` X-band Spotlight SAR SLC (urban point scatterers, 48% zero-crossings) | Umbra Space Open Data (AWS Open Data, CC BY 4.0) |
 | **EO** | 3D | `goes18_abi_limb_3d` | `uint16` | `19%` circular outer-space limb + clear-sky fill, `T=36` (6h × 10-min) | NOAA GOES-18 (AWS Open Data) |
 | **EO** | 3D | `goes18_abi_rrqpe_3d` | `uint16` | `69%` exact `0` sparse precipitation + rain cores, `T=36` (6h × 10-min) | NOAA GOES-18 (AWS Open Data) |
 | **EO** | 3D | `noaa_ssh_sla_3d` | `float64` | `10%` complex coastline `NaN`, `T=61` daily zero-crossing series | NOAA CoastWatch ERDDAP |
@@ -235,7 +248,10 @@ Dependencies: Python 3.9+ standard library, `numpy`, and `netCDF4`.
 | **SITS** | 4D | `sentinel1_rtc_4d` | `float32` | `0%` `T=32` passes (1+ yr) UTM-aligned dual-pol SAR ($\rho_t=0.89$, $\rho_{xy}\approx 0.74$) | Copernicus Sentinel-1 RTC (Planetary Computer) |
 | **Embeddings** | 3D/4D | `tessera_embeddings_4d`, `tessera_scales_3d` | `int8`/`float32` | All `9` yrs (2017–2025) 128-D embeddings ($\rho_{xy}\approx 0.94$, $\rho_t=0.69$, $\rho_c=0.03$) | Cambridge TESSERA v1 (Source Cooperative) |
 | **Microscopy** | 3D/4D | `janelia_fibsem_3d`, `cells3d_confocal_4d` | `uint8`/`uint16` | Isotropic 3D volume EM & 4D 2-ch confocal fluorescence ($\rho_c=-0.21$) | HHMI Janelia OpenOrganelle & Allen Cell |
-| **Medical** | 3D/4D | `openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d` | `int16` | 3D structural brain MRI & 4D `T=121` BOLD fMRI series ($\rho_t=1.000$) | OpenNeuro (AWS Open Data) |
+| **Medical** | 3D | `openneuro_mri_t1w_3d` | `int16` | 3D structural brain MRI (`12.2%` air `0`) | OpenNeuro (AWS Open Data) |
+| **Medical** | 3D | `mri_kspace_complex_3d` | `complex128` | Raw multi-coil breast MRI k-space (6-decade DC peak, $+107^\circ$ `kx` phase ramp) | Zenodo `19086853` (Isaieva et al., MRM 2023, CC BY 4.0) |
+| **Medical** | 3D | `openneuro_mri_t2star_complex_3d` | `complex64` | 7T spatial-domain complex brain MRI (smooth anatomy, $2\pi$ phase wraps, `6%` air `0+0j`) | OpenNeuro `ds003990` (AWS Open Data, CC0) |
+| **Medical** | 4D | `openneuro_fmri_bold_4d` | `int16` | 4D `T=121` BOLD fMRI series ($\rho_t=1.000$) | OpenNeuro (AWS Open Data) |
 
 ## License
 
