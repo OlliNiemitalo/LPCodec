@@ -8,7 +8,8 @@
 use crate::bitstream::BitWriter;
 #[cfg(verus_only)]
 use crate::bitstream::{
-    bits_of, bytes_bits, is_bits, lemma_bits_of, lemma_bytes_bits, lemma_bytes_bits_concat,
+    align_zero_padded_spec, bits_of, bytes_bits, is_bits, lemma_align_zero_padded_prefix,
+    lemma_bits_of, lemma_bytes_bits, lemma_bytes_bits_concat, lemma_finish_bits_exact,
     lemma_pow2_eq_u64_shift, lemma_wbits_bits_of, lemma_wbits_subrange, wbits,
 };
 use crate::decoder::{MAGIC, SC_MODE_RAW};
@@ -347,6 +348,7 @@ fn write_nodata_header(writer: &mut BitWriter, dtype: Dtype, nodata: NodataValue
     ensures
         final(writer).wf(),
         old(writer).bits().len() + 2 <= final(writer).bits().len(),
+        final(writer).bits().len() <= 138,
         final(writer).bits().subrange(0, old(writer).bits().len() as int) =~= old(writer).bits(),
         forall|bb: Seq<nat>|
             #![trigger parse_nodata_spec(bb, dtype)]
@@ -603,6 +605,7 @@ fn write_chunk_header_meta(
     ensures
         final(writer).wf(),
         final(writer).bits().len() >= 74,
+        final(writer).bits().len() <= 142 + 72 * shape@.len(),
         final(writer).bits().subrange(0, 64) =~= bytes_bits(MAGIC@),
         header_meta_bits_ok(final(writer).bits(), dtype, shape@, sc_shape@, nodata, *plan),
 {
@@ -769,6 +772,10 @@ proof fn lemma_magic_prefix_bytes(hdr: Seq<u8>)
 
 fn measure_payload_lengths(sc_bufs: &[Vec<u8>]) -> (res: Result<(usize, usize), LpcodecError>)
     ensures
+        ({
+            let lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+            (seq_usize_prefix_sum(lens, sc_bufs@.len() as int) <= usize::MAX as nat) ==> res.is_ok()
+        }),
         match res {
             Ok((max_sc_len, total_payload)) => {
                 let lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
@@ -797,6 +804,12 @@ fn measure_payload_lengths(sc_bufs: &[Vec<u8>]) -> (res: Result<(usize, usize), 
             max_sc_len = len;
         }
         if total_payload > usize::MAX - len {
+            proof {
+                assert(lens_spec[si as int] == len);
+                assert(seq_usize_prefix_sum(lens_spec, (si + 1) as int)
+                    == seq_usize_prefix_sum(lens_spec, si as int) + (len as nat));
+                crate::decoder::lemma_prefix_sum_monotone_pub(lens_spec, (si + 1) as int, num_subchunks as int);
+            }
             return Err(LpcodecError::InvalidConfig("total chunk payload exceeds usize"));
         }
         total_payload += len;
@@ -913,6 +926,38 @@ fn append_dir_bytes(
     }
 }
 
+fn extend_bytes(out: &mut Vec<u8>, src: &[u8])
+    requires
+        old(out)@.len() + src@.len() <= usize::MAX,
+    ensures
+        final(out)@.len() == old(out)@.len() + src@.len(),
+        final(out)@.subrange(0, old(out)@.len() as int) =~= old(out)@,
+        final(out)@.subrange(old(out)@.len() as int, final(out)@.len() as int) =~= src@,
+{
+    let ghost pre = out@;
+    let mut bi: usize = 0;
+    while bi < src.len()
+        invariant
+            0 <= bi <= src@.len(),
+            pre.len() + src@.len() <= usize::MAX,
+            out@.len() == pre.len() + bi,
+            out@.subrange(0, pre.len() as int) =~= pre,
+            forall|j: int| 0 <= j < bi ==> out@[pre.len() + j] == src@[j],
+        decreases src@.len() - bi,
+    {
+        let ghost cur = out@;
+        out.push(src[bi]);
+        proof {
+            assert(out@.subrange(0, cur.len() as int) =~= cur);
+            assert(out@.subrange(0, cur.len() as int).subrange(0, pre.len() as int) =~= out@.subrange(0, pre.len() as int));
+        }
+        bi += 1;
+    }
+    proof {
+        assert(out@.subrange(pre.len() as int, out@.len() as int) =~= src@);
+    }
+}
+
 fn append_payload_bytes(
     out: &mut Vec<u8>,
     sc_bufs: &[Vec<u8>],
@@ -967,26 +1012,7 @@ fn append_payload_bytes(
             assert(seq_usize_prefix_sum(lens_spec, (pi + 1) as int)
                 == seq_usize_prefix_sum(lens_spec, pi as int) + (sc_len as nat));
         }
-        let mut bi: usize = 0;
-        while bi < sc.len()
-            invariant
-                0 <= bi <= sc@.len(),
-                before_sc.len() == sc_start,
-                data_off <= sc_start,
-                sc_start + sc@.len() <= usize::MAX,
-                out@.len() == sc_start + bi,
-                out@.subrange(0, sc_start) =~= before_sc,
-                forall|j: int| 0 <= j < bi ==> out@[sc_start + j] == sc@[j],
-            decreases sc@.len() - bi,
-        {
-            let ghost cur = out@;
-            out.push(sc[bi]);
-            proof {
-                assert(out@.subrange(0, cur.len() as int) =~= cur);
-                assert(out@.subrange(0, cur.len() as int).subrange(0, sc_start) =~= out@.subrange(0, sc_start));
-            }
-            bi += 1;
-        }
+        extend_bytes(out, sc.as_slice());
         proof {
             assert(out@.subrange(0, sc_start).subrange(0, data_off as int) =~= out@.subrange(0, data_off as int));
             assert(out@.subrange(sc_start, sc_start + (sc@.len() as int)) =~= sc@);
@@ -1015,6 +1041,7 @@ proof fn lemma_assemble_dir_empty(out: Seq<u8>, p_after: int, meta: ChunkMetaSpe
         meta.num_elems == 0,
         parse_chunk_meta_spec(out, 0usize) == Some((meta, p_after)),
         p_after >= 0,
+        align_zero_padded_spec(bytes_bits(out), p_after),
         out.len() == ((p_after as nat) + 7) / 8,
     ensures
         parse_chunk_header_spec(out, 0usize) == Some(ChunkHeaderSpec {
@@ -1060,10 +1087,12 @@ proof fn lemma_assemble_dir_nonempty(
         num_subchunks == 1 ==> (
             data_off == dir_off
             && dir_off as nat == ((p_after as nat) + 7) / 8
+            && align_zero_padded_spec(bytes_bits(out), p_after)
         ),
         num_subchunks > 1 ==> (
             p_after + 1 <= bytes_bits(out).len()
             && (bytes_bits(out)[p_after] != 0) == use_u32_lens
+            && align_zero_padded_spec(bytes_bits(out), p_after + 1)
             && dir_off as nat == ((p_after as nat) + 1 + 7) / 8
             && data_off == dir_off + (num_subchunks as nat) * (if use_u32_lens { 4nat } else { 2nat })
             && (forall|k: int| 0 <= k < num_subchunks ==>
@@ -1114,13 +1143,79 @@ proof fn lemma_assemble_dir_nonempty(
     }
 }
 
+fn assemble_chunk_frame_empty(
+    dtype: Dtype,
+    shape: &[usize],
+    sc_shape: &[usize],
+    nodata: NodataValue,
+    plan: &DimPlan,
+) -> (res: Vec<u8>)
+    requires
+        shape@.len() <= 15,
+        sc_shape@.len() == shape@.len(),
+        plan.wf(shape@.len()),
+        nodata.wf_for_dtype_spec(dtype),
+        shape_prod_spec(shape@, shape@.len() as int) == 0,
+        forall|i: int| 0 <= i < shape@.len() ==> #[trigger] shape@[i] <= u32::MAX as usize,
+        forall|i: int| 0 <= i < sc_shape@.len() ==> #[trigger] sc_shape@[i] <= u32::MAX as usize,
+    ensures
+        res@.len() >= 8,
+        res@.len() <= 153,
+        res@.len() <= usize::MAX / 8,
+        res@.subrange(0, 8) =~= MAGIC@,
+        match parse_chunk_header_spec(res@, 0usize) {
+            Some(hdr) => {
+                hdr.dtype == dtype
+                && hdr.shape =~= shape@
+                && hdr.sc_shape =~= sc_shape@
+                && hdr.nodata == nodata
+                && hdr.perm =~= plan.perm_spec()
+                && hdr.groups =~= plan.groups_spec()
+                && hdr.num_elems == 0usize
+                && hdr.sc_lens =~= Seq::<usize>::empty()
+                && res@.len() == hdr.data_offset
+            }
+            None => false,
+        },
+{
+    let mut writer = BitWriter::with_capacity_bytes(64);
+    write_chunk_header_meta(&mut writer, dtype, shape, sc_shape, nodata, plan);
+    let ghost w_meta = writer.bits();
+    let ghost p_after = w_meta.len() as int;
+    let hdr = writer.finish();
+    proof {
+        assert(w_meta.len() <= 1222);
+        assert(hdr@.len() <= 153);
+        lemma_bytes_bits(hdr@);
+        assert(bytes_bits(hdr@).subrange(0, w_meta.len() as int) =~= w_meta);
+        assert(bytes_bits(hdr@).subrange(0, 64) =~= bytes_bits(MAGIC@)) by {
+            lemma_prefix_trans(bytes_bits(MAGIC@), w_meta, bytes_bits(hdr@));
+        };
+        lemma_magic_prefix_bytes(hdr@);
+        let mspec = ChunkMetaSpec {
+            dtype,
+            shape: shape@,
+            sc_shape: sc_shape@,
+            nodata,
+            perm: plan.perm@,
+            groups: plan.groups@,
+            num_elems: 0usize,
+        };
+        lemma_apply_header_meta_bits(hdr@, w_meta, dtype, shape@, sc_shape@, nodata, *plan);
+        lemma_finish_bits_exact(hdr@, w_meta);
+        lemma_assemble_dir_empty(hdr@, p_after, mspec);
+    }
+    hdr
+}
+
 /// Verified chunk header + sub-chunk directory + payload assembler (replaces raw byte concatenation in `encode_array`).
 ///
 /// Formally proved:
-/// 1. Panic-free and overflow-free (`out.len() <= usize::MAX / 8`).
+/// 1. Panic-free, overflow-free (`out.len() <= usize::MAX / 8`), and total whenever
+///    `153 + dir_bound + sum(sc_lens) <= usize::MAX / 8`.
 /// 2. Exact header & directory round-trip: `parse_chunk_header_spec(out@, num_elems) == Some(...)`.
 /// 3. Exact payload slice identity: every sub-chunk `si` occupies `out@[data_offset + prefix_sum(si) .. + sc_lens[si]]`!
-#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[cfg_attr(verus_only, verifier::rlimit(50))]
 pub fn assemble_chunk_frame(
     dtype: Dtype,
     shape: &[usize],
@@ -1144,12 +1239,20 @@ pub fn assemble_chunk_frame(
         forall|i: int| 0 <= i < sc_shape@.len() ==> #[trigger] sc_shape@[i] <= u32::MAX as usize,
         forall|i: int| #![trigger sc_bufs@[i]] 0 <= i < sc_bufs@.len() ==> (1 <= sc_bufs@[i]@.len() <= u32::MAX as usize),
     ensures
+        ({
+            let lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+            let dir_bound: nat = if sc_bufs@.len() > 1 { 4nat * sc_bufs@.len() } else { 0nat };
+            (153nat + dir_bound + seq_usize_prefix_sum(lens, lens.len() as int) <= (usize::MAX / 8) as nat)
+                ==> res.is_ok()
+        }),
         match res {
             Ok(out) => {
                 let ne = shape_prod_spec(shape@, shape@.len() as int) as usize;
                 let lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                let dir_bound: nat = if sc_bufs@.len() > 1 { 4nat * sc_bufs@.len() } else { 0nat };
                 out@.len() >= 8
                 && out@.len() <= usize::MAX / 8
+                && out@.len() <= 153 + dir_bound + seq_usize_prefix_sum(lens, lens.len() as int)
                 && out@.subrange(0, 8) =~= MAGIC@
                 && match parse_chunk_header_spec(out@, ne) {
                     Some(hdr) => {
@@ -1157,8 +1260,8 @@ pub fn assemble_chunk_frame(
                         && hdr.shape =~= shape@
                         && hdr.sc_shape =~= sc_shape@
                         && hdr.nodata == nodata
-                        && hdr.perm =~= plan.perm@
-                        && hdr.groups =~= plan.groups@
+                        && hdr.perm =~= plan.perm_spec()
+                        && hdr.groups =~= plan.groups_spec()
                         && hdr.num_elems == ne
                         && hdr.sc_lens =~= lens
                         && out@.len() == hdr.data_offset + seq_usize_prefix_sum(lens, lens.len() as int)
@@ -1179,44 +1282,22 @@ pub fn assemble_chunk_frame(
     let ghost ne_usize = ne_nat as usize;
     let ghost lens_spec: Seq<usize> = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
 
-    let mut writer = BitWriter::with_capacity_bytes(64);
-    write_chunk_header_meta(&mut writer, dtype, shape, sc_shape, nodata, plan);
-    let ghost w_meta = writer.bits();
-    let ghost p_after = w_meta.len() as int;
-
     if num_subchunks == 0 {
-        let hdr = writer.finish();
-        if hdr.len() > usize::MAX / 8 {
-            return Err(LpcodecError::InvalidConfig("header exceeds max bit length"));
-        }
         proof {
             if ne_nat > 0 {
                 crate::decoder::lemma_shape_prod_nonzero_all_pos_pub(shape@, shape@.len() as int);
                 crate::decoder::lemma_grid_tile_count_pos_pub(shape@, sc_shape@, shape@.len() as int);
                 assert(false);
             }
-            lemma_bytes_bits(hdr@);
-            assert(bytes_bits(hdr@).subrange(0, w_meta.len() as int) =~= w_meta);
-            assert(bytes_bits(hdr@).subrange(0, 64) =~= bytes_bits(MAGIC@)) by {
-                lemma_prefix_trans(bytes_bits(MAGIC@), w_meta, bytes_bits(hdr@));
-            };
-            lemma_magic_prefix_bytes(hdr@);
-            assert(ne_usize == 0usize);
             assert(lens_spec =~= Seq::<usize>::empty());
-            let mspec = ChunkMetaSpec {
-                dtype,
-                shape: shape@,
-                sc_shape: sc_shape@,
-                nodata,
-                perm: plan.perm@,
-                groups: plan.groups@,
-                num_elems: 0usize,
-            };
-            lemma_apply_header_meta_bits(hdr@, w_meta, dtype, shape@, sc_shape@, nodata, *plan);
-            lemma_assemble_dir_empty(hdr@, p_after, mspec);
         }
-        return Ok(hdr);
+        return Ok(assemble_chunk_frame_empty(dtype, shape, sc_shape, nodata, plan));
     }
+
+    let mut writer = BitWriter::with_capacity_bytes(64);
+    write_chunk_header_meta(&mut writer, dtype, shape, sc_shape, nodata, plan);
+    let ghost w_meta = writer.bits();
+    let ghost p_after = w_meta.len() as int;
 
     let (max_sc_len, total_payload) = measure_payload_lengths(sc_bufs)?;
 
@@ -1227,6 +1308,9 @@ pub fn assemble_chunk_frame(
     let ghost w_before_finish = writer.bits();
     let hdr_bytes = writer.finish();
     proof {
+        assert(w_meta.len() <= 1222);
+        assert(w_before_finish.len() <= 1223);
+        assert(hdr_bytes@.len() <= 153);
         lemma_bytes_bits(hdr_bytes@);
         assert(w_before_finish.subrange(0, w_meta.len() as int) =~= w_meta);
         assert(bytes_bits(hdr_bytes@).subrange(0, w_before_finish.len() as int) =~= w_before_finish);
@@ -1238,11 +1322,19 @@ pub fn assemble_chunk_frame(
     let entry_w: usize = if use_u32_lens { 4 } else { 2 };
     let dir_bytes: usize = if num_subchunks > 1 {
         if num_subchunks > usize::MAX / entry_w {
+            proof {
+                assert((num_subchunks as nat) * (entry_w as nat) > usize::MAX as nat) by (nonlinear_arith)
+                    requires entry_w >= 2, num_subchunks > usize::MAX / entry_w;
+                assert(4nat * (num_subchunks as nat) >= (num_subchunks as nat) * (entry_w as nat)) by (nonlinear_arith)
+                    requires entry_w <= 4;
+            }
             return Err(LpcodecError::InvalidConfig("directory size overflow"));
         }
         proof {
             assert(num_subchunks * entry_w <= usize::MAX) by (nonlinear_arith)
                 requires entry_w >= 2, num_subchunks <= usize::MAX / entry_w;
+            assert((num_subchunks * entry_w) as nat <= 4nat * (num_subchunks as nat)) by (nonlinear_arith)
+                requires entry_w <= 4;
         }
         num_subchunks * entry_w
     } else {
@@ -1299,11 +1391,15 @@ pub fn assemble_chunk_frame(
             num_elems: ne_usize,
         };
         lemma_apply_header_meta_bits(out@, w_meta, dtype, shape@, sc_shape@, nodata, *plan);
+        lemma_finish_bits_exact(hdr_seq, w_before_finish);
+        lemma_align_zero_padded_prefix(hdr_seq, out@, w_before_finish.len() as int);
         if num_subchunks == 1 {
             assert(w_before_finish =~= w_meta);
+            assert(w_before_finish.len() as int == p_after);
             assert(data_off == dir_off);
             assert(dir_off as nat == ((p_after as nat) + 7) / 8);
         } else {
+            assert(w_before_finish.len() as int == p_after + 1);
             assert(bb[p_after] == w_before_finish[p_after]);
             assert(w_before_finish[p_after] == (if use_u32_lens { 1nat } else { 0nat }));
             assert((dir_bytes as nat) == (num_subchunks as nat) * (if use_u32_lens { 4nat } else { 2nat })) by (nonlinear_arith)

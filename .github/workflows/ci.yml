@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  VERUS_VERSION: "0.2026.11.29.f823b28"
+  VERUS_RUST_TOOLCHAIN: "1.100.0-x86_64-unknown-linux-gnu"
+
+jobs:
+  verify-and-test:
+    name: Verus Proof, TCB Audit, Golden Wire & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains (stable + Verus toolchain)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          toolchain: stable
+
+      - name: Install Verus pinned Rust toolchain
+        run: rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal
+
+      - name: Download pinned Verus release
+        run: |
+          mkdir -p /tmp/verus
+          curl -fsSL -o /tmp/verus/verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release%2F${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          unzip -q /tmp/verus/verus.zip -d /tmp/verus
+          chmod +x /tmp/verus/verus-x86-linux/verus /tmp/verus/verus-x86-linux/cargo-verus /tmp/verus/verus-x86-linux/z3
+
+      - name: Run deductive Verus verification and check SMT sentinel report
+        run: |
+          PATH="/tmp/verus/verus-x86-linux:${PATH}" \
+            cargo verus verify --manifest-path crates/lpcodec/Cargo.toml \
+              -- --triggers-mode silent --time --output-json | tee /tmp/verus-report.json
+          python3 scripts/verify_verus_report.py /tmp/verus-report.json
+
+      - name: Run Rust workspace tests (includes TCB loophole audit & golden wire fixtures)
+        run: cargo test --workspace
+
+      - name: Run Clippy on Zarr v3 adapter
+        run: cargo clippy -p lpcodec-zarrs --no-deps --all-targets -- -D warnings
+
+      - name: Run legacy C++ baseline tests
+        run: make test

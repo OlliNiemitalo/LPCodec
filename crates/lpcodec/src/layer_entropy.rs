@@ -1087,6 +1087,7 @@ proof fn lemma_last_axis_slice_into_roundtrip(
     }
 }
 
+#[cfg_attr(verus_only, verifier::rlimit(20))]
 proof fn lemma_last_axis_all_roundtrip(
     bb: Seq<nat>,
     pos: int,

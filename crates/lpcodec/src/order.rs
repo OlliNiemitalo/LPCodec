@@ -41,8 +41,8 @@ pub open spec fn shape_suffix_prod(shape: Seq<usize>, start: int) -> nat
 /// `ndim`) are flattened into a single axis each.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DimPlan {
-    pub perm: Vec<usize>,
-    pub groups: Vec<usize>,
+    pub(crate) perm: Vec<usize>,
+    pub(crate) groups: Vec<usize>,
 }
 
 /// Strategy for selecting axis cascade order.
@@ -74,11 +74,37 @@ proof fn lemma_ones_groups_sum(groups: Seq<usize>, start: int)
 }
 
 impl DimPlan {
+    /// Spec view of `perm` (publicly callable; transparent within `lpcodec`).
+    pub open(crate) spec fn perm_spec(&self) -> Seq<usize> {
+        self.perm@
+    }
+
+    /// Spec view of `groups` (publicly callable; transparent within `lpcodec`).
+    pub open(crate) spec fn groups_spec(&self) -> Seq<usize> {
+        self.groups@
+    }
+
+    /// Axis permutation `perm` of `0..ndim`.
+    pub fn perm(&self) -> (res: &[usize])
+        ensures
+            res@ == self.perm_spec(),
+    {
+        self.perm.as_slice()
+    }
+
+    /// Contiguous flattening group sizes summing to `ndim`.
+    pub fn groups(&self) -> (res: &[usize])
+        ensures
+            res@ == self.groups_spec(),
+    {
+        self.groups.as_slice()
+    }
+
     pub fn identity_verified(ndim: usize) -> (res: Self)
         ensures
             res.wf(ndim as nat),
-            res.perm@.len() == ndim,
-            res.groups@.len() == ndim,
+            res.perm_spec().len() == ndim,
+            res.groups_spec().len() == ndim,
     {
         let mut perm: Vec<usize> = Vec::with_capacity(ndim);
         let mut groups: Vec<usize> = Vec::with_capacity(ndim);
@@ -104,8 +130,8 @@ impl DimPlan {
 
     pub fn clone_verified(&self) -> (res: Self)
         ensures
-            res.perm@ == self.perm@,
-            res.groups@ == self.groups@,
+            res.perm_spec() == self.perm_spec(),
+            res.groups_spec() == self.groups_spec(),
             forall|n: nat| #[trigger] self.wf(n) ==> res.wf(n),
     {
         let np = self.perm.len();
@@ -144,18 +170,87 @@ impl DimPlan {
     }
 
     pub open spec fn wf(&self, ndim: nat) -> bool {
-        is_valid_perm(self.perm@, ndim)
-            && (ndim == 0 ==> self.groups@.len() == 0)
-            && (forall|i: int| 0 <= i < self.groups@.len() ==> self.groups@[i] >= 1)
-            && groups_sum(self.groups@, 0) == ndim
+        is_valid_perm(self.perm_spec(), ndim)
+            && (ndim == 0 ==> self.groups_spec().len() == 0)
+            && (forall|i: int| 0 <= i < self.groups_spec().len() ==> self.groups_spec()[i] >= 1)
+            && groups_sum(self.groups_spec(), 0) == ndim
+    }
+
+    pub fn identity(ndim: usize) -> (res: Self)
+        ensures
+            res.wf(ndim as nat),
+            res.perm_spec().len() == ndim,
+            res.groups_spec().len() == ndim,
+    {
+        Self::identity_verified(ndim)
+    }
+
+    pub fn from_perm(perm: Vec<usize>) -> (res: Result<Self, LpcodecError>)
+        ensures
+            match res {
+                Ok(p) => p.wf(perm@.len()) && p.perm_spec() == perm@,
+                Err(_) => !is_valid_perm(perm@, perm@.len()),
+            },
+    {
+        let ndim = perm.len();
+        let mut groups: Vec<usize> = Vec::with_capacity(ndim);
+        let mut i: usize = 0;
+        while i < ndim
+            invariant
+                0 <= i <= ndim,
+                groups@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] groups@[k] == 1usize,
+            decreases ndim - i,
+        {
+            groups.push(1);
+            i += 1;
+        }
+        proof {
+            lemma_ones_groups_sum(groups@, 0);
+        }
+        Self::new(perm, groups)
+    }
+
+    pub fn flattened_1d(ndim: usize) -> (res: Self)
+        ensures
+            res.wf(ndim as nat),
+            res.perm_spec().len() == ndim,
+    {
+        let mut perm: Vec<usize> = Vec::with_capacity(ndim);
+        let mut i: usize = 0;
+        while i < ndim
+            invariant
+                0 <= i <= ndim,
+                perm@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] perm@[k] == k as usize,
+            decreases ndim - i,
+        {
+            perm.push(i);
+            i += 1;
+        }
+        let mut groups: Vec<usize> = Vec::new();
+        if ndim > 0 {
+            groups.push(ndim);
+            proof {
+                assert(groups@.len() == 1 && groups@[0] == ndim);
+                assert(groups_sum(groups@, 1) == 0nat);
+                assert(groups_sum(groups@, 0) == ndim as nat);
+            }
+        } else {
+            proof {
+                assert(groups@.len() == 0);
+                assert(groups_sum(groups@, 0) == 0nat);
+            }
+        }
+        Self { perm, groups }
     }
 
     pub fn new(perm: Vec<usize>, groups: Vec<usize>) -> (res: Result<Self, LpcodecError>)
         ensures
             match res {
                 Ok(p) => p.wf(perm@.len())
-                    && p.perm@ == perm@
-                    && p.groups@ == groups@,
+                    && p.perm_spec() == perm@
+                    && p.groups_spec() == groups@,
                 Err(_) => !(is_valid_perm(perm@, perm@.len())
                     && (perm@.len() == 0 ==> groups@.len() == 0)
                     && (forall|i: int| 0 <= i < groups@.len() ==> #[trigger] groups@[i] >= 1)
@@ -171,7 +266,7 @@ impl DimPlan {
     pub fn validate(&self, ndim: usize) -> (res: Result<(), LpcodecError>)
         ensures
             res.is_ok() <==> self.wf(ndim as nat),
-            res.is_ok() ==> self.perm@.len() == ndim,
+            res.is_ok() ==> self.perm_spec().len() == ndim,
     {
         if self.perm.len() != ndim {
             return Err(LpcodecError::InvalidConfig("perm length mismatch"));
@@ -262,7 +357,7 @@ impl DimPlan {
 
     pub fn is_identity_perm(&self) -> (res: bool)
         ensures
-            res <==> (forall|i: int| 0 <= i < self.perm@.len() ==> self.perm@[i] == i),
+            res <==> (forall|i: int| 0 <= i < self.perm_spec().len() ==> self.perm_spec()[i] == i),
     {
         let mut i: usize = 0;
         while i < self.perm.len()
@@ -272,6 +367,9 @@ impl DimPlan {
             decreases self.perm@.len() - i,
         {
             if self.perm[i] != i {
+                proof {
+                    assert(self.perm_spec()[i as int] != i);
+                }
                 return false;
             }
             i += 1;
@@ -280,7 +378,34 @@ impl DimPlan {
     }
 
     /// Overflow-checked effective shape after applying `perm` and flattening according to `groups`.
+    /// Validates `self.wf(shape.len())` at runtime (empty `requires` for safe Rust callers).
     pub fn effective_shape_checked(&self, shape: &[usize]) -> (res: Result<Vec<usize>, LpcodecError>)
+        ensures
+            (self.wf(shape@.len())
+                && (forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] >= 1)
+                && shape_suffix_prod(shape@, 0) <= usize::MAX as nat) ==> res.is_ok(),
+            match res {
+                Ok(out) => {
+                    self.wf(shape@.len())
+                    && out@.len() == self.groups_spec().len()
+                    && effective_shape_checked_spec(*self, shape@) == Some(out@)
+                    && (((forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] >= 1)
+                        && shape_suffix_prod(shape@, 0) <= usize::MAX as nat)
+                        ==> (
+                            out@ =~= effective_shape_spec(*self, shape@)
+                            && (forall|p: int| 0 <= p < out@.len() ==> #[trigger] out@[p] >= 1)
+                            && shape_suffix_prod(out@, 0) == shape_suffix_prod(shape@, 0)
+                        ))
+                }
+                Err(_) => !self.wf(shape@.len()) || effective_shape_checked_spec(*self, shape@).is_none(),
+            },
+    {
+        self.validate(shape.len())?;
+        self.effective_shape_checked_wf(shape)
+    }
+
+    /// Internal fast path when `self.wf(shape@.len())` is already established.
+    pub(crate) fn effective_shape_checked_wf(&self, shape: &[usize]) -> (res: Result<Vec<usize>, LpcodecError>)
         requires
             self.wf(shape@.len()),
         ensures
@@ -472,9 +597,9 @@ pub open spec fn group_prod_spec(pshape: Seq<usize>, start: int, len: nat) -> na
 
 /// Pure spec of `DimPlan::effective_shape_checked(shape)` when no overflow occurs.
 pub open spec fn effective_shape_spec(plan: DimPlan, shape: Seq<usize>) -> Seq<usize> {
-    let pshape = perm_shape_spec(shape, plan.perm@);
-    Seq::new(plan.groups@.len(), |gi: int| {
-        group_prod_spec(pshape, group_offset_spec(plan.groups@, gi), plan.groups@[gi] as nat) as usize
+    let pshape = perm_shape_spec(shape, plan.perm_spec());
+    Seq::new(plan.groups_spec().len(), |gi: int| {
+        group_prod_spec(pshape, group_offset_spec(plan.groups_spec(), gi), plan.groups_spec()[gi] as nat) as usize
     })
 }
 
@@ -531,7 +656,7 @@ pub open spec fn effective_shape_from_seqs_spec(
 }
 
 pub open spec fn effective_shape_checked_spec(plan: DimPlan, shape: Seq<usize>) -> Option<Seq<usize>> {
-    effective_shape_from_seqs_spec(plan.perm@, plan.groups@, shape)
+    effective_shape_from_seqs_spec(plan.perm_spec(), plan.groups_spec(), shape)
 }
 
 proof fn lemma_shape_prod_pos(shape: Seq<usize>, k: int)
@@ -696,8 +821,8 @@ pub proof fn lemma_wf_plan_group_bounds(plan: DimPlan, ndim: nat)
     requires
         plan.wf(ndim),
     ensures
-        plan.groups@.len() <= ndim,
-        forall|i: int| 0 <= i < plan.groups@.len() ==> plan.groups@[i] <= ndim,
+        plan.groups_spec().len() <= ndim,
+        forall|i: int| 0 <= i < plan.groups_spec().len() ==> plan.groups_spec()[i] <= ndim,
 {
     lemma_groups_sum_len_bound(plan.groups@, 0);
 }
@@ -1575,7 +1700,7 @@ proof fn lemma_odometer_prefix_eq(
 
 /// Verified panic-free forward permutation for `u64` slices (`permute_slice` for encoder),
 /// proved exact against `permute_u64_spec`!
-pub fn permute_u64_checked(
+pub(crate) fn permute_u64_checked(
     src: &[u64],
     orig_shape: &[usize],
     perm: &[usize],
@@ -1890,7 +2015,7 @@ pub fn permute_u64_checked(
 
 /// Verified panic-free inverse permutation for `u64` slices (`unpermute_slice` for decoder),
 /// proved exact inverse of `permute_u64_checked` (`unpermute(permute(src)) == Ok(src)`)!
-pub fn unpermute_u64_checked(
+pub(crate) fn unpermute_u64_checked(
     src: &[u64],
     orig_shape: &[usize],
     perm: &[usize],
@@ -2357,32 +2482,8 @@ pub fn compute_strides_checked(shape: &[usize]) -> (res: Option<Vec<usize>>)
 } // verus!
 
 impl DimPlan {
-    pub fn identity(ndim: usize) -> Self {
-        Self {
-            perm: (0..ndim).collect(),
-            groups: vec![1; ndim],
-        }
-    }
-
-    pub fn from_perm(perm: Vec<usize>) -> Result<Self, LpcodecError> {
-        let ndim = perm.len();
-        let plan = Self {
-            perm,
-            groups: vec![1; ndim],
-        };
-        plan.validate(ndim)?;
-        Ok(plan)
-    }
-
-    pub fn flattened_1d(ndim: usize) -> Self {
-        Self {
-            perm: (0..ndim).collect(),
-            groups: if ndim == 0 { vec![] } else { vec![ndim] },
-        }
-    }
-
     /// Compute the effective shape after applying `perm` and then flattening according to `groups`.
-    pub fn effective_shape(&self, shape: &[usize]) -> Vec<usize> {
+    pub(crate) fn effective_shape(&self, shape: &[usize]) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.groups.len());
         let mut idx = 0;
         for &g in &self.groups {
@@ -2396,10 +2497,14 @@ impl DimPlan {
         out
     }
 
-    /// All `2^(ndim - 1)` contiguous axis flattenings (compositions of `ndim`) under identity order.
+    /// All `2^(ndim - 1)` contiguous axis flattenings (compositions of `ndim`, for `ndim <= 15`)
+    /// under identity order. Returns an empty `Vec` if `ndim > 15`.
     pub fn contiguous_flattenings(ndim: usize) -> Vec<Self> {
         if ndim == 0 {
             return vec![Self::identity(0)];
+        }
+        if ndim > 15 {
+            return Vec::new();
         }
         let num_splits = 1usize << (ndim - 1);
         let mut plans = Vec::with_capacity(num_splits);
@@ -2424,7 +2529,10 @@ impl DimPlan {
     }
 
     /// All `ndim!` full-ND permutations (for `ndim <= 6`).
-    pub fn all_permutations(ndim: usize) -> Vec<Self> {
+    pub(crate) fn all_permutations(ndim: usize) -> Vec<Self> {
+        if ndim > 6 {
+            return vec![Self::identity(ndim)];
+        }
         let mut perms = Vec::new();
         let mut cur: Vec<usize> = (0..ndim).collect();
         generate_perms(&mut cur, 0, &mut perms);

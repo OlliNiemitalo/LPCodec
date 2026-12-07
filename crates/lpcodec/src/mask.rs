@@ -174,7 +174,52 @@ pub open spec fn decode_mask_spec(
     }
 }
 
-/// Spec: flatten a list of `(cur_bit, run_len)` runs starting from `cur` into a `Seq<bool>`.
+proof fn lemma_decode_raw_bits_spec_len(bb: Seq<nat>, pos: int, n: nat)
+    requires
+        decode_raw_bits_spec(bb, pos, n).is_some(),
+    ensures
+        decode_raw_bits_spec(bb, pos, n).unwrap().0.len() == n,
+    decreases n,
+{
+    if n > 0 {
+        lemma_decode_raw_bits_spec_len(bb, pos + 1, (n - 1) as nat);
+    }
+}
+
+proof fn lemma_decode_rlc_runs_spec_len(bb: Seq<nat>, pos: int, k: u32, cur: bool, rem: nat)
+    requires
+        decode_rlc_runs_spec(bb, pos, k, cur, rem).is_some(),
+    ensures
+        decode_rlc_runs_spec(bb, pos, k, cur, rem).unwrap().0.len() == rem,
+    decreases rem,
+{
+    if rem > 0 {
+        let (run_m1, p1) = decode_unsigned_subexp_spec(bb, pos, k, 32).unwrap();
+        let run = (run_m1 as nat) + 1;
+        lemma_decode_rlc_runs_spec_len(bb, p1, k, !cur, (rem - run) as nat);
+    }
+}
+
+pub proof fn lemma_decode_mask_spec_len(bb: Seq<nat>, pos: int, n: nat, shape: Seq<usize>)
+    requires
+        decode_mask_spec(bb, pos, n, shape).is_some(),
+    ensures
+        decode_mask_spec(bb, pos, n, shape).unwrap().0.len() == n,
+{
+    reveal(decode_mask_spec);
+    let mode = wbits(bb, pos, 2);
+    if mode == 0 {
+        lemma_decode_raw_bits_spec_len(bb, pos + 2, n);
+    } else if mode == 1 {
+        let first_bit = bb[pos + 2] != 0;
+        let k = wbits(bb, pos + 3, 5) as u32;
+        lemma_decode_rlc_runs_spec_len(bb, pos + 8, k, first_bit, n);
+    } else if mode == 2 {
+        let first_bit = bb[pos + 5] != 0;
+        let k = wbits(bb, pos + 6, 5) as u32;
+        lemma_decode_rlc_runs_spec_len(bb, pos + 11, k, first_bit, n);
+    }
+}
 pub open spec fn expand_runs_spec(cur: bool, runs: Seq<u32>) -> Seq<bool>
     decreases runs.len(),
 {

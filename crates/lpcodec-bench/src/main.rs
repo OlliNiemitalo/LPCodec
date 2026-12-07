@@ -2182,8 +2182,8 @@ fn verify_and_time_tolerance(
     let mut n_valid = 0u64;
 
     for i in 0..n_elems {
-        let r0 = lpcodec::dtype::read_raw_element(&ds.arr.data, pd, i);
-        let r1 = lpcodec::dtype::read_raw_element(&dec.data, pd, i);
+        let r0 = lpcodec::read_raw_element_checked(&ds.arr.data, pd, i).unwrap();
+        let r1 = lpcodec::read_raw_element_checked(&dec.data, pd, i).unwrap();
         if nd.is_nodata_raw(pd, r0) {
             assert_eq!(r1, r0, "nodata mismatch on {} idx={}", ds.meta.name, i);
             continue;
@@ -2223,8 +2223,8 @@ fn verify_and_time_tolerance(
             let err = if pd.is_unsigned_int() {
                 r1.abs_diff(r0) as f64
             } else {
-                let v0 = lpcodec::dtype::int_raw_to_signed(pd, r0) as i128;
-                let v1 = lpcodec::dtype::int_raw_to_signed(pd, r1) as i128;
+                let v0 = lpcodec::int_raw_to_signed(pd, r0) as i128;
+                let v1 = lpcodec::int_raw_to_signed(pd, r1) as i128;
                 (v1 - v0).abs() as f64
             };
             if err > max_abs_err {

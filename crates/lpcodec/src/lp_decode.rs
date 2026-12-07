@@ -6,7 +6,7 @@
 
 use crate::bitstream::BitReader;
 #[cfg(verus_only)]
-use crate::bitstream::{bytes_bits, lemma_bytes_bits, wbits};
+use crate::bitstream::{align_zero_padded_spec, bytes_bits, finish_exact_spec, lemma_bytes_bits, wbits};
 use crate::cascade_exec::{
     apply_ar2_inverse_layer, apply_channel_inverse_layer, derive_peel_masks, peel_undiff_inverse,
 };
@@ -2617,7 +2617,7 @@ pub open spec fn spec_decode_subchunk_lp_body(
     n: usize,
     dtype: Dtype,
     nodata: NodataValue,
-) -> Option<Seq<u64>> {
+) -> Option<(Seq<u64>, int)> {
     match decode_lp_preamble_spec(bb, pos, eff_shape, n, dtype, nodata) {
         None => None,
         Some((pre, p1)) => {
@@ -2631,12 +2631,15 @@ pub open spec fn spec_decode_subchunk_lp_body(
                         bb, p2, cur_uv, empty_layers, eff_shape, pre.eff_width, k_hdr_bits,
                     ) {
                         None => None,
-                        Some((undiff, diff_layers, _p3)) => {
+                        Some((undiff, diff_layers, p3)) => {
                             match invert_cascade_from_spec(
                                 headers, saved_valids, undiff, diff_layers, eff_shape, pre.eff_width, eff_shape.len() as int,
                             ) {
                                 Some((Some(rec), _)) => {
-                                    reconstruct_lp_elements_spec(pre, rec.vals, dtype, nodata)
+                                    match reconstruct_lp_elements_spec(pre, rec.vals, dtype, nodata) {
+                                        Some(out) => Some((out, p3)),
+                                        None => None,
+                                    }
                                 }
                                 _ => None,
                             }
@@ -2670,7 +2673,7 @@ pub(crate) fn decode_subchunk_lp_body_verified(
                     n,
                     dtype,
                     nodata,
-                ) == Some(out@)
+                ) == Some((out@, final(reader).pos() as int))
             }
             Err(_) => {
                 spec_decode_subchunk_lp_body(
@@ -2747,7 +2750,7 @@ pub open spec fn spec_decode_one_subchunk_seq(
         None
     } else {
         let n_prod = shape_prod_spec(clipped, clipped.len() as int);
-        if n_prod > usize::MAX as nat {
+        if n_prod > ((isize::MAX as usize) / 8) as nat {
             None
         } else {
             let n: usize = n_prod as usize;
@@ -2765,11 +2768,17 @@ pub open spec fn spec_decode_one_subchunk_seq(
                                 if 3 > bb.len() {
                                     None
                                 } else if bb[2] != 0 {
-                                    Some(Seq::new(n as nat, |_i: int| default_nodata_bits))
+                                    if !finish_exact_spec(bb, 3) {
+                                        None
+                                    } else {
+                                        Some(Seq::new(n as nat, |_i: int| default_nodata_bits))
+                                    }
                                 } else {
                                     match read_n_words_into_spec(bb, 3, Seq::empty(), n as nat, w) {
-                                        Some((perm_raw, _)) => {
-                                            if n == 0 {
+                                        Some((perm_raw, p_end)) => {
+                                            if !finish_exact_spec(bb, p_end) {
+                                                None
+                                            } else if n == 0 {
                                                 Some(Seq::empty())
                                             } else {
                                                 Some(unpermute_u64_spec(perm_raw, clipped, perm))
@@ -2778,6 +2787,8 @@ pub open spec fn spec_decode_one_subchunk_seq(
                                         None => None,
                                     }
                                 }
+                            } else if !finish_exact_spec(bb, 2) {
+                                None
                             } else {
                                 Some(Seq::new(n as nat, |_i: int| default_nodata_bits))
                             }
@@ -2813,7 +2824,7 @@ pub open spec fn spec_decode_one_subchunk_seq(
                                         match pay_opt {
                                             None => None,
                                             Some((all_canon, nan_payloads, p2)) => {
-                                                if p2 < 0 || p2 + (w as int) > bb.len() {
+                                                if p2 < 0 || p2 + (w as int) > bb.len() || !finish_exact_spec(bb, p2 + (w as int)) {
                                                     None
                                                 } else {
                                                     let val_raw = wbits(bb, p2, w as nat) as u64;
@@ -2848,7 +2859,7 @@ pub open spec fn spec_decode_one_subchunk_seq(
                                 None
                             } else {
                                 let byte_len: nat = (n as nat) * (bw as nat);
-                                if 1 + byte_len > sc_bytes.len() {
+                                if !align_zero_padded_spec(bb, 2) || 1 + byte_len != sc_bytes.len() {
                                     None
                                 } else {
                                     let raw_slice = sc_bytes.subrange(1, (1 + byte_len) as int);
@@ -2860,8 +2871,10 @@ pub open spec fn spec_decode_one_subchunk_seq(
                         } else if sc_mode == SC_MODE_LP as nat {
                             match spec_decode_subchunk_lp_body(bb, 2, eff_shape, n, dtype, nodata) {
                                 None => None,
-                                Some(perm_raw) => {
-                                    if n == 0 {
+                                Some((perm_raw, p_end)) => {
+                                    if !finish_exact_spec(bb, p_end) {
+                                        None
+                                    } else if n == 0 {
                                         Some(Seq::empty())
                                     } else {
                                         Some(unpermute_u64_spec(perm_raw, clipped, perm))
@@ -2886,7 +2899,7 @@ pub open spec fn spec_decode_one_subchunk(
     nodata: NodataValue,
     default_nodata_bits: u64,
 ) -> Option<Seq<u64>> {
-    spec_decode_one_subchunk_seq(sc_bytes, clipped, plan.perm@, plan.groups@, dtype, nodata, default_nodata_bits)
+    spec_decode_one_subchunk_seq(sc_bytes, clipped, plan.perm_spec(), plan.groups_spec(), dtype, nodata, default_nodata_bits)
 }
 
 fn unpermute_subchunk_exec(
@@ -2971,7 +2984,7 @@ fn decode_subchunk_constant_body(
                         match pay_opt {
                             None => None,
                             Some((all_canon, nan_payloads, p2)) => {
-                                if p2 < 0 || p2 + (w as int) > bb.len() {
+                                if p2 < 0 || p2 + (w as int) > bb.len() || !finish_exact_spec(bb, p2 + (w as int)) {
                                     None
                                 } else {
                                     let val_raw = wbits(bb, p2, w as nat) as u64;
@@ -3010,6 +3023,7 @@ fn decode_subchunk_constant_body(
     }
     let ghost pre_vpos = reader.pos() as int;
     let val_raw = reader.read_bits(w)?;
+    reader.finish_exact()?;
     proof {
         assert(val_raw == wbits(bb, pre_vpos, w as nat) as u64);
     }
@@ -3047,7 +3061,7 @@ fn decode_subchunk_constant_body(
                     match pay_opt {
                         None => None,
                         Some((ac_s, np_s, p2)) => {
-                            if p2 < 0 || p2 + (w_s as int) > bb.len() {
+                            if p2 < 0 || p2 + (w_s as int) > bb.len() || !finish_exact_spec(bb, p2 + (w_s as int)) {
                                 None
                             } else {
                                 let vr_s = wbits(bb, p2, w_s as nat) as u64;
@@ -3111,7 +3125,7 @@ fn decode_subchunk_constant_body(
                             match pay_opt {
                                 None => None,
                                 Some((ac_s, np_s, p2)) => {
-                                    if p2 < 0 || p2 + (w_s as int) > bb_i.len() {
+                                    if p2 < 0 || p2 + (w_s as int) > bb_i.len() || !finish_exact_spec(bb_i, p2 + (w_s as int)) {
                                         None
                                     } else {
                                         let vr_s = wbits(bb_i, p2, w_s as nat) as u64;
@@ -3193,7 +3207,10 @@ pub(crate) fn decode_one_subchunk_verified(
         return Err(LpcodecError::InvalidHeader("subchunk exceeds max bit length"));
     }
     let n = shape_product_checked(clipped)?;
-    let eff_shape = plan.effective_shape_checked(clipped)?;
+    if n > (isize::MAX as usize) / 8 {
+        return Err(LpcodecError::InvalidHeader("subchunk element count exceeds layout limit"));
+    }
+    let eff_shape = plan.effective_shape_checked_wf(clipped)?;
     let mut reader = BitReader::new(sc_bytes);
     let ghost bb = bytes_bits(sc_bytes@);
     proof { lemma_bytes_bits(sc_bytes@); }
@@ -3217,13 +3234,16 @@ pub(crate) fn decode_one_subchunk_verified(
             if matches!(nodata, NodataValue::FloatNaN) && dtype.is_float() {
                 let all_canon = reader.read_bit()?;
                 if all_canon {
+                    reader.finish_exact()?;
                     Ok(make_u64_vec(n, default_nodata_bits))
                 } else {
                     let w = dtype.bit_width();
                     let perm_raw = read_n_words_exec(&mut reader, n, w)?;
+                    reader.finish_exact()?;
                     unpermute_subchunk_exec(perm_raw.as_slice(), clipped, plan, n)
                 }
             } else {
+                reader.finish_exact()?;
                 Ok(make_u64_vec(n, default_nodata_bits))
             }
         }
@@ -3248,6 +3268,7 @@ pub(crate) fn decode_one_subchunk_verified(
             }
             let byte_len = n * bw;
             let slice = reader.read_aligned_bytes(byte_len)?;
+            reader.finish_exact()?;
             let mut orig: Vec<u64> = Vec::with_capacity(n);
             let mut i: usize = 0;
             while i < n
@@ -3273,6 +3294,7 @@ pub(crate) fn decode_one_subchunk_verified(
         SC_MODE_LP => {
             let perm_raw =
                 decode_subchunk_lp_body_verified(&mut reader, eff_shape.as_slice(), n, dtype, nodata)?;
+            reader.finish_exact()?;
             unpermute_subchunk_exec(perm_raw.as_slice(), clipped, plan, n)
         }
         _ => Err(LpcodecError::InvalidHeader("invalid subchunk mode")),

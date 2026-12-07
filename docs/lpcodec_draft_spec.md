@@ -34,18 +34,20 @@
 7. `perm[0..n]`: $n$ 4-bit axis indices forming a valid permutation of `0..n`.
 8. `num_groups` (4 bits), followed by `groups[0..num_groups]` (4 bits each): positive integers summing to $n$ (or `0` when $n = 0$).
 
-If `num_elems == 0`, decoding terminates immediately with an empty buffer.
+If `num_elems == 0`, the remaining `0..7` bits in the final header byte MUST be `0` (`align_zero_padded_spec`), and the chunk MUST end at that exact byte offset (zero trailing bytes); decoding then returns an empty buffer.
 
 Otherwise, let `num_subchunks` be the total tile count $\prod_d \lceil s_d / \min(t_d, s_d) \rceil$ (where $s_d$ is `shape[d]` and $t_d$ is `sc_shape[d]`):
 9. If `num_subchunks > 1`: `sc_len_u32` (1 bit: `0` = little-endian `u16` byte lengths, `1` = little-endian `u32` byte lengths).
-10. **Byte alignment**: zero-pad `0..7` bits to the next byte boundary.
-11. **Sub-chunk byte-length directory** (present iff `num_subchunks > 1`): `num_subchunks` little-endian `u16` (`2` bytes each) or `u32` (`4` bytes each) byte lengths `sc_len[0..num_subchunks]`. Every entry must be `> 0`, and $\sum_i \ell_i$ (the sum of `sc_len[i]`) must fit within the remaining input bytes (validated before allocating output memory).
+10. **Strict byte alignment**: the `0..7` padding bits up to the next byte boundary MUST be `0` (`align_zero_padded_spec`); non-zero alignment bits are rejected.
+11. **Sub-chunk byte-length directory** (present iff `num_subchunks > 1`): `num_subchunks` little-endian `u16` (`2` bytes each) or `u32` (`4` bytes each) byte lengths `sc_len[0..num_subchunks]`. Every entry must be `> 0`, and for a complete chunk $\sum_i \ell_i$ (the sum of `sc_len[i]`) MUST equal the exact number of remaining input bytes (zero trailing bytes; validated before allocating output memory).
 
 This framing makes every sub-chunk an independently addressable byte slice, enabling parallel multithreaded encode/decode (`par::run`), Zarr v3 partial chunk reads (`decode_partial`), exact byte-level `SC_MODE_RAW` size bounds, and modular per-subchunk Verus verification.
 
 ## 3. Sub-Chunk Framing
 
 Sub-chunks are stored sequentially as independent byte-aligned slices (`sc_len[i]` bytes each when `num_subchunks > 1`, or the remainder of the buffer when `num_subchunks == 1`), visited in row-major ND tile order with clipped tile shape `clipped[d] = min(sc_shape[d], shape[d] - origin[d])`, permuted by `perm` and grouped by `groups` into effective shape `eff_shape = [L_0, ..., L_{m-1}]` with $N = \prod L_p$ elements.
+
+Every sub-chunk MUST end cleanly on its final byte (`finish_exact_spec`): any unused `0..7` high padding bits in the final byte MUST be `0`, and there MUST be zero trailing bytes beyond the final byte of the mode payload.
 
 Each sub-chunk begins with a 2-bit `sc_mode`:
 
@@ -55,7 +57,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
   - `has_nodata` (1 bit); if `1`, boolean validity mask (`decode_mask`, length $N$, shape `eff_shape`).
   - If float, `has_nodata`, and `nodata == FloatNaN`: `all_nans_canonical` (1 bit) + optional raw $W$-bit payloads for invalid positions.
   - `val_raw` ($W$ bits): exact raw little-endian bits of every valid element.
-- **`2` (`SC_MODE_RAW`)**: 1 mode/alignment byte (`0x02`) followed by $N \cdot (W/8)$ uncompressed raw little-endian bytes in unpermuted sub-chunk raster order (exact upper bound `1 + N * (W/8)` bytes per sub-chunk).
+- **`2` (`SC_MODE_RAW`)**: 1 exact mode/alignment byte (`0x02`, upper 6 padding bits MUST be `0`) followed by exactly $N \cdot (W/8)$ uncompressed raw little-endian bytes in unpermuted sub-chunk raster order (exact length `1 + N * (W/8)` bytes, zero trailing bytes).
 - **`3` (`SC_MODE_LP`)**: Predictive ND cascade sub-chunk (Section 4).
 
 ## 4. `SC_MODE_LP` Body
@@ -73,7 +75,9 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
    - **When `dtype` is integer (`I8`..`U64`)**:
      - `has_int_step` (1 bit):
        - `0`: lossless (`int_step = 1`, $W_{\text{eff}} = W$).
-       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting overflow), and deterministically derive $W_{\text{eff}} \in \{1, \dots, W\}$ via `int_quant_eff_width(dtype, int_step)`. On decode, valid elements reconstruct via pure-integer `int_quant_inverse(dtype, q, int_step)` (`sat(q * int_step)` for signed; centered `qu * int_step` for unsigned, preserving `0 -> 0` exact).
+       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting overflow), and deterministically derive $W_{\text{eff}} \in \{1, \dots, W\}$ via `int_quant_eff_width(dtype, int_step)`:
+         - **Signed (`I8`..`I64`)**: let $H = 2^{W-1}$, $q_{\max}^{-} = \lfloor (H + \lfloor s/2 \rfloor) / s \rfloor$, $q_{\max}^{+} = \lfloor (H - 1 + \lfloor s/2 \rfloor) / s \rfloor$ (where $s = \text{int\_step}$), setting $W_{\text{eff}} = 1$ if $q_{\max}^{-} = 0$, else $\max(\text{ubd}(q_{\max}^{-} - 1) + 1,\ \text{if } q_{\max}^{+} = 0 \text{ then } 1 \text{ else } \text{ubd}(q_{\max}^{+}) + 1)$ clamped to $1..=W$. Decode reconstructs $\operatorname{clamp}(q \cdot s,\ -H,\ H - 1)$ (`0 -> 0` exact).
+         - **Unsigned (`U8`..`U64`)**: let $U_{\max} = 2^W - 1$, $q_{\max} = \lfloor (U_{\max} + \lfloor s/2 \rfloor) / s \rfloor$, and $m = \lfloor q_{\max} / 2 \rfloor$, setting $W_{\text{eff}} = \max(1, \text{ubd}(q_{\max}))$ clamped to $1..=W$. Decode reconstructs $q_u = \operatorname{clamp}(q + m,\ 0,\ q_{\max})$ and $\min(q_u \cdot s,\ U_{\max})$ (`0 -> 0` exact). *(Encoder note: whenever an odd step $s_0$ would yield a Mersenne $q_{\max} = 2^b - 1$, the encoder steps down to the largest odd $s \le s_0$ with $q_{\max}(s) \ge 2^b$ so $q = q_u - m \in [-m, q_{\max} - m] \subseteq [-2^{W_{\text{eff}}-1}, 2^{W_{\text{eff}}-1}-1]$ never overflows two's complement while preserving backward compatibility with `LPCodecD`'s $m = \lfloor q_{\max} / 2 \rfloor$ wire centering.)*
 3. **Pass headers (`p = 0..m`)**:
    Maintain deterministic undifferentiated validity `cur_undiff_valid` (initially `Some(valid)`) and list `diff_layers`. For each pass `p` with `L_p >= 2`:
    - If `p + 1 == m && L_p <= 16 && !diff_layers.is_empty()`: `is_channel` (1 bit).

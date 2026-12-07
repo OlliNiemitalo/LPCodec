@@ -1,19 +1,83 @@
-use lpcodec::bitstream::{BitReader, BitWriter};
-use lpcodec::dtype::{
-    bf16_bits_to_f64, f16_bits_to_f64, f64_to_bf16_bits, f64_to_f16_bits, int_raw_to_signed,
-    read_raw_element, write_raw_element,
-};
-use lpcodec::float_map::soft_ieee_mul_i64;
-use lpcodec::subexp::{
-    DualEntropyHist, best_signed_subexp_k, read_rice_esc, read_signed_subexp, read_unsigned_subexp,
-    rice_esc_len, sign_extend, signed_bit_depth, signed_subexp_len, write_rice_esc,
-    write_signed_subexp, write_unsigned_subexp,
-};
 use lpcodec::{
     DimPlan, Dtype, Effort, EncodeConfig, LpcodecError, MAGIC, NodataValue, OrderStrategy,
-    Tolerance, bitround_buffer, decode_array, encode_array, uniform_dequantize_from_i64,
-    uniform_quantize_to_i64,
+    Tolerance, bitround_buffer, decode_array, decode_one_subchunk, encode_array,
+    encode_then_decode_lossless_verified, int_raw_to_signed, int_signed_to_raw,
+    parse_chunk_directory, read_raw_element_checked, write_raw_element_checked,
 };
+
+fn f16_bits_to_f64(raw: u16) -> f64 {
+    let sign = (raw >> 15) as u64;
+    let exp = ((raw >> 10) & 0x1F) as u32;
+    let mant = (raw & 0x03FF) as u64;
+    if exp == 0 {
+        if mant == 0 {
+            return f64::from_bits(sign << 63);
+        }
+        let v = (mant as f64) * 5.960_464_477_539_063e-8;
+        return if sign == 1 { -v } else { v };
+    }
+    if exp == 0x1F {
+        if mant == 0 {
+            return f64::from_bits((sign << 63) | (0x7FFu64 << 52));
+        }
+        return f64::NAN;
+    }
+    let f64_exp = ((exp as u64) + (1023 - 15)) << 52;
+    f64::from_bits((sign << 63) | f64_exp | (mant << 42))
+}
+
+fn f64_to_f16_bits(v: f64) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == 0x7FF {
+        return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let e16 = (unbiased + 15) as u16;
+        let shifted = mant >> 42;
+        let rem = mant & ((1u64 << 42) - 1);
+        let half = 1u64 << 41;
+        let round_up = rem > half || (rem == half && (shifted & 1) == 1);
+        let m16 = shifted + (round_up as u64);
+        if m16 >= 0x400 {
+            let e_next = e16 + 1;
+            return if e_next >= 0x1F { sign | 0x7C00 } else { sign | (e_next << 10) };
+        }
+        return sign | (e16 << 10) | (m16 as u16);
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    let full_m = (1u64 << 52) | mant;
+    let shift = (-14 - unbiased + 42) as u32;
+    let shifted = full_m >> shift;
+    let rem = full_m & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    let round_up = rem > half || (rem == half && (shifted & 1) == 1);
+    let m16 = shifted + (round_up as u64);
+    sign | (m16 as u16)
+}
+
+fn bf16_bits_to_f64(raw: u16) -> f64 {
+    f32::from_bits((raw as u32) << 16) as f64
+}
+
+fn f64_to_bf16_bits(v: f64) -> u16 {
+    let f = v as f32;
+    let b = f.to_bits();
+    if (b & 0x7F80_0000) == 0x7F80_0000 && (b & 0x007F_FFFF) != 0 {
+        return ((b >> 16) as u16) | 0x0040;
+    }
+    let lsb = (b >> 16) & 1;
+    let rounded = b.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
 
 struct Rng(u64);
 impl Rng {
@@ -27,136 +91,6 @@ impl Rng {
         x ^= x << 17;
         self.0 = x;
         x
-    }
-}
-
-#[test]
-fn subexp_signed_and_unsigned_all_widths() {
-    let widths = [1u32, 2, 3, 5, 8, 12, 16, 24, 32, 48, 64];
-    for &w in &widths {
-        let lo = if w == 64 { i64::MIN } else { -(1i64 << (w - 1)) };
-        let hi = if w == 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
-        let mut vals = vec![0i64, -1, lo, hi];
-        if w >= 2 {
-            vals.extend_from_slice(&[1, -2]);
-        }
-        if w >= 4 {
-            vals.extend_from_slice(&[3, -4, 7, -8]);
-        }
-        let mut rng = Rng::new(0x1234_5678 ^ w as u64);
-        for _ in 0..20 {
-            vals.push(sign_extend(rng.next_u64(), w));
-        }
-        let ks: Vec<u32> = if w <= 16 {
-            (0..w).collect()
-        } else {
-            vec![0, 1, 3, 7, w / 2, w - 2, w - 1]
-        };
-        for &k in &ks {
-            let mut writer = BitWriter::new();
-            let mut expected_bits = 0usize;
-            for &v in &vals {
-                let d = signed_bit_depth(v).min(w);
-                expected_bits += signed_subexp_len(d, k, w) as usize;
-                write_signed_subexp(&mut writer, v, k, w);
-            }
-            assert_eq!(writer.bit_len(), expected_bits, "w={w}, k={k}");
-            let buf = writer.finish();
-            let mut reader = BitReader::new(&buf);
-            for &v in &vals {
-                let dec = read_signed_subexp(&mut reader, k, w).expect("decode failed");
-                assert_eq!(dec, v, "mismatch w={w}, k={k}, v={v}");
-            }
-            assert_eq!(reader.bits_read(), expected_bits);
-
-            // Escape-bounded Golomb-Rice round-trip & exact bit length check across all widths 1..=64!
-            let mut rwriter = BitWriter::new();
-            let mut rexpected = 0usize;
-            for &v in &vals {
-                rexpected += rice_esc_len(v, k, w) as usize;
-                write_rice_esc(&mut rwriter, v, k, w);
-            }
-            assert_eq!(rwriter.bit_len(), rexpected, "rice len mismatch w={w}, k={k}");
-            let rbuf = rwriter.finish();
-            let mut rreader = BitReader::new(&rbuf);
-            for &v in &vals {
-                let dec = read_rice_esc(&mut rreader, k, w).expect("rice decode failed");
-                assert_eq!(dec, v, "rice mismatch w={w}, k={k}, v={v}");
-            }
-            assert_eq!(rreader.bits_read(), rexpected);
-        }
-
-        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-        let uvals = [0u64, 1, 2, 3, 7 & mask, mask >> 1, mask];
-        for &k in &ks {
-            let mut writer = BitWriter::new();
-            for &v in &uvals {
-                write_unsigned_subexp(&mut writer, v & mask, k, w);
-            }
-            let buf = writer.finish();
-            let mut reader = BitReader::new(&buf);
-            for &v in &uvals {
-                let dec = read_unsigned_subexp(&mut reader, k, w).expect("unsigned decode");
-                assert_eq!(dec, v & mask);
-            }
-        }
-    }
-}
-
-#[test]
-fn best_subexp_k_matches_bruteforce() {
-    let mut rng = Rng::new(0xdead_beef_cafe);
-    for &w in &[4u32, 8, 16, 32, 64] {
-        let mut counts = vec![0u64; (w + 1) as usize];
-        for c in &mut counts {
-            *c = rng.next_u64() % 50;
-        }
-        let (opt_k, opt_bits) = best_signed_subexp_k(&counts, w, 0);
-        let mut bf_bits = u64::MAX;
-        for k in 0..w {
-            let bits: u64 = counts
-                .iter()
-                .enumerate()
-                .map(|(d, &c)| c * signed_subexp_len(d as u32, k, w) as u64)
-                .sum();
-            bf_bits = bf_bits.min(bits);
-        }
-        assert_eq!(opt_bits, bf_bits, "w={w}, opt_k={opt_k}");
-    }
-
-    // Verify DualEntropyHist::solve_both matches exact brute force for BOTH Subexp(k) AND Rice(k)+Esc
-    // across every width (including tiny widths 1..3 and wide 32/64) and mixed scales + outliers!
-    for &w in &[1u32, 2, 3, 4, 8, 16, 32, 64] {
-        let mut vals = Vec::new();
-        let lo = if w == 64 { i64::MIN } else { -(1i64 << (w - 1)) };
-        let hi = if w == 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
-        vals.extend_from_slice(&[0, -1, lo, hi]);
-        for _ in 0..300 {
-            let shift = (rng.next_u64() as u32) % w;
-            let raw = rng.next_u64() >> (64 - w + shift);
-            vals.push(sign_extend(raw, w));
-        }
-        let mut hist = DualEntropyHist::new(w);
-        for &v in &vals {
-            hist.push(v);
-        }
-        let ((sk, sbits), (rk, rbits)) = hist.solve_both();
-
-        let mut bf_sbits = u64::MAX;
-        let mut bf_rbits = u64::MAX;
-        for k in 0..w {
-            let sb: u64 = vals
-                .iter()
-                .map(|&v| signed_subexp_len(signed_bit_depth(v).min(w), k, w) as u64)
-                .sum();
-            let rb: u64 = vals.iter().map(|&v| rice_esc_len(v, k, w)).sum();
-            bf_sbits = bf_sbits.min(sb);
-            bf_rbits = bf_rbits.min(rb);
-        }
-        assert_eq!(sbits, bf_sbits, "DualEntropyHist Subexp mismatch w={w} sk={sk}");
-        assert_eq!(rbits, bf_rbits, "DualEntropyHist Rice+Esc mismatch w={w} rk={rk}");
-        let check_rb: u64 = vals.iter().map(|&v| rice_esc_len(v, rk, w)).sum();
-        assert_eq!(check_rb, bf_rbits, "DualEntropyHist Rice+Esc rk={rk} not optimal w={w}");
     }
 }
 
@@ -243,20 +177,7 @@ fn float_bit_exact_specials_decimal_and_outer_quantizers() {
         assert_eq!(dec.data, raw_f32);
     }
 
-    // 2. Verify pure-integer soft_ieee_mul_i64 bit-for-bit against hardware IEEE 754.
-    for &scale in &[1e-1f64, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 5e-4, 2.5e-3] {
-        let s64 = scale.to_bits();
-        let s32 = (scale as f32).to_bits() as u64;
-        for q in -2000i64..=2000 {
-            assert_eq!(soft_ieee_mul_i64(q, s64, Dtype::F64), ((q as f64) * scale).to_bits());
-            assert_eq!(
-                soft_ieee_mul_i64(q, s32, Dtype::F32),
-                ((q as f32) * (scale as f32)).to_bits() as u64
-            );
-        }
-    }
-
-    // 3. Bit-exact decimal-scaled f64 with NaN, -0.0, and 1-ULP perturbation.
+    // 2. Bit-exact decimal-scaled f64 with NaN, -0.0, and 1-ULP perturbation.
     let mut f64_raw = Vec::with_capacity(128 * 8);
     for i in 0..128 {
         let bits: u64 = if i % 17 == 0 {
@@ -276,7 +197,7 @@ fn float_bit_exact_specials_decimal_and_outer_quantizers() {
     let (enc, _) = encode_array(&f64_raw, Dtype::F64, &[8, 16], &cfg).unwrap();
     assert_eq!(decode_array(&enc, 128).unwrap().data, f64_raw);
 
-    // 4. Outer bounded-error helpers: bitround_buffer (clamped at MAX) + uniform_quantize_to_i64.
+    // 4. Verified bitround_buffer (clamped at MAX_FINITE) + native Tolerance::Absolute.
     let max_vals = [f32::MAX, -f32::MAX, 280.1234f32, f32::NAN, f32::INFINITY];
     let max_raw: Vec<u8> = max_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let rounded = bitround_buffer(&max_raw, Dtype::F32, 8).unwrap();
@@ -294,20 +215,19 @@ fn float_bit_exact_specials_decimal_and_outer_quantizers() {
         .map(|i| if i == 7 { f32::NAN } else { 100.0 + i as f32 * 0.13 })
         .collect();
     let smooth_raw: Vec<u8> = smooth.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let q_bytes = uniform_quantize_to_i64(&smooth_raw, Dtype::F32, NodataValue::FloatNaN, 0.01).unwrap();
-    let cfg_q = EncodeConfig {
-        nodata: NodataValue::from_int(Dtype::I64, i64::MIN),
+    let cfg_abs = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        tolerance: Tolerance::Absolute { max_error: 0.005 },
         ..EncodeConfig::default()
     };
-    let (enc_q, _) = encode_array(&q_bytes, Dtype::I64, &[8, 8], &cfg_q).unwrap();
+    let (enc_q, _) = encode_array(&smooth_raw, Dtype::F32, &[8, 8], &cfg_abs).unwrap();
     let dec_q = decode_array(&enc_q, 64).unwrap();
-    let recon = uniform_dequantize_from_i64(&dec_q.data, Dtype::F32, NodataValue::FloatNaN, 0.01).unwrap();
     for i in 0..64 {
-        let g = f32::from_le_bytes(recon[i * 4..i * 4 + 4].try_into().unwrap());
+        let g = f32::from_le_bytes(dec_q.data[i * 4..i * 4 + 4].try_into().unwrap());
         if smooth[i].is_nan() {
             assert!(g.is_nan());
         } else {
-            assert!((g - smooth[i]).abs() <= 0.0051);
+            assert!((g - smooth[i]).abs() <= 0.005);
         }
     }
 }
@@ -354,43 +274,7 @@ fn flattenings_edge_shapes_and_untrusted_safety() {
     assert_eq!(decode_array(&qenc, qn).unwrap().data, qraw);
     assert!(qraw.len() / qenc.len() >= 8);
 
-    // 3. Zero-dim crafted header & tile-bomb DoS protection + truncation & bitflip fuzzing.
-    let mut w = BitWriter::new();
-    w.write_aligned_bytes(&MAGIC);
-    w.write_bits(Dtype::I16.to_id() as u64, 4);
-    w.write_bits(4, 4);
-    w.write_bits(0, 2);
-    w.write_bits(0, 32);
-    w.write_bits(0xffff_ffff, 32);
-    w.write_bits(0xffff_ffff, 32);
-    w.write_bits(0xffff_ffff, 32);
-    for _ in 0..4 {
-        w.write_bits(1, 32);
-    }
-    for d in 0..4 {
-        w.write_bits(d, 4);
-    }
-    w.write_bits(4, 4);
-    for _ in 0..4 {
-        w.write_bits(1, 4);
-    }
-    assert!(decode_array(&w.finish(), 1024).unwrap().data.is_empty());
-
-    let mut w2 = BitWriter::new();
-    w2.write_aligned_bytes(&MAGIC);
-    w2.write_bits(Dtype::U8.to_id() as u64, 4);
-    w2.write_bits(1, 4);
-    w2.write_bits(0, 2);
-    w2.write_bits(100_000, 32);
-    w2.write_bits(1, 32);
-    w2.write_bits(0, 4);
-    w2.write_bits(1, 4);
-    w2.write_bits(1, 4);
-    assert!(matches!(
-        decode_array(&w2.finish(), 1_000_000),
-        Err(LpcodecError::TruncatedInput)
-    ));
-
+    // 3. Element-limit enforcement, truncation & bitflip fuzzing.
     assert!(matches!(
         decode_array(&qenc, 10),
         Err(LpcodecError::ElementLimitExceeded { .. })
@@ -437,9 +321,9 @@ fn f16_and_bf16_exhaustive_all_65536_bit_patterns_and_directory_safety() {
             for x in 0..64 {
                 let v = 270.0 + 0.1 * (y as f64) + 0.05 * (x as f64);
                 let b = if dtype == Dtype::F16 {
-                    lpcodec::dtype::f64_to_f16_bits(v)
+                    f64_to_f16_bits(v)
                 } else {
-                    lpcodec::dtype::f64_to_bf16_bits(v)
+                    f64_to_bf16_bits(v)
                 };
                 smooth.extend_from_slice(&b.to_le_bytes());
             }
@@ -453,39 +337,6 @@ fn f16_and_bf16_exhaustive_all_65536_bit_patterns_and_directory_safety() {
         assert_eq!(decode_array(&enc_br, 4096).unwrap().data, br);
         assert!(enc_br.len() <= enc_s.len());
     }
-
-    // Crafted multi-subchunk header with zero-length directory entry must fail cleanly (no panic).
-    let mut bad_dir = BitWriter::new();
-    bad_dir.write_aligned_bytes(&MAGIC);
-    bad_dir.write_bits(Dtype::U8.to_id() as u64, 4);
-    bad_dir.write_bits(1, 4);
-    bad_dir.write_bits(0, 2);
-    bad_dir.write_bits(8, 32); // shape = [8]
-    bad_dir.write_bits(4, 32); // sc_shape = [4] -> 2 sub-chunks
-    bad_dir.write_bits(0, 4);
-    bad_dir.write_bits(1, 4);
-    bad_dir.write_bits(1, 4);
-    bad_dir.write_bit(false); // u16 directory
-    let mut raw = bad_dir.finish();
-    raw.extend_from_slice(&0u16.to_le_bytes());
-    raw.extend_from_slice(&5u16.to_le_bytes());
-    raw.extend_from_slice(&[0u8; 8]);
-    assert!(matches!(
-        decode_array(&raw, 64),
-        Err(LpcodecError::InvalidHeader(_))
-    ));
-
-    // FloatNaN nodata on an integer dtype must be rejected.
-    let mut bad_nd = BitWriter::new();
-    bad_nd.write_aligned_bytes(&MAGIC);
-    bad_nd.write_bits(Dtype::I16.to_id() as u64, 4);
-    bad_nd.write_bits(1, 4);
-    bad_nd.write_bits(2, 2); // FloatNaN on I16!
-    bad_nd.write_bits(4, 32);
-    assert!(matches!(
-        decode_array(&bad_nd.finish(), 64),
-        Err(LpcodecError::InvalidHeader(_))
-    ));
 }
 
 #[test]
@@ -526,10 +377,10 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
                     if dtype.is_unsigned_int() {
                         (scaled.unsigned_abs()) & if bw == 8 { u64::MAX } else { (1u64 << (bw * 8)) - 1 }
                     } else {
-                        lpcodec::dtype::int_signed_to_raw(dtype, scaled)
+                        int_signed_to_raw(dtype, scaled)
                     }
                 };
-                write_raw_element(&mut raw, dtype, idx, r);
+                write_raw_element_checked(&mut raw, dtype, idx, r).unwrap();
             }
         }
         let cfg = EncodeConfig {
@@ -544,8 +395,8 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
 
         // Verify strict per-element error bound & exact nodata preservation.
         for i in 0..n {
-            let r0 = read_raw_element(&raw, dtype, i);
-            let r1 = read_raw_element(&dec.data, dtype, i);
+            let r0 = read_raw_element_checked(&raw, dtype, i).unwrap();
+            let r1 = read_raw_element_checked(&dec.data, dtype, i).unwrap();
             if nd.is_nodata_raw(dtype, r0) {
                 assert_eq!(r1, r0, "nodata corrupted on {:?}", dtype);
             } else if dtype.is_unsigned_int() {
@@ -640,7 +491,7 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
                         + (((rng.next_u64() % 1000) as f64) - 500.0) * 1e-4;
                     to_raw(v)
                 };
-                write_raw_element(&mut raw, dtype, idx, r);
+                write_raw_element_checked(&mut raw, dtype, idx, r).unwrap();
             }
         }
 
@@ -654,8 +505,8 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
         let dec_abs = decode_array(&enc_abs, n).unwrap();
         assert_eq!(dec_abs.dtype, dtype);
         for i in 0..n {
-            let r0 = read_raw_element(&raw, dtype, i);
-            let r1 = read_raw_element(&dec_abs.data, dtype, i);
+            let r0 = read_raw_element_checked(&raw, dtype, i).unwrap();
+            let r1 = read_raw_element_checked(&dec_abs.data, dtype, i).unwrap();
             let v0 = to_f64(r0);
             let v1 = to_f64(r1);
             if !v0.is_finite() {
@@ -685,8 +536,8 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
         let dec_rel = decode_array(&enc_rel, n).unwrap();
         let rel_bound = 1.0 / ((1u64 << (keepbits + 1)) as f64 + 1.0) * (1.0 + 1e-6);
         for i in 0..n {
-            let r0 = read_raw_element(&raw, dtype, i);
-            let r1 = read_raw_element(&dec_rel.data, dtype, i);
+            let r0 = read_raw_element_checked(&raw, dtype, i).unwrap();
+            let r1 = read_raw_element_checked(&dec_rel.data, dtype, i).unwrap();
             let v0 = to_f64(r0);
             let v1 = to_f64(r1);
             if !v0.is_finite() || v0 == 0.0 {
@@ -707,12 +558,60 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
         }
     }
 
-    // 3. Regression tests for the 5 LSB-audit fixes:
-    //    (a) Exact tight `relative_max_error` / `relative_db` including `keepbits = 0`:
-    assert_eq!(Tolerance::relative_max_error(1.0 / 3.0), Tolerance::Relative { keepbits: 0 });
+    // 3. Regression tests for the LSB-audit & conservative tolerance-constructor fixes:
+    //    (a) Exact conservative `relative_max_error` / `relative_db` thresholds + end-to-end
+    //        verification against worst-case inputs (including downward dB rounding & exact ULP cliffs):
+    assert_eq!(Tolerance::relative_max_error(0.34), Tolerance::Relative { keepbits: 0 });
+    // `1.0_f64 / 3.0_f64 < 1/3` mathematically, and `bitround(1.5, 0) = 2.0` has exact error `1/3`,
+    // so `1.0 / 3.0` must conservatively step up to `keepbits = 1` (`eps_max = 1/5`).
+    assert_eq!(Tolerance::relative_max_error(1.0 / 3.0), Tolerance::Relative { keepbits: 1 });
     assert_eq!(Tolerance::relative_max_error(0.20), Tolerance::Relative { keepbits: 1 });
-    assert_eq!(Tolerance::relative_db(0.5), Tolerance::Relative { keepbits: 2 });
-    assert_eq!(Tolerance::relative_db(1.5), Tolerance::Relative { keepbits: 0 });
+    // `0.19999999999999998_f64 < 1/5` must NOT pick `keepbits = 1` (which rounds `1.25 -> 1.0` with error `1/5`).
+    assert_eq!(
+        Tolerance::relative_max_error(0.19999999999999998),
+        Tolerance::Relative { keepbits: 2 }
+    );
+    assert_eq!(Tolerance::relative_max_error(1e-20), Tolerance::Lossless);
+
+    // Worst-case dB error at `keepbits = p` is downward `10 * log10(1 + 2^(-p - 1))`:
+    // `p = 0 -> 1.7609 dB`, `p = 1 -> 0.9691 dB`, `p = 2 -> 0.5115 dB`, `p = 3 -> 0.2633 dB`.
+    assert_eq!(Tolerance::relative_db(1.77), Tolerance::Relative { keepbits: 0 });
+    assert_eq!(Tolerance::relative_db(1.5), Tolerance::Relative { keepbits: 1 });
+    assert_eq!(Tolerance::relative_db(0.5), Tolerance::Relative { keepbits: 3 });
+    assert_eq!(Tolerance::relative_db(1e-20), Tolerance::Lossless);
+
+    // End-to-end verification of the exact reviewer reproductions (`1.49` at `1.5 dB`,
+    // `1.124` at `0.5 dB`, and `1.25` at `0.19999999999999998` relative):
+    for &(max_db, probe) in &[(1.5f64, 1.49f64), (0.5f64, 1.124f64), (1.77f64, 1.4999f64)] {
+        let cfg = EncodeConfig {
+            tolerance: Tolerance::relative_db(max_db),
+            ..EncodeConfig::default()
+        };
+        let (enc, _) = encode_array(&probe.to_le_bytes(), Dtype::F64, &[1], &cfg).unwrap();
+        let dec = decode_array(&enc, 1).unwrap();
+        let recon = f64::from_le_bytes(dec.data.try_into().unwrap());
+        let db_err = (10.0 * (recon / probe).log10()).abs();
+        assert!(
+            db_err <= max_db,
+            "relative_db({max_db}) violated on {probe} -> {recon}: {db_err} dB > {max_db} dB"
+        );
+    }
+    {
+        let req_rel = 0.19999999999999998f64;
+        let probe = 1.25f64;
+        let cfg = EncodeConfig {
+            tolerance: Tolerance::relative_max_error(req_rel),
+            ..EncodeConfig::default()
+        };
+        let (enc, _) = encode_array(&probe.to_le_bytes(), Dtype::F64, &[1], &cfg).unwrap();
+        let dec = decode_array(&enc, 1).unwrap();
+        let recon = f64::from_le_bytes(dec.data.try_into().unwrap());
+        let rel_err = (recon - probe).abs() / probe.abs();
+        assert!(
+            rel_err <= req_rel,
+            "relative_max_error({req_rel}) violated on {probe} -> {recon}: {rel_err} > {req_rel}"
+        );
+    }
 
     //    (b) Subnormal relative error bound + `keepbits = 0` across F16/BF16/F32/F64:
     for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32, Dtype::F64] {
@@ -774,8 +673,8 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
     let (enc_mid, _) = encode_array(&ssh_bytes, Dtype::F64, &[32, 64], &cfg_mid).unwrap();
     let dec_mid = decode_array(&enc_mid, 2048).unwrap();
     for i in 0..2048 {
-        let v0 = f64::from_bits(read_raw_element(&ssh_bytes, Dtype::F64, i));
-        let v1 = f64::from_bits(read_raw_element(&dec_mid.data, Dtype::F64, i));
+        let v0 = f64::from_bits(read_raw_element_checked(&ssh_bytes, Dtype::F64, i).unwrap());
+        let v1 = f64::from_bits(read_raw_element_checked(&dec_mid.data, Dtype::F64, i).unwrap());
         assert!((v1 - v0).abs() <= 0.002);
     }
     assert!(
@@ -796,6 +695,90 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
         enc_fine.len(),
         enc_ll.len()
     );
+
+    //    (d) Phase 4 audit regression 1: unsigned `int_step` centering when `max_qu == 2^b - 1`
+    //        (previously `raw = MAX` overflowed signed `b`-bit two's complement to `-2^(b-1)` -> `0`!):
+    //        - `U8` with `max_error = 8.0` -> `int_step = 17`, `max_qu = 15 = 2^4 - 1`
+    //        - `U16` with `max_error = 516.0` -> `int_step = 1033`, `max_qu = 63 = 2^6 - 1`
+    let u8_edge: Vec<u8> = (0u8..=255u8).collect();
+    let cfg_u8 = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 8.0 },
+        ..EncodeConfig::default()
+    };
+    let (enc_u8, _) = encode_array(&u8_edge, Dtype::U8, &[16, 16], &cfg_u8).unwrap();
+    let dec_u8 = decode_array(&enc_u8, 256).unwrap();
+    for i in 0..256 {
+        let r0 = u8_edge[i];
+        let r1 = dec_u8.data[i];
+        assert!(
+            r1.abs_diff(r0) <= 8,
+            "U8 max_qu=2^b-1 regression at {r0}: decoded {r1} (diff {})",
+            r1.abs_diff(r0)
+        );
+    }
+    assert_eq!(dec_u8.data[0], 0);
+    assert_eq!(dec_u8.data[255], 255);
+
+    let mut u16_edge = Vec::with_capacity(64 * 2);
+    for i in 0..64u16 {
+        let v = if i == 0 {
+            0u16
+        } else if i == 63 {
+            65535u16
+        } else {
+            i.saturating_mul(1033)
+        };
+        u16_edge.extend_from_slice(&v.to_le_bytes());
+    }
+    let cfg_u16 = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 516.0 },
+        ..EncodeConfig::default()
+    };
+    let (enc_u16, _) = encode_array(&u16_edge, Dtype::U16, &[8, 8], &cfg_u16).unwrap();
+    let dec_u16 = decode_array(&enc_u16, 64).unwrap();
+    for i in 0..64 {
+        let r0 = read_raw_element_checked(&u16_edge, Dtype::U16, i).unwrap();
+        let r1 = read_raw_element_checked(&dec_u16.data, Dtype::U16, i).unwrap();
+        assert!(
+            r1.abs_diff(r0) <= 516,
+            "U16 max_qu=2^b-1 regression at idx={i} r0={r0}: decoded r1={r1} (diff {})",
+            r1.abs_diff(r0)
+        );
+    }
+
+    //    (e) Phase 4 audit regression 2: `bitround_raw` & `Tolerance::Relative` near `MAX_FINITE`
+    //        must strictly obey `|x_hat - x| / |x| <= 1 / (2^(keepbits + 1) + 1)` across all 4 float dtypes!
+    for &(dtype, max_finite_raw) in &[
+        (Dtype::F16, 0x7BFFu64),
+        (Dtype::BF16, 0x7F7Fu64),
+        (Dtype::F32, f32::MAX.to_bits() as u64),
+        (Dtype::F64, f64::MAX.to_bits()),
+    ] {
+        let to_f64 = |r: u64| -> f64 {
+            match dtype {
+                Dtype::F16 => f16_bits_to_f64(r as u16),
+                Dtype::BF16 => bf16_bits_to_f64(r as u16),
+                Dtype::F32 => f32::from_bits(r as u32) as f64,
+                Dtype::F64 => f64::from_bits(r),
+                _ => 0.0,
+            }
+        };
+        let sign_bit = 1u64 << (dtype.bit_width() - 1);
+        for kb in [0u32, 1, 2, 3] {
+            let tight_bound = 1.0 / ((1u64 << (kb + 1)) as f64 + 1.0);
+            for raw_val in [max_finite_raw, max_finite_raw | sign_bit, max_finite_raw - 1] {
+                let r_hat = lpcodec::bitround_raw(dtype, raw_val, kb);
+                let x = to_f64(raw_val);
+                let x_hat = to_f64(r_hat);
+                assert!(x_hat.is_finite(), "{dtype:?} kb={kb} overflowed to Inf");
+                let rel = (x_hat - x).abs() / x.abs();
+                assert!(
+                    rel <= tight_bound,
+                    "{dtype:?} MAX_FINITE kb={kb}: x={x} x_hat={x_hat} rel={rel} > tight_bound={tight_bound}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -849,6 +832,187 @@ fn verified_end_to_end_lossless_witness_all_modes_and_dtypes() {
         assert_eq!(dec.shape, shape);
         assert_eq!(dec.data, f64_bytes);
     }
+
+    // Phase 1 boundary checks: public functions reject invalid inputs with Err instead of panicking.
+    let plan_3d = DimPlan::identity(3);
+    assert_eq!(plan_3d.perm(), &[0, 1, 2]);
+    assert_eq!(plan_3d.groups(), &[1, 1, 1]);
+    assert!(matches!(
+        decode_one_subchunk(&[2, 0, 1, 2, 3], &[2, 2], &plan_3d, Dtype::U8, NodataValue::None),
+        Err(LpcodecError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        plan_3d.effective_shape_checked(&[2, 2]),
+        Err(LpcodecError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        encode_then_decode_lossless_verified(
+            &[1u8, 2, 3, 4],
+            Dtype::U8,
+            &[4],
+            &EncodeConfig {
+                tolerance: Tolerance::Absolute { max_error: 1.0 },
+                ..EncodeConfig::default()
+            },
+            4,
+        ),
+        Err(LpcodecError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        encode_then_decode_lossless_verified(
+            &[1u8, 2, 3, 4],
+            Dtype::U8,
+            &[4],
+            &EncodeConfig::default(),
+            3,
+        ),
+        Err(LpcodecError::ElementLimitExceeded { requested: 4, limit: 3 })
+    ));
+
+    // Verified FPU-free `Tolerance::Absolute` boundary checks (`NaN`, `±Inf`, negative `< 0` rejected;
+    // `-0.0` accepted as exact 0-tolerance; `int_step_for_max_error` exact across `u8..u64`;
+    // `ChunkDirectory` getters encapsulated; `DimPlan::contiguous_flattenings(100)` non-panicking).
+    assert!(DimPlan::contiguous_flattenings(100).is_empty());
+    for bad_err in [-1e-12, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for dt in [Dtype::I16, Dtype::F32] {
+            let bw = dt.byte_width();
+            assert!(matches!(
+                encode_array(
+                    &vec![0u8; 4 * bw],
+                    dt,
+                    &[4],
+                    &EncodeConfig {
+                        tolerance: Tolerance::Absolute { max_error: bad_err },
+                        ..EncodeConfig::default()
+                    },
+                ),
+                Err(LpcodecError::InvalidConfig(_))
+            ));
+        }
+    }
+    let neg_zero_cfg = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: -0.0 },
+        ..EncodeConfig::default()
+    };
+    let (enc_nz, _) = encode_array(&f64_bytes, Dtype::F64, &shape, &neg_zero_cfg).unwrap();
+    let dir_nz = parse_chunk_directory(&enc_nz, n).unwrap();
+    assert_eq!(dir_nz.dtype(), Dtype::F64);
+    assert_eq!(dir_nz.shape(), shape);
+    assert_eq!(dir_nz.num_elems(), n);
+    assert!(!dir_nz.sc_lens().is_empty());
+    assert_eq!(decode_array(&enc_nz, n).unwrap().data, f64_bytes);
+
+    assert_eq!(Tolerance::int_step_for_max_error(0.999, Dtype::U8), 1);
+    assert_eq!(Tolerance::int_step_for_max_error(1.0, Dtype::U8), 3);
+    assert_eq!(Tolerance::int_step_for_max_error(8.0, Dtype::U8), 15);
+    assert_eq!(Tolerance::int_step_for_max_error(127.0, Dtype::U8), 169);
+    assert_eq!(Tolerance::int_step_for_max_error(127.0, Dtype::I8), 255);
+    assert_eq!(Tolerance::int_step_for_max_error(2_147_483_647.0, Dtype::I32), u32::MAX as u64);
+    assert_eq!(Tolerance::int_step_for_max_error(1e30, Dtype::I64), u64::MAX);
+}
+
+#[test]
+fn verified_partial_decode_prefix_plan_and_gather() {
+    // 1. Multi-subchunk 3D array with nodata, non-canonical NaN, and mixed sub-chunk modes:
+    //    parse only the header+directory prefix, plan a subset of coordinates (including duplicates
+    //    and reversed order), slice ONLY the intersecting sub-chunk byte ranges, and compare
+    //    bit-for-bit against full `decode_array`.
+    let shape = [6usize, 7, 5];
+    let n: usize = shape.iter().product();
+    let mut raw = Vec::with_capacity(n * 4);
+    for z in 0..shape[0] {
+        for y in 0..shape[1] {
+            for x in 0..shape[2] {
+                let idx = (z * shape[1] + y) * shape[2] + x;
+                let bits: u32 = if z < 3 && y < 4 && x < 3 {
+                    0x7fc0_0000 // ALL_NODATA tile
+                } else if idx % 17 == 0 {
+                    0x7fc0_00ab // non-canonical NaN payload
+                } else {
+                    ((z as f32) * 1.5 - (y as f32) * 0.25 + (x as f32) * 0.1).to_bits()
+                };
+                raw.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+    }
+    let cfg = EncodeConfig {
+        subchunk_shape: Some(vec![3, 4, 3]),
+        nodata: NodataValue::FloatNaN,
+        ..EncodeConfig::default()
+    };
+    let (enc, stats) = encode_array(&raw, Dtype::F32, &shape, &cfg).unwrap();
+    assert!(stats.num_subchunks > 1);
+    let full = decode_array(&enc, n).unwrap();
+    assert_eq!(full.data, raw);
+
+    // Prefix containing ONLY header + sub-chunk directory (zero payload bytes!).
+    let full_dir = parse_chunk_directory(&enc, n).unwrap();
+    let prefix = &enc[..full_dir.data_offset()];
+    let pdir = lpcodec::parse_chunk_directory_prefix(prefix, n).unwrap();
+    assert_eq!(pdir.dtype(), full_dir.dtype());
+    assert_eq!(pdir.shape(), full_dir.shape());
+    assert_eq!(pdir.data_offset(), full_dir.data_offset());
+    assert_eq!(pdir.sc_lens(), full_dir.sc_lens());
+
+    let coords_list = [
+        [5usize, 6, 4],
+        [0, 0, 0],
+        [3, 4, 3],
+        [5, 6, 4], // duplicate
+        [2, 5, 1],
+    ];
+    let coords_flat: Vec<usize> = coords_list.iter().flat_map(|c| c.iter().copied()).collect();
+    let plan = lpcodec::plan_partial_decode(&pdir, coords_list.len(), &coords_flat).unwrap();
+    assert!(plan.tile_ids().len() < stats.num_subchunks);
+    let slices: Vec<&[u8]> = plan
+        .tile_byte_ranges()
+        .iter()
+        .map(|&(off, len)| match len {
+            Some(l) => &enc[off as usize..(off + l) as usize],
+            None => &enc[off as usize..],
+        })
+        .collect();
+    let gathered = lpcodec::gather_partial_decode(&pdir, &plan, &slices).unwrap();
+    assert_eq!(gathered.len(), coords_list.len() * 4);
+    for (r, &[z, y, x]) in coords_list.iter().enumerate() {
+        let g = (z * shape[1] + y) * shape[2] + x;
+        assert_eq!(&gathered[r * 4..(r + 1) * 4], &full.data[g * 4..(g + 1) * 4]);
+    }
+
+    // 2. Single-subchunk prefix (`sc_lens == [0]` sentinel -> open-ended `(data_offset, None)`).
+    let cfg_single = EncodeConfig {
+        subchunk_shape: Some(vec![6, 7, 5]),
+        nodata: NodataValue::FloatNaN,
+        ..EncodeConfig::default()
+    };
+    let (enc_s, stats_s) = encode_array(&raw, Dtype::F32, &shape, &cfg_single).unwrap();
+    assert_eq!(stats_s.num_subchunks, 1);
+    let full_dir_s = parse_chunk_directory(&enc_s, n).unwrap();
+    let pdir_s = lpcodec::parse_chunk_directory_prefix(&enc_s[..full_dir_s.data_offset()], n).unwrap();
+    assert_eq!(pdir_s.sc_lens(), &[0]);
+    let plan_s = lpcodec::plan_partial_decode(&pdir_s, coords_list.len(), &coords_flat).unwrap();
+    assert_eq!(plan_s.tile_byte_ranges(), &[(pdir_s.data_offset() as u64, None)]);
+    let gathered_s = lpcodec::gather_partial_decode(
+        &pdir_s,
+        &plan_s,
+        &[&enc_s[pdir_s.data_offset()..]],
+    )
+    .unwrap();
+    assert_eq!(gathered_s, gathered);
+
+    // 3. 0D scalar & empty request & out-of-bounds rejection.
+    let (enc_0d, _) = encode_array(&99i16.to_le_bytes(), Dtype::I16, &[], &EncodeConfig::default()).unwrap();
+    let dir_0d = lpcodec::parse_chunk_directory_prefix(&enc_0d, 1).unwrap();
+    let plan_0d = lpcodec::plan_partial_decode(&dir_0d, 2, &[]).unwrap();
+    let out_0d = lpcodec::gather_partial_decode(&dir_0d, &plan_0d, &[&enc_0d[dir_0d.data_offset()..]]).unwrap();
+    assert_eq!(out_0d, [99i16.to_le_bytes(), 99i16.to_le_bytes()].concat());
+
+    let plan_empty = lpcodec::plan_partial_decode(&pdir, 0, &[]).unwrap();
+    assert!(plan_empty.tile_ids().is_empty());
+    assert!(lpcodec::gather_partial_decode(&pdir, &plan_empty, &[]).unwrap().is_empty());
+
+    assert!(lpcodec::plan_partial_decode(&pdir, 1, &[6, 0, 0]).is_err());
+    assert!(lpcodec::plan_partial_decode(&pdir, 1, &[0, 0]).is_err());
 }
 
 

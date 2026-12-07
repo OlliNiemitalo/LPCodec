@@ -1,44 +1,62 @@
-#![cfg_attr(not(verus_only), allow(unused_variables, unused_imports, unused_assignments))]
+#![cfg_attr(not(verus_only), allow(unused_variables, unused_imports, unused_assignments, dead_code))]
 
 #[cfg(verus_only)]
 #[allow(unused_imports)]
 use vstd::prelude::*;
 
-pub mod bitstream;
-pub mod cascade_exec;
-pub mod cascade_proofs;
-pub mod decoder;
-pub mod dtype;
-pub mod error;
-pub mod float_map;
-pub mod framing_proof;
-pub mod layer_entropy;
-pub mod lp_decode;
-pub mod lp_encode;
-pub mod mask;
-pub mod nd;
-pub mod ols;
-pub mod order;
-pub mod predictor;
-pub mod quant;
-pub mod subexp;
-pub mod tile_proof;
+pub(crate) mod bitstream;
+pub(crate) mod cascade_exec;
+pub(crate) mod cascade_proofs;
+pub(crate) mod decoder;
+pub(crate) mod dtype;
+pub(crate) mod error;
+pub(crate) mod float_map;
+pub(crate) mod framing_proof;
+pub(crate) mod layer_entropy;
+pub(crate) mod lp_decode;
+pub(crate) mod lp_encode;
+pub(crate) mod mask;
+pub(crate) mod nd;
+pub(crate) mod ols;
+pub(crate) mod order;
+pub(crate) mod predictor;
+pub(crate) mod quant;
+pub(crate) mod subexp;
+pub(crate) mod theorem_audit;
+pub(crate) mod tile_proof;
+
+#[cfg(all(test, not(verus_only)))]
+mod unit_tests;
 
 pub use decoder::{
-    ChunkDirectory, DecodedArray, MAGIC, decode_array, decode_one_subchunk, parse_chunk_directory,
-    parse_chunk_directory_prefix,
+    ChunkDirectory, DecodedArray, MAGIC, PartialDecodePlan, decode_array, decode_one_subchunk,
+    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_partial_decode,
 };
 #[cfg(verus_only)]
-pub use decoder::spec_decode_array;
-pub use dtype::{Dtype, NodataValue};
+pub use decoder::{
+    coord_to_flat_spec, dir_tile_byte_range_spec, dir_tile_slice_spec,
+    lemma_partial_decode_matches_full_decode, lemma_prefix_dir_agrees_with_full_chunk,
+    parse_chunk_header_prefix_spec, parse_chunk_header_spec, partial_plan_matches_spec,
+    spec_decode_array,
+};
+pub use dtype::{
+    Dtype, NodataValue, int_raw_to_signed, int_signed_to_raw, read_raw_element_checked,
+    write_raw_element_checked,
+};
 pub use error::LpcodecError;
 pub use nd::{
-    Effort, EncodeConfig, EncodeStats, compute_subchunk_shape, compute_subchunk_shape_corr_aware,
-    encode_array, encode_then_decode_lossless_verified,
+    Effort, EncodeConfig, EncodeStats, encode_array, encode_then_decode_lossless_verified,
 };
 #[cfg(verus_only)]
-pub use nd::lemma_encode_decode_lossless_roundtrip;
-pub use order::{DimPlan, OrderStrategy};
+pub use nd::{
+    lemma_encode_decode_lossless_roundtrip, valid_encode_input, valid_lossless_encode_input,
+};
+pub use order::{DimPlan, OrderStrategy, compute_strides_checked};
+pub use quant::{Tolerance, bitround_buffer, bitround_raw};
+#[cfg(verus_only)]
 pub use quant::{
-    Tolerance, bitround_buffer, bitround_raw, uniform_dequantize_from_i64, uniform_quantize_to_i64,
+    abs_tol_is_valid_f64_spec, bitround_raw_spec, bitround_rel_bound_ok, float_abs_elem_ok,
+    float_abs_error_ok, float_rel_elem_ok, float_scaled_int_spec, int_abs_elem_ok,
+    int_raw_math_val_spec, int_step_from_f64_bits_spec, int_step_valid_for_dtype_spec,
 };

@@ -228,11 +228,32 @@ impl NodataValue {
         }
     }
 
+    pub open spec fn normalize_for_dtype_spec(self, dtype: Dtype) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Bits(b) => {
+                if (b & dtype.width_mask_spec()) == b {
+                    Self::Bits(b)
+                } else {
+                    Self::None
+                }
+            }
+            Self::FloatNaN => {
+                if dtype.is_float_spec() {
+                    Self::FloatNaN
+                } else {
+                    Self::None
+                }
+            }
+        }
+    }
+
     /// Normalize `NodataValue` so its wire representation matches `is_nodata_raw` on all
     /// width-masked elements (`(raw & dtype.width_mask()) == raw`).
     #[inline]
     pub const fn normalize_for_dtype(self, dtype: Dtype) -> (res: Self)
         ensures
+            res == self.normalize_for_dtype_spec(dtype),
             res.wf_for_dtype_spec(dtype),
             forall|raw: u64| #![trigger res.is_nodata_raw_spec(dtype, raw)]
                 (raw & dtype.width_mask_spec()) == raw
@@ -450,7 +471,7 @@ pub open spec fn le_bytes_to_u64_spec(bytes: Seq<u8>, dtype: Dtype, off: int) ->
 
 /// Read element `index` as raw little-endian bits in the low `dtype.bit_width()` bits of `u64`.
 #[inline]
-pub fn read_raw_element(bytes: &[u8], dtype: Dtype, index: usize) -> (res: u64)
+pub(crate) fn read_raw_element(bytes: &[u8], dtype: Dtype, index: usize) -> (res: u64)
     requires
         index * dtype.byte_width_spec() + dtype.byte_width_spec() <= bytes@.len(),
     ensures
@@ -513,7 +534,7 @@ pub fn read_raw_element(bytes: &[u8], dtype: Dtype, index: usize) -> (res: u64)
 
 /// Write element `index` from the low `dtype.bit_width()` bits of `raw` in little-endian order.
 #[inline]
-pub fn write_raw_element(bytes: &mut [u8], dtype: Dtype, index: usize, raw: u64)
+pub(crate) fn write_raw_element(bytes: &mut [u8], dtype: Dtype, index: usize, raw: u64)
     requires
         index * dtype.byte_width_spec() + dtype.byte_width_spec() <= old(bytes)@.len(),
     ensures
@@ -582,6 +603,81 @@ pub fn write_raw_element(bytes: &mut [u8], dtype: Dtype, index: usize, raw: u64)
             }
         }
     }
+}
+
+/// Bounds-checked version of `read_raw_element` (empty `requires` for safe Rust callers).
+#[inline]
+pub fn read_raw_element_checked(
+    bytes: &[u8],
+    dtype: Dtype,
+    index: usize,
+) -> (res: Result<u64, LpcodecError>)
+    ensures
+        match res {
+            Ok(v) => {
+                (index as nat) * (dtype.byte_width_spec() as nat) + (dtype.byte_width_spec() as nat) <= bytes@.len()
+                && v == le_bytes_to_u64_spec(bytes@, dtype, (index * dtype.byte_width_spec()) as int)
+                && (v & dtype.width_mask_spec()) == v
+            }
+            Err(_) => {
+                (index as nat) * (dtype.byte_width_spec() as nat) + (dtype.byte_width_spec() as nat) > bytes@.len()
+            }
+        },
+{
+    let bw = dtype.byte_width();
+    if index >= bytes.len() / bw {
+        proof {
+            assert((index as nat) * (bw as nat) + (bw as nat) > bytes@.len()) by (nonlinear_arith)
+                requires bw >= 1, (index as nat) >= bytes@.len() / (bw as nat);
+        }
+        return Err(LpcodecError::TruncatedInput);
+    }
+    proof {
+        assert((index as nat) * (bw as nat) + (bw as nat) <= bytes@.len()) by (nonlinear_arith)
+            requires bw >= 1, (index as nat) < bytes@.len() / (bw as nat);
+    }
+    Ok(read_raw_element(bytes, dtype, index))
+}
+
+/// Bounds-checked version of `write_raw_element` (empty `requires` for safe Rust callers).
+#[inline]
+pub fn write_raw_element_checked(
+    bytes: &mut [u8],
+    dtype: Dtype,
+    index: usize,
+    raw: u64,
+) -> (res: Result<(), LpcodecError>)
+    ensures
+        final(bytes)@.len() == old(bytes)@.len(),
+        match res {
+            Ok(()) => {
+                (index as nat) * (dtype.byte_width_spec() as nat) + (dtype.byte_width_spec() as nat) <= old(bytes)@.len()
+                && le_bytes_to_u64_spec(final(bytes)@, dtype, (index * dtype.byte_width_spec()) as int)
+                    == (raw & dtype.width_mask_spec())
+                && forall|k: int| 0 <= k < old(bytes)@.len()
+                    && !(index * dtype.byte_width_spec() <= k < index * dtype.byte_width_spec() + dtype.byte_width_spec())
+                    ==> final(bytes)@[k] == old(bytes)@[k]
+            }
+            Err(_) => {
+                (index as nat) * (dtype.byte_width_spec() as nat) + (dtype.byte_width_spec() as nat) > old(bytes)@.len()
+                && final(bytes)@ == old(bytes)@
+            }
+        },
+{
+    let bw = dtype.byte_width();
+    if index >= bytes.len() / bw {
+        proof {
+            assert((index as nat) * (bw as nat) + (bw as nat) > bytes@.len()) by (nonlinear_arith)
+                requires bw >= 1, (index as nat) >= bytes@.len() / (bw as nat);
+        }
+        return Err(LpcodecError::TruncatedInput);
+    }
+    proof {
+        assert((index as nat) * (bw as nat) + (bw as nat) <= bytes@.len()) by (nonlinear_arith)
+            requires bw >= 1, (index as nat) < bytes@.len() / (bw as nat);
+    }
+    write_raw_element(bytes, dtype, index, raw);
+    Ok(())
 }
 
 /// Pure mathematical product of shape dimensions `shape[0..k]`.
@@ -711,7 +807,7 @@ impl Dtype {
 
 /// Convert IEEE 754 binary16 bits to `f64` (encoder/quantizer helper; never called by core decoder).
 #[inline]
-pub fn f16_bits_to_f64(raw: u16) -> f64 {
+pub(crate) fn f16_bits_to_f64(raw: u16) -> f64 {
     let sign = (raw >> 15) as u64;
     let exp = ((raw >> 10) & 0x1F) as u32;
     let mant = (raw & 0x03FF) as u64;
@@ -734,7 +830,7 @@ pub fn f16_bits_to_f64(raw: u16) -> f64 {
 
 /// Convert `f64` to IEEE 754 binary16 bits (round-to-nearest-even; encoder/quantizer helper).
 #[inline]
-pub fn f64_to_f16_bits(v: f64) -> u16 {
+pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 63) as u16) << 15;
     let exp = ((bits >> 52) & 0x7FF) as i32;
@@ -782,13 +878,13 @@ pub fn f64_to_f16_bits(v: f64) -> u16 {
 
 /// Convert bfloat16 bits to `f64` (encoder/quantizer helper; never called by core decoder).
 #[inline]
-pub fn bf16_bits_to_f64(raw: u16) -> f64 {
+pub(crate) fn bf16_bits_to_f64(raw: u16) -> f64 {
     f32::from_bits((raw as u32) << 16) as f64
 }
 
 /// Convert `f64` to bfloat16 bits (round-to-nearest-even; encoder/quantizer helper).
 #[inline]
-pub fn f64_to_bf16_bits(v: f64) -> u16 {
+pub(crate) fn f64_to_bf16_bits(v: f64) -> u16 {
     let f = v as f32;
     let b = f.to_bits();
     if (b & 0x7F80_0000) == 0x7F80_0000 && (b & 0x007F_FFFF) != 0 {

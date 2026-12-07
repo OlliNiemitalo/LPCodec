@@ -9,20 +9,18 @@
 //!   `NodataValue::Bits`) according to `nodata_mode` (`"fill_value"`, `"nan_only"`, or `"none"`).
 //! - Exposes lossless and noise-floor-calibrated bounded-error `Tolerance` settings in JSON metadata.
 //! - Implements true sub-chunk `ArrayPartialDecoderTraits` (`partial_read: true, partial_decode: true`)
-//!   leveraging `lpcodec`'s Verus-verified `parse_chunk_directory_prefix` and `decode_one_subchunk`
-//!   so subset reads fetch and decode ONLY the intersecting ND sub-chunks.
+//!   leveraging `lpcodec`'s Verus-verified `parse_chunk_directory_prefix`, `plan_partial_decode`, and
+//!   `gather_partial_decode`: after an initial 16 KiB header-window prefix read (widening if the
+//!   directory exceeds 16 KiB), subset reads fetch and decode only the intersecting ND sub-chunks.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use lpcodec::dtype::write_raw_element;
-use lpcodec::float_map::canonical_nan_bits;
-use lpcodec::order::compute_strides;
 use lpcodec::{
     ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, NodataValue, OrderStrategy, Tolerance,
-    decode_array, decode_one_subchunk, encode_array, parse_chunk_directory_prefix,
+    decode_array, encode_array, gather_partial_decode, parse_chunk_directory_prefix,
+    plan_partial_decode,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
@@ -242,10 +240,10 @@ impl LpcodecCodec {
         if let Some(ref perm) = self.config.dim_order {
             let plan = DimPlan::from_perm(perm.clone())
                 .map_err(|e| CodecError::Other(format!("invalid dim_order: {e}")))?;
-            if plan.perm.len() != ndim {
+            if plan.perm().len() != ndim {
                 return Err(CodecError::Other(format!(
                     "dim_order length {} does not match chunk dimensionality {}",
-                    plan.perm.len(),
+                    plan.perm().len(),
                     ndim
                 )));
             }
@@ -491,7 +489,11 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
                 decoded.dtype, dtype
             )));
         }
-        let expected_shape: Vec<usize> = shape.iter().map(|d| d.get() as usize).collect();
+        let expected_shape: Vec<usize> = shape
+            .iter()
+            .map(|d| usize::try_from(d.get()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
         if decoded.shape != expected_shape {
             return Err(CodecError::Other(format!(
                 "lpcodec shape mismatch: chunk has {:?}, Zarr metadata expects {:?}",
@@ -538,8 +540,9 @@ fn fetch_chunk_directory(
     expected_dtype: Dtype,
     expected_shape: &[usize],
     options: &CodecOptions,
-) -> Result<Option<(ChunkDirectory, Vec<u64>)>, CodecError> {
-    // 16 KiB covers header + directory for up to ~8,000 sub-chunks in a single range request.
+) -> Result<Option<ChunkDirectory>, CodecError> {
+    // 16 KiB covers header + directory for up to ~8,000 sub-chunks in a single range request
+    // (for smaller chunks this initial window may also overlap early payload bytes).
     let mut prefix_len: u64 = 16_384;
     let dir = loop {
         let maybe_bytes = input_handle.partial_decode(
@@ -552,7 +555,7 @@ fn fetch_chunk_directory(
         match parse_chunk_directory_prefix(&prefix, max_elements) {
             Ok(d) => break d,
             Err(lpcodec::LpcodecError::TruncatedInput) if (prefix.len() as u64) == prefix_len => {
-                // Directory larger than current prefix window; double and retry (capped at 64 MiB).
+                // Directory larger than current prefix window; widen and retry (capped at 64 MiB).
                 prefix_len = prefix_len.saturating_mul(4);
                 if prefix_len > 64 * 1024 * 1024 {
                     return Err(CodecError::Other("lpcodec directory exceeds 64 MiB".into()));
@@ -566,40 +569,35 @@ fn fetch_chunk_directory(
         }
     };
 
-    if dir.dtype != expected_dtype {
+    if dir.dtype() != expected_dtype {
         return Err(CodecError::Other(format!(
             "lpcodec dtype mismatch: chunk has {:?}, expected {:?}",
-            dir.dtype, expected_dtype
+            dir.dtype(),
+            expected_dtype
         )));
     }
-    if dir.shape != expected_shape {
+    if dir.shape() != expected_shape {
         return Err(CodecError::Other(format!(
             "lpcodec shape mismatch: chunk has {:?}, expected {:?}",
-            dir.shape, expected_shape
+            dir.shape(),
+            expected_shape
         )));
     }
 
-    // Precompute byte start offset of every sub-chunk in the chunk stream.
-    let mut offsets = Vec::with_capacity(dir.sc_lens.len());
-    let mut cur = dir.data_offset as u64;
-    for &len in &dir.sc_lens {
-        offsets.push(cur);
-        cur = cur
-            .checked_add(len as u64)
-            .ok_or_else(|| CodecError::Other("subchunk offset overflow".into()))?;
-    }
-    Ok(Some((dir, offsets)))
+    Ok(Some(dir))
 }
 
 /// True sub-chunk partial decoder for `LPCodecD` chunks in `zarrs`.
 ///
-/// Only fetches and decodes the specific ND sub-chunks intersecting the requested `Indexer`!
+/// After the initial header-window prefix read in `fetch_chunk_directory`, delegates tile
+/// planning, intersecting sub-chunk decoding, and element gathering to `lpcodec`'s Verus-verified
+/// `plan_partial_decode` and `gather_partial_decode`.
 pub struct LpcodecPartialDecoder {
     input_handle: Arc<dyn BytesPartialDecoderTraits>,
     data_type: DataType,
     fill_value: FillValue,
     dtype: Dtype,
-    dir: Option<(ChunkDirectory, Vec<u64>)>,
+    dir: Option<ChunkDirectory>,
 }
 
 impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
@@ -613,8 +611,7 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
 
     fn size_held(&self) -> usize {
         match &self.dir {
-            Some((d, o)) => d.sc_lens.len() * std::mem::size_of::<usize>()
-                + o.len() * std::mem::size_of::<u64>(),
+            Some(d) => std::mem::size_of_val(d.sc_lens()),
             None => 0,
         }
     }
@@ -628,7 +625,7 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         indexer: &dyn Indexer,
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'_>, CodecError> {
-        let Some((ref dir, ref sc_offsets)) = self.dir else {
+        let Some(ref dir) = self.dir else {
             // Chunk does not exist in storage -> return fill values.
             return Ok(ArrayBytes::new_fill_value(
                 &self.data_type,
@@ -637,7 +634,7 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
             )?);
         };
 
-        let ndim = dir.shape.len();
+        let ndim = dir.shape().len();
         if indexer.dimensionality() != ndim {
             return Err(CodecError::Other(format!(
                 "indexer dimensionality {} != chunk dimensionality {}",
@@ -649,57 +646,41 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         let bw = self.dtype.byte_width();
         let out_elems = usize::try_from(indexer.len())
             .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
-        let out_bytes = out_elems
-            .checked_mul(bw)
-            .ok_or_else(|| CodecError::Other("partial decode output byte count overflow".into()))?;
-        let mut out_le = vec![0u8; out_bytes];
         if out_elems == 0 {
-            return Ok(ArrayBytes::from(out_le));
+            return Ok(ArrayBytes::from(Vec::<u8>::new()));
         }
 
-        let grid_strides = compute_strides(&dir.grid_dims);
-        // Group requested element indices by their owning sub-chunk flat tile index.
-        let mut tile_requests: HashMap<usize, Vec<(usize, Vec<usize>)>> = HashMap::new();
-        let mut tile_order: Vec<usize> = Vec::new();
-
-        for (out_idx, coord_u64) in indexer.iter_indices().enumerate() {
-            let mut tile_flat = 0usize;
-            let mut local_coord = Vec::with_capacity(ndim);
-            for d in 0..ndim {
-                let c = coord_u64[d] as usize;
-                if c >= dir.shape[d] {
-                    return Err(CodecError::Other(format!(
-                        "index {c} out of bounds for dim {d} len {}",
-                        dir.shape[d]
-                    )));
-                }
-                let sc_d = dir.clamped_sc[d];
-                let tc = c / sc_d;
-                let lc = c % sc_d;
-                tile_flat += tc * grid_strides[d];
-                local_coord.push(lc);
+        let coords_cap = out_elems
+            .checked_mul(ndim)
+            .ok_or_else(|| CodecError::Other("coordinate buffer length overflow".into()))?;
+        let mut coords_flat = Vec::with_capacity(coords_cap);
+        let mut count = 0usize;
+        for coord_u64 in indexer.iter_indices() {
+            if coord_u64.len() != ndim {
+                return Err(CodecError::Other(
+                    "indexer yielded coordinate with wrong dimensionality".into(),
+                ));
             }
-            tile_requests
-                .entry(tile_flat)
-                .or_insert_with(|| {
-                    tile_order.push(tile_flat);
-                    Vec::new()
-                })
-                .push((out_idx, local_coord));
+            for &c_u64 in &coord_u64 {
+                let c = usize::try_from(c_u64)
+                    .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
+                coords_flat.push(c);
+            }
+            count += 1;
+        }
+        if count != out_elems {
+            return Err(CodecError::Other(format!(
+                "indexer yielded {count} coordinates but reported len {out_elems}"
+            )));
         }
 
-        // Batch-fetch ONLY the byte ranges of the intersecting sub-chunks!
-        let byte_ranges: Vec<ByteRange> = tile_order
+        let plan = plan_partial_decode(dir, out_elems, &coords_flat)
+            .map_err(|e| CodecError::Other(format!("lpcodec partial decode plan error: {e}")))?;
+
+        let byte_ranges: Vec<ByteRange> = plan
+            .tile_byte_ranges()
             .iter()
-            .map(|&tf| {
-                let off = sc_offsets[tf];
-                let len = dir.sc_lens[tf];
-                if dir.sc_lens.len() == 1 && len == 0 {
-                    ByteRange::FromStart(off, None)
-                } else {
-                    ByteRange::FromStart(off, Some(len as u64))
-                }
-            })
+            .map(|&(off, len)| ByteRange::FromStart(off, len))
             .collect();
 
         let fetched = self
@@ -707,44 +688,9 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
             .partial_decode_many(Box::new(byte_ranges.into_iter()), options)?
             .ok_or_else(|| CodecError::Other("chunk vanished during partial decode".into()))?;
 
-        let default_nodata_bits = match dir.nodata {
-            NodataValue::Bits(b) => b,
-            NodataValue::FloatNaN => canonical_nan_bits(dir.dtype),
-            NodataValue::None => 0,
-        };
-
-        // Decode ONLY the intersecting sub-chunks and scatter requested elements.
-        for (ti, &tile_flat) in tile_order.iter().enumerate() {
-            let sc_bytes = &fetched[ti];
-            let mut clipped = vec![0usize; ndim];
-            let mut rem = tile_flat;
-            for d in (0..ndim).rev() {
-                let g = dir.grid_dims[d];
-                let tc = rem % g;
-                rem /= g;
-                let o = tc * dir.clamped_sc[d];
-                clipped[d] = (dir.shape[d] - o).min(dir.clamped_sc[d]);
-            }
-            let raw_orig = decode_one_subchunk(
-                sc_bytes,
-                &clipped,
-                &dir.plan,
-                dir.dtype,
-                dir.nodata,
-                default_nodata_bits,
-            )
-            .map_err(|e| CodecError::Other(format!("lpcodec subchunk decode error: {e}")))?;
-
-            let sc_strides = compute_strides(&clipped);
-            let reqs = &tile_requests[&tile_flat];
-            for (out_idx, local_coord) in reqs {
-                let mut local_flat = 0usize;
-                for d in 0..ndim {
-                    local_flat += local_coord[d] * sc_strides[d];
-                }
-                write_raw_element(&mut out_le, self.dtype, *out_idx, raw_orig[local_flat]);
-            }
-        }
+        let fetched_slices: Vec<&[u8]> = fetched.iter().map(|b| b.as_ref()).collect();
+        let out_le = gather_partial_decode(dir, &plan, &fetched_slices)
+            .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?;
 
         Ok(ArrayBytes::from(le_to_ne_vec(out_le, bw)))
     }

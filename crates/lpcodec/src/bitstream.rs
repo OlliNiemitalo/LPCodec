@@ -746,6 +746,95 @@ impl BitWriter {
     }
 }
 
+/// Pure spec: the `0..7` alignment padding bits from `pos` up to the next byte boundary
+/// (`8 * ((pos + 7) / 8)`) are all `0` (and fit within `bb.len()`).
+pub open spec fn align_zero_padded_spec(bb: Seq<nat>, pos: int) -> bool {
+    let rem = pos % 8;
+    if rem == 0 {
+        0 <= pos && pos <= bb.len()
+    } else {
+        let pad = (8 - rem) as nat;
+        0 <= pos && pos + (pad as int) <= bb.len() && wbits(bb, pos, pad) == 0nat
+    }
+}
+
+/// Pure spec: `pos` ends `bb` cleanly with zero `0..7` trailing padding bits in the final byte
+/// and zero extra trailing bytes (`((pos + 7) / 8) * 8 == bb.len()`).
+pub open spec fn finish_exact_spec(bb: Seq<nat>, pos: int) -> bool {
+    align_zero_padded_spec(bb, pos) && (((pos as nat) + 7) / 8) * 8 == bb.len()
+}
+
+proof fn lemma_zeros_seq_wbits_zero(bb: Seq<nat>, p: int, n: nat)
+    requires
+        0 <= p,
+        p + n <= bb.len(),
+        bb.subrange(p, p + n) =~= zeros_seq(n),
+    ensures
+        wbits(bb, p, n) == 0nat,
+    decreases n,
+{
+    if n > 0 {
+        assert(bb[p] == bb.subrange(p, p + n)[0]);
+        assert(bb[p] == 0nat);
+        assert(bb.subrange(p + 1, p + n) =~= zeros_seq((n - 1) as nat)) by {
+            assert forall|i: int| 0 <= i < n - 1 implies #[trigger] bb.subrange(p + 1, p + n)[i] == 0nat by {
+                assert(bb.subrange(p + 1, p + n)[i] == bb.subrange(p, p + n)[i + 1]);
+            };
+        };
+        lemma_zeros_seq_wbits_zero(bb, p + 1, (n - 1) as nat);
+    }
+}
+
+/// Helper lemma: any buffer produced by `BitWriter::finish()` satisfies `finish_exact_spec`
+/// (and `align_zero_padded_spec`) at `w.len()`.
+pub proof fn lemma_finish_bits_exact(bytes: Seq<u8>, w: Seq<nat>)
+    requires
+        ({
+            let pad: nat = if w.len() % 8 == 0 { 0 } else { (8 - w.len() % 8) as nat };
+            bytes_bits(bytes) =~= w + zeros_seq(pad) && bytes.len() == (w.len() + 7) / 8
+        }),
+    ensures
+        finish_exact_spec(bytes_bits(bytes), w.len() as int),
+        align_zero_padded_spec(bytes_bits(bytes), w.len() as int),
+{
+    let bb = bytes_bits(bytes);
+    lemma_bytes_bits(bytes);
+    let pos: int = w.len() as int;
+    let rem = pos % 8;
+    if rem != 0 {
+        let pad: nat = (8 - rem) as nat;
+        assert(bb.subrange(pos, pos + (pad as int)) =~= zeros_seq(pad));
+        lemma_zeros_seq_wbits_zero(bb, pos, pad);
+    }
+}
+
+/// Helper lemma: if `hdr` finishes cleanly at `pos` (`finish_exact_spec`), then any byte slice
+/// `full` starting with `hdr` satisfies `align_zero_padded_spec` at `pos`.
+pub proof fn lemma_align_zero_padded_prefix(hdr: Seq<u8>, full: Seq<u8>, pos: int)
+    requires
+        finish_exact_spec(bytes_bits(hdr), pos),
+        hdr.len() <= full.len(),
+        full.subrange(0, hdr.len() as int) =~= hdr,
+    ensures
+        align_zero_padded_spec(bytes_bits(full), pos),
+{
+    let bb_h = bytes_bits(hdr);
+    let bb_f = bytes_bits(full);
+    lemma_bytes_bits(hdr);
+    lemma_bytes_bits(full);
+    let tail = full.subrange(hdr.len() as int, full.len() as int);
+    assert(full =~= hdr + tail);
+    lemma_bytes_bits_concat(hdr, tail);
+    assert(bb_f.subrange(0, bb_h.len() as int) =~= bb_h);
+    let rem = pos % 8;
+    if rem != 0 {
+        let pad: nat = (8 - rem) as nat;
+        assert(bb_f.subrange(pos, pos + (pad as int)) =~= bb_h.subrange(pos, pos + (pad as int)));
+        lemma_wbits_subrange(bb_f, pos, pos + (pad as int), 0, pad);
+        lemma_wbits_subrange(bb_h, pos, pos + (pad as int), 0, pad);
+    }
+}
+
 /// Pure specification of `read_unary_ones_capped(bb, p, max_ones)`:
 /// returns `Some((u, next_p))` with `u <= max_ones` iff the bits starting at `p` contain a valid
 /// truncated unary prefix within `bb.len()`, and `None` iff truncated.
@@ -1257,7 +1346,7 @@ impl<'a> BitReader<'a> {
         Ok(ones)
     }
 
-    /// Align to the next byte boundary (discarding 0..7 padding bits) and return `len` bytes.
+    /// Align to the next byte boundary (requiring 0..7 zero padding bits) and return `len` bytes.
     pub fn read_aligned_bytes(&mut self, len: usize) -> (res: Result<&'a [u8], LpcodecError>)
         requires
             old(self).wf(),
@@ -1267,13 +1356,15 @@ impl<'a> BitReader<'a> {
             match res {
                 Ok(slice) => {
                     let start: nat = (old(self).pos() + 7) / 8;
-                    start + len <= old(self).data_spec().len()
+                    align_zero_padded_spec(bytes_bits(old(self).data_spec()), old(self).pos() as int)
+                        && start + len <= old(self).data_spec().len()
                         && slice@ =~= old(self).data_spec().subrange(start as int, (start + len) as int)
                         && final(self).pos() == 8 * (start + len)
                 }
                 Err(_) => {
                     let start: nat = (old(self).pos() + 7) / 8;
-                    start + len > old(self).data_spec().len()
+                    !align_zero_padded_spec(bytes_bits(old(self).data_spec()), old(self).pos() as int)
+                        || start + len > old(self).data_spec().len()
                 }
             },
     {
@@ -1292,23 +1383,25 @@ impl<'a> BitReader<'a> {
         Ok(&self.data[start..end])
     }
 
-    /// Align to the next byte boundary (discarding 0..7 padding bits) and return the byte offset.
+    /// Align to the next byte boundary, rejecting any non-zero `0..7` padding bits, and return the byte offset.
     pub fn align_to_byte_offset(&mut self) -> (res: Result<usize, LpcodecError>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).data_spec() == old(self).data_spec(),
-            res.is_ok(),
             match res {
                 Ok(off) => {
-                    off as nat == (old(self).pos() + 7) / 8
+                    align_zero_padded_spec(bytes_bits(old(self).data_spec()), old(self).pos() as int)
+                        && off as nat == (old(self).pos() + 7) / 8
                         && off <= old(self).data_spec().len()
                         && final(self).pos() == 8 * off
                 }
-                Err(_) => false,
+                Err(_) => !align_zero_padded_spec(bytes_bits(old(self).data_spec()), old(self).pos() as int),
             },
     {
+        let ghost bb = bytes_bits(self.data@);
+        proof { lemma_bytes_bits(self.data@); }
         let rem_u: usize = self.bits_read % 8;
         if rem_u != 0 {
             let pad_u: usize = 8 - rem_u;
@@ -1323,13 +1416,34 @@ impl<'a> BitReader<'a> {
                 assert(q < dlen && 8 * (q + 1) <= 8 * dlen && br + (pad as int) == 8 * (q + 1)) by (nonlinear_arith)
                     requires br == 8 * q + (rem_u as int), 1 <= rem_u <= 7, pad as int == 8 - (rem_u as int), br <= 8 * dlen;
             }
-            let _ = self.read_bits(pad)?;
+            let pad_bits = self.read_bits(pad)?;
+            if pad_bits != 0 {
+                return Err(LpcodecError::InvalidHeader("non-zero alignment padding bits"));
+            }
         }
         let off: usize = self.bits_read / 8;
         self.byte_pos = off;
         self.acc = 0;
         self.nacc = 0;
         Ok(off)
+    }
+
+    /// Require zero-padded alignment to the final byte AND zero trailing bytes (`off == data.len()`).
+    pub fn finish_exact(&mut self) -> (res: Result<(), LpcodecError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).data_spec() == old(self).data_spec(),
+            res.is_ok() <==> finish_exact_spec(bytes_bits(old(self).data_spec()), old(self).pos() as int),
+    {
+        let ghost bb = bytes_bits(self.data@);
+        proof { lemma_bytes_bits(self.data@); }
+        let off = self.align_to_byte_offset()?;
+        if off != self.data.len() {
+            return Err(LpcodecError::InvalidHeader("trailing bytes in bitstream"));
+        }
+        Ok(())
     }
 }
 

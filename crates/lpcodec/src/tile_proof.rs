@@ -1526,4 +1526,475 @@ pub proof fn lemma_bytes_eq_u64_elems_pack(
     };
 }
 
+/// Pure spec: clipped length along a single axis `f >= 1` with clamped step `1 <= s <= f` at tile coord `tc`.
+pub open spec fn clipped_1d_spec(f: usize, s: usize, tc: nat) -> nat {
+    let o = tc * (s as nat);
+    if (f as nat) - o < (s as nat) { ((f as nat) - o) as nat } else { s as nat }
+}
+
+pub open spec fn sum_clipped_1d_spec(f: usize, s: usize, k: nat) -> nat
+    decreases k,
+{
+    if k == 0 {
+        0nat
+    } else {
+        sum_clipped_1d_spec(f, s, (k - 1) as nat) + clipped_1d_spec(f, s, (k - 1) as nat)
+    }
+}
+
+proof fn lemma_sum_clipped_1d_partial(f: usize, s: usize, g: usize, k: nat)
+    requires
+        f >= 1,
+        1 <= s <= f,
+        g >= 1,
+        g as nat == ((f - 1) as nat) / (s as nat) + 1,
+        k < g as nat,
+    ensures
+        sum_clipped_1d_spec(f, s, k) == k * (s as nat),
+    decreases k,
+{
+    if k == 0 {
+        assert(0nat * (s as nat) == 0nat) by (nonlinear_arith);
+    } else {
+        lemma_sum_clipped_1d_partial(f, s, g, (k - 1) as nat);
+        let c = (k - 1) as nat;
+        assert((c + 1) <= ((f - 1) as nat) / (s as nat));
+        assert(((f - 1) as nat) / (s as nat) * (s as nat) <= (f - 1) as nat) by (nonlinear_arith)
+            requires f >= 1, s >= 1;
+        assert((c + 1) * (s as nat) <= (f - 1) as nat) by (nonlinear_arith)
+            requires (c + 1) <= ((f - 1) as nat) / (s as nat),
+                     ((f - 1) as nat) / (s as nat) * (s as nat) <= (f - 1) as nat,
+                     s >= 1;
+        assert(c * (s as nat) + (s as nat) <= (f - 1) as nat) by (nonlinear_arith)
+            requires (c + 1) * (s as nat) <= (f - 1) as nat;
+        assert(clipped_1d_spec(f, s, c) == s as nat);
+        assert(c * (s as nat) + (s as nat) == k * (s as nat)) by (nonlinear_arith)
+            requires c + 1 == k;
+    }
+}
+
+proof fn lemma_sum_clipped_1d_full(f: usize, s: usize, g: usize)
+    requires
+        f >= 1,
+        1 <= s <= f,
+        g >= 1,
+        g as nat == ((f - 1) as nat) / (s as nat) + 1,
+    ensures
+        sum_clipped_1d_spec(f, s, g as nat) == f as nat,
+{
+    lemma_sum_clipped_1d_partial(f, s, g, (g - 1) as nat);
+    let q = ((f - 1) as nat) / (s as nat);
+    assert(q == (g - 1) as nat);
+    assert(q * (s as nat) <= ((f - 1) as nat) && ((f - 1) as nat) < (q + 1) * (s as nat)) by (nonlinear_arith)
+        requires f >= 1, s >= 1, q == ((f - 1) as nat) / (s as nat);
+    assert((f as nat) - q * (s as nat) <= s as nat) by (nonlinear_arith)
+        requires q * (s as nat) <= ((f - 1) as nat), ((f - 1) as nat) < (q + 1) * (s as nat);
+    assert(clipped_1d_spec(f, s, q) == ((f as nat) - q * (s as nat)) as nat);
+}
+
+/// Pure spec: product of clipped lengths for dimensions `start..n` of suffix-flat tile index `t`.
+pub open spec fn grid_tile_clipped_prod_from(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+    t: nat,
+) -> nat
+    decreases full_shape.len() - start,
+{
+    if start < 0 || start >= full_shape.len() {
+        1nat
+    } else {
+        let tail_tiles = shape_suffix_prod(grid, start + 1);
+        let c0 = t / tail_tiles;
+        let t_tail = t % tail_tiles;
+        clipped_1d_spec(full_shape[start], clamped_sc[start], c0)
+            * grid_tile_clipped_prod_from(full_shape, grid, clamped_sc, start + 1, t_tail)
+    }
+}
+
+pub open spec fn tile_elems_sum_from(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+    count: nat,
+) -> nat
+    decreases count,
+{
+    if count == 0 {
+        0nat
+    } else {
+        tile_elems_sum_from(full_shape, grid, clamped_sc, start, (count - 1) as nat)
+            + grid_tile_clipped_prod_from(full_shape, grid, clamped_sc, start, (count - 1) as nat)
+    }
+}
+
+proof fn lemma_tile_elems_sum_block(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+    c0: nat,
+    m: nat,
+)
+    requires
+        0 <= start < full_shape.len(),
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger grid[d]] 0 <= d < grid.len() ==> grid[d] >= 1,
+        m <= shape_suffix_prod(grid, start + 1),
+    ensures
+        ({
+            let tail_tiles = shape_suffix_prod(grid, start + 1);
+            let w0 = clipped_1d_spec(full_shape[start], clamped_sc[start], c0);
+            tile_elems_sum_from(full_shape, grid, clamped_sc, start, c0 * tail_tiles + m)
+                == tile_elems_sum_from(full_shape, grid, clamped_sc, start, c0 * tail_tiles)
+                    + w0 * tile_elems_sum_from(full_shape, grid, clamped_sc, start + 1, m)
+        }),
+    decreases m,
+{
+    let tail_tiles = shape_suffix_prod(grid, start + 1);
+    let w0 = clipped_1d_spec(full_shape[start], clamped_sc[start], c0);
+    lemma_suffix_prod_pos(grid, start + 1);
+    if m == 0 {
+        assert(c0 * tail_tiles + 0nat == c0 * tail_tiles);
+        assert(w0 * 0nat == 0nat) by (nonlinear_arith);
+    } else {
+        let m1 = (m - 1) as nat;
+        lemma_tile_elems_sum_block(full_shape, grid, clamped_sc, start, c0, m1);
+        let t = c0 * tail_tiles + m1;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+            t as int,
+            tail_tiles as int,
+            c0 as int,
+            m1 as int,
+        );
+        assert(t / tail_tiles == c0);
+        assert(t % tail_tiles == m1);
+        let term_tail = grid_tile_clipped_prod_from(full_shape, grid, clamped_sc, start + 1, m1);
+        let sum_tail = tile_elems_sum_from(full_shape, grid, clamped_sc, start + 1, m1);
+        assert(w0 * (sum_tail + term_tail) == w0 * sum_tail + w0 * term_tail) by (nonlinear_arith);
+    }
+}
+
+proof fn lemma_tile_elems_sum_by_blocks(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+    k: nat,
+)
+    requires
+        0 <= start < full_shape.len(),
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger grid[d]] 0 <= d < grid.len() ==> grid[d] >= 1,
+        k <= grid[start] as nat,
+    ensures
+        tile_elems_sum_from(
+            full_shape, grid, clamped_sc, start, k * shape_suffix_prod(grid, start + 1),
+        ) == sum_clipped_1d_spec(full_shape[start], clamped_sc[start], k)
+            * tile_elems_sum_from(
+                full_shape, grid, clamped_sc, start + 1, shape_suffix_prod(grid, start + 1),
+            ),
+    decreases k,
+{
+    let tail_tiles = shape_suffix_prod(grid, start + 1);
+    let tail_sum = tile_elems_sum_from(full_shape, grid, clamped_sc, start + 1, tail_tiles);
+    if k == 0 {
+        assert(0nat * tail_tiles == 0nat) by (nonlinear_arith);
+        assert(0nat * tail_sum == 0nat) by (nonlinear_arith);
+    } else {
+        let k1 = (k - 1) as nat;
+        lemma_tile_elems_sum_by_blocks(full_shape, grid, clamped_sc, start, k1);
+        lemma_tile_elems_sum_block(full_shape, grid, clamped_sc, start, k1, tail_tiles);
+        assert(k1 * tail_tiles + tail_tiles == k * tail_tiles) by (nonlinear_arith)
+            requires k1 + 1 == k;
+        let prev_w = sum_clipped_1d_spec(full_shape[start], clamped_sc[start], k1);
+        let cur_w = clipped_1d_spec(full_shape[start], clamped_sc[start], k1);
+        assert(prev_w * tail_sum + cur_w * tail_sum == (prev_w + cur_w) * tail_sum) by (nonlinear_arith);
+    }
+}
+
+proof fn lemma_tile_elems_sum_from_eq_suffix_prod(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+)
+    requires
+        0 <= start <= full_shape.len(),
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger full_shape[d]] 0 <= d < full_shape.len() ==> (
+            full_shape[d] >= 1
+            && 1 <= clamped_sc[d] <= full_shape[d]
+            && grid[d] >= 1
+            && grid[d] as nat == ((full_shape[d] - 1) as nat) / (clamped_sc[d] as nat) + 1
+        ),
+    ensures
+        tile_elems_sum_from(
+            full_shape, grid, clamped_sc, start, shape_suffix_prod(grid, start),
+        ) == shape_suffix_prod(full_shape, start),
+    decreases full_shape.len() - start,
+{
+    if start == full_shape.len() {
+        assert(shape_suffix_prod(grid, start) == 1nat);
+        assert(tile_elems_sum_from(full_shape, grid, clamped_sc, start, 0nat) == 0nat);
+        assert(grid_tile_clipped_prod_from(full_shape, grid, clamped_sc, start, 0nat) == 1nat);
+        assert(tile_elems_sum_from(full_shape, grid, clamped_sc, start, 1nat) == 1nat);
+    } else {
+        assert(full_shape[start] >= 1 || full_shape[start] == 0);
+        lemma_tile_elems_sum_from_eq_suffix_prod(full_shape, grid, clamped_sc, start + 1);
+        assert forall|d: int| #![trigger grid[d]] 0 <= d < grid.len() implies grid[d] >= 1 by {
+            assert(full_shape[d] >= 1 || full_shape[d] == 0);
+        };
+        lemma_tile_elems_sum_by_blocks(full_shape, grid, clamped_sc, start, grid[start] as nat);
+        lemma_sum_clipped_1d_full(full_shape[start], clamped_sc[start], grid[start]);
+    }
+}
+
+/// Pure spec: prefix sum of element counts of tiles `0..count`.
+pub open spec fn tile_elems_prefix_sum_spec(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    count: nat,
+) -> nat
+    decreases count,
+{
+    if count == 0 {
+        0nat
+    } else {
+        tile_elems_prefix_sum_spec(full_shape, grid, clamped_sc, (count - 1) as nat)
+            + shape_suffix_prod(grid_tile_clipped_spec(full_shape, grid, clamped_sc, (count - 1) as nat), 0)
+    }
+}
+
+proof fn lemma_coord_at_mod_suffix(
+    grid: Seq<usize>,
+    start: int,
+    d: int,
+    t: nat,
+)
+    requires
+        0 <= start < d < grid.len(),
+        forall|k: int| #![trigger grid[k]] 0 <= k < grid.len() ==> grid[k] >= 1,
+    ensures
+        coord_at(t % shape_suffix_prod(grid, start + 1), grid, d) == coord_at(t, grid, d),
+{
+    lemma_suffix_prod_pos(grid, start + 1);
+    lemma_suffix_prod_pos(grid, d + 1);
+    let tail = shape_suffix_prod(grid, start + 1);
+    let sd = shape_suffix_prod(grid, d + 1);
+    let gd = grid[d] as nat;
+    let div = gd * sd;
+    assert(div == shape_suffix_prod(grid, d));
+    // Prove tail is a multiple of div by induction on d - (start + 1).
+    lemma_suffix_prod_div_by_tail(grid, start + 1, d);
+    let mult = tail / div;
+    assert(tail == mult * div);
+    let q0 = t / tail;
+    let r0 = t % tail;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(t as int, tail as int);
+    assert(t == q0 * tail + r0) by (nonlinear_arith)
+        requires t as int == (tail as int) * (q0 as int) + (r0 as int);
+    let q_r = r0 / sd;
+    let rem_r = r0 % sd;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(r0 as int, sd as int);
+    assert(r0 == q_r * sd + rem_r && rem_r < sd) by (nonlinear_arith)
+        requires r0 as int == (sd as int) * (q_r as int) + (rem_r as int), sd >= 1, rem_r == r0 % sd;
+    assert(t == (q0 * mult * gd + q_r) * sd + rem_r) by (nonlinear_arith)
+        requires t == q0 * tail + r0, tail == mult * div, div == gd * sd, r0 == q_r * sd + rem_r;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        t as int,
+        sd as int,
+        (q0 * mult * gd + q_r) as int,
+        rem_r as int,
+    );
+    assert(t / sd == q0 * mult * gd + q_r);
+    let qq = q_r / gd;
+    let qr = q_r % gd;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(q_r as int, gd as int);
+    assert(q_r == qq * gd + qr && qr < gd) by (nonlinear_arith)
+        requires q_r as int == (gd as int) * (qq as int) + (qr as int), gd >= 1, qr == q_r % gd;
+    assert(t / sd == (q0 * mult + qq) * gd + qr) by (nonlinear_arith)
+        requires t / sd == q0 * mult * gd + q_r, q_r == qq * gd + qr;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        (t / sd) as int,
+        gd as int,
+        (q0 * mult + qq) as int,
+        qr as int,
+    );
+    assert((t / sd) % gd == qr);
+    assert((r0 / sd) % gd == qr);
+}
+
+proof fn lemma_suffix_prod_div_by_tail(grid: Seq<usize>, a: int, k: int)
+    requires
+        0 <= a <= k < grid.len(),
+        forall|i: int| #![trigger grid[i]] 0 <= i < grid.len() ==> grid[i] >= 1,
+    ensures
+        shape_suffix_prod(grid, k) >= 1,
+        shape_suffix_prod(grid, a) == (shape_suffix_prod(grid, a) / shape_suffix_prod(grid, k)) * shape_suffix_prod(grid, k),
+    decreases k - a,
+{
+    lemma_suffix_prod_pos(grid, k);
+    let div = shape_suffix_prod(grid, k);
+    if a == k {
+        assert(div as int == 1int * (div as int) + 0int) by (nonlinear_arith);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(div as int, div as int, 1, 0);
+        assert(1nat * div == div) by (nonlinear_arith);
+    } else {
+        lemma_suffix_prod_div_by_tail(grid, a + 1, k);
+        let q = shape_suffix_prod(grid, a + 1) / div;
+        let ga = grid[a] as nat;
+        assert(shape_suffix_prod(grid, a) == (ga * q) * div) by (nonlinear_arith)
+            requires shape_suffix_prod(grid, a) == ga * shape_suffix_prod(grid, a + 1),
+                     shape_suffix_prod(grid, a + 1) == q * div;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+            shape_suffix_prod(grid, a) as int,
+            div as int,
+            (ga * q) as int,
+            0,
+        );
+    }
+}
+
+proof fn lemma_clipped_prod_from_eq_spec(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    start: int,
+    t: nat,
+    si: nat,
+)
+    requires
+        0 <= start <= full_shape.len(),
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger full_shape[d]] 0 <= d < full_shape.len() ==> (
+            full_shape[d] >= 1
+            && 1 <= clamped_sc[d] <= full_shape[d]
+            && grid[d] >= 1
+            && ((grid[d] - 1) as nat) * (clamped_sc[d] as nat) < (full_shape[d] as nat)
+        ),
+        t < shape_suffix_prod(grid, start),
+        si < shape_suffix_prod(grid, 0),
+        forall|d: int| start <= d < full_shape.len() ==> #[trigger] coord_at(t, grid, d) == coord_at(si, grid, d),
+    ensures
+        grid_tile_clipped_prod_from(full_shape, grid, clamped_sc, start, t)
+            == shape_suffix_prod(grid_tile_clipped_spec(full_shape, grid, clamped_sc, si), start),
+    decreases full_shape.len() - start,
+{
+    if start < full_shape.len() {
+        assert(full_shape[start] >= 1 || full_shape[start] == 0);
+        assert forall|k: int| #![trigger grid[k]] 0 <= k < grid.len() implies grid[k] >= 1 by {
+            assert(full_shape[k] >= 1 || full_shape[k] == 0);
+        };
+        lemma_suffix_prod_pos(grid, start + 1);
+        let tail_tiles = shape_suffix_prod(grid, start + 1);
+        let c0 = t / tail_tiles;
+        let t_tail = t % tail_tiles;
+        assert(c0 < grid[start] as nat) by (nonlinear_arith)
+            requires t < (grid[start] as nat) * tail_tiles, tail_tiles >= 1, c0 == t / tail_tiles;
+        vstd::arithmetic::div_mod::lemma_small_mod(c0, grid[start] as nat);
+        assert(coord_at(t, grid, start) == c0);
+        assert(coord_at(si, grid, start) == c0);
+        lemma_tile_origin_clipped_at(full_shape, grid, clamped_sc, si, start);
+        assert(grid_tile_clipped_spec(full_shape, grid, clamped_sc, si)[start] as nat
+            == clipped_1d_spec(full_shape[start], clamped_sc[start], c0));
+        assert forall|d: int| start + 1 <= d < full_shape.len() implies
+            #[trigger] coord_at(t_tail, grid, d) == coord_at(si, grid, d)
+        by {
+            lemma_coord_at_mod_suffix(grid, start, d, t);
+            assert(coord_at(t_tail, grid, d) == coord_at(t, grid, d));
+        };
+        lemma_clipped_prod_from_eq_spec(full_shape, grid, clamped_sc, start + 1, t_tail, si);
+    }
+}
+
+proof fn lemma_tile_elems_prefix_eq_sum_from(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+    count: nat,
+)
+    requires
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger full_shape[d]] 0 <= d < full_shape.len() ==> (
+            full_shape[d] >= 1
+            && 1 <= clamped_sc[d] <= full_shape[d]
+            && grid[d] >= 1
+            && ((grid[d] - 1) as nat) * (clamped_sc[d] as nat) < (full_shape[d] as nat)
+        ),
+        count <= shape_suffix_prod(grid, 0),
+    ensures
+        tile_elems_prefix_sum_spec(full_shape, grid, clamped_sc, count)
+            == tile_elems_sum_from(full_shape, grid, clamped_sc, 0, count),
+    decreases count,
+{
+    if count > 0 {
+        lemma_tile_elems_prefix_eq_sum_from(full_shape, grid, clamped_sc, (count - 1) as nat);
+        lemma_clipped_prod_from_eq_spec(full_shape, grid, clamped_sc, 0, (count - 1) as nat, (count - 1) as nat);
+    }
+}
+
+/// **THEOREM (Tile Partition Element Count Sum)**:
+/// Summing the clipped element counts across all `prod(grid)` tiles equals `prod(full_shape)`!
+pub proof fn lemma_tile_elems_sum_eq_total(
+    full_shape: Seq<usize>,
+    grid: Seq<usize>,
+    clamped_sc: Seq<usize>,
+)
+    requires
+        grid.len() == full_shape.len(),
+        clamped_sc.len() == full_shape.len(),
+        forall|d: int| #![trigger full_shape[d]] 0 <= d < full_shape.len() ==> (
+            full_shape[d] >= 1
+            && 1 <= clamped_sc[d] <= full_shape[d]
+            && grid[d] >= 1
+            && grid[d] as nat == ((full_shape[d] - 1) as nat) / (clamped_sc[d] as nat) + 1
+            && ((grid[d] - 1) as nat) * (clamped_sc[d] as nat) < (full_shape[d] as nat)
+        ),
+    ensures
+        tile_elems_prefix_sum_spec(full_shape, grid, clamped_sc, shape_suffix_prod(grid, 0))
+            == shape_suffix_prod(full_shape, 0),
+{
+    lemma_tile_elems_prefix_eq_sum_from(full_shape, grid, clamped_sc, shape_suffix_prod(grid, 0));
+    lemma_tile_elems_sum_from_eq_suffix_prod(full_shape, grid, clamped_sc, 0);
+}
+
+/// **THEOREM**: Every non-empty tile grid has `grid_tile_count <= num_elems`.
+pub proof fn lemma_grid_tile_count_le_shape_prod(
+    full_shape: Seq<usize>,
+    sc_shape: Seq<usize>,
+    k: int,
+)
+    requires
+        0 <= k <= full_shape.len(),
+        sc_shape.len() == full_shape.len(),
+        forall|d: int| 0 <= d < k ==> #[trigger] full_shape[d] >= 1,
+    ensures
+        crate::decoder::grid_tile_count_spec(full_shape, sc_shape, k) <= shape_prod_spec(full_shape, k),
+    decreases k,
+{
+    if k > 0 {
+        lemma_grid_tile_count_le_shape_prod(full_shape, sc_shape, k - 1);
+        let f = full_shape[k - 1];
+        let s0 = sc_shape[k - 1];
+        let s1 = if s0 < 1 { 1usize } else { s0 };
+        let s = if s1 > f { f } else { s1 };
+        let g = ((f - 1) as nat) / (s as nat) + 1;
+        assert(g <= f as nat) by (nonlinear_arith)
+            requires f >= 1, s >= 1, g == ((f - 1) as nat) / (s as nat) + 1;
+        let prev_g = crate::decoder::grid_tile_count_spec(full_shape, sc_shape, k - 1);
+        let prev_p = shape_prod_spec(full_shape, k - 1);
+        assert(prev_g * g <= prev_p * (f as nat)) by (nonlinear_arith)
+            requires prev_g <= prev_p, g <= f as nat;
+    }
+}
+
 } // verus!

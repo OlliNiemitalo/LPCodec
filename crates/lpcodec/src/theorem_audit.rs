@@ -1,0 +1,1602 @@
+//! Independent end-to-end Verus theorem sentinels (`theorem_audit.rs`).
+//!
+//! When held fixed alongside CI (`scripts/verify_verus_report.py`) and code review, this module
+//! independently checks five contract properties against ONLY the public entry points:
+//! 1. `audit_e2e_lossless`: `encode_array(...).unwrap()` and `decode_array(...).unwrap()` both
+//!    succeed across the independently specified input domain, satisfy the worst-case size bounds,
+//!    and recover `data` bit-for-bit.
+//! 2. `audit_e2e_relative`: `encode_array(...).unwrap()` and `decode_array(...).unwrap()` both
+//!    succeed for all float dtypes and all `keepbits: u32`, preserving `nodata`/`NaN`/`±Inf`/`±0.0`
+//!    bit-exact and satisfying the direct scaled-real relative inequality
+//!    `|x_hat - x| * (2^(keepbits + 1) + 1) <= |x|` without referencing `quant::float_rel_elem_ok`.
+//! 3. `audit_e2e_int_absolute`: `encode_array(...).unwrap()` and `decode_array(...).unwrap()` both
+//!    succeed for all integer dtypes and all finite `max_error >= 0.0` (including `-0.0`),
+//!    preserving `nodata` and `0 -> 0` exact and satisfying `|v_hat - v| <= max_error`.
+//! 4. `audit_e2e_float_absolute`: `encode_array(...).unwrap()` and `decode_array(...).unwrap()` both
+//!    succeed for all float dtypes and all finite `max_error >= 0.0` (including `-0.0`),
+//!    preserving `nodata`/`NaN`/`±Inf` bit-exact and satisfying `|x_hat - x| <= max_error`.
+//! 5. `audit_corrupt_input_decoder_no_panic`: calls all four public decoder entry points
+//!    (`decode_array`, `parse_chunk_directory`, `parse_chunk_directory_prefix`, `decode_one_subchunk`)
+//!    with **zero `requires` preconditions** (`requires: true`), verifying total panic-freedom,
+//!    overflow/bounds safety, loop termination, layout caps, and `spec_decode_array` equivalence
+//!    for arbitrary / corrupt input bytes and parameters.
+//!
+//! All domain predicates, element unpackers, integer/IEEE-754 mathematical value interpretations,
+//! and error inequalities in the sentinel `requires`/`ensures` clauses below are defined locally
+//! in this file (`audit_*`) rather than importing `nd::valid_encode_input` or `quant::*_elem_ok`.
+
+use crate::decoder::{
+    ChunkDirectory, DecodedArray, PartialDecodePlan, decode_array, decode_one_subchunk,
+    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_partial_decode,
+};
+use crate::dtype::{Dtype, NodataValue};
+use crate::error::LpcodecError;
+use crate::nd::{EncodeConfig, EncodeStats, encode_array};
+use crate::order::{DimPlan, OrderStrategy};
+use crate::quant::Tolerance;
+use vstd::prelude::*;
+
+verus! {
+
+// =========================================================================
+// Independent local specification definitions (`audit_*`)
+// =========================================================================
+
+pub open spec fn audit_byte_width(dtype: Dtype) -> nat {
+    match dtype {
+        Dtype::I8 | Dtype::U8 => 1,
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => 2,
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => 4,
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => 8,
+    }
+}
+
+pub open spec fn audit_width_mask(dtype: Dtype) -> u64 {
+    match dtype {
+        Dtype::I8 | Dtype::U8 => 0xFFu64,
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => 0xFFFFu64,
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => 0xFFFF_FFFFu64,
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => 0xFFFF_FFFF_FFFF_FFFFu64,
+    }
+}
+
+pub open spec fn audit_is_float(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32 | Dtype::F64)
+}
+
+pub open spec fn audit_shape_prod(shape: Seq<usize>) -> nat
+    decreases shape.len(),
+{
+    if shape.len() == 0 {
+        1nat
+    } else {
+        audit_shape_prod(shape.drop_last()) * (shape.last() as nat)
+    }
+}
+
+pub open spec fn audit_coord_to_flat(coord: Seq<usize>, shape: Seq<usize>) -> nat
+    decreases shape.len(),
+{
+    if shape.len() == 0 {
+        0nat
+    } else {
+        audit_coord_to_flat(coord.drop_last(), shape.drop_last()) * (shape.last() as nat)
+            + (coord.last() as nat)
+    }
+}
+
+pub open spec fn audit_usize_sum(xs: Seq<usize>) -> nat
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        0nat
+    } else {
+        (xs[0] as nat) + audit_usize_sum(xs.subrange(1, xs.len() as int))
+    }
+}
+
+pub open spec fn audit_dim_plan_valid(plan: DimPlan, ndim: nat) -> bool {
+    let p = plan.perm_spec();
+    let g = plan.groups_spec();
+    p.len() == ndim
+        && (forall|i: int| 0 <= i < p.len() ==> p[i] < ndim)
+        && (forall|i: int, j: int| 0 <= i < p.len() && 0 <= j < p.len() && i != j ==> p[i] != p[j])
+        && (ndim == 0 ==> g.len() == 0)
+        && (forall|i: int| 0 <= i < g.len() ==> g[i] >= 1)
+        && audit_usize_sum(g) == ndim
+}
+
+/// Independent characterization of the promised `encode_array` shape, byte-length, subchunk-shape,
+/// and axis-plan domain (never referencing `nd::valid_encode_input` or `nd::valid_lossless_encode_input`).
+pub open spec fn audit_encode_shape_domain(
+    data: Seq<u8>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    config: EncodeConfig,
+) -> bool {
+    let ndim = shape.len();
+    let num_elems = audit_shape_prod(shape);
+    let bw = audit_byte_width(dtype);
+    ndim <= 15
+        && (forall|d: int| #![trigger shape[d]] 0 <= d < ndim ==> shape[d] <= u32::MAX as usize)
+        && data.len() == num_elems * bw
+        && data.len() <= (usize::MAX / 16) as nat
+        && data.len() < u32::MAX as nat
+        && 153 + 5 * num_elems + data.len() <= (usize::MAX / 8) as nat
+        && match config.subchunk_shape {
+            None => true,
+            Some(sc) => sc@.len() == ndim
+                && forall|d: int| #![trigger sc@[d]] 0 <= d < ndim ==> (
+                    sc@[d] <= u32::MAX as usize
+                    && (num_elems > 0 ==> sc@[d] >= 1)
+                ),
+        }
+        && match config.order_strategy {
+            OrderStrategy::Fixed(p) => audit_dim_plan_valid(p, ndim),
+            OrderStrategy::GreedyCorr | OrderStrategy::GreedyForward | OrderStrategy::Exhaustive => true,
+        }
+}
+
+pub open spec fn audit_f64_nonneg_finite(x: f64) -> bool {
+    let abs_b = vstd::float::FloatBitsProperties::to_bits_abs_spec(&x);
+    let neg = vstd::float::FloatBitsProperties::is_sign_negative_spec(&x);
+    abs_b < 0x7ff0_0000_0000_0000u64 && (!neg || abs_b == 0u64)
+}
+
+pub open spec fn audit_le_elem_u64(bytes: Seq<u8>, dtype: Dtype, idx: int) -> u64 {
+    let off = idx * (audit_byte_width(dtype) as int);
+    match dtype {
+        Dtype::I8 | Dtype::U8 => bytes[off] as u64,
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => {
+            (bytes[off] as u64) | ((bytes[off + 1] as u64) << 8u64)
+        }
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => {
+            (bytes[off] as u64)
+                | ((bytes[off + 1] as u64) << 8u64)
+                | ((bytes[off + 2] as u64) << 16u64)
+                | ((bytes[off + 3] as u64) << 24u64)
+        }
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => {
+            (bytes[off] as u64)
+                | ((bytes[off + 1] as u64) << 8u64)
+                | ((bytes[off + 2] as u64) << 16u64)
+                | ((bytes[off + 3] as u64) << 24u64)
+                | ((bytes[off + 4] as u64) << 32u64)
+                | ((bytes[off + 5] as u64) << 40u64)
+                | ((bytes[off + 6] as u64) << 48u64)
+                | ((bytes[off + 7] as u64) << 56u64)
+        }
+    }
+}
+
+pub open spec fn audit_is_nodata(dtype: Dtype, nodata: NodataValue, raw: u64) -> bool {
+    match nodata {
+        NodataValue::None => false,
+        NodataValue::Bits(b) => (b & audit_width_mask(dtype)) == b && raw == b,
+        NodataValue::FloatNaN => match dtype {
+            Dtype::F16 => (raw & 0x7C00u64) == 0x7C00u64 && (raw & 0x03FFu64) != 0u64,
+            Dtype::BF16 => (raw & 0x7F80u64) == 0x7F80u64 && (raw & 0x007Fu64) != 0u64,
+            Dtype::F32 => (raw & 0x7F80_0000u64) == 0x7F80_0000u64 && (raw & 0x007F_FFFFu64) != 0u64,
+            Dtype::F64 => {
+                (raw & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64
+                    && (raw & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+            }
+            _ => false,
+        },
+    }
+}
+
+pub open spec fn audit_int_val(dtype: Dtype, raw: u64) -> int {
+    match dtype {
+        Dtype::U8 => (raw & 0xFFu64) as int,
+        Dtype::U16 => (raw & 0xFFFFu64) as int,
+        Dtype::U32 => (raw & 0xFFFF_FFFFu64) as int,
+        Dtype::U64 => raw as int,
+        Dtype::I8 => {
+            if (raw & 0x80u64) == 0u64 {
+                (raw & 0x7Fu64) as int
+            } else {
+                ((raw & 0x7Fu64) as int) - 128
+            }
+        }
+        Dtype::I16 => {
+            if (raw & 0x8000u64) == 0u64 {
+                (raw & 0x7FFFu64) as int
+            } else {
+                ((raw & 0x7FFFu64) as int) - 32768
+            }
+        }
+        Dtype::I32 => {
+            if (raw & 0x8000_0000u64) == 0u64 {
+                (raw & 0x7FFF_FFFFu64) as int
+            } else {
+                ((raw & 0x7FFF_FFFFu64) as int) - 2147483648
+            }
+        }
+        Dtype::I64 => {
+            if (raw & 0x8000_0000_0000_0000u64) == 0u64 {
+                (raw & 0x7FFF_FFFF_FFFF_FFFFu64) as int
+            } else {
+                ((raw & 0x7FFF_FFFF_FFFF_FFFFu64) as int) - 0x8000_0000_0000_0000int
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub open spec fn audit_float_neg(dtype: Dtype, raw: u64) -> bool {
+    match dtype {
+        Dtype::F16 | Dtype::BF16 => (raw & 0x8000u64) != 0u64,
+        Dtype::F32 => (raw & 0x8000_0000u64) != 0u64,
+        Dtype::F64 => (raw & 0x8000_0000_0000_0000u64) != 0u64,
+        _ => false,
+    }
+}
+
+pub open spec fn audit_float_is_finite(dtype: Dtype, raw: u64) -> bool {
+    match dtype {
+        Dtype::F16 => ((raw >> 10u32) & 0x1Fu64) < 0x1Fu64,
+        Dtype::BF16 => ((raw >> 7u32) & 0xFFu64) < 0xFFu64,
+        Dtype::F32 => ((raw >> 23u32) & 0xFFu64) < 0xFFu64,
+        Dtype::F64 => ((raw >> 52u32) & 0x7FFu64) < 0x7FFu64,
+        _ => false,
+    }
+}
+
+pub open spec fn audit_float_is_zero(dtype: Dtype, raw: u64) -> bool {
+    match dtype {
+        Dtype::F16 | Dtype::BF16 => (raw & 0x7FFFu64) == 0u64,
+        Dtype::F32 => (raw & 0x7FFF_FFFFu64) == 0u64,
+        Dtype::F64 => (raw & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64,
+        _ => false,
+    }
+}
+
+/// Independent IEEE-754 exact real value scaled by `2^1074` across `F16`, `BF16`, `F32`, and `F64`.
+pub open spec fn audit_float_val_1074(dtype: Dtype, raw: u64) -> int {
+    let neg = audit_float_neg(dtype, raw);
+    let (sig, sh): (nat, nat) = match dtype {
+        Dtype::F16 => {
+            let e = (raw >> 10u32) & 0x1Fu64;
+            let m = (raw & 0x3FFu64) as nat;
+            if e == 0u64 {
+                (m, 1050nat)
+            } else {
+                (vstd::arithmetic::power2::pow2(10nat) + m, 1050nat + ((e - 1) as nat))
+            }
+        }
+        Dtype::BF16 => {
+            let e = (raw >> 7u32) & 0xFFu64;
+            let m = (raw & 0x7Fu64) as nat;
+            if e == 0u64 {
+                (m, 941nat)
+            } else {
+                (vstd::arithmetic::power2::pow2(7nat) + m, 941nat + ((e - 1) as nat))
+            }
+        }
+        Dtype::F32 => {
+            let e = (raw >> 23u32) & 0xFFu64;
+            let m = (raw & 0x7F_FFFFu64) as nat;
+            if e == 0u64 {
+                (m, 925nat)
+            } else {
+                (vstd::arithmetic::power2::pow2(23nat) + m, 925nat + ((e - 1) as nat))
+            }
+        }
+        Dtype::F64 => {
+            let e = (raw >> 52u32) & 0x7FFu64;
+            let m = (raw & 0x000F_FFFF_FFFF_FFFFu64) as nat;
+            if e == 0u64 {
+                (m, 0nat)
+            } else {
+                (vstd::arithmetic::power2::pow2(52nat) + m, (e - 1) as nat)
+            }
+        }
+        _ => (0nat, 0nat),
+    };
+    let mag: int = (sig * vstd::arithmetic::power2::pow2(sh)) as int;
+    if neg { -mag } else { mag }
+}
+
+// =========================================================================
+// Internal bridge lemmas (used only inside proof bodies, never in contracts)
+// =========================================================================
+
+proof fn lemma_audit_shape_prod_eq(shape: Seq<usize>, k: int)
+    requires
+        0 <= k <= shape.len(),
+    ensures
+        audit_shape_prod(shape.subrange(0, k)) == crate::dtype::shape_prod_spec(shape, k),
+    decreases k,
+{
+    if k == 0 {
+        assert(shape.subrange(0, 0).len() == 0);
+    } else {
+        let sub_k = shape.subrange(0, k);
+        assert(sub_k.len() == k);
+        assert(sub_k.drop_last() =~= shape.subrange(0, k - 1));
+        assert(sub_k.last() == shape[k - 1]);
+        lemma_audit_shape_prod_eq(shape, k - 1);
+    }
+}
+
+proof fn lemma_audit_usize_sum_eq(groups: Seq<usize>, start: int)
+    requires
+        0 <= start <= groups.len(),
+    ensures
+        audit_usize_sum(groups.subrange(start, groups.len() as int))
+            == crate::order::groups_sum(groups, start),
+    decreases groups.len() - start,
+{
+    let sub = groups.subrange(start, groups.len() as int);
+    if start == groups.len() {
+        assert(sub.len() == 0);
+    } else {
+        assert(sub.len() == groups.len() - start);
+        assert(sub[0] == groups[start]);
+        assert(sub.subrange(1, sub.len() as int) =~= groups.subrange(start + 1, groups.len() as int));
+        lemma_audit_usize_sum_eq(groups, start + 1);
+    }
+}
+
+proof fn lemma_audit_domain_implies_valid_encode_input(
+    data: Seq<u8>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    config: EncodeConfig,
+)
+    requires
+        audit_encode_shape_domain(data, dtype, shape, config),
+    ensures
+        audit_byte_width(dtype) == dtype.byte_width_spec() as nat,
+        audit_shape_prod(shape) == crate::dtype::shape_prod_spec(shape, shape.len() as int),
+        crate::nd::valid_encode_input_shape_spec(data, dtype, shape, config),
+{
+    assert(shape.subrange(0, shape.len() as int) =~= shape);
+    lemma_audit_shape_prod_eq(shape, shape.len() as int);
+    if let OrderStrategy::Fixed(p) = config.order_strategy {
+        let g = p.groups_spec();
+        assert(g.subrange(0, g.len() as int) =~= g);
+        lemma_audit_usize_sum_eq(g, 0);
+    }
+}
+
+proof fn lemma_audit_int_val_eq(dtype: Dtype, raw: u64)
+    requires
+        !audit_is_float(dtype),
+    ensures
+        audit_int_val(dtype, raw) == crate::quant::int_raw_math_val_spec(dtype, raw),
+{
+    match dtype {
+        Dtype::U8 | Dtype::U16 | Dtype::U32 => {
+            assert(audit_int_val(dtype, raw) == crate::quant::int_raw_math_val_spec(dtype, raw));
+        }
+        Dtype::U64 => {
+            assert((raw & 0xFFFF_FFFF_FFFF_FFFFu64) == raw) by (bit_vector);
+            assert(audit_int_val(dtype, raw) == crate::quant::int_raw_math_val_spec(dtype, raw));
+        }
+        Dtype::I8 => {
+            if (raw & 0x80u64) == 0u64 {
+                assert((raw & 0x7Fu64) < 128u64
+                    && ((raw as u8) as i8 as i64) == ((raw & 0x7Fu64) as i64))
+                    by (bit_vector)
+                    requires (raw & 0x80u64) == 0u64;
+            } else {
+                let mag: u64 = sub(128u64, raw & 0x7Fu64);
+                assert((raw & 0x7Fu64) < 128u64 && 1u64 <= mag && mag <= 128u64
+                    && ((raw & 0x7Fu64) as u128) + (mag as u128) == 128
+                    && (((raw as u8) as i8 as i64) as i128) + (mag as i128) == 0)
+                    by (bit_vector)
+                    requires (raw & 0x80u64) != 0u64, mag == sub(128u64, raw & 0x7Fu64);
+            }
+        }
+        Dtype::I16 => {
+            if (raw & 0x8000u64) == 0u64 {
+                assert((raw & 0x7FFFu64) < 32768u64
+                    && ((raw as u16) as i16 as i64) == ((raw & 0x7FFFu64) as i64))
+                    by (bit_vector)
+                    requires (raw & 0x8000u64) == 0u64;
+            } else {
+                let mag: u64 = sub(32768u64, raw & 0x7FFFu64);
+                assert((raw & 0x7FFFu64) < 32768u64 && 1u64 <= mag && mag <= 32768u64
+                    && ((raw & 0x7FFFu64) as u128) + (mag as u128) == 32768
+                    && (((raw as u16) as i16 as i64) as i128) + (mag as i128) == 0)
+                    by (bit_vector)
+                    requires (raw & 0x8000u64) != 0u64, mag == sub(32768u64, raw & 0x7FFFu64);
+            }
+        }
+        Dtype::I32 => {
+            if (raw & 0x8000_0000u64) == 0u64 {
+                assert((raw & 0x7FFF_FFFFu64) < 0x8000_0000u64
+                    && ((raw as u32) as i32 as i64) == ((raw & 0x7FFF_FFFFu64) as i64))
+                    by (bit_vector)
+                    requires (raw & 0x8000_0000u64) == 0u64;
+            } else {
+                let mag: u64 = sub(0x8000_0000u64, raw & 0x7FFF_FFFFu64);
+                assert((raw & 0x7FFF_FFFFu64) < 0x8000_0000u64 && 1u64 <= mag && mag <= 0x8000_0000u64
+                    && ((raw & 0x7FFF_FFFFu64) as u128) + (mag as u128) == 0x8000_0000
+                    && (((raw as u32) as i32 as i64) as i128) + (mag as i128) == 0)
+                    by (bit_vector)
+                    requires (raw & 0x8000_0000u64) != 0u64, mag == sub(0x8000_0000u64, raw & 0x7FFF_FFFFu64);
+            }
+        }
+        Dtype::I64 => {
+            if (raw & 0x8000_0000_0000_0000u64) == 0u64 {
+                assert((raw & 0x7FFF_FFFF_FFFF_FFFFu64) < 0x8000_0000_0000_0000u64
+                    && (raw as i64) == ((raw & 0x7FFF_FFFF_FFFF_FFFFu64) as i64))
+                    by (bit_vector)
+                    requires (raw & 0x8000_0000_0000_0000u64) == 0u64;
+            } else {
+                let mag: u64 = sub(0x8000_0000_0000_0000u64, raw & 0x7FFF_FFFF_FFFF_FFFFu64);
+                assert((raw & 0x7FFF_FFFF_FFFF_FFFFu64) < 0x8000_0000_0000_0000u64
+                    && 1u64 <= mag && mag <= 0x8000_0000_0000_0000u64
+                    && ((raw & 0x7FFF_FFFF_FFFF_FFFFu64) as u128) + (mag as u128) == 0x8000_0000_0000_0000
+                    && ((raw as i64) as i128) + (mag as i128) == 0)
+                    by (bit_vector)
+                    requires (raw & 0x8000_0000_0000_0000u64) != 0u64,
+                             mag == sub(0x8000_0000_0000_0000u64, raw & 0x7FFF_FFFF_FFFF_FFFFu64);
+            }
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_audit_le_elem_props(bytes: Seq<u8>, dtype: Dtype, idx: int)
+    requires
+        0 <= idx,
+        (idx + 1) * (audit_byte_width(dtype) as int) <= bytes.len(),
+    ensures
+        audit_le_elem_u64(bytes, dtype, idx)
+            == crate::dtype::le_bytes_to_u64_spec(bytes, dtype, idx * (dtype.byte_width_spec() as int)),
+        (audit_le_elem_u64(bytes, dtype, idx) & audit_width_mask(dtype))
+            == audit_le_elem_u64(bytes, dtype, idx),
+{
+    let off = idx * (audit_byte_width(dtype) as int);
+    match dtype {
+        Dtype::I8 | Dtype::U8 => {
+            let b0 = bytes[off] as u64;
+            assert((b0 & 0xFFu64) == b0) by (bit_vector) requires b0 <= 255u64;
+        }
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => {
+            let b0 = bytes[off] as u64;
+            let b1 = bytes[off + 1] as u64;
+            assert(((b0 | (b1 << 8u64)) & 0xFFFFu64) == (b0 | (b1 << 8u64))) by (bit_vector)
+                requires b0 <= 255u64, b1 <= 255u64;
+        }
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => {
+            let b0 = bytes[off] as u64;
+            let b1 = bytes[off + 1] as u64;
+            let b2 = bytes[off + 2] as u64;
+            let b3 = bytes[off + 3] as u64;
+            let v = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64);
+            assert((v & 0xFFFF_FFFFu64) == v) by (bit_vector)
+                requires b0 <= 255u64, b1 <= 255u64, b2 <= 255u64, b3 <= 255u64,
+                         v == (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64));
+        }
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => {
+            let v = audit_le_elem_u64(bytes, dtype, idx);
+            assert((v & 0xFFFF_FFFF_FFFF_FFFFu64) == v) by (bit_vector);
+        }
+    }
+}
+
+proof fn lemma_audit_float_specs_eq(dtype: Dtype, raw: u64)
+    requires
+        audit_is_float(dtype),
+    ensures
+        audit_float_neg(dtype, raw) == crate::quant::float_sign_bit_spec(dtype, raw),
+        audit_float_is_finite(dtype, raw) == crate::quant::float_is_finite_spec(dtype, raw),
+        audit_float_is_zero(dtype, raw) == crate::quant::float_is_zero_spec(dtype, raw),
+        audit_float_val_1074(dtype, raw) == crate::quant::float_scaled_int_spec(dtype, raw),
+{
+    match dtype {
+        Dtype::F16 => {
+            assert(
+                (((raw & 0x7FFFu64) == 0u64)
+                    <==> (((raw >> 10u32) & 0x1Fu64) == 0u64 && (raw & 0x3FFu64) == 0u64))
+                && ((raw & 0x8000u64) == (raw & (1u64 << 15u32)))
+            ) by (bit_vector);
+        }
+        Dtype::BF16 => {
+            assert(
+                (((raw & 0x7FFFu64) == 0u64)
+                    <==> (((raw >> 7u32) & 0xFFu64) == 0u64 && (raw & 0x7Fu64) == 0u64))
+                && ((raw & 0x8000u64) == (raw & (1u64 << 15u32)))
+            ) by (bit_vector);
+        }
+        Dtype::F32 => {
+            assert(
+                (((raw & 0x7FFF_FFFFu64) == 0u64)
+                    <==> (((raw >> 23u32) & 0xFFu64) == 0u64 && (raw & 0x7F_FFFFu64) == 0u64))
+                && ((raw & 0x8000_0000u64) == (raw & (1u64 << 31u32)))
+            ) by (bit_vector);
+        }
+        Dtype::F64 => {
+            assert(
+                (((raw & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64)
+                    <==> (((raw >> 52u32) & 0x7FFu64) == 0u64 && (raw & 0x000F_FFFF_FFFF_FFFFu64) == 0u64))
+                && ((raw & 0x8000_0000_0000_0000u64) == (raw & (1u64 << 63u32)))
+            ) by (bit_vector);
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_bitround_rel_implies_audit_1074(
+    dtype: Dtype,
+    r0: u64,
+    r1: u64,
+    keepbits: u32,
+)
+    requires
+        audit_is_float(dtype),
+        audit_float_is_finite(dtype, r0),
+        !audit_float_is_zero(dtype, r0),
+        crate::quant::bitround_rel_bound_ok(dtype, r0, r1, keepbits),
+    ensures
+        ({
+            let x0 = audit_float_val_1074(dtype, r0);
+            let x1 = audit_float_val_1074(dtype, r1);
+            let abs_x0: nat = if x0 >= 0 { x0 as nat } else { (-x0) as nat };
+            let abs_err: nat = if x1 >= x0 { (x1 - x0) as nat } else { (x0 - x1) as nat };
+            audit_float_is_finite(dtype, r1)
+            && !audit_float_is_zero(dtype, r1)
+            && audit_float_neg(dtype, r1) == audit_float_neg(dtype, r0)
+            && abs_err * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1) <= abs_x0
+        }),
+{
+    lemma_audit_float_specs_eq(dtype, r0);
+    lemma_audit_float_specs_eq(dtype, r1);
+    let base_shift: nat = match dtype {
+        Dtype::F16 => 1050nat,
+        Dtype::BF16 => 941nat,
+        Dtype::F32 => 925nat,
+        Dtype::F64 => 0nat,
+        _ => 0nat,
+    };
+    let e0 = crate::quant::float_ulp_exp_spec(dtype, r0);
+    let e1 = crate::quant::float_ulp_exp_spec(dtype, r1);
+    let s0 = crate::quant::float_sig_spec(dtype, r0);
+    let s1 = crate::quant::float_sig_spec(dtype, r1);
+    let sh0 = base_shift + e0;
+    let p_sh0 = vstd::arithmetic::power2::pow2(sh0);
+    vstd::arithmetic::power2::lemma_pow2_pos(sh0);
+    let x0 = audit_float_val_1074(dtype, r0);
+    let x1 = audit_float_val_1074(dtype, r1);
+    let abs_x0: nat = if x0 >= 0 { x0 as nat } else { (-x0) as nat };
+    assert(abs_x0 == s0 * p_sh0);
+
+    let v1: nat = if e1 == e0 { s1 } else { 2 * s1 };
+    let abs_x1: nat = if x1 >= 0 { x1 as nat } else { (-x1) as nat };
+    if e1 == e0 {
+        assert(abs_x1 == v1 * p_sh0);
+    } else {
+        assert(e1 == e0 + 1);
+        assert(base_shift + e1 == sh0 + 1);
+        vstd::arithmetic::power2::lemma_pow2_unfold(sh0 + 1);
+        assert(vstd::arithmetic::power2::pow2(sh0 + 1) == 2 * p_sh0);
+        assert(s1 * (2 * p_sh0) == (2 * s1) * p_sh0) by (nonlinear_arith);
+        assert(abs_x1 == v1 * p_sh0);
+    }
+
+    let neg = audit_float_neg(dtype, r0);
+    assert(audit_float_neg(dtype, r1) == neg);
+    if neg {
+        assert(x0 == -(abs_x0 as int) && x1 == -(abs_x1 as int));
+    } else {
+        assert(x0 == (abs_x0 as int) && x1 == (abs_x1 as int));
+    }
+    let abs_err: nat = if x1 >= x0 { (x1 - x0) as nat } else { (x0 - x1) as nat };
+    let diff: nat = if v1 >= s0 { (v1 - s0) as nat } else { (s0 - v1) as nat };
+    assert(abs_err == diff * p_sh0) by (nonlinear_arith)
+        requires abs_x0 == s0 * p_sh0, abs_x1 == v1 * p_sh0,
+                 (x0 == abs_x0 as int && x1 == abs_x1 as int)
+                 || (x0 == -(abs_x0 as int) && x1 == -(abs_x1 as int)),
+                 abs_err == (if x1 >= x0 { (x1 - x0) as nat } else { (x0 - x1) as nat }),
+                 diff == (if v1 >= s0 { (v1 - s0) as nat } else { (s0 - v1) as nat });
+    let denom: nat = vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1;
+    assert(abs_err * denom <= abs_x0) by (nonlinear_arith)
+        requires abs_err == diff * p_sh0, abs_x0 == s0 * p_sh0, diff * denom <= s0, p_sh0 >= 1;
+}
+
+
+// =========================================================================
+// Five public-API sentinels
+// =========================================================================
+
+/// 1. End-to-end total lossless round-trip + worst-case size sentinel:
+/// both `encode_array(...).unwrap()` and `decode_array(...).unwrap()` MUST succeed on the
+/// independently specified domain `audit_encode_shape_domain`!
+pub(crate) fn audit_e2e_lossless(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    max_elements: usize,
+) -> (res: (Vec<u8>, EncodeStats, DecodedArray))
+    requires
+        audit_encode_shape_domain(data@, dtype, shape@, *config),
+        config.tolerance == Tolerance::Lossless,
+        audit_shape_prod(shape@) <= max_elements as nat,
+    ensures
+        res.0@.len() <= 153 + 5 * (res.1.num_subchunks as nat) + data@.len(),
+        res.1.num_subchunks == 1 ==> res.0@.len() <= 154 + data@.len(),
+        res.1.num_subchunks == 0 ==> res.0@.len() <= 153,
+        res.2.dtype == dtype,
+        res.2.shape@ == shape@,
+        res.2.data@ == data@,
+{
+    proof {
+        lemma_audit_domain_implies_valid_encode_input(data@, dtype, shape@, *config);
+    }
+    let (enc, stats) = encode_array(data, dtype, shape, config).unwrap();
+    proof {
+        let bw_n = audit_byte_width(dtype);
+        let ne_n = audit_shape_prod(shape@);
+        assert(ne_n <= data@.len()) by (nonlinear_arith)
+            requires data@.len() == ne_n * bw_n, bw_n >= 1;
+        let num_elems = ne_n as usize;
+        crate::decoder::lemma_spec_decode_array_max_elems_monotone(enc@, num_elems, max_elements);
+    }
+    let dec = decode_array(enc.as_slice(), max_elements).unwrap();
+    (enc, stats, dec)
+}
+
+/// 2. End-to-end total `Tolerance::Relative { keepbits }` sentinel:
+/// proves the exact relative inequality `|x_hat - x| * (2^(keepbits + 1) + 1) <= |x|` directly
+/// in `2^(-1074)` real-number units (`audit_float_val_1074`) without referencing `float_rel_elem_ok`!
+pub(crate) fn audit_e2e_relative(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    keepbits: u32,
+    max_elements: usize,
+) -> (res: (Vec<u8>, DecodedArray))
+    requires
+        audit_is_float(dtype),
+        audit_encode_shape_domain(data@, dtype, shape@, *config),
+        config.tolerance == (Tolerance::Relative { keepbits }),
+        audit_shape_prod(shape@) <= max_elements as nat,
+    ensures
+        res.1.dtype == dtype,
+        res.1.shape@ == shape@,
+        res.1.data@.len() == data@.len(),
+        ({
+            let num_elems = audit_shape_prod(shape@) as int;
+            forall|i: int| #![trigger audit_le_elem_u64(res.1.data@, dtype, i)]
+                0 <= i < num_elems ==> ({
+                    let r0 = audit_le_elem_u64(data@, dtype, i);
+                    let r1 = audit_le_elem_u64(res.1.data@, dtype, i);
+                    ((audit_is_nodata(dtype, config.nodata, r0)
+                        || !audit_float_is_finite(dtype, r0)
+                        || audit_float_is_zero(dtype, r0))
+                        ==> r1 == r0)
+                    && ((!audit_is_nodata(dtype, config.nodata, r0)
+                        && audit_float_is_finite(dtype, r0)
+                        && !audit_float_is_zero(dtype, r0))
+                        ==> ({
+                            let x0 = audit_float_val_1074(dtype, r0);
+                            let x1 = audit_float_val_1074(dtype, r1);
+                            let abs_x0: nat = if x0 >= 0 { x0 as nat } else { (-x0) as nat };
+                            let abs_err: nat = if x1 >= x0 { (x1 - x0) as nat } else { (x0 - x1) as nat };
+                            audit_float_is_finite(dtype, r1)
+                            && !audit_float_is_zero(dtype, r1)
+                            && audit_float_neg(dtype, r1) == audit_float_neg(dtype, r0)
+                            && abs_err * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1) <= abs_x0
+                        }))
+                })
+        }),
+{
+    proof {
+        lemma_audit_domain_implies_valid_encode_input(data@, dtype, shape@, *config);
+    }
+    let (enc, _stats) = encode_array(data, dtype, shape, config).unwrap();
+    proof {
+        let bw_n = audit_byte_width(dtype);
+        let ne_n = audit_shape_prod(shape@);
+        assert(ne_n <= data@.len()) by (nonlinear_arith)
+            requires data@.len() == ne_n * bw_n, bw_n >= 1;
+        let num_elems = ne_n as usize;
+        crate::decoder::lemma_spec_decode_array_max_elems_monotone(enc@, num_elems, max_elements);
+    }
+    let dec = decode_array(enc.as_slice(), max_elements).unwrap();
+    proof {
+        let num_elems = audit_shape_prod(shape@) as int;
+        let bw = audit_byte_width(dtype) as int;
+        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+        assert forall|i: int| #![trigger audit_le_elem_u64(dec.data@, dtype, i)]
+            0 <= i < num_elems
+        implies ({
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            ((audit_is_nodata(dtype, config.nodata, r0)
+                || !audit_float_is_finite(dtype, r0)
+                || audit_float_is_zero(dtype, r0))
+                ==> r1 == r0)
+            && ((!audit_is_nodata(dtype, config.nodata, r0)
+                && audit_float_is_finite(dtype, r0)
+                && !audit_float_is_zero(dtype, r0))
+                ==> ({
+                    let x0 = audit_float_val_1074(dtype, r0);
+                    let x1 = audit_float_val_1074(dtype, r1);
+                    let abs_x0: nat = if x0 >= 0 { x0 as nat } else { (-x0) as nat };
+                    let abs_err: nat = if x1 >= x0 { (x1 - x0) as nat } else { (x0 - x1) as nat };
+                    audit_float_is_finite(dtype, r1)
+                    && !audit_float_is_zero(dtype, r1)
+                    && audit_float_neg(dtype, r1) == audit_float_neg(dtype, r0)
+                    && abs_err * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1) <= abs_x0
+                }))
+        }) by {
+            assert((i + 1) * bw <= num_elems * bw) by (nonlinear_arith)
+                requires 0 <= i < num_elems, bw >= 1;
+            lemma_audit_le_elem_props(data@, dtype, i);
+            lemma_audit_le_elem_props(dec.data@, dtype, i);
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            assert(crate::quant::float_rel_elem_ok(
+                dtype,
+                nd,
+                crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                crate::dtype::le_bytes_to_u64_spec(dec.data@, dtype, i * bw),
+                keepbits,
+            ));
+            assert(nd.is_nodata_raw_spec(dtype, r0) == audit_is_nodata(dtype, config.nodata, r0));
+            lemma_audit_float_specs_eq(dtype, r0);
+            if !audit_is_nodata(dtype, config.nodata, r0)
+                && audit_float_is_finite(dtype, r0)
+                && !audit_float_is_zero(dtype, r0)
+            {
+                lemma_bitround_rel_implies_audit_1074(dtype, r0, r1, keepbits);
+            }
+        };
+    }
+    (enc, dec)
+}
+
+/// 3. End-to-end total integer `Tolerance::Absolute { max_error }` sentinel:
+/// proves directly on `audit_int_val` and `audit_float_val_1074` that every non-nodata decoded
+/// integer element is within `max_error` of the original input (`0 -> 0` exact).
+pub(crate) fn audit_e2e_int_absolute(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    max_error: f64,
+    max_elements: usize,
+) -> (res: (Vec<u8>, DecodedArray))
+    requires
+        !audit_is_float(dtype),
+        audit_encode_shape_domain(data@, dtype, shape@, *config),
+        config.tolerance == (Tolerance::Absolute { max_error }),
+        audit_f64_nonneg_finite(max_error),
+        audit_shape_prod(shape@) <= max_elements as nat,
+    ensures
+        res.1.dtype == dtype,
+        res.1.shape@ == shape@,
+        res.1.data@.len() == data@.len(),
+        ({
+            let num_elems = audit_shape_prod(shape@) as int;
+            let clean_bits = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+            let scaled_tol = audit_float_val_1074(Dtype::F64, clean_bits);
+            let p1074 = vstd::arithmetic::power2::pow2(1074nat) as int;
+            forall|i: int| #![trigger audit_le_elem_u64(res.1.data@, dtype, i)]
+                0 <= i < num_elems ==> ({
+                    let r0 = audit_le_elem_u64(data@, dtype, i);
+                    let r1 = audit_le_elem_u64(res.1.data@, dtype, i);
+                    let diff = audit_int_val(dtype, r1) - audit_int_val(dtype, r0);
+                    (audit_is_nodata(dtype, config.nodata, r0) ==> r1 == r0)
+                    && (!audit_is_nodata(dtype, config.nodata, r0) ==> (
+                        -scaled_tol <= diff * p1074
+                        && diff * p1074 <= scaled_tol
+                        && (r0 == 0u64 ==> r1 == 0u64)
+                    ))
+                })
+        }),
+{
+    proof {
+        lemma_audit_domain_implies_valid_encode_input(data@, dtype, shape@, *config);
+    }
+    let (enc, _stats) = encode_array(data, dtype, shape, config).unwrap();
+    proof {
+        let bw_n = audit_byte_width(dtype);
+        let ne_n = audit_shape_prod(shape@);
+        assert(ne_n <= data@.len()) by (nonlinear_arith)
+            requires data@.len() == ne_n * bw_n, bw_n >= 1;
+        let num_elems = ne_n as usize;
+        crate::decoder::lemma_spec_decode_array_max_elems_monotone(enc@, num_elems, max_elements);
+    }
+    let dec = decode_array(enc.as_slice(), max_elements).unwrap();
+    proof {
+        let num_elems = audit_shape_prod(shape@) as int;
+        let bw = audit_byte_width(dtype) as int;
+        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+        let clean_bits = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+        lemma_audit_float_specs_eq(Dtype::F64, clean_bits);
+        let scaled_tol = audit_float_val_1074(Dtype::F64, clean_bits);
+        let step = crate::quant::int_step_from_f64_bits_spec(clean_bits, dtype);
+        let half_step: int = (step / 2) as int;
+        vstd::arithmetic::power2::lemma_pow2_pos(1074nat);
+        let p1074: int = vstd::arithmetic::power2::pow2(1074nat) as int;
+        assert forall|i: int| #![trigger audit_le_elem_u64(dec.data@, dtype, i)]
+            0 <= i < num_elems
+        implies ({
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            let diff = audit_int_val(dtype, r1) - audit_int_val(dtype, r0);
+            (audit_is_nodata(dtype, config.nodata, r0) ==> r1 == r0)
+            && (!audit_is_nodata(dtype, config.nodata, r0) ==> (
+                -scaled_tol <= diff * p1074
+                && diff * p1074 <= scaled_tol
+                && (r0 == 0u64 ==> r1 == 0u64)
+            ))
+        }) by {
+            assert((i + 1) * bw <= num_elems * bw) by (nonlinear_arith)
+                requires 0 <= i < num_elems, bw >= 1;
+            lemma_audit_le_elem_props(data@, dtype, i);
+            lemma_audit_le_elem_props(dec.data@, dtype, i);
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            lemma_audit_int_val_eq(dtype, r0);
+            lemma_audit_int_val_eq(dtype, r1);
+            assert(crate::quant::int_abs_elem_ok(
+                dtype,
+                nd,
+                crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                crate::dtype::le_bytes_to_u64_spec(dec.data@, dtype, i * bw),
+                step,
+            ));
+            assert(nd.is_nodata_raw_spec(dtype, r0) == audit_is_nodata(dtype, config.nodata, r0));
+            if !audit_is_nodata(dtype, config.nodata, r0) {
+                let diff = audit_int_val(dtype, r1) - audit_int_val(dtype, r0);
+                assert(-half_step <= diff && diff <= half_step);
+                assert(-scaled_tol <= diff * p1074 && diff * p1074 <= scaled_tol) by (nonlinear_arith)
+                    requires -half_step <= diff && diff <= half_step,
+                             half_step * p1074 <= scaled_tol,
+                             p1074 >= 1;
+            }
+        };
+    }
+    (enc, dec)
+}
+
+/// 4. End-to-end total floating-point `Tolerance::Absolute { max_error }` sentinel:
+/// proves directly on `audit_float_val_1074` that every finite element is within `max_error` in
+/// exact `2^(-1074)` units and every `nodata`/`NaN`/`±Inf` is bit-identical!
+pub(crate) fn audit_e2e_float_absolute(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    max_error: f64,
+    max_elements: usize,
+) -> (res: (Vec<u8>, DecodedArray))
+    requires
+        audit_is_float(dtype),
+        audit_encode_shape_domain(data@, dtype, shape@, *config),
+        config.tolerance == (Tolerance::Absolute { max_error }),
+        audit_f64_nonneg_finite(max_error),
+        audit_shape_prod(shape@) <= max_elements as nat,
+    ensures
+        res.1.dtype == dtype,
+        res.1.shape@ == shape@,
+        res.1.data@.len() == data@.len(),
+        ({
+            let num_elems = audit_shape_prod(shape@) as int;
+            let clean_bits = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+            let scaled_tol = audit_float_val_1074(Dtype::F64, clean_bits);
+            forall|i: int| #![trigger audit_le_elem_u64(res.1.data@, dtype, i)]
+                0 <= i < num_elems ==> ({
+                    let r0 = audit_le_elem_u64(data@, dtype, i);
+                    let r1 = audit_le_elem_u64(res.1.data@, dtype, i);
+                    (audit_is_nodata(dtype, config.nodata, r0) ==> r1 == r0)
+                    && (!audit_float_is_finite(dtype, r0) ==> r1 == r0)
+                    && (audit_float_is_finite(dtype, r0) ==> (
+                        audit_float_is_finite(dtype, r1)
+                        && -scaled_tol <= audit_float_val_1074(dtype, r1) - audit_float_val_1074(dtype, r0)
+                        && audit_float_val_1074(dtype, r1) - audit_float_val_1074(dtype, r0) <= scaled_tol
+                    ))
+                })
+        }),
+{
+    proof {
+        lemma_audit_domain_implies_valid_encode_input(data@, dtype, shape@, *config);
+    }
+    let (enc, _stats) = encode_array(data, dtype, shape, config).unwrap();
+    proof {
+        let bw_n = audit_byte_width(dtype);
+        let ne_n = audit_shape_prod(shape@);
+        assert(ne_n <= data@.len()) by (nonlinear_arith)
+            requires data@.len() == ne_n * bw_n, bw_n >= 1;
+        let num_elems = ne_n as usize;
+        crate::decoder::lemma_spec_decode_array_max_elems_monotone(enc@, num_elems, max_elements);
+    }
+    let dec = decode_array(enc.as_slice(), max_elements).unwrap();
+    proof {
+        let num_elems = audit_shape_prod(shape@) as int;
+        let bw = audit_byte_width(dtype) as int;
+        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+        let clean_bits = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+        lemma_audit_float_specs_eq(Dtype::F64, clean_bits);
+        assert forall|i: int| #![trigger audit_le_elem_u64(dec.data@, dtype, i)]
+            0 <= i < num_elems
+        implies ({
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            let scaled_tol = audit_float_val_1074(Dtype::F64, clean_bits);
+            (audit_is_nodata(dtype, config.nodata, r0) ==> r1 == r0)
+            && (!audit_float_is_finite(dtype, r0) ==> r1 == r0)
+            && (audit_float_is_finite(dtype, r0) ==> (
+                audit_float_is_finite(dtype, r1)
+                && -scaled_tol <= audit_float_val_1074(dtype, r1) - audit_float_val_1074(dtype, r0)
+                && audit_float_val_1074(dtype, r1) - audit_float_val_1074(dtype, r0) <= scaled_tol
+            ))
+        }) by {
+            assert((i + 1) * bw <= num_elems * bw) by (nonlinear_arith)
+                requires 0 <= i < num_elems, bw >= 1;
+            lemma_audit_le_elem_props(data@, dtype, i);
+            lemma_audit_le_elem_props(dec.data@, dtype, i);
+            let r0 = audit_le_elem_u64(data@, dtype, i);
+            let r1 = audit_le_elem_u64(dec.data@, dtype, i);
+            assert(crate::quant::float_abs_elem_ok(
+                dtype,
+                nd,
+                crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                crate::dtype::le_bytes_to_u64_spec(dec.data@, dtype, i * bw),
+                clean_bits,
+            ));
+            assert(nd.is_nodata_raw_spec(dtype, r0) == audit_is_nodata(dtype, config.nodata, r0));
+            lemma_audit_float_specs_eq(dtype, r0);
+            lemma_audit_float_specs_eq(dtype, r1);
+        };
+    }
+    (enc, dec)
+}
+
+/// 5. Unconstrained corrupt / arbitrary-input decoder safety & totality sentinel:
+/// Calls ALL FOUR public decoder entry points (`decode_array`, `parse_chunk_directory`,
+/// `parse_chunk_directory_prefix`, and `decode_one_subchunk`) with **ZERO `requires` preconditions**!
+///
+/// Because every decoder function in `crates/lpcodec/src/` sits inside `verus!` with zero
+/// `external_body`/`assume`/`admit`/`unsafe` and verified `decreases` on every loop, Verus
+/// deductively proves for EVERY possible byte slice `corrupt_bytes` of any length and EVERY
+/// `(max_elements, clipped, plan, dtype, nodata)` argument tuple that execution terminates without
+/// panicking, overflowing, dividing by zero, shifting out of range, or indexing out of bounds
+/// (subject only to Rust's global allocator aborting on OS OOM within the `max_elements` / `isize::MAX` cap).
+pub(crate) fn audit_corrupt_input_decoder_no_panic(
+    corrupt_bytes: &[u8],
+    max_elements: usize,
+    clipped: &[usize],
+    plan: &DimPlan,
+    dtype: Dtype,
+    nodata: NodataValue,
+) -> (res: (
+    Result<DecodedArray, LpcodecError>,
+    Result<ChunkDirectory, LpcodecError>,
+    Result<ChunkDirectory, LpcodecError>,
+    Result<Vec<u64>, LpcodecError>,
+))
+    ensures
+        match res.0 {
+            Ok(arr) => {
+                arr.data@.len() <= max_elements * audit_byte_width(arr.dtype)
+                && arr.data@.len() <= isize::MAX as usize
+                && crate::decoder::spec_decode_array(corrupt_bytes@, max_elements)
+                    == Some((arr.dtype, arr.shape@, arr.data@))
+            }
+            Err(_) => crate::decoder::spec_decode_array(corrupt_bytes@, max_elements).is_none(),
+        },
+        match res.1 {
+            Ok(dir) => {
+                dir.num_elems_spec() <= max_elements
+                && dir.data_offset_spec() <= corrupt_bytes@.len()
+            }
+            Err(_) => true,
+        },
+        match res.2 {
+            Ok(dir) => {
+                dir.num_elems_spec() <= max_elements
+                && dir.data_offset_spec() <= corrupt_bytes@.len()
+            }
+            Err(_) => true,
+        },
+        match res.3 {
+            Ok(elems) => {
+                audit_dim_plan_valid(*plan, clipped@.len())
+                && elems@.len() == audit_shape_prod(clipped@)
+                && elems@.len() <= (isize::MAX as usize) / 8
+            }
+            Err(_) => true,
+        },
+{
+    let r_arr = decode_array(corrupt_bytes, max_elements);
+    let r_dir = parse_chunk_directory(corrupt_bytes, max_elements);
+    let r_pre = parse_chunk_directory_prefix(corrupt_bytes, max_elements);
+    let r_sc = decode_one_subchunk(corrupt_bytes, clipped, plan, dtype, nodata);
+    if let Ok(ref d) = r_pre {
+        if let Ok(ref p) = plan_partial_decode(d, 0, clipped) {
+            let _ = gather_partial_decode(d, p, &[]);
+        }
+    }
+    proof {
+        if let Ok(_) = &r_sc {
+            assert(clipped@.subrange(0, clipped@.len() as int) =~= clipped@);
+            lemma_audit_shape_prod_eq(clipped@, clipped@.len() as int);
+            let g = plan.groups_spec();
+            assert(g.subrange(0, g.len() as int) =~= g);
+            lemma_audit_usize_sum_eq(g, 0);
+        }
+    }
+    (r_arr, r_dir, r_pre, r_sc)
+}
+
+proof fn lemma_audit_coord_to_flat_eq(coord: Seq<usize>, shape: Seq<usize>)
+    requires
+        coord.len() == shape.len(),
+    ensures
+        audit_coord_to_flat(coord, shape) == crate::decoder::coord_to_flat_spec(coord, shape),
+    decreases shape.len(),
+{
+    let n = shape.len();
+    let cn = Seq::new(n, |d: int| coord[d] as nat);
+    let strides = Seq::new(n, |d: int| crate::order::shape_suffix_prod(shape, d + 1));
+    if n == 0 {
+        assert(crate::order::dot_from(cn, strides, 0) == 0nat);
+    } else {
+        let p_coord = coord.drop_last();
+        let p_shape = shape.drop_last();
+        lemma_audit_coord_to_flat_eq(p_coord, p_shape);
+        let p_cn = Seq::new((n - 1) as nat, |d: int| p_coord[d] as nat);
+        let p_strides = Seq::new((n - 1) as nat, |d: int| crate::order::shape_suffix_prod(p_shape, d + 1));
+        lemma_dot_from_append_last(p_cn, p_strides, p_shape, coord.last() as nat, shape.last() as nat, 0);
+        assert(p_cn.push(coord.last() as nat) =~= cn);
+        assert(strides =~= Seq::new(n, |d: int|
+            if d < n - 1 { p_strides[d] * (shape.last() as nat) } else { 1nat }
+        )) by {
+            assert forall|d: int| 0 <= d < n implies
+                strides[d] == (if d < n - 1 { p_strides[d] * (shape.last() as nat) } else { 1nat })
+            by {
+                if d < n - 1 {
+                    lemma_suffix_prod_drop_last(shape, d + 1);
+                } else {
+                    assert(d + 1 == n);
+                }
+            };
+        };
+    }
+}
+
+proof fn lemma_suffix_prod_drop_last(shape: Seq<usize>, start: int)
+    requires
+        shape.len() >= 1,
+        0 <= start < shape.len(),
+    ensures
+        crate::order::shape_suffix_prod(shape, start)
+            == crate::order::shape_suffix_prod(shape.drop_last(), start) * (shape.last() as nat),
+    decreases shape.len() - start,
+{
+    let n = shape.len();
+    if start == n - 1 {
+        assert(crate::order::shape_suffix_prod(shape.drop_last(), start) == 1nat);
+        assert(crate::order::shape_suffix_prod(shape, n as int) == 1nat);
+        let c = shape.last() as nat;
+        assert(shape[start] as nat == c);
+        assert(c * 1nat == 1nat * c) by (nonlinear_arith);
+    } else {
+        lemma_suffix_prod_drop_last(shape, start + 1);
+        let a = shape[start] as nat;
+        let b = crate::order::shape_suffix_prod(shape.drop_last(), start + 1);
+        let c = shape.last() as nat;
+        assert(shape.drop_last()[start] == shape[start]);
+        assert(a * (b * c) == (a * b) * c) by (nonlinear_arith);
+    }
+}
+
+proof fn lemma_dot_from_append_last(
+    p_cn: Seq<nat>,
+    p_strides: Seq<nat>,
+    p_shape: Seq<usize>,
+    last_c: nat,
+    last_s: nat,
+    start: int,
+)
+    requires
+        p_cn.len() == p_strides.len(),
+        p_strides.len() == p_shape.len(),
+        0 <= start <= p_cn.len(),
+    ensures
+        crate::order::dot_from(
+            p_cn.push(last_c),
+            Seq::new((p_cn.len() + 1) as nat, |d: int|
+                if d < p_cn.len() { p_strides[d] * last_s } else { 1nat }
+            ),
+            start,
+        ) == crate::order::dot_from(p_cn, p_strides, start) * last_s + last_c,
+    decreases p_cn.len() - start,
+{
+    let n = p_cn.len();
+    let full_c = p_cn.push(last_c);
+    let full_s = Seq::new((n + 1) as nat, |d: int|
+        if d < n { p_strides[d] * last_s } else { 1nat }
+    );
+    if start == n {
+        assert(crate::order::dot_from(p_cn, p_strides, n as int) == 0nat);
+        assert(crate::order::dot_from(full_c, full_s, (n + 1) as int) == 0nat);
+        assert(0nat * last_s == 0nat) by (nonlinear_arith);
+        assert(full_c[n as int] == last_c && full_s[n as int] == 1nat);
+        assert(last_c * 1nat == last_c) by (nonlinear_arith);
+    } else {
+        lemma_dot_from_append_last(p_cn, p_strides, p_shape, last_c, last_s, start + 1);
+        let c0 = p_cn[start];
+        let s0 = p_strides[start];
+        let rest = crate::order::dot_from(p_cn, p_strides, start + 1);
+        assert(c0 * (s0 * last_s) + (rest * last_s + last_c) == (c0 * s0 + rest) * last_s + last_c)
+            by (nonlinear_arith);
+    }
+}
+
+proof fn lemma_audit_partial_gather_bridge(
+    prefix: Seq<u8>,
+    encoded: Seq<u8>,
+    max_elements: usize,
+    dir: ChunkDirectory,
+    plan: PartialDecodePlan,
+    num_reqs: usize,
+    coords_flat: Seq<usize>,
+    fetched_slice: Seq<&[u8]>,
+    gather_res: Result<Vec<u8>, LpcodecError>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    full_bytes: Seq<u8>,
+)
+    requires
+        prefix.len() <= encoded.len(),
+        encoded.subrange(0, prefix.len() as int) =~= prefix,
+        crate::decoder::parse_chunk_header_prefix_spec(prefix, max_elements) == Some(dir.to_spec()),
+        dir.wf_spec(),
+        crate::decoder::spec_decode_array(encoded, max_elements) == Some((dtype, shape, full_bytes)),
+        crate::decoder::partial_plan_matches_spec(plan, dir, num_reqs, coords_flat),
+        num_reqs <= (isize::MAX as usize) / (dtype.byte_width_spec()),
+        fetched_slice.len() == plan.tile_ids_spec().len(),
+        forall|slot: int| #![trigger fetched_slice[slot]] 0 <= slot < fetched_slice.len() ==>
+            fetched_slice[slot]@ =~= crate::decoder::dir_tile_slice_spec(
+                encoded,
+                dir.to_spec(),
+                plan.tile_ids_spec()[slot] as nat,
+            ),
+        match gather_res {
+            Ok(out) => {
+                let bw = dir.dtype_spec().byte_width_spec() as int;
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                out@.len() == plan.num_reqs_spec() * dir.dtype_spec().byte_width_spec()
+                && fetched_slice.len() == plan.tile_ids_spec().len()
+                && (forall|slot: int| #![trigger fetched_slice[slot]] 0 <= slot < fetched_slice.len() ==>
+                    crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_slice[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_some())
+                && (forall|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() ==> ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    let loc = plan.req_local_flats_spec()[r] as int;
+                    let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_slice[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).unwrap();
+                    0 <= slot < fetched_slice.len()
+                    && 0 <= loc < tile_raw.len()
+                    && crate::dtype::le_bytes_to_u64_spec(out@, dir.dtype_spec(), r * bw)
+                        == (tile_raw[loc] & dir.dtype_spec().width_mask_spec())
+                }))
+            }
+            Err(_) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let bw = dir.dtype_spec().byte_width_spec();
+                !dir.plan_spec().wf(dir.shape_spec().len())
+                || plan.num_reqs_spec() > (isize::MAX as usize) / bw
+                || fetched_slice.len() != plan.tile_ids_spec().len()
+                || plan.tile_clipped_shapes_spec().len() != plan.tile_ids_spec().len()
+                || plan.req_tile_slots_spec().len() != plan.num_reqs_spec()
+                || plan.req_local_flats_spec().len() != plan.num_reqs_spec()
+                || (exists|slot: int| #![trigger fetched_slice[slot]] 0 <= slot < fetched_slice.len()
+                    && (plan.tile_clipped_shapes_spec()[slot].len() != dir.shape_spec().len()
+                        || crate::lp_decode::spec_decode_one_subchunk_seq(
+                            fetched_slice[slot]@,
+                            plan.tile_clipped_shapes_spec()[slot],
+                            dir.plan_spec().perm_spec(),
+                            dir.plan_spec().groups_spec(),
+                            dir.dtype_spec(),
+                            dir.nodata_spec(),
+                            def_nd,
+                        ).is_none()))
+                || (exists|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() && ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    slot >= fetched_slice.len()
+                    || match crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_slice[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ) {
+                        Some(tr) => (plan.req_local_flats_spec()[r] as int) >= tr.len(),
+                        None => true,
+                    }
+                }))
+            }
+        },
+    ensures
+        gather_res.is_ok(),
+        ({
+            let out = gather_res.unwrap()@;
+            let ndim = shape.len() as int;
+            out.len() == num_reqs * audit_byte_width(dtype)
+            && coords_flat.len() == (num_reqs as nat) * shape.len()
+            && (forall|r: int| #![trigger coords_flat.subrange(r * ndim, (r + 1) * ndim)]
+                0 <= r < num_reqs ==> ({
+                    let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+                    (forall|d: int| 0 <= d < ndim ==> coord_r[d] < shape[d])
+                    && audit_coord_to_flat(coord_r, shape) < audit_shape_prod(shape)
+                }))
+            && (forall|r: int| #![trigger audit_le_elem_u64(out, dtype, r)]
+                0 <= r < num_reqs ==> ({
+                    let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+                    let g_r = audit_coord_to_flat(coord_r, shape);
+                    audit_le_elem_u64(out, dtype, r)
+                        == audit_le_elem_u64(full_bytes, dtype, g_r as int)
+                }))
+        }),
+{
+    let fetched_seqs = Seq::new(fetched_slice.len(), |slot: int| fetched_slice[slot]@);
+    assert forall|slot: int| #![trigger fetched_seqs[slot]] 0 <= slot < fetched_seqs.len() implies (
+        fetched_seqs[slot] == fetched_slice[slot]@
+        && fetched_seqs[slot] =~= crate::decoder::dir_tile_slice_spec(
+            encoded,
+            dir.to_spec(),
+            plan.tile_ids_spec()[slot] as nat,
+        )
+    ) by {
+        let _ = fetched_slice[slot];
+    };
+    let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+    match gather_res {
+        Ok(out_v) => {
+            assert forall|slot: int| #![trigger fetched_seqs[slot]] 0 <= slot < fetched_seqs.len() implies
+                crate::lp_decode::spec_decode_one_subchunk_seq(
+                    fetched_seqs[slot],
+                    plan.tile_clipped_shapes_spec()[slot],
+                    dir.plan_spec().perm_spec(),
+                    dir.plan_spec().groups_spec(),
+                    dir.dtype_spec(),
+                    dir.nodata_spec(),
+                    def_nd,
+                ).is_some()
+            by {
+                let _ = fetched_slice[slot];
+            };
+            assert forall|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() implies ({
+                let slot = plan.req_tile_slots_spec()[r] as int;
+                let loc = plan.req_local_flats_spec()[r] as int;
+                let bw = dir.dtype_spec().byte_width_spec() as int;
+                let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                    fetched_seqs[slot],
+                    plan.tile_clipped_shapes_spec()[slot],
+                    dir.plan_spec().perm_spec(),
+                    dir.plan_spec().groups_spec(),
+                    dir.dtype_spec(),
+                    dir.nodata_spec(),
+                    def_nd,
+                ).unwrap();
+                0 <= slot < fetched_seqs.len()
+                && 0 <= loc < tile_raw.len()
+                && crate::dtype::le_bytes_to_u64_spec(out_v@, dir.dtype_spec(), r * bw)
+                    == (tile_raw[loc] & dir.dtype_spec().width_mask_spec())
+            }) by {
+                let slot = plan.req_tile_slots_spec()[r] as int;
+                let _ = fetched_slice[slot];
+            };
+        }
+        Err(_) => {
+            if exists|slot: int| #![trigger fetched_slice[slot]] 0 <= slot < fetched_slice.len()
+                && (plan.tile_clipped_shapes_spec()[slot].len() != dir.shape_spec().len()
+                    || crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_slice[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_none())
+            {
+                let slot = choose|slot: int| #![trigger fetched_slice[slot]] 0 <= slot < fetched_slice.len()
+                    && (plan.tile_clipped_shapes_spec()[slot].len() != dir.shape_spec().len()
+                        || crate::lp_decode::spec_decode_one_subchunk_seq(
+                            fetched_slice[slot]@,
+                            plan.tile_clipped_shapes_spec()[slot],
+                            dir.plan_spec().perm_spec(),
+                            dir.plan_spec().groups_spec(),
+                            dir.dtype_spec(),
+                            dir.nodata_spec(),
+                            def_nd,
+                        ).is_none());
+                let _ = fetched_seqs[slot];
+            } else if exists|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() && ({
+                let slot = plan.req_tile_slots_spec()[r] as int;
+                slot >= fetched_slice.len()
+                || match crate::lp_decode::spec_decode_one_subchunk_seq(
+                    fetched_slice[slot]@,
+                    plan.tile_clipped_shapes_spec()[slot],
+                    dir.plan_spec().perm_spec(),
+                    dir.plan_spec().groups_spec(),
+                    dir.dtype_spec(),
+                    dir.nodata_spec(),
+                    def_nd,
+                ) {
+                    Some(tr) => (plan.req_local_flats_spec()[r] as int) >= tr.len(),
+                    None => true,
+                }
+            }) {
+                let r = choose|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() && ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    slot >= fetched_slice.len()
+                    || match crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_slice[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ) {
+                        Some(tr) => (plan.req_local_flats_spec()[r] as int) >= tr.len(),
+                        None => true,
+                    }
+                });
+                let slot = plan.req_tile_slots_spec()[r] as int;
+                if 0 <= slot < fetched_slice.len() {
+                    let _ = fetched_seqs[slot];
+                }
+            }
+        }
+    }
+    crate::decoder::lemma_partial_decode_matches_full_decode(
+        prefix,
+        encoded,
+        max_elements,
+        dir,
+        plan,
+        num_reqs,
+        coords_flat,
+        fetched_seqs,
+        gather_res,
+        dtype,
+        shape,
+        full_bytes,
+    );
+    let out = gather_res.unwrap()@;
+    let ndim = shape.len() as int;
+    let bw = audit_byte_width(dtype) as int;
+    reveal(crate::decoder::spec_decode_array);
+    crate::decoder::lemma_prefix_dir_agrees_with_full_chunk(prefix, encoded, max_elements);
+    assert(dtype == dir.dtype_spec());
+    assert(shape =~= dir.shape_spec());
+    assert(shape.subrange(0, ndim) =~= shape);
+    lemma_audit_shape_prod_eq(shape, ndim);
+    assert(dir.num_elems_spec() as nat == audit_shape_prod(shape));
+    assert(full_bytes.len() == (audit_shape_prod(shape) as int) * bw);
+    assert forall|r: int| #![trigger coords_flat.subrange(r * ndim, (r + 1) * ndim)]
+        0 <= r < num_reqs
+    implies ({
+        let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+        (forall|d: int| 0 <= d < ndim ==> coord_r[d] < shape[d])
+        && audit_coord_to_flat(coord_r, shape) < audit_shape_prod(shape)
+    }) by {
+        let _ = plan.req_tile_slots_spec()[r];
+        assert(0 <= r * ndim && (r + 1) * ndim <= (num_reqs as int) * ndim
+            && (r + 1) * ndim - r * ndim == ndim) by (nonlinear_arith)
+            requires 0 <= r < num_reqs, ndim >= 0;
+        let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+        lemma_audit_coord_to_flat_eq(coord_r, shape);
+    };
+    assert forall|r: int| #![trigger audit_le_elem_u64(out, dtype, r)]
+        0 <= r < num_reqs
+    implies ({
+        let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+        let g_r = audit_coord_to_flat(coord_r, shape);
+        audit_le_elem_u64(out, dtype, r)
+            == audit_le_elem_u64(full_bytes, dtype, g_r as int)
+    }) by {
+        let _ = plan.req_tile_slots_spec()[r];
+        let _ = crate::dtype::le_bytes_to_u64_spec(out, dtype, r * bw);
+        assert(0 <= r * ndim && (r + 1) * ndim <= (num_reqs as int) * ndim
+            && (r + 1) * ndim - r * ndim == ndim) by (nonlinear_arith)
+            requires 0 <= r < num_reqs, ndim >= 0;
+        let coord_r = coords_flat.subrange(r * ndim, (r + 1) * ndim);
+        lemma_audit_coord_to_flat_eq(coord_r, shape);
+        let g_r = audit_coord_to_flat(coord_r, shape);
+        assert((r + 1) * bw <= (num_reqs as int) * bw) by (nonlinear_arith)
+            requires 0 <= r < num_reqs, bw >= 1;
+        let ne = audit_shape_prod(shape) as int;
+        assert(((g_r as int) + 1) * bw <= ne * bw) by (nonlinear_arith)
+            requires 0 <= (g_r as int) < ne, bw >= 1;
+        lemma_audit_le_elem_props(out, dtype, r);
+        lemma_audit_le_elem_props(full_bytes, dtype, g_r as int);
+        assert(crate::dtype::le_bytes_to_u64_spec(out, dtype, r * bw)
+            == crate::dtype::le_bytes_to_u64_spec(full_bytes, dtype, (g_r as int) * bw));
+    };
+}
+
+/// 6. End-to-end verified partial-decode sentinel:
+/// Given any prefix of a valid encoded chunk (where `parse_chunk_directory_prefix` and `decode_array`
+/// both succeed) and a planned coordinate subset, slicing `encoded` strictly at `plan.tile_byte_ranges()`
+/// and running `gather_partial_decode` succeeds unconditionally (`unwrap`) and returns elements
+/// bit-for-bit identical to indexing `decode_array(encoded, max_elements)`!
+pub(crate) fn audit_e2e_partial_decode(
+    prefix: &[u8],
+    encoded: &[u8],
+    max_elements: usize,
+    num_reqs: usize,
+    coords_flat: &[usize],
+) -> (res: (DecodedArray, Option<(PartialDecodePlan, Vec<u8>)>))
+    requires
+        prefix@.len() <= encoded@.len(),
+        encoded@.subrange(0, prefix@.len() as int) =~= prefix@,
+        crate::decoder::parse_chunk_header_prefix_spec(prefix@, max_elements).is_some(),
+        crate::decoder::spec_decode_array(encoded@, max_elements).is_some(),
+        ({
+            let dt = crate::decoder::spec_decode_array(encoded@, max_elements).unwrap().0;
+            num_reqs <= (isize::MAX as usize) / (audit_byte_width(dt) as usize)
+        }),
+    ensures
+        match res.1 {
+            None => true,
+            Some((_plan, out)) => {
+                let full = res.0;
+                let ndim = full.shape@.len() as int;
+                out@.len() == num_reqs * audit_byte_width(full.dtype)
+                && coords_flat@.len() == (num_reqs as nat) * full.shape@.len()
+                && (forall|r: int| #![trigger coords_flat@.subrange(r * ndim, (r + 1) * ndim)]
+                    0 <= r < num_reqs ==> ({
+                        let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
+                        (forall|d: int| 0 <= d < ndim ==> coord_r[d] < full.shape@[d])
+                        && audit_coord_to_flat(coord_r, full.shape@) < audit_shape_prod(full.shape@)
+                    }))
+                && (forall|r: int| #![trigger audit_le_elem_u64(out@, full.dtype, r)]
+                    0 <= r < num_reqs ==> ({
+                        let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
+                        let g_r = audit_coord_to_flat(coord_r, full.shape@);
+                        audit_le_elem_u64(out@, full.dtype, r)
+                            == audit_le_elem_u64(full.data@, full.dtype, g_r as int)
+                    }))
+            }
+        },
+{
+    let full = decode_array(encoded, max_elements).unwrap();
+    let dir = parse_chunk_directory_prefix(prefix, max_elements).unwrap();
+    let plan = match plan_partial_decode(&dir, num_reqs, coords_flat) {
+        Ok(p) => p,
+        _ => return (full, None),
+    };
+    proof {
+        reveal(crate::decoder::spec_decode_array);
+        crate::decoder::lemma_prefix_dir_agrees_with_full_chunk(prefix@, encoded@, max_elements);
+    }
+    let ranges = plan.tile_byte_ranges();
+    let n_tiles = ranges.len();
+    let enc_len = encoded.len();
+    let mut fetched: Vec<&[u8]> = Vec::with_capacity(n_tiles);
+    let mut i: usize = 0;
+    while i < n_tiles
+        invariant
+            0 <= i <= n_tiles,
+            enc_len == encoded@.len(),
+            n_tiles == plan.tile_byte_ranges_spec().len(),
+            n_tiles == plan.tile_ids_spec().len(),
+            ranges@ == plan.tile_byte_ranges_spec(),
+            fetched@.len() == i,
+            dir.to_spec() == crate::decoder::parse_chunk_header_prefix_spec(prefix@, max_elements).unwrap(),
+            dir.wf_spec(),
+            prefix@.len() <= encoded@.len(),
+            encoded@.subrange(0, prefix@.len() as int) =~= prefix@,
+            crate::decoder::parse_chunk_header_prefix_spec(prefix@, max_elements).is_some(),
+            crate::decoder::parse_chunk_header_spec(encoded@, max_elements).is_some(),
+            crate::decoder::partial_plan_matches_spec(plan, dir, num_reqs, coords_flat@),
+            forall|slot: int| #![trigger fetched@[slot]] 0 <= slot < i ==>
+                fetched@[slot]@ =~= crate::decoder::dir_tile_slice_spec(
+                    encoded@,
+                    dir.to_spec(),
+                    plan.tile_ids_spec()[slot] as nat,
+                ),
+        decreases n_tiles - i,
+    {
+        let br = ranges[i];
+        let ghost tid = plan.tile_ids_spec()[i as int] as nat;
+        proof {
+            crate::decoder::lemma_prefix_dir_agrees_with_full_chunk(prefix@, encoded@, max_elements);
+            let fdir = crate::decoder::parse_chunk_header_spec(encoded@, max_elements).unwrap();
+            let pdir = dir.to_spec();
+            assert(tid < fdir.sc_lens.len());
+            assert(br == crate::decoder::dir_tile_byte_range_spec(pdir, tid));
+            assert(crate::decoder::dir_tile_slice_spec(encoded@, pdir, tid)
+                =~= crate::decoder::dir_tile_slice_spec(encoded@, fdir, tid));
+            if br.1.is_none() {
+                assert(br.0 as nat == fdir.data_offset as nat);
+                assert(fdir.data_offset <= encoded@.len());
+            } else {
+                let off_n = (fdir.data_offset as nat) + crate::decoder::seq_usize_prefix_sum(fdir.sc_lens, tid as int);
+                let len_n = fdir.sc_lens[tid as int] as nat;
+                assert(off_n + len_n <= enc_len as nat) by {
+                    crate::decoder::lemma_prefix_sum_elem_le_total(fdir.sc_lens, tid as int);
+                    crate::decoder::lemma_full_dir_total_le_encoded(encoded@, max_elements);
+                };
+                assert(pdir.sc_lens.len() > 1);
+                assert(pdir.sc_lens =~= fdir.sc_lens);
+                assert(off_n <= usize::MAX as nat && len_n <= usize::MAX as nat);
+                assert(off_n <= u64::MAX as nat && len_n <= u64::MAX as nat);
+                assert(br.0 as nat == off_n && br.1.unwrap() as nat == len_n);
+                assert((br.0 as usize as nat) == off_n && (br.1.unwrap() as usize as nat) == len_n);
+            }
+        }
+        let off = br.0 as usize;
+        let sl: &[u8] = match br.1 {
+            Some(len_u64) => {
+                let end = off + (len_u64 as usize);
+                &encoded[off..end]
+            }
+            None => &encoded[off..],
+        };
+        let ghost pre_f = fetched@;
+        fetched.push(sl);
+        proof {
+            assert forall|slot: int| #![trigger fetched@[slot]] 0 <= slot < (i + 1) implies
+                fetched@[slot]@ =~= crate::decoder::dir_tile_slice_spec(
+                    encoded@,
+                    dir.to_spec(),
+                    plan.tile_ids_spec()[slot] as nat,
+                )
+            by {
+                if slot < i as int {
+                    let _ = pre_f[slot];
+                    assert(fetched@[slot] == pre_f[slot]);
+                }
+            };
+        }
+        i += 1;
+    }
+
+    let fetched_slice = fetched.as_slice();
+    let gather_res = gather_partial_decode(&dir, &plan, fetched_slice);
+    proof {
+        lemma_audit_partial_gather_bridge(
+            prefix@,
+            encoded@,
+            max_elements,
+            dir,
+            plan,
+            num_reqs,
+            coords_flat@,
+            fetched_slice@,
+            gather_res,
+            full.dtype,
+            full.shape@,
+            full.data@,
+        );
+    }
+    let out = gather_res.unwrap();
+    (full, Some((plan, out)))
+}
+
+} // verus!
