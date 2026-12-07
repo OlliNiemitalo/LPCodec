@@ -649,7 +649,10 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         let bw = self.dtype.byte_width();
         let out_elems = usize::try_from(indexer.len())
             .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
-        let mut out_le = vec![0u8; out_elems * bw];
+        let out_bytes = out_elems
+            .checked_mul(bw)
+            .ok_or_else(|| CodecError::Other("partial decode output byte count overflow".into()))?;
+        let mut out_le = vec![0u8; out_bytes];
         if out_elems == 0 {
             return Ok(ArrayBytes::from(out_le));
         }

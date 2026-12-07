@@ -33,11 +33,26 @@ impl Ar2Coefs {
     }
 }
 
+/// Pure spec of `sanitize_ar2(c1, c2)`.
+pub open spec fn sanitize_ar2_spec(c1: i32, c2: i32) -> Ar2Coefs {
+    if c1 == COEF_DIVISOR && c2 == 0 {
+        Ar2Coefs { c1: COEF_DIVISOR, c2: 0 }
+    } else {
+        let c2_lo: int = -(COEF_DIVISOR - 1);
+        let c2_hi: int = COEF_DIVISOR - 1;
+        let c2_c: int = if c2 < c2_lo { c2_lo } else if c2 > c2_hi { c2_hi } else { c2 as int };
+        let max_c1: int = COEF_DIVISOR - c2_c - 1;
+        let c1_c: int = if c1 < -max_c1 { -max_c1 } else if c1 > max_c1 { max_c1 } else { c1 as int };
+        Ar2Coefs { c1: c1_c as i32, c2: c2_c as i32 }
+    }
+}
+
 /// Clamp `(c1, c2)` inside the discrete-time Q4 stability triangle (`|c2| < 16` and
 /// `|c1| < 16 - c2`), allowing the exact 2nd-order difference unit root `(c1 = 16, c2 = 0)`.
 #[inline]
 pub fn sanitize_ar2(c1: i32, c2: i32) -> (res: Ar2Coefs)
     ensures
+        res == sanitize_ar2_spec(c1, c2),
         res.is_valid_q4(),
         -31 <= res.c1 <= 31,
         -15 <= res.c2 <= 15,
@@ -176,6 +191,12 @@ pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> (res: i64)
     sat_signed(num >> COEF_SHIFT, width)
 }
 
+/// Pure spec of fixed-point Q4 1-tap cross-slice prediction.
+pub open spec fn predict_gain_spec(prev: i64, d0: i32, width: u32) -> i64 {
+    let num: i128 = ((d0 as i128) * (prev as i128) + COEF_HALF) as i128;
+    sat_signed_spec(num >> (COEF_SHIFT as i128), width)
+}
+
 /// Fixed-point Q4 1-tap cross-slice prediction.
 #[inline]
 pub fn predict_gain(prev: i64, d0: i32, width: u32) -> (res: i64)
@@ -184,6 +205,7 @@ pub fn predict_gain(prev: i64, d0: i32, width: u32) -> (res: i64)
         -1024 <= d0 <= 1024,
     ensures
         in_signed_width(res, width),
+        res == predict_gain_spec(prev, d0, width),
 {
     proof {
         assert(
@@ -227,6 +249,7 @@ impl DeltaAr2State {
         ensures
             res.wf(),
             res.width_spec() == width,
+            res == (DeltaAr2State { level: anchor, d1: 0, d2: 0, gap: false, coefs, width }),
     {
         Self {
             level: anchor,
@@ -378,6 +401,7 @@ impl Ar2State {
         ensures
             res.wf(),
             res.width_spec() == width,
+            res == (Ar2State { x1: 0, x2: 0, coefs, width }),
     {
         Self {
             x1: 0,

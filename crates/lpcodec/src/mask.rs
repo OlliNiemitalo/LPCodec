@@ -1,13 +1,315 @@
 use crate::bitstream::{BitReader, BitWriter};
+#[cfg(verus_only)]
+use crate::bitstream::{
+    bits_of, bytes_bits, is_bits, lemma_bits_of, lemma_bytes_bits, lemma_pow2_eq_u64_shift,
+    lemma_wbits_bits_of, lemma_wbits_bound, wbits,
+};
 use crate::error::LpcodecError;
 use crate::subexp::{
     best_unsigned_subexp_k, read_unsigned_subexp, unsigned_bit_depth, write_unsigned_subexp,
+};
+#[cfg(verus_only)]
+use crate::subexp::{
+    decode_unsigned_subexp_spec, lemma_unsigned_subexp_prefix_roundtrip, unsigned_subexp_bits,
 };
 use vstd::prelude::*;
 
 verus! {
 
-const RUN_WIDTH: u32 = 32;
+pub const RUN_WIDTH: u32 = 32;
+
+/// Pure spec of `candidate_xor_strides` (right-to-left scan of `shape[0..a]`).
+pub open spec fn candidate_xor_strides_step(
+    shape: Seq<usize>,
+    a: int,
+    suffix: usize,
+    acc: Seq<usize>,
+) -> Seq<usize>
+    decreases a,
+{
+    if a <= 0 {
+        acc
+    } else {
+        let idx = a - 1;
+        let sh = shape[idx];
+        let next_acc = if sh > 1 && suffix > 1 && acc.len() < 8 {
+            acc.push(suffix)
+        } else {
+            acc
+        };
+        let next_suffix: usize = if sh == 0 {
+            0usize
+        } else if suffix > usize::MAX / sh {
+            usize::MAX
+        } else {
+            (suffix * sh) as usize
+        };
+        candidate_xor_strides_step(shape, idx, next_suffix, next_acc)
+    }
+}
+
+pub open spec fn candidate_xor_strides_spec(shape: Seq<usize>) -> Seq<usize> {
+    candidate_xor_strides_step(shape, shape.len() as int, 1usize, Seq::empty())
+}
+
+/// Pure spec: decode `rem` raw 1-bit booleans starting at `pos`.
+pub open spec fn decode_raw_bits_spec(bb: Seq<nat>, pos: int, rem: nat) -> Option<(Seq<bool>, int)>
+    decreases rem,
+{
+    if rem == 0 {
+        Some((Seq::empty(), pos))
+    } else if pos < 0 || pos >= bb.len() {
+        None
+    } else {
+        let b = bb[pos] != 0;
+        match decode_raw_bits_spec(bb, pos + 1, (rem - 1) as nat) {
+            Some((rest, end)) => Some((seq![b] + rest, end)),
+            None => None,
+        }
+    }
+}
+
+/// Pure spec: repeat boolean `val` `count` times.
+pub open spec fn repeat_bool(val: bool, count: nat) -> Seq<bool> {
+    Seq::new(count, |_i: int| val)
+}
+
+/// Pure spec: decode RLC runs summing to `rem` bits starting at `pos`.
+pub open spec fn decode_rlc_runs_spec(
+    bb: Seq<nat>,
+    pos: int,
+    k: u32,
+    cur: bool,
+    rem: nat,
+) -> Option<(Seq<bool>, int)>
+    decreases rem,
+{
+    if rem == 0 {
+        Some((Seq::empty(), pos))
+    } else {
+        match decode_unsigned_subexp_spec(bb, pos, k, RUN_WIDTH) {
+            Some((run_m1, next_pos)) => {
+                if (run_m1 as nat) >= rem {
+                    None
+                } else {
+                    let run: nat = (run_m1 as nat) + 1;
+                    match decode_rlc_runs_spec(bb, next_pos, k, !cur, (rem - run) as nat) {
+                        Some((rest, end)) => Some((repeat_bool(cur, run) + rest, end)),
+                        None => None,
+                    }
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+/// Pure spec: decode RLC mask of length `n` starting at `pos`.
+pub open spec fn decode_rlc_spec(bb: Seq<nat>, pos: int, n: nat) -> Option<(Seq<bool>, int)> {
+    if pos < 0 || pos + 6 > bb.len() {
+        None
+    } else {
+        let first_bit = bb[pos] != 0;
+        let k = wbits(bb, pos + 1, 5) as u32;
+        if k >= RUN_WIDTH {
+            None
+        } else {
+            decode_rlc_runs_spec(bb, pos + 6, k, first_bit, n)
+        }
+    }
+}
+
+/// Pure spec: prefix XOR-unfilter along `stride >= 1` (`out[i] = bits[i] ^ out[i - stride]`).
+pub open spec fn xor_unfilter_at(bits: Seq<bool>, stride: int, i: int) -> bool
+    decreases i,
+{
+    if i < 0 || i >= bits.len() || stride < 1 {
+        false
+    } else if i < stride {
+        bits[i]
+    } else {
+        bits[i] != xor_unfilter_at(bits, stride, i - stride)
+    }
+}
+
+pub open spec fn xor_unfilter_spec(bits: Seq<bool>, stride: int) -> Seq<bool> {
+    Seq::new(bits.len(), |i: int| xor_unfilter_at(bits, stride, i))
+}
+
+/// Pure functional specification of `decode_mask` on bit sequence `bb` at bit offset `pos`.
+#[verifier::opaque]
+pub open spec fn decode_mask_spec(
+    bb: Seq<nat>,
+    pos: int,
+    n: nat,
+    shape: Seq<usize>,
+) -> Option<(Seq<bool>, int)> {
+    if pos < 0 || pos + 2 > bb.len() {
+        None
+    } else {
+        let mode = wbits(bb, pos, 2);
+        if mode == 0 {
+            decode_raw_bits_spec(bb, pos + 2, n)
+        } else if mode == 1 {
+            decode_rlc_spec(bb, pos + 2, n)
+        } else if mode == 2 {
+            if pos + 5 > bb.len() {
+                None
+            } else {
+                let idx = wbits(bb, pos + 2, 3) as int;
+                let strides = candidate_xor_strides_spec(shape);
+                if idx >= strides.len() {
+                    None
+                } else {
+                    let stride = strides[idx] as int;
+                    match decode_rlc_spec(bb, pos + 5, n) {
+                        Some((bits, end)) => Some((xor_unfilter_spec(bits, stride), end)),
+                        None => None,
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Spec: flatten a list of `(cur_bit, run_len)` runs starting from `cur` into a `Seq<bool>`.
+pub open spec fn expand_runs_spec(cur: bool, runs: Seq<u32>) -> Seq<bool>
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        Seq::empty()
+    } else {
+        repeat_bool(cur, runs[0] as nat) + expand_runs_spec(!cur, runs.subrange(1, runs.len() as int))
+    }
+}
+
+/// Spec: encoded bit stream of `runs` using `write_unsigned_subexp(_, run - 1, k, RUN_WIDTH)`.
+pub open spec fn encode_runs_bits_spec(runs: Seq<u32>, k: u32) -> Seq<nat>
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        Seq::empty()
+    } else {
+        unsigned_subexp_bits((runs[0] - 1) as u64, k, RUN_WIDTH)
+            + encode_runs_bits_spec(runs.subrange(1, runs.len() as int), k)
+    }
+}
+
+proof fn lemma_decode_raw_bits_prefix(bb: Seq<nat>, pos: int, bits: Seq<bool>)
+    requires
+        is_bits(bb),
+        0 <= pos,
+        pos + bits.len() <= bb.len(),
+        forall|i: int| 0 <= i < bits.len() ==> bb[pos + i] == (if bits[i] { 1nat } else { 0nat }),
+    ensures
+        decode_raw_bits_spec(bb, pos, bits.len()) == Some((bits, pos + bits.len())),
+    decreases bits.len(),
+{
+    if bits.len() == 0 {
+        assert(bits =~= Seq::empty());
+    } else {
+        let rest = bits.subrange(1, bits.len() as int);
+        assert forall|i: int| 0 <= i < rest.len() implies
+            bb[pos + 1 + i] == (if rest[i] { 1nat } else { 0nat })
+        by {
+            assert(bb[pos + (i + 1)] == (if bits[i + 1] { 1nat } else { 0nat }));
+        };
+        lemma_decode_raw_bits_prefix(bb, pos + 1, rest);
+        assert(seq![bits[0]] + rest =~= bits);
+    }
+}
+
+proof fn lemma_decode_rlc_runs_prefix(
+    bb: Seq<nat>,
+    pos: int,
+    k: u32,
+    cur: bool,
+    runs: Seq<u32>,
+)
+    requires
+        is_bits(bb),
+        k < RUN_WIDTH,
+        forall|j: int| 0 <= j < runs.len() ==> runs[j] >= 1,
+        0 <= pos,
+        pos + encode_runs_bits_spec(runs, k).len() <= bb.len(),
+        bb.subrange(pos, pos + encode_runs_bits_spec(runs, k).len()) =~= encode_runs_bits_spec(runs, k),
+    ensures
+        decode_rlc_runs_spec(bb, pos, k, cur, expand_runs_spec(cur, runs).len())
+            == Some((expand_runs_spec(cur, runs), pos + encode_runs_bits_spec(runs, k).len())),
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        assert(expand_runs_spec(cur, runs) =~= Seq::empty());
+        assert(encode_runs_bits_spec(runs, k).len() == 0);
+    } else {
+        let r0: u32 = runs[0];
+        let tail_runs = runs.subrange(1, runs.len() as int);
+        let cw0 = unsigned_subexp_bits((r0 - 1) as u64, k, RUN_WIDTH);
+        let cw_rest = encode_runs_bits_spec(tail_runs, k);
+        let cw_all = encode_runs_bits_spec(runs, k);
+        assert(cw_all =~= cw0 + cw_rest);
+        assert(bb.subrange(pos, pos + cw0.len()) =~= cw0);
+        lemma_pow2_eq_u64_shift(32);
+        assert((1u64 << 32u32) == 0x1_0000_0000u64) by (bit_vector);
+        lemma_unsigned_subexp_prefix_roundtrip(bb, pos, (r0 - 1) as u64, k, RUN_WIDTH);
+        assert(decode_unsigned_subexp_spec(bb, pos, k, RUN_WIDTH)
+            == Some(((r0 - 1) as u64, pos + cw0.len())));
+        assert(cw_all.subrange(cw0.len() as int, cw_all.len() as int) =~= cw_rest);
+        assert(bb.subrange(pos + cw0.len(), pos + cw0.len() + cw_rest.len()) =~= cw_rest);
+        lemma_decode_rlc_runs_prefix(bb, pos + cw0.len(), k, !cur, tail_runs);
+        let exp_tail = expand_runs_spec(!cur, tail_runs);
+        let exp_all = expand_runs_spec(cur, runs);
+        assert(exp_all =~= repeat_bool(cur, r0 as nat) + exp_tail);
+        assert(exp_all.len() == (r0 as nat) + exp_tail.len());
+    }
+}
+
+proof fn lemma_expand_runs_push(cur: bool, runs: Seq<u32>, last_val: bool, last_len: u32)
+    requires
+        runs.len() == 0 ==> last_val == cur,
+        runs.len() > 0 ==> (last_val == (if runs.len() % 2 == 0 { cur } else { !cur })),
+    ensures
+        expand_runs_spec(cur, runs.push(last_len))
+            =~= expand_runs_spec(cur, runs) + repeat_bool(last_val, last_len as nat),
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        let s = runs.push(last_len);
+        assert(s.len() == 1);
+        assert(s[0] == last_len);
+        assert(s.subrange(1, 1) =~= Seq::empty());
+        assert(expand_runs_spec(!cur, s.subrange(1, 1)) =~= Seq::empty());
+        assert(expand_runs_spec(cur, s) =~= repeat_bool(cur, last_len as nat) + Seq::empty());
+    } else {
+        let tail = runs.subrange(1, runs.len() as int);
+        assert(runs.push(last_len).subrange(1, runs.len() as int + 1) =~= tail.push(last_len));
+        lemma_expand_runs_push(!cur, tail, last_val, last_len);
+    }
+}
+
+proof fn lemma_encode_runs_bits_push(runs: Seq<u32>, last_len: u32, k: u32)
+    requires
+        last_len >= 1,
+    ensures
+        encode_runs_bits_spec(runs.push(last_len), k)
+            =~= encode_runs_bits_spec(runs, k)
+                + unsigned_subexp_bits((last_len - 1) as u64, k, RUN_WIDTH),
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        let s = runs.push(last_len);
+        assert(s.len() == 1 && s[0] == last_len);
+        assert(s.subrange(1, 1) =~= Seq::empty());
+        assert(encode_runs_bits_spec(s.subrange(1, 1), k) =~= Seq::empty());
+        assert(encode_runs_bits_spec(s, k) =~= unsigned_subexp_bits((last_len - 1) as u64, k, RUN_WIDTH) + Seq::empty());
+    } else {
+        let tail = runs.subrange(1, runs.len() as int);
+        assert(runs.push(last_len).subrange(1, runs.len() as int + 1) =~= tail.push(last_len));
+        lemma_encode_runs_bits_push(tail, last_len, k);
+    }
+}
 
 fn collect_runs(bits: &[bool]) -> (runs: Vec<u32>)
     requires
@@ -16,30 +318,49 @@ fn collect_runs(bits: &[bool]) -> (runs: Vec<u32>)
         bits@.len() == 0 ==> runs@.len() == 0,
         bits@.len() > 0 ==> runs@.len() >= 1,
         forall|j: int| 0 <= j < runs@.len() ==> runs@[j] >= 1,
+        bits@.len() > 0 ==> expand_runs_spec(bits@[0], runs@) =~= bits@,
 {
     let mut runs: Vec<u32> = Vec::new();
     if bits.len() == 0 {
         return runs;
     }
-    let mut cur = bits[0];
+    let first = bits[0];
+    let mut cur = first;
     let mut len: u32 = 1;
     let mut i: usize = 1;
     while i < bits.len()
         invariant
             1 <= i <= bits@.len(),
             bits@.len() <= u32::MAX as usize,
+            first == bits@[0],
             1 <= len <= i,
             forall|j: int| 0 <= j < runs@.len() ==> runs@[j] >= 1,
+            runs@.len() == 0 ==> cur == first,
+            runs@.len() > 0 ==> cur == (if runs@.len() % 2 == 0 { first } else { !first }),
+            expand_runs_spec(first, runs@) + repeat_bool(cur, len as nat) =~= bits@.subrange(0, i as int),
         decreases bits@.len() - i,
     {
         if bits[i] == cur {
+            proof {
+                assert(repeat_bool(cur, (len + 1) as nat) =~= repeat_bool(cur, len as nat).push(cur));
+                assert(bits@.subrange(0, i as int + 1) =~= bits@.subrange(0, i as int).push(bits@[i as int]));
+            }
             len += 1;
         } else {
+            proof {
+                lemma_expand_runs_push(first, runs@, cur, len);
+                assert(bits@.subrange(0, i as int + 1) =~= bits@.subrange(0, i as int).push(bits@[i as int]));
+                assert(repeat_bool(!cur, 1nat) =~= seq![!cur]);
+            }
             runs.push(len);
-            cur = bits[i];
+            cur = !cur;
             len = 1;
         }
         i += 1;
+    }
+    proof {
+        lemma_expand_runs_push(first, runs@, cur, len);
+        assert(bits@.subrange(0, bits@.len() as int) =~= bits@);
     }
     runs.push(len);
     runs
@@ -52,9 +373,18 @@ fn write_rlc(writer: &mut BitWriter, first_bit: bool, runs: &[u32], k: u32)
         forall|j: int| 0 <= j < runs@.len() ==> runs@[j] >= 1,
     ensures
         final(writer).wf(),
+        final(writer).bits() =~= old(writer).bits()
+            + seq![if first_bit { 1nat } else { 0nat }]
+            + bits_of(k as nat, 5)
+            + encode_runs_bits_spec(runs@, k),
 {
+    let ghost w0 = writer.bits();
     writer.write_bit(first_bit);
     writer.write_bits(k as u64, 5);
+    let ghost w_hdr = writer.bits();
+    proof {
+        assert(w_hdr =~= w0 + seq![if first_bit { 1nat } else { 0nat }] + bits_of(k as nat, 5));
+    }
     let mut i: usize = 0;
     while i < runs.len()
         invariant
@@ -62,15 +392,23 @@ fn write_rlc(writer: &mut BitWriter, first_bit: bool, runs: &[u32], k: u32)
             writer.wf(),
             k < RUN_WIDTH,
             forall|j: int| 0 <= j < runs@.len() ==> runs@[j] >= 1,
+            writer.bits() =~= w_hdr + encode_runs_bits_spec(runs@.subrange(0, i as int), k),
         decreases runs@.len() - i,
     {
+        proof {
+            assert(runs@.subrange(0, i as int + 1) =~= runs@.subrange(0, i as int).push(runs@[i as int]));
+            lemma_encode_runs_bits_push(runs@.subrange(0, i as int), runs@[i as int], k);
+        }
         write_unsigned_subexp(writer, (runs[i] - 1) as u64, k, RUN_WIDTH);
         i += 1;
+    }
+    proof {
+        assert(runs@.subrange(0, runs@.len() as int) =~= runs@);
     }
 }
 
 /// Decode a run-length coded boolean mask of exact length `n`.
-/// Formally verified panic-free, overflow-free, and immune to zip-bomb run lengths on untrusted bitstreams!
+/// Formally verified panic-free, overflow-free, zip-bomb immune, AND exact against `decode_rlc_spec`!
 fn read_rlc(reader: &mut BitReader<'_>, n: usize) -> (res: Result<Vec<bool>, LpcodecError>)
     requires
         old(reader).wf(),
@@ -78,62 +416,116 @@ fn read_rlc(reader: &mut BitReader<'_>, n: usize) -> (res: Result<Vec<bool>, Lpc
         final(reader).wf(),
         final(reader).data_spec() == old(reader).data_spec(),
         match res {
-            Ok(out) => out@.len() == n,
-            Err(_) => true,
+            Ok(out) => {
+                out@.len() == n
+                && decode_rlc_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, n as nat)
+                    == Some((out@, final(reader).pos() as int))
+            }
+            Err(_) => {
+                decode_rlc_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, n as nat).is_none()
+            }
         },
 {
-    let mut cur = reader.read_bit()?;
+    let ghost p0 = reader.pos() as int;
+    let ghost bb = bytes_bits(reader.data_spec());
+    proof { lemma_bytes_bits(reader.data_spec()); }
+
+    let first_bit = reader.read_bit()?;
     let ghost pk = reader.pos();
     let k_u64 = reader.read_bits(5)?;
     proof {
-        crate::bitstream::lemma_bytes_bits(reader.data_spec());
-        crate::bitstream::lemma_wbits_bound(
-            crate::bitstream::bytes_bits(reader.data_spec()),
-            pk as int,
-            5nat,
-        );
-        crate::bitstream::lemma_pow2_eq_u64_shift(5);
+        lemma_wbits_bound(bb, pk as int, 5nat);
+        lemma_pow2_eq_u64_shift(5);
         assert((1u64 << 5u32) == 32u64) by (bit_vector);
     }
     let k = k_u64 as u32;
     if k >= RUN_WIDTH {
         return Err(LpcodecError::InvalidHeader("invalid mask RLC k"));
     }
+
+    let mut cur = first_bit;
     let mut out: Vec<bool> = Vec::with_capacity(n);
     while out.len() < n
         invariant
             reader.wf(),
             reader.data_spec() == old(reader).data_spec(),
+            bb == bytes_bits(reader.data_spec()),
+            bb.len() == 8 * reader.data_spec().len(),
+            p0 == old(reader).pos() as int,
             out@.len() <= n,
             k < RUN_WIDTH,
+            p0 + 6 <= bb.len(),
+            decode_rlc_spec(bb, p0, n as nat) == match decode_rlc_runs_spec(bb, reader.pos() as int, k, cur, (n - out@.len()) as nat) {
+                Some((rest, end)) => Some((out@ + rest, end)),
+                None => None,
+            },
         decreases n - out@.len(),
     {
-        let run_minus_1_u64 = read_unsigned_subexp(reader, k, RUN_WIDTH)?;
-        if run_minus_1_u64 > (usize::MAX as u64) {
-            return Err(LpcodecError::InvalidHeader("mask run overflow"));
+        let ghost pre_pos = reader.pos() as int;
+        let run_minus_1_u64 = match read_unsigned_subexp(reader, k, RUN_WIDTH) {
+            Ok(v) => v,
+            Err(e) => {
+                proof {
+                    assert(decode_unsigned_subexp_spec(bb, pre_pos, k, RUN_WIDTH).is_none());
+                    assert(decode_rlc_runs_spec(bb, pre_pos, k, cur, (n - out@.len()) as nat).is_none());
+                }
+                return Err(e);
+            }
+        };
+        proof {
+            match decode_unsigned_subexp_spec(bb, pre_pos, k, RUN_WIDTH) {
+                Some((v, end)) => {
+                    assert(v == run_minus_1_u64);
+                    assert(end >= 0) by {
+                        // `read_unsigned_subexp` reads `u` + suffix starting at `pre_pos >= 0`, so `end >= pre_pos >= 0`.
+                        crate::bitstream::lemma_read_unary_spec_bound(bb, pre_pos, (RUN_WIDTH - k) as u32);
+                    };
+                    assert(reader.pos() as int == end);
+                }
+                None => { assert(false); }
+            }
         }
-        let run_minus_1 = run_minus_1_u64 as usize;
         let rem = n - out.len();
-        if run_minus_1 >= rem {
+        if run_minus_1_u64 >= rem as u64 {
             return Err(LpcodecError::InvalidHeader(
                 "mask run exceeds sub-chunk length",
             ));
         }
+        let run_minus_1 = run_minus_1_u64 as usize;
         let run = run_minus_1 + 1;
-        let ghost prev_len = out@.len();
+        let ghost prev_out = out@;
         let mut r: usize = 0;
         while r < run
             invariant
                 0 <= r <= run,
                 run >= 1,
-                out@.len() == prev_len + r,
-                prev_len + run <= n,
+                out@.len() == prev_out.len() + r,
+                prev_out.len() + run <= n,
+                out@ =~= prev_out + repeat_bool(cur, r as nat),
             decreases run - r,
         {
+            proof {
+                assert(repeat_bool(cur, (r + 1) as nat) =~= repeat_bool(cur, r as nat).push(cur));
+            }
             out.push(cur);
             r += 1;
         }
+        proof {
+            assert(decode_unsigned_subexp_spec(bb, pre_pos, k, RUN_WIDTH)
+                == Some((run_minus_1_u64, reader.pos() as int)));
+            let next_opt = decode_rlc_runs_spec(bb, reader.pos() as int, k, !cur, (n - out@.len()) as nat);
+            match next_opt {
+                Some((rest, end)) => {
+                    assert((prev_out + repeat_bool(cur, run as nat)) + rest
+                        =~= prev_out + (repeat_bool(cur, run as nat) + rest));
+                }
+                None => {}
+            }
+        }
         cur = !cur;
+    }
+    proof {
+        assert(out@ + Seq::empty() =~= out@);
     }
     Ok(out)
 }
@@ -141,6 +533,7 @@ fn read_rlc(reader: &mut BitReader<'_>, n: usize) -> (res: Result<Vec<bool>, Lpc
 /// Candidate XOR strides for an ND shape: suffixes `prod(shape[a+1..])` for axes with `shape[a] > 1`.
 pub(crate) fn candidate_xor_strides(shape: &[usize]) -> (strides: Vec<usize>)
     ensures
+        strides@ =~= candidate_xor_strides_spec(shape@),
         strides@.len() <= 8,
         forall|j: int| 0 <= j < strides@.len() ==> strides@[j] > 1,
 {
@@ -152,6 +545,8 @@ pub(crate) fn candidate_xor_strides(shape: &[usize]) -> (strides: Vec<usize>)
             0 <= a <= shape@.len(),
             strides@.len() <= 8,
             forall|j: int| 0 <= j < strides@.len() ==> strides@[j] > 1,
+            candidate_xor_strides_step(shape@, a as int, suffix, strides@)
+                =~= candidate_xor_strides_spec(shape@),
         decreases a,
     {
         a -= 1;
@@ -216,8 +611,360 @@ proof fn lemma_xor_stride_pointwise(valid: Seq<bool>, xored: Seq<bool>, decoded:
     }
 }
 
+proof fn lemma_xor_unfilter_eq_valid(valid: Seq<bool>, xored: Seq<bool>, stride: int)
+    requires
+        stride >= 1,
+        xored.len() == valid.len(),
+        forall|i: int| 0 <= i < valid.len() ==>
+            xored[i] == (if i < stride { valid[i] } else { valid[i] != valid[i - stride] }),
+    ensures
+        xor_unfilter_spec(xored, stride) =~= valid,
+{
+    let dec = xor_unfilter_spec(xored, stride);
+    assert forall|i: int| 0 <= i < valid.len() implies
+        dec[i] == (if i < stride { xored[i] } else { xored[i] != dec[i - stride] })
+    by {
+        if i < stride {
+            assert(dec[i] == xor_unfilter_at(xored, stride, i));
+        } else {
+            assert(dec[i] == (xored[i] != xor_unfilter_at(xored, stride, i - stride)));
+            assert(dec[i - stride] == xor_unfilter_at(xored, stride, i - stride));
+        }
+    };
+    lemma_xor_stride_roundtrip(valid, xored, dec, stride);
+}
+
+/// Untrusted encoder heuristic oracle: chooses mask mode (`0` = RawBits, `1` = RLC, `2` = XOR-RLC),
+/// RLC parameter `k`, and XOR stride index `sidx`. Output is validated/clamped by verified `encode_mask`.
+#[cfg_attr(verus_only, verifier::external_body)]
+fn choose_mask_strategy_hint(valid: &[bool], shape: &[usize]) -> (u8, u32, usize) {
+    let n = valid.len();
+    if n == 0 || n > u32::MAX as usize {
+        return (0, 0, 0);
+    }
+    let raw_cost = 2 + n as u64;
+
+    let direct_runs = collect_runs(valid);
+    let (direct_k, direct_rlc_body) = rlc_bit_cost(&direct_runs);
+    let direct_cost = 2 + direct_rlc_body;
+
+    let strides = candidate_xor_strides(shape);
+    let mut best_xor: Option<(usize, u32, u64)> = None;
+    let mut xored = vec![false; n];
+    let mut idx = 0usize;
+    while idx < strides.len() {
+        let stride = strides[idx];
+        let mut i = 0usize;
+        while i < n {
+            xored[i] = if i < stride {
+                valid[i]
+            } else {
+                valid[i] ^ valid[i - stride]
+            };
+            i += 1;
+        }
+        let runs = collect_runs(&xored);
+        let (k, body) = rlc_bit_cost(&runs);
+        let total = 2 + 3 + body;
+        if best_xor.as_ref().is_none_or(|b| total < b.2) {
+            best_xor = Some((idx, k, total));
+        }
+        idx += 1;
+    }
+
+    let xor_cost = best_xor.as_ref().map_or(u64::MAX, |b| b.2);
+    if raw_cost <= direct_cost && raw_cost <= xor_cost {
+        (0, 0, 0)
+    } else if direct_cost <= xor_cost {
+        (1, direct_k, 0)
+    } else if let Some((sidx, k, _cost)) = best_xor {
+        (2, k, sidx)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+fn encode_mask_raw(writer: &mut BitWriter, valid: &[bool], _shape: &[usize])
+    requires
+        old(writer).wf(),
+    ensures
+        final(writer).wf(),
+        old(writer).bits().len() <= final(writer).bits().len(),
+        final(writer).bits().subrange(0, old(writer).bits().len() as int) =~= old(writer).bits(),
+        forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb)
+            && 0 <= p
+            && p + (final(writer).bits().len() - old(writer).bits().len()) <= bb.len()
+            && bb.subrange(p, p + (final(writer).bits().len() - old(writer).bits().len()))
+                =~= final(writer).bits().subrange(old(writer).bits().len() as int, final(writer).bits().len() as int)
+            ==> decode_mask_spec(bb, p, valid@.len(), _shape@)
+                == Some((valid@, p + (final(writer).bits().len() - old(writer).bits().len()))),
+{
+    let ghost w0 = writer.bits();
+    let n = valid.len();
+    writer.write_bits(0, 2);
+    let ghost w_after_mode = writer.bits();
+    proof {
+        lemma_bits_of(0nat, 2);
+        assert(w_after_mode =~= w0 + bits_of(0nat, 2));
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == valid@.len(),
+            writer.wf(),
+            writer.bits().len() == w_after_mode.len() + i,
+            writer.bits().subrange(0, w_after_mode.len() as int) =~= w_after_mode,
+            forall|j: int| 0 <= j < i ==>
+                writer.bits()[w_after_mode.len() as int + j] == (if valid@[j] { 1nat } else { 0nat }),
+        decreases n - i,
+    {
+        writer.write_bit(valid[i]);
+        i += 1;
+    }
+    let ghost cw = writer.bits().subrange(w0.len() as int, writer.bits().len() as int);
+    proof {
+        vstd::arithmetic::power2::lemma2_to64();
+        lemma_bits_of(0nat, 2);
+        assert(cw.len() == 2 + valid@.len());
+        assert(cw[0] == w_after_mode[w0.len() as int]);
+        assert(cw[1] == w_after_mode[w0.len() as int + 1]);
+        assert(cw.subrange(0, 2) =~= bits_of(0nat, 2));
+        assert forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb) && 0 <= p && p + cw.len() <= bb.len() && bb.subrange(p, p + cw.len()) =~= cw
+        implies decode_mask_spec(bb, p, valid@.len(), _shape@) == Some((valid@, p + cw.len())) by {
+            reveal(decode_mask_spec);
+            assert(bb.subrange(p, p + 2) =~= bits_of(0nat, 2));
+            lemma_wbits_bits_of(bb, p, 0u64, 2);
+            assert(wbits(bb, p, 2) == 0);
+            assert forall|j: int| 0 <= j < valid@.len() implies
+                bb[p + 2 + j] == (if valid@[j] { 1nat } else { 0nat })
+            by {
+                assert(bb[p + 2 + j] == cw[2 + j]);
+                assert(cw[2 + j] == writer.bits()[w_after_mode.len() as int + j]);
+            };
+            lemma_decode_raw_bits_prefix(bb, p + 2, valid@);
+        };
+    }
+}
+
+fn encode_mask_rlc(writer: &mut BitWriter, valid: &[bool], _shape: &[usize], k: u32)
+    requires
+        old(writer).wf(),
+        valid@.len() > 0,
+        valid@.len() <= u32::MAX as usize,
+        k < RUN_WIDTH,
+    ensures
+        final(writer).wf(),
+        old(writer).bits().len() <= final(writer).bits().len(),
+        final(writer).bits().subrange(0, old(writer).bits().len() as int) =~= old(writer).bits(),
+        forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb)
+            && 0 <= p
+            && p + (final(writer).bits().len() - old(writer).bits().len()) <= bb.len()
+            && bb.subrange(p, p + (final(writer).bits().len() - old(writer).bits().len()))
+                =~= final(writer).bits().subrange(old(writer).bits().len() as int, final(writer).bits().len() as int)
+            ==> decode_mask_spec(bb, p, valid@.len(), _shape@)
+                == Some((valid@, p + (final(writer).bits().len() - old(writer).bits().len()))),
+{
+    let ghost w0 = writer.bits();
+    let runs = collect_runs(valid);
+    writer.write_bits(1, 2);
+    write_rlc(writer, valid[0], runs.as_slice(), k);
+    let ghost cw = writer.bits().subrange(w0.len() as int, writer.bits().len() as int);
+    proof {
+        let ghost runs_bits = encode_runs_bits_spec(runs@, k);
+        vstd::arithmetic::power2::lemma2_to64();
+        lemma_bits_of(1nat, 2);
+        lemma_bits_of(k as nat, 5);
+        assert(cw =~= bits_of(1nat, 2) + seq![if valid@[0] { 1nat } else { 0nat }] + bits_of(k as nat, 5) + runs_bits);
+        assert forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb) && 0 <= p && p + cw.len() <= bb.len() && bb.subrange(p, p + cw.len()) =~= cw
+        implies decode_mask_spec(bb, p, valid@.len(), _shape@) == Some((valid@, p + cw.len())) by {
+            reveal(decode_mask_spec);
+            assert(cw.subrange(0, 2) =~= bits_of(1nat, 2));
+            assert(bb.subrange(p, p + 2) =~= bits_of(1nat, 2));
+            lemma_wbits_bits_of(bb, p, 1u64, 2);
+            assert(wbits(bb, p, 2) == 1);
+            assert(bb[p + 2] == cw[2]);
+            assert(cw[2] == (if valid@[0] { 1nat } else { 0nat }));
+            assert(cw.subrange(3, 8) =~= bits_of(k as nat, 5));
+            assert(bb.subrange(p + 3, p + 8) =~= bits_of(k as nat, 5));
+            lemma_wbits_bits_of(bb, p + 3, k as u64, 5);
+            assert(wbits(bb, p + 3, 5) == k as nat);
+            assert(cw.subrange(8, 8 + runs_bits.len() as int) =~= runs_bits);
+            assert(bb.subrange(p + 8, p + 8 + runs_bits.len()) =~= runs_bits);
+            lemma_decode_rlc_runs_prefix(bb, p + 8, k, valid@[0], runs@);
+            assert(expand_runs_spec(valid@[0], runs@) =~= valid@);
+        };
+    }
+}
+
+#[cfg_attr(verus_only, verifier::rlimit(20))]
+fn encode_mask_xor_rlc(
+    writer: &mut BitWriter,
+    valid: &[bool],
+    _shape: &[usize],
+    sidx: usize,
+    stride: usize,
+    k: u32,
+)
+    requires
+        old(writer).wf(),
+        valid@.len() > 0,
+        valid@.len() <= u32::MAX as usize,
+        k < RUN_WIDTH,
+        sidx < candidate_xor_strides_spec(_shape@).len(),
+        candidate_xor_strides_spec(_shape@).len() <= 8,
+        stride == candidate_xor_strides_spec(_shape@)[sidx as int],
+        stride > 1,
+    ensures
+        final(writer).wf(),
+        old(writer).bits().len() <= final(writer).bits().len(),
+        final(writer).bits().subrange(0, old(writer).bits().len() as int) =~= old(writer).bits(),
+        forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb)
+            && 0 <= p
+            && p + (final(writer).bits().len() - old(writer).bits().len()) <= bb.len()
+            && bb.subrange(p, p + (final(writer).bits().len() - old(writer).bits().len()))
+                =~= final(writer).bits().subrange(old(writer).bits().len() as int, final(writer).bits().len() as int)
+            ==> decode_mask_spec(bb, p, valid@.len(), _shape@)
+                == Some((valid@, p + (final(writer).bits().len() - old(writer).bits().len()))),
+{
+    let ghost w0 = writer.bits();
+    let n = valid.len();
+    let mut xored: Vec<bool> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == valid@.len(),
+            xored@.len() == i,
+            forall|j: int| 0 <= j < i ==>
+                xored@[j] == (if j < stride as int { valid@[j] } else { valid@[j] != valid@[j - stride as int] }),
+        decreases n - i,
+    {
+        let b = if i < stride {
+            valid[i]
+        } else {
+            valid[i] ^ valid[i - stride]
+        };
+        xored.push(b);
+        i += 1;
+    }
+    let runs = collect_runs(xored.as_slice());
+    writer.write_bits(2, 2);
+    writer.write_bits(sidx as u64, 3);
+    write_rlc(writer, xored[0], runs.as_slice(), k);
+    let ghost cw = writer.bits().subrange(w0.len() as int, writer.bits().len() as int);
+    proof {
+        let ghost runs_bits = encode_runs_bits_spec(runs@, k);
+        vstd::arithmetic::power2::lemma2_to64();
+        lemma_bits_of(2nat, 2);
+        lemma_bits_of(sidx as nat, 3);
+        lemma_bits_of(k as nat, 5);
+        assert(cw =~= bits_of(2nat, 2) + bits_of(sidx as nat, 3) + seq![if xored@[0] { 1nat } else { 0nat }] + bits_of(k as nat, 5) + runs_bits);
+        lemma_xor_unfilter_eq_valid(valid@, xored@, stride as int);
+        assert forall|bb: Seq<nat>, p: int|
+            #![trigger decode_mask_spec(bb, p, valid@.len(), _shape@)]
+            is_bits(bb) && 0 <= p && p + cw.len() <= bb.len() && bb.subrange(p, p + cw.len()) =~= cw
+        implies decode_mask_spec(bb, p, valid@.len(), _shape@) == Some((valid@, p + cw.len())) by {
+            reveal(decode_mask_spec);
+            assert(cw.subrange(0, 2) =~= bits_of(2nat, 2));
+            assert(bb.subrange(p, p + 2) =~= bits_of(2nat, 2));
+            lemma_wbits_bits_of(bb, p, 2u64, 2);
+            assert(wbits(bb, p, 2) == 2);
+            assert(cw.subrange(2, 5) =~= bits_of(sidx as nat, 3));
+            assert(bb.subrange(p + 2, p + 5) =~= bits_of(sidx as nat, 3));
+            lemma_wbits_bits_of(bb, p + 2, sidx as u64, 3);
+            assert(wbits(bb, p + 2, 3) == sidx as nat);
+            assert(bb[p + 5] == cw[5]);
+            assert(cw[5] == (if xored@[0] { 1nat } else { 0nat }));
+            assert(cw.subrange(6, 11) =~= bits_of(k as nat, 5));
+            assert(bb.subrange(p + 6, p + 11) =~= bits_of(k as nat, 5));
+            lemma_wbits_bits_of(bb, p + 6, k as u64, 5);
+            assert(wbits(bb, p + 6, 5) == k as nat);
+            assert(cw.subrange(11, 11 + runs_bits.len() as int) =~= runs_bits);
+            assert(bb.subrange(p + 11, p + 11 + runs_bits.len()) =~= runs_bits);
+            lemma_decode_rlc_runs_prefix(bb, p + 11, k, xored@[0], runs@);
+            assert(expand_runs_spec(xored@[0], runs@) =~= xored@);
+            assert(xor_unfilter_spec(xored@, stride as int) =~= valid@);
+        };
+    }
+}
+
+/// Opaque prefix-decoding witness for `encode_mask`, preventing ambient `forall` pollution in callers.
+#[verifier::opaque]
+pub open spec fn mask_cw_ok(cw: Seq<nat>, valid: Seq<bool>, shape: Seq<usize>) -> bool {
+    forall|bb: Seq<nat>, p: int|
+        #![trigger decode_mask_spec(bb, p, valid.len(), shape)]
+        is_bits(bb)
+        && 0 <= p
+        && p + cw.len() <= bb.len()
+        && bb.subrange(p, p + cw.len()) =~= cw
+        ==> decode_mask_spec(bb, p, valid.len(), shape) == Some((valid, p + cw.len()))
+}
+
+pub proof fn lemma_mask_cw_decode(
+    bb: Seq<nat>,
+    p: int,
+    cw: Seq<nat>,
+    valid: Seq<bool>,
+    shape: Seq<usize>,
+)
+    requires
+        mask_cw_ok(cw, valid, shape),
+        is_bits(bb),
+        0 <= p,
+        p + cw.len() <= bb.len(),
+        bb.subrange(p, p + cw.len()) =~= cw,
+    ensures
+        decode_mask_spec(bb, p, valid.len(), shape) == Some((valid, p + cw.len())),
+{
+    reveal(mask_cw_ok);
+}
+
+/// Encode a boolean mask (`valid.len() == prod(shape)`), choosing the smallest of RawBits, RLC, or XOR-RLC.
+///
+/// Formally proved prefix-free round-trip: `decode_mask_spec` decodes back `valid@` identically
+/// regardless of which mode/parameter the heuristic oracle chose and regardless of trailing bits!
+pub fn encode_mask(writer: &mut BitWriter, valid: &[bool], shape: &[usize])
+    requires
+        old(writer).wf(),
+    ensures
+        final(writer).wf(),
+        old(writer).bits().len() <= final(writer).bits().len(),
+        final(writer).bits().subrange(0, old(writer).bits().len() as int) =~= old(writer).bits(),
+        mask_cw_ok(
+            final(writer).bits().subrange(old(writer).bits().len() as int, final(writer).bits().len() as int),
+            valid@,
+            shape@,
+        ),
+{
+    let n = valid.len();
+    let (hint_mode, hint_k, hint_sidx) = choose_mask_strategy_hint(valid, shape);
+    let k = if hint_k < RUN_WIDTH { hint_k } else { 0u32 };
+    let strides = candidate_xor_strides(shape);
+
+    if n > 0 && n <= u32::MAX as usize && hint_mode == 1 {
+        encode_mask_rlc(writer, valid, shape, k);
+    } else if n > 0 && n <= u32::MAX as usize && hint_mode == 2 && hint_sidx < strides.len() {
+        let stride = strides[hint_sidx];
+        encode_mask_xor_rlc(writer, valid, shape, hint_sidx, stride, k);
+    } else {
+        encode_mask_raw(writer, valid, shape);
+    }
+    proof { reveal(mask_cw_ok); }
+}
+
 /// Decode a boolean mask for a sub-chunk of shape `shape` (`n = prod(shape)`).
-/// Formally verified panic-free and length-exact (`out.len() == n`) on arbitrary untrusted bitstreams!
+/// Formally verified panic-free, length-exact (`out.len() == n`), AND exact against `decode_mask_spec`!
 pub fn decode_mask(
     reader: &mut BitReader<'_>,
     n: usize,
@@ -229,10 +976,23 @@ pub fn decode_mask(
         final(reader).wf(),
         final(reader).data_spec() == old(reader).data_spec(),
         match res {
-            Ok(bits) => bits@.len() == n,
-            Err(_) => true,
+            Ok(bits) => {
+                bits@.len() == n
+                && decode_mask_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, n as nat, shape@)
+                    == Some((bits@, final(reader).pos() as int))
+            }
+            Err(_) => {
+                decode_mask_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, n as nat, shape@).is_none()
+            }
         },
 {
+    let ghost p0 = reader.pos() as int;
+    let ghost bb = bytes_bits(reader.data_spec());
+    proof {
+        reveal(decode_mask_spec);
+        lemma_bytes_bits(reader.data_spec());
+    }
+
     let mode = reader.read_bits(2)?;
     match mode {
         0 => {
@@ -243,11 +1003,41 @@ pub fn decode_mask(
                     0 <= i <= n,
                     reader.wf(),
                     reader.data_spec() == old(reader).data_spec(),
+                    bb == bytes_bits(reader.data_spec()),
+                    bb.len() == 8 * reader.data_spec().len(),
+                    p0 == old(reader).pos() as int,
                     out@.len() == i,
+                    reader.pos() as int == p0 + 2 + i,
+                    decode_mask_spec(bb, p0, n as nat, shape@) == match decode_raw_bits_spec(bb, p0 + 2 + i, (n - i) as nat) {
+                        Some((rest, end)) => Some((out@ + rest, end)),
+                        None => None,
+                    },
                 decreases n - i,
             {
-                out.push(reader.read_bit()?);
+                let b = match reader.read_bit() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        proof {
+                            assert(p0 + 2 + i >= bb.len());
+                            assert(decode_raw_bits_spec(bb, p0 + 2 + i, (n - i) as nat).is_none());
+                        }
+                        return Err(e);
+                    }
+                };
+                proof {
+                    let next_opt = decode_raw_bits_spec(bb, p0 + 2 + i + 1, (n - i - 1) as nat);
+                    match next_opt {
+                        Some((rest, end)) => {
+                            assert(out@.push(b) + rest =~= out@ + (seq![b] + rest));
+                        }
+                        None => {}
+                    }
+                }
+                out.push(b);
                 i += 1;
+            }
+            proof {
+                assert(out@ + Seq::empty() =~= out@);
             }
             Ok(out)
         }
@@ -256,13 +1046,8 @@ pub fn decode_mask(
             let ghost pi = reader.pos();
             let idx_u64 = reader.read_bits(3)?;
             proof {
-                crate::bitstream::lemma_bytes_bits(reader.data_spec());
-                crate::bitstream::lemma_wbits_bound(
-                    crate::bitstream::bytes_bits(reader.data_spec()),
-                    pi as int,
-                    3nat,
-                );
-                crate::bitstream::lemma_pow2_eq_u64_shift(3);
+                lemma_wbits_bound(bb, pi as int, 3nat);
+                lemma_pow2_eq_u64_shift(3);
                 assert((1u64 << 3u32) == 8u64) by (bit_vector);
             }
             let idx = idx_u64 as usize;
@@ -272,18 +1057,26 @@ pub fn decode_mask(
             }
             let stride = strides[idx];
             let mut bits = read_rlc(reader, n)?;
+            let ghost orig_bits = bits@;
             let mut i: usize = stride;
             while i < n
                 invariant
                     stride >= 1,
                     bits@.len() == n,
+                    orig_bits.len() == n,
                     stride <= i,
+                    forall|j: int| 0 <= j < i && j < n ==> bits@[j] == xor_unfilter_at(orig_bits, stride as int, j),
+                    forall|j: int| #![trigger bits@[j]] i <= j < n ==> bits@[j] == orig_bits[j],
                 decreases n - i,
             {
                 let prev = bits[i - stride];
                 let cur = bits[i];
                 bits.set(i, cur ^ prev);
                 i += 1;
+            }
+            proof {
+                reveal(decode_mask_spec);
+                assert(bits@ =~= xor_unfilter_spec(orig_bits, stride as int));
             }
             Ok(bits)
         }
@@ -303,55 +1096,4 @@ fn rlc_bit_cost(runs: &[u32]) -> (u32, u64) {
     }
     let (k, body_bits) = best_unsigned_subexp_k(&counts, RUN_WIDTH, 0);
     (k, 1 + 5 + body_bits)
-}
-
-/// Encode a boolean mask (`valid.len() == prod(shape)`), choosing the smallest of RawBits, RLC, or XOR-RLC.
-pub fn encode_mask(writer: &mut BitWriter, valid: &[bool], shape: &[usize]) {
-    let n = valid.len();
-    let raw_cost = 2 + n as u64;
-
-    let direct_runs = collect_runs(valid);
-    let (direct_k, direct_rlc_body) = rlc_bit_cost(&direct_runs);
-    let direct_cost = 2 + direct_rlc_body;
-
-    let strides = candidate_xor_strides(shape);
-    let mut best_xor: Option<(usize, u32, u64, Vec<u32>, bool)> = None;
-    let mut xored = vec![false; n];
-    let mut idx = 0usize;
-    while idx < strides.len() {
-        let stride = strides[idx];
-        let mut i = 0usize;
-        while i < n {
-            xored[i] = if i < stride {
-                valid[i]
-            } else {
-                valid[i] ^ valid[i - stride]
-            };
-            i += 1;
-        }
-        let runs = collect_runs(&xored);
-        let (k, body) = rlc_bit_cost(&runs);
-        let total = 2 + 3 + body;
-        if best_xor.as_ref().is_none_or(|b| total < b.2) {
-            best_xor = Some((idx, k, total, runs, xored[0]));
-        }
-        idx += 1;
-    }
-
-    let xor_cost = best_xor.as_ref().map_or(u64::MAX, |b| b.2);
-    if raw_cost <= direct_cost && raw_cost <= xor_cost {
-        writer.write_bits(0, 2);
-        let mut i = 0usize;
-        while i < n {
-            writer.write_bit(valid[i]);
-            i += 1;
-        }
-    } else if direct_cost <= xor_cost {
-        writer.write_bits(1, 2);
-        write_rlc(writer, valid[0], &direct_runs, direct_k);
-    } else if let Some((sidx, k, _cost, runs, first)) = best_xor {
-        writer.write_bits(2, 2);
-        writer.write_bits(sidx as u64, 3);
-        write_rlc(writer, first, &runs, k);
-    }
 }

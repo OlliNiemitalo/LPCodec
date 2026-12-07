@@ -120,24 +120,21 @@ impl Tolerance {
 
 verus! {
 
-#[cfg_attr(verus_only, verifier::external_body)]
-#[inline]
-fn u128_leading_zeros(n: u128) -> (lz: u32)
-    ensures
-        n == 0 ==> lz == 128,
-        n > 0 ==> lz < 128,
-{
-    n.leading_zeros()
-}
+#[cfg_attr(verus_only, verifier::external_type_specification)]
+#[allow(dead_code)]
+pub struct ExTolerance(Tolerance);
 
-#[cfg_attr(verus_only, verifier::external_body)]
 #[inline]
 fn u64_leading_zeros(n: u64) -> (lz: u32)
     ensures
         n == 0 ==> lz == 64,
         n > 0 ==> lz < 64,
 {
-    n.leading_zeros()
+    let lz = n.leading_zeros();
+    proof {
+        vstd::std_specs::bits::axiom_u64_leading_zeros(n);
+    }
+    lz
 }
 
 #[inline]
@@ -184,6 +181,70 @@ fn dtype_half_u128(w: u32) -> (res: u128)
     }
 }
 
+pub open spec fn dtype_max_u128_spec(w: u32) -> u128 {
+    if w == 8 {
+        0xFFu128
+    } else if w == 16 {
+        0xFFFFu128
+    } else if w == 32 {
+        0xFFFF_FFFFu128
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu128
+    }
+}
+
+pub open spec fn dtype_half_u128_spec(w: u32) -> u128 {
+    if w == 8 {
+        0x80u128
+    } else if w == 16 {
+        0x8000u128
+    } else if w == 32 {
+        0x8000_0000u128
+    } else {
+        0x8000_0000_0000_0000u128
+    }
+}
+
+pub open spec fn int_quant_eff_width_spec(dtype: Dtype, int_step: u64) -> u32 {
+    let w = dtype.bit_width_spec();
+    if int_step <= 1 {
+        w
+    } else {
+        let step: nat = int_step as nat;
+        let bits: u32 = if dtype.is_unsigned_int_spec() {
+            let max_u: nat = dtype_max_u128_spec(w) as nat;
+            let max_qu: nat = (max_u + (step / 2)) / step;
+            if max_qu == 0 {
+                1u32
+            } else {
+                crate::subexp::unsigned_bit_depth_spec(max_qu as u64)
+            }
+        } else {
+            let half: nat = dtype_half_u128_spec(w) as nat;
+            let max_abs_q: nat = (half + (step / 2)) / step;
+            let pos_max: nat = (((half - 1) as nat) + (step / 2)) / step;
+            if max_abs_q == 0 {
+                1u32
+            } else {
+                let b_neg: u32 = (crate::subexp::unsigned_bit_depth_spec((max_abs_q - 1) as u64) + 1) as u32;
+                let b_pos: u32 = if pos_max == 0 {
+                    1u32
+                } else {
+                    (crate::subexp::unsigned_bit_depth_spec(pos_max as u64) + 1) as u32
+                };
+                if b_neg >= b_pos { b_neg } else { b_pos }
+            }
+        };
+        if bits < 1 {
+            1
+        } else if bits > w {
+            w
+        } else {
+            bits
+        }
+    }
+}
+
 /// Deterministic effective signed bit width `eff_width in 1..=W` for an integer dtype quantized
 /// by `int_step >= 1`. Zero extra wire bits needed to transmit `eff_width`!
 #[inline]
@@ -191,6 +252,7 @@ pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> (res: u32)
     requires
         !dtype.is_float_spec(),
     ensures
+        res == int_quant_eff_width_spec(dtype, int_step),
         1 <= res <= dtype.bit_width_spec(),
         int_step <= 1 ==> res == dtype.bit_width_spec(),
 {
@@ -202,11 +264,15 @@ pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> (res: u32)
     if dtype.is_unsigned_int() {
         let max_u: u128 = dtype_max_u128(w);
         let max_qu: u128 = (max_u + (step / 2)) / step;
-        let need: u128 = max_qu + 1;
-        let bits: u32 = if need <= 1 {
+        proof {
+            assert(max_qu <= max_u) by (nonlinear_arith)
+                requires step >= 2, max_u <= 0xFFFF_FFFF_FFFF_FFFFu128,
+                         max_qu == (max_u + (step / 2)) / (step as int);
+        }
+        let bits: u32 = if max_qu == 0 {
             1
         } else {
-            128 - u128_leading_zeros(need - 1)
+            crate::subexp::unsigned_bit_depth(max_qu as u64)
         };
         if bits < 1 {
             1
@@ -219,14 +285,20 @@ pub fn int_quant_eff_width(dtype: Dtype, int_step: u64) -> (res: u32)
         let half: u128 = dtype_half_u128(w);
         let max_abs_q: u128 = (half + (step / 2)) / step;
         let pos_max: u128 = ((half - 1) + (step / 2)) / step;
+        proof {
+            assert(max_abs_q <= half && pos_max <= half - 1) by (nonlinear_arith)
+                requires step >= 2, 0x80u128 <= half <= 0x8000_0000_0000_0000u128,
+                         max_abs_q == (half + (step / 2)) / (step as int),
+                         pos_max == ((half - 1) + (step / 2)) / (step as int);
+        }
         let bits: u32 = if max_abs_q == 0 {
             1
         } else {
-            let b_neg: u32 = 128 - u128_leading_zeros(max_abs_q - 1) + 1;
+            let b_neg: u32 = crate::subexp::unsigned_bit_depth((max_abs_q - 1) as u64) + 1;
             let b_pos: u32 = if pos_max == 0 {
                 1
             } else {
-                128 - u128_leading_zeros(pos_max) + 1
+                crate::subexp::unsigned_bit_depth(pos_max as u64) + 1
             };
             if b_neg >= b_pos { b_neg } else { b_pos }
         };
@@ -309,6 +381,44 @@ pub fn int_quant_forward(dtype: Dtype, raw: u64, int_step: u64) -> (res: i64)
     }
 }
 
+pub open spec fn int_quant_inverse_spec(dtype: Dtype, q: i64, int_step: u64) -> u64 {
+    if int_step <= 1 {
+        crate::dtype::int_signed_to_raw_spec(dtype, q)
+    } else {
+        let w = dtype.bit_width_spec();
+        let step: nat = int_step as nat;
+        if dtype.is_unsigned_int_spec() {
+            let max_u: nat = dtype_max_u128_spec(w) as nat;
+            let max_qu: nat = (max_u + (step / 2)) / step;
+            let mid: nat = max_qu / 2;
+            let sum: int = (q as int) + (mid as int);
+            let qu: nat = if sum <= 0 {
+                0nat
+            } else if sum >= max_qu as int {
+                max_qu
+            } else {
+                sum as nat
+            };
+            let prod: nat = qu * step;
+            let clamped: nat = if prod > max_u { max_u } else { prod };
+            clamped as u64
+        } else {
+            let half: int = dtype_half_u128_spec(w) as int;
+            let min_s: int = -half;
+            let max_s: int = half - 1;
+            let prod: int = (q as int) * (int_step as int);
+            let v: i64 = if prod < min_s {
+                min_s as i64
+            } else if prod > max_s {
+                max_s as i64
+            } else {
+                prod as i64
+            };
+            crate::dtype::int_signed_to_raw_spec(dtype, v)
+        }
+    }
+}
+
 /// Pure-integer (zero FPU) inverse dequantization from signed `eff_width`-bit `q` back to raw LE bits.
 ///
 /// Formally verified panic-free for ALL `q: i64`, `int_step: u64`, and exact lossless identity at `int_step <= 1`!
@@ -317,6 +427,7 @@ pub fn int_quant_inverse(dtype: Dtype, q: i64, int_step: u64) -> (res: u64)
     requires
         !dtype.is_float_spec(),
     ensures
+        res == int_quant_inverse_spec(dtype, q, int_step),
         int_step <= 1 ==> res == crate::dtype::int_signed_to_raw_spec(dtype, q),
         (res & dtype.width_mask_spec()) == res,
 {

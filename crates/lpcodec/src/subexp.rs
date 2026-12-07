@@ -172,7 +172,7 @@ pub open spec fn unsigned_bit_depth_spec(n: u64) -> u32
     }
 }
 
-proof fn lemma_unsigned_bit_depth_bounds(n: u64)
+pub proof fn lemma_unsigned_bit_depth_bounds(n: u64)
     ensures
         unsigned_bit_depth_spec(n) <= 64,
         n == 0 <==> unsigned_bit_depth_spec(n) == 0,
@@ -208,14 +208,29 @@ proof fn lemma_unsigned_bit_depth_bounds(n: u64)
     }
 }
 
-#[cfg_attr(verus_only, verifier::external_body)]
 #[inline]
 fn u64_leading_zeros(n: u64) -> (lz: u32)
     ensures
         n == 0 ==> lz == 64,
-        n > 0 ==> (lz < 64 && 64 - lz == unsigned_bit_depth_spec(n)),
+        n > 0 ==> (
+            lz < 64
+            && (1u64 << ((63 - lz) as u32)) <= n
+            && (lz == 0 || n < (1u64 << ((64 - lz) as u32)))
+        ),
 {
-    n.leading_zeros()
+    let lz = n.leading_zeros();
+    proof {
+        vstd::std_specs::bits::axiom_u64_leading_zeros(n);
+        if n > 0 {
+            assert(lz < 64u32
+                && ((n >> sub(63u64, lz as u64)) & 1u64) != 0u64
+                && (n >> sub(64u64, lz as u64)) == 0u64
+                ==> (1u64 << sub(63u32, lz)) <= n
+                    && (lz == 0u32 || n < (1u64 << sub(64u32, lz))))
+                by (bit_vector);
+        }
+    }
+    lz
 }
 
 /// Bit depth of unsigned `n`: `0` for `n == 0`, else `64 - n.leading_zeros()` (in `1..=64`).
@@ -235,6 +250,30 @@ pub fn unsigned_bit_depth(n: u64) -> (d: u32)
         let d = 64 - lz;
         proof {
             lemma_unsigned_bit_depth_bounds(n);
+            let ds = unsigned_bit_depth_spec(n);
+            lemma_pow2_eq_u64_shift((d - 1) as u32);
+            assert(pow2((d - 1) as nat) <= n as nat);
+            if d < 64 {
+                lemma_pow2_eq_u64_shift(d);
+                assert((n as nat) < pow2(d as nat));
+            } else {
+                lemma2_to64();
+                assert((n as nat) < pow2(64));
+            }
+            // Uniqueness of `d` satisfying `pow2(d - 1) <= n < pow2(d)`:
+            if d < ds {
+                if d < ds - 1 {
+                    lemma_pow2_strictly_increases(d as nat, (ds - 1) as nat);
+                }
+                assert(false);
+            }
+            if ds < d {
+                if ds < d - 1 {
+                    lemma_pow2_strictly_increases(ds as nat, (d - 1) as nat);
+                }
+                assert(false);
+            }
+            assert(d == ds);
         }
         d
     }
@@ -500,7 +539,7 @@ pub fn read_signed_subexp(
         final(reader).wf(),
         final(reader).data_spec() == old(reader).data_spec(),
         match decode_signed_subexp_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
-            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && in_signed_width(v, width),
+            Some((v, end)) => res == Ok(v) && final(reader).pos() as int == end && in_signed_width(v, width),
             None => res.is_err(),
         },
 {
@@ -625,7 +664,7 @@ pub fn read_unsigned_subexp(
         final(reader).wf(),
         final(reader).data_spec() == old(reader).data_spec(),
         match decode_unsigned_subexp_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
-            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && (v as nat) < pow2(width as nat),
+            Some((v, end)) => res == Ok(v) && final(reader).pos() as int == end && (v as nat) < pow2(width as nat),
             None => res.is_err(),
         },
 {
@@ -664,19 +703,39 @@ pub fn read_unsigned_subexp(
 }
 
 /// Number of bits required to code `k` in `k_min..width` as fixed-width unsigned integer.
+pub open spec fn k_header_bits_spec(width: u32, k_min: u32) -> u32 {
+    if width <= k_min + 1 {
+        0u32
+    } else {
+        unsigned_bit_depth_spec((width - k_min - 1) as u64)
+    }
+}
+
 #[inline]
 pub fn k_header_bits(width: u32, k_min: u32) -> (bits: u32)
     ensures
+        bits == k_header_bits_spec(width, k_min),
         bits <= 32,
         width <= 64 ==> bits <= 6,
+        (1 <= width <= 64 && k_min == 0) ==> (width as nat) <= pow2(bits as nat),
 {
     let range = width.saturating_sub(k_min);
     if range <= 1 {
+        proof {
+            lemma2_to64();
+            assert(width <= k_min + 1);
+            if 1 <= width <= 64 && k_min == 0 {
+                assert(width == 1);
+            }
+        }
         0
     } else {
         let rm1: u64 = (range - 1) as u64;
         let bits = unsigned_bit_depth(rm1);
         proof {
+            assert(width > k_min + 1);
+            assert(rm1 == (width - k_min - 1) as u64);
+            lemma2_to64();
             lemma_pow2_eq_u64_shift(32);
             assert((1u64 << 32u32) == 0x1_0000_0000u64) by (bit_vector);
             assert(rm1 < pow2(32));
@@ -828,7 +887,7 @@ pub fn read_rice_esc(
         final(reader).wf(),
         final(reader).data_spec() == old(reader).data_spec(),
         match decode_rice_esc_spec(bytes_bits(old(reader).data_spec()), old(reader).pos() as int, k, width) {
-            Some((v, end)) => res == Ok(v) && final(reader).pos() == end as nat && in_signed_width(v, width),
+            Some((v, end)) => res == Ok(v) && final(reader).pos() as int == end && in_signed_width(v, width),
             None => res.is_err(),
         },
 {

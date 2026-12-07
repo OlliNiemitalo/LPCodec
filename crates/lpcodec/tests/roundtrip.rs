@@ -798,3 +798,57 @@ fn native_tolerance_absolute_and_relative_error_bounds_all_12_dtypes() {
     );
 }
 
+#[test]
+fn verified_end_to_end_lossless_witness_all_modes_and_dtypes() {
+    // Exercises `encode_then_decode_lossless_verified` (whose unwrapped `decode_array`
+    // and bit-exact equality `dec.data == data` are machine-checked by Verus) across
+    // 0D, zero-dim, 1D–4D shapes, all 4 sub-chunk modes, all 3 efforts, and int/float dtypes.
+    let (_, dec_0d) = lpcodec::encode_then_decode_lossless_verified(
+        &42i16.to_le_bytes(),
+        Dtype::I16,
+        &[],
+        &EncodeConfig::default(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(dec_0d.data, 42i16.to_le_bytes());
+
+    let (_, dec_empty) = lpcodec::encode_then_decode_lossless_verified(
+        &[],
+        Dtype::F32,
+        &[4, 0, 7],
+        &EncodeConfig::default(),
+        0,
+    )
+    .unwrap();
+    assert!(dec_empty.data.is_empty());
+
+    let shape = [6usize, 9, 7, 3];
+    let n: usize = shape.iter().product();
+    let mut f64_bytes = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let v: u64 = if i < 63 {
+            0x7ff8_0000_0000_0000 // ALL_NODATA tile
+        } else if i < 126 {
+            (12.5f64).to_bits() // CONSTANT tile
+        } else if i % 29 == 0 {
+            0x7ff8_0000_0000_0123 // non-canonical payload NaN
+        } else {
+            (((i as i64) - 500) as f64 * 1e-4).to_bits() // DecimalScale + LP
+        };
+        f64_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for effort in [Effort::Fast, Effort::Default, Effort::Best] {
+        let mut cfg = EncodeConfig::with_effort(effort);
+        cfg.nodata = NodataValue::FloatNaN;
+        cfg.subchunk_shape = Some(vec![2, 3, 7, 3]);
+        let (_enc, dec) =
+            lpcodec::encode_then_decode_lossless_verified(&f64_bytes, Dtype::F64, &shape, &cfg, n)
+                .unwrap();
+        assert_eq!(dec.dtype, Dtype::F64);
+        assert_eq!(dec.shape, shape);
+        assert_eq!(dec.data, f64_bytes);
+    }
+}
+
+

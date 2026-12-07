@@ -95,6 +95,19 @@ impl Dtype {
         matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
     }
 
+    #[inline]
+    pub const fn width_mask(self) -> (m: u64)
+        ensures
+            m == self.width_mask_spec(),
+    {
+        match self {
+            Self::I8 | Self::U8 => 0xFFu64,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 0xFFFFu64,
+            Self::I32 | Self::U32 | Self::F32 => 0xFFFF_FFFFu64,
+            Self::I64 | Self::U64 | Self::F64 => 0xFFFF_FFFF_FFFF_FFFFu64,
+        }
+    }
+
     pub open spec fn to_id_spec(self) -> u8 {
         match self {
             Self::I8 => 0,
@@ -188,9 +201,68 @@ pub enum NodataValue {
 }
 
 impl NodataValue {
+    pub open spec fn wf_for_dtype_spec(self, dtype: Dtype) -> bool {
+        match self {
+            Self::None => true,
+            Self::Bits(b) => (b & dtype.width_mask_spec()) == b,
+            Self::FloatNaN => dtype.is_float_spec(),
+        }
+    }
+
+    pub open spec fn is_nodata_raw_spec(self, dtype: Dtype, raw_bits: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Bits(b) => raw_bits == b,
+            Self::FloatNaN => match dtype {
+                Dtype::F16 => (raw_bits & 0x7C00u64) == 0x7C00u64 && (raw_bits & 0x03FFu64) != 0u64,
+                Dtype::BF16 => (raw_bits & 0x7F80u64) == 0x7F80u64 && (raw_bits & 0x007Fu64) != 0u64,
+                Dtype::F32 => {
+                    (raw_bits & 0x7F80_0000u64) == 0x7F80_0000u64 && (raw_bits & 0x007F_FFFFu64) != 0u64
+                }
+                Dtype::F64 => {
+                    (raw_bits & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64
+                        && (raw_bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Normalize `NodataValue` so its wire representation matches `is_nodata_raw` on all
+    /// width-masked elements (`(raw & dtype.width_mask()) == raw`).
+    #[inline]
+    pub const fn normalize_for_dtype(self, dtype: Dtype) -> (res: Self)
+        ensures
+            res.wf_for_dtype_spec(dtype),
+            forall|raw: u64| #![trigger res.is_nodata_raw_spec(dtype, raw)]
+                (raw & dtype.width_mask_spec()) == raw
+                ==> res.is_nodata_raw_spec(dtype, raw) == self.is_nodata_raw_spec(dtype, raw),
+    {
+        match self {
+            Self::None => Self::None,
+            Self::Bits(b) => {
+                if (b & dtype.width_mask()) == b {
+                    Self::Bits(b)
+                } else {
+                    Self::None
+                }
+            }
+            Self::FloatNaN => {
+                if dtype.is_float() {
+                    Self::FloatNaN
+                } else {
+                    Self::None
+                }
+            }
+        }
+    }
+
     /// Pure-integer NaN/nodata check (zero FPU instructions).
     #[inline]
-    pub fn is_nodata_raw(self, dtype: Dtype, raw_bits: u64) -> bool {
+    pub fn is_nodata_raw(self, dtype: Dtype, raw_bits: u64) -> (res: bool)
+        ensures
+            res == self.is_nodata_raw_spec(dtype, raw_bits),
+    {
         match self {
             Self::None => false,
             Self::Bits(b) => raw_bits == b,

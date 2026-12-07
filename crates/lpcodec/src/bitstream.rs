@@ -190,6 +190,18 @@ pub proof fn lemma_bits_of(v: nat, n: nat)
     }
 }
 
+pub proof fn lemma_wbits_bits_of(bb: Seq<nat>, p: int, v: u64, n: nat)
+    requires
+        0 <= p,
+        p + n <= bb.len(),
+        bb.subrange(p, p + n) =~= bits_of(v as nat, n),
+    ensures
+        wbits(bb, p, n) == (v as nat) % pow2(n),
+{
+    lemma_bits_of(v as nat, n);
+    lemma_wbits_subrange(bb, p, p + n, 0, n);
+}
+
 pub proof fn lemma_bits_of_ext(w: Seq<nat>, p: int, n: nat)
     requires
         0 <= p,
@@ -366,23 +378,36 @@ proof fn lemma_u64_or_shift(acc: u64, val: u64, nacc: u32, nbits: u32)
         lemma_pow2_strictly_increases((nacc + nbits) as nat, 64);
     }
     lemma_pow2_pos(nacc as nat);
-    assert((val as nat) * pow2(nacc as nat) < pow2((nacc + nbits) as nat)) by (nonlinear_arith)
+    assert(((val as nat) + 1) * pow2(nacc as nat) <= pow2((nacc + nbits) as nat)) by (nonlinear_arith)
         requires (val as nat) < pow2(nbits as nat), pow2(nacc as nat) * pow2(nbits as nat) == pow2((nacc + nbits) as nat), pow2(nacc as nat) > 0;
+    assert((val as nat) * pow2(nacc as nat) <= u64::MAX as nat) by (nonlinear_arith)
+        requires ((val as nat) + 1) * pow2(nacc as nat) <= pow2((nacc + nbits) as nat),
+                 pow2(nacc as nat) > 0,
+                 pow2((nacc + nbits) as nat) <= 0x1_0000_0000_0000_0000nat;
     lemma_u64_shl_is_mul(val, nacc as u64);
+    assert(nacc < 64u32
+        ==> (val << nacc) == (val << (nacc as u64))
+            && (1u64 << nacc) == (1u64 << (nacc as u64)))
+        by (bit_vector);
     let shifted: u64 = val << nacc;
-    let p: u64 = 1u64 << nacc;
-    assert((acc & shifted) == 0u64) by (bit_vector)
-        requires nacc < 64, p == (1u64 << nacc), acc < p, shifted == (val << nacc);
-    assert(
-        ((acc & shifted) == 0u64 && (acc as u128) + (shifted as u128) < 0x1_0000_0000_0000_0000u128)
-        ==> ((acc | shifted) as u128) == (acc as u128) + (shifted as u128)
-    ) by (bit_vector);
-    assert((acc as nat) + (shifted as nat) < 0x1_0000_0000_0000_0000nat) by (nonlinear_arith)
+    assert((shifted as nat) == pow2(nacc as nat) * (val as nat)) by (nonlinear_arith)
+        requires (shifted as nat) == (val as nat) * pow2(nacc as nat);
+    assert((acc as nat) + (shifted as nat) <= u64::MAX as nat) by (nonlinear_arith)
         requires (acc as nat) < pow2(nacc as nat),
                  (shifted as nat) == (val as nat) * pow2(nacc as nat),
-                 (val as nat) < pow2(nbits as nat),
-                 pow2(nacc as nat) * pow2(nbits as nat) == pow2((nacc + nbits) as nat),
-                 pow2((nacc + nbits) as nat) <= 0x1_0000_0000_0000_0000nat;
+                 ((val as nat) + 1) * pow2(nacc as nat) <= pow2((nacc + nbits) as nat),
+                 pow2((nacc + nbits) as nat) <= 0x1_0000_0000_0000_0000nat,
+                 u64::MAX as nat == 0xffff_ffff_ffff_ffffnat;
+    assert(nacc < 64u32 && acc < (1u64 << nacc) && shifted == (val << nacc)
+        ==> (acc & shifted) == 0u64 && (acc | shifted) == add(acc, shifted))
+        by (bit_vector);
+    assert((add(acc, shifted) as nat) == (acc as nat) + (shifted as nat)) by {
+        assert(nacc < 64u32 && acc < (1u64 << nacc) && shifted == (val << nacc)
+            && ((acc as u128) + (shifted as u128) <= 0xffff_ffff_ffff_ffffu128)
+            ==> (add(acc, shifted) as u128) == add(acc as u128, shifted as u128))
+            by (bit_vector);
+    };
+    assert((acc | (val << nacc)) as nat == (acc as nat) + pow2(nacc as nat) * (val as nat));
 }
 
 proof fn lemma_u64_shr_div(acc: u64, s: u32)
@@ -460,6 +485,14 @@ impl BitWriter {
             res as nat == self.bits().len(),
     {
         self.out.len() * 8 + self.nacc as usize
+    }
+
+    #[inline]
+    pub fn bit_len_saturating(&self) -> (res: usize)
+        requires
+            self.wf(),
+    {
+        self.out.len().saturating_mul(8).saturating_add(self.nacc as usize)
     }
 
     #[inline]
@@ -762,7 +795,7 @@ pub proof fn lemma_read_unary_prefix(bb: Seq<nat>, p: int, u: u32, max_ones: u32
     }
 }
 
-proof fn lemma_read_unary_spec_bound(bb: Seq<nat>, p: int, max_ones: u32)
+pub proof fn lemma_read_unary_spec_bound(bb: Seq<nat>, p: int, max_ones: u32)
     ensures
         match read_unary_spec(bb, p, max_ones) {
             Some((u, end)) => u <= max_ones && end >= p,
@@ -774,7 +807,6 @@ proof fn lemma_read_unary_spec_bound(bb: Seq<nat>, p: int, max_ones: u32)
         lemma_read_unary_spec_bound(bb, p + 1, (max_ones - 1) as u32);
     }
 }
-#[cfg_attr(verus_only, verifier::external_body)]
 #[inline]
 fn u64_trailing_ones(x: u64) -> (t: u32)
     ensures
@@ -782,7 +814,68 @@ fn u64_trailing_ones(x: u64) -> (t: u32)
         forall|i: u32| #![auto] i < t ==> ((x >> i) & 1u64) == 1u64,
         t < 64 ==> ((x >> t) & 1u64) == 0u64,
 {
-    x.trailing_ones()
+    let t = x.trailing_ones();
+    proof {
+        vstd::std_specs::bits::axiom_u64_trailing_ones(x);
+        if t < 64 {
+            assert(t < 64u32 && ((x >> (t as u64)) & 1u64) == 0u64 ==> ((x >> t) & 1u64) == 0u64)
+                by (bit_vector);
+        }
+        assert forall|i: u32| #![auto] i < t implies ((x >> i) & 1u64) == 1u64 by {
+            let iu = i as u64;
+            assert((x >> iu) & 1u64 == 1u64);
+            assert(i < 64u32 && ((x >> (i as u64)) & 1u64) == 1u64
+                ==> ((x >> i) & 1u64) == 1u64)
+                by (bit_vector);
+        };
+    }
+    t
+}
+
+proof fn lemma_shr_acc_wbits(acc: u64, bb: Seq<nat>, cur_p: int, step: u32, avail: u32)
+    requires
+        is_bits(bb),
+        0 <= cur_p,
+        1 <= step <= avail,
+        avail < 64,
+        cur_p + avail <= bb.len(),
+        acc as nat == wbits(bb, cur_p, avail as nat),
+    ensures
+        (acc >> step) as nat == wbits(bb, cur_p + step, (avail - step) as nat),
+{
+    lemma_wbits_split(bb, cur_p, step as nat, (avail - step) as nat);
+    lemma_wbits_bound(bb, cur_p, step as nat);
+    vstd::bits::lemma_u64_shr_is_div(acc, step as u64);
+    lemma_pow2_eq_u64_shift(step);
+    let a = self_shr_u32_eq_u64(acc, step);
+    assert((1u64 << step) >= 1u64) by (bit_vector)
+        requires step < 64;
+    assert(acc / (1u64 << step) == wbits(bb, cur_p + step, (avail - step) as nat)) by (nonlinear_arith)
+        requires
+            acc as nat == wbits(bb, cur_p, step as nat) + pow2(step as nat) * wbits(bb, cur_p + step, (avail - step) as nat),
+            wbits(bb, cur_p, step as nat) < pow2(step as nat),
+            pow2(step as nat) == (1u64 << step) as nat,
+            (1u64 << step) >= 1;
+    assert((acc >> step) == a);
+}
+
+spec fn self_shr_u32_eq_u64_spec(acc: u64, step: u32) -> u64 {
+    acc >> step
+}
+
+proof fn self_shr_u32_eq_u64(acc: u64, step: u32) -> (r: u64)
+    requires
+        step < 64,
+    ensures
+        r == (acc >> step),
+        r == (acc >> (step as u64)),
+        (1u64 << step) == (1u64 << (step as u64)),
+{
+    assert(step < 64u32
+        ==> (acc >> step) == (acc >> (step as u64))
+            && (1u64 << step) == (1u64 << (step as u64)))
+        by (bit_vector);
+    acc >> step
 }
 
 proof fn lemma_wbits_bit_at(w: Seq<nat>, p: int, n: nat, i: u32)
@@ -893,9 +986,17 @@ impl<'a> BitReader<'a> {
             self.wf(),
         ensures
             res as nat == self.pos(),
+            self.pos() <= 8 * self.data_spec().len(),
     {
         self.bits_read
     }
+
+    pub proof fn lemma_wf_pos_bound(&self)
+        requires
+            self.wf(),
+        ensures
+            self.pos() <= 8 * self.data_spec().len(),
+    {}
 
     #[inline]
     pub fn bits_remaining(&self) -> (res: usize)
@@ -1130,18 +1231,7 @@ impl<'a> BitReader<'a> {
                     lemma_read_unary_skip_ones(bb, cur_p, rem_cap, run);
                     assert(read_unary_spec(bb, cur_p + run, (rem_cap - run) as u32)
                         == Some((0u32, cur_p + run + 1)));
-                    lemma_wbits_split(bb, cur_p, consume as nat, (avail - consume) as nat);
-                    lemma_wbits_bound(bb, cur_p, consume as nat);
-                    vstd::bits::lemma_u64_shr_is_div(self.acc, consume as u64);
-                    lemma_pow2_eq_u64_shift(consume);
-                    assert((1u64 << consume) >= 1u64) by (bit_vector)
-                        requires consume < 64;
-                    assert(self.acc / (1u64 << consume) == wbits(bb, cur_p + consume, (avail - consume) as nat)) by (nonlinear_arith)
-                        requires
-                            self.acc as nat == wbits(bb, cur_p, consume as nat) + pow2(consume as nat) * wbits(bb, cur_p + consume, (avail - consume) as nat),
-                            wbits(bb, cur_p, consume as nat) < pow2(consume as nat),
-                            pow2(consume as nat) == (1u64 << consume) as nat,
-                            (1u64 << consume) >= 1;
+                    lemma_shr_acc_wbits(self.acc, bb, cur_p, consume, avail);
                 }
                 self.acc >>= consume;
                 self.nacc -= consume;
@@ -1157,18 +1247,7 @@ impl<'a> BitReader<'a> {
                     assert(((self.acc >> k) & 1u64) == 1u64);
                 };
                 lemma_read_unary_skip_ones(bb, cur_p, rem_cap, step);
-                lemma_wbits_split(bb, cur_p, step as nat, (avail - step) as nat);
-                lemma_wbits_bound(bb, cur_p, step as nat);
-                vstd::bits::lemma_u64_shr_is_div(self.acc, step as u64);
-                lemma_pow2_eq_u64_shift(step);
-                assert((1u64 << step) >= 1u64) by (bit_vector)
-                    requires step < 64;
-                assert(self.acc / (1u64 << step) == wbits(bb, cur_p + step, (avail - step) as nat)) by (nonlinear_arith)
-                    requires
-                        self.acc as nat == wbits(bb, cur_p, step as nat) + pow2(step as nat) * wbits(bb, cur_p + step, (avail - step) as nat),
-                        wbits(bb, cur_p, step as nat) < pow2(step as nat),
-                        pow2(step as nat) == (1u64 << step) as nat,
-                        (1u64 << step) >= 1;
+                lemma_shr_acc_wbits(self.acc, bb, cur_p, step, avail);
             }
             self.acc >>= step;
             self.nacc -= step;
@@ -1192,7 +1271,10 @@ impl<'a> BitReader<'a> {
                         && slice@ =~= old(self).data_spec().subrange(start as int, (start + len) as int)
                         && final(self).pos() == 8 * (start + len)
                 }
-                Err(_) => true,
+                Err(_) => {
+                    let start: nat = (old(self).pos() + 7) / 8;
+                    start + len > old(self).data_spec().len()
+                }
             },
     {
         let start = self.align_to_byte_offset()?;
@@ -1217,18 +1299,30 @@ impl<'a> BitReader<'a> {
         ensures
             final(self).wf(),
             final(self).data_spec() == old(self).data_spec(),
+            res.is_ok(),
             match res {
                 Ok(off) => {
                     off as nat == (old(self).pos() + 7) / 8
                         && off <= old(self).data_spec().len()
                         && final(self).pos() == 8 * off
                 }
-                Err(_) => true,
+                Err(_) => false,
             },
     {
-        let rem: u32 = (self.bits_read % 8) as u32;
-        if rem != 0 {
-            let pad: u32 = 8 - rem;
+        let rem_u: usize = self.bits_read % 8;
+        if rem_u != 0 {
+            let pad_u: usize = 8 - rem_u;
+            let pad: u32 = pad_u as u32;
+            proof {
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(self.bits_read as int, 8);
+                let br = self.bits_read as int;
+                let dlen = self.data@.len() as int;
+                let q = br / 8;
+                assert(br <= 8 * dlen);
+                assert(1 <= rem_u <= 7 && br == 8 * q + (rem_u as int));
+                assert(q < dlen && 8 * (q + 1) <= 8 * dlen && br + (pad as int) == 8 * (q + 1)) by (nonlinear_arith)
+                    requires br == 8 * q + (rem_u as int), 1 <= rem_u <= 7, pad as int == 8 - (rem_u as int), br <= 8 * dlen;
+            }
             let _ = self.read_bits(pad)?;
         }
         let off: usize = self.bits_read / 8;
