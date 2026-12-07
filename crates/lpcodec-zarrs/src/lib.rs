@@ -18,9 +18,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use lpcodec::{
-    ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, NodataValue, OrderStrategy, Tolerance,
-    decode_array, encode_array, gather_partial_decode, parse_chunk_directory_prefix,
-    plan_partial_decode,
+    ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS, NodataValue,
+    OrderStrategy, Tolerance, decode_array, encode_array, gather_partial_decode,
+    parse_chunk_directory_prefix, plan_partial_decode,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
@@ -528,6 +528,7 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             data_type: data_type.clone(),
             fill_value: fill_value.clone(),
             dtype,
+            ndim: expected_shape.len(),
             dir,
         }))
     }
@@ -597,6 +598,7 @@ pub struct LpcodecPartialDecoder {
     data_type: DataType,
     fill_value: FillValue,
     dtype: Dtype,
+    ndim: usize,
     dir: Option<ChunkDirectory>,
 }
 
@@ -611,7 +613,7 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
 
     fn size_held(&self) -> usize {
         match &self.dir {
-            Some(d) => std::mem::size_of_val(d.sc_lens()),
+            Some(d) => std::mem::size_of_val(d.sc_lens()).saturating_mul(2),
             None => 0,
         }
     }
@@ -625,8 +627,25 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         indexer: &dyn Indexer,
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'_>, CodecError> {
+        if indexer.dimensionality() != self.ndim {
+            return Err(CodecError::Other(format!(
+                "indexer dimensionality {} != chunk dimensionality {}",
+                indexer.dimensionality(),
+                self.ndim
+            )));
+        }
+
+        let bw = self.dtype.byte_width();
+        let out_elems = usize::try_from(indexer.len())
+            .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
+        if out_elems > (isize::MAX as usize) / bw {
+            return Err(CodecError::Other(
+                "partial decode output exceeds layout limit".into(),
+            ));
+        }
+
         let Some(ref dir) = self.dir else {
-            // Chunk does not exist in storage -> return fill values.
+            // Chunk does not exist in storage -> return fill values (needs no planner buffers).
             return Ok(ArrayBytes::new_fill_value(
                 &self.data_type,
                 indexer.len(),
@@ -634,25 +653,25 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
             )?);
         };
 
-        let ndim = dir.shape().len();
-        if indexer.dimensionality() != ndim {
-            return Err(CodecError::Other(format!(
-                "indexer dimensionality {} != chunk dimensionality {}",
-                indexer.dimensionality(),
-                ndim
-            )));
-        }
-
-        let bw = self.dtype.byte_width();
-        let out_elems = usize::try_from(indexer.len())
-            .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
         if out_elems == 0 {
             return Ok(ArrayBytes::from(Vec::<u8>::new()));
         }
 
+        if out_elems > MAX_PARTIAL_DECODE_REQS {
+            return Err(CodecError::Other(
+                "partial decode request count exceeds layout limit".into(),
+            ));
+        }
+
+        let ndim = dir.shape().len();
         let coords_cap = out_elems
             .checked_mul(ndim)
             .ok_or_else(|| CodecError::Other("coordinate buffer length overflow".into()))?;
+        if std::alloc::Layout::array::<usize>(coords_cap).is_err() {
+            return Err(CodecError::Other(
+                "coordinate buffer exceeds layout limit".into(),
+            ));
+        }
         let mut coords_flat = Vec::with_capacity(coords_cap);
         let mut count = 0usize;
         for coord_u64 in indexer.iter_indices() {

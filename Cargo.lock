@@ -606,6 +606,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zarrs",
+ "zarrs_chunk_grid",
  "zarrs_codec",
 ]
 

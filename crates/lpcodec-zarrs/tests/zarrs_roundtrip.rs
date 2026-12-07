@@ -356,3 +356,273 @@ fn zarrs_v3_tolerance_modes_and_nan_preservation() {
         }
     }
 }
+
+/// Zero-memory synthetic `Indexer` whose `iter_indices()` panics if ever invoked, proving that
+/// `LpcodecPartialDecoder::partial_decode` rejects layout-exceeding scalar and ND requests upfront
+/// before allocating or iterating!
+struct UniterableHugeIndexer {
+    ndim: usize,
+    len: u64,
+}
+
+impl zarrs::array::Indexer for UniterableHugeIndexer {
+    fn dimensionality(&self) -> usize {
+        self.ndim
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn output_shape(&self) -> Vec<u64> {
+        vec![self.len]
+    }
+
+    fn iter_indices(
+        &self,
+    ) -> Box<dyn zarrs_chunk_grid::IndexerIterator<Item = zarrs::array::ArrayIndicesTinyVec>> {
+        panic!("iter_indices must not be called when layout check rejects upfront");
+    }
+
+    fn iter_linearised_indices(
+        &self,
+        _array_shape: &[u64],
+    ) -> Result<Box<dyn zarrs_chunk_grid::IndexerIterator<Item = u64>>, zarrs::array::IndexerError>
+    {
+        panic!("iter_linearised_indices must not be called");
+    }
+
+    fn iter_contiguous_linearised_indices(
+        &self,
+        _array_shape: &[u64],
+    ) -> Result<
+        Box<dyn zarrs_chunk_grid::IndexerIterator<Item = (u64, u64)>>,
+        zarrs::array::IndexerError,
+    > {
+        panic!("iter_contiguous_linearised_indices must not be called");
+    }
+}
+
+#[test]
+fn zarrs_v3_scalar_and_nd_partial_decode_layout_overflow_returns_err_without_alloc() {
+    use std::borrow::Cow;
+    use zarrs::storage::byte_range::ByteRange;
+    use zarrs_codec::{
+        ArrayToBytesCodecTraits, BytesPartialDecoderTraits, CodecError, CodecOptions,
+    };
+
+    struct SliceBytesHandle(Option<Vec<u8>>);
+    impl BytesPartialDecoderTraits for SliceBytesHandle {
+        fn exists(&self) -> Result<bool, StorageError> {
+            Ok(self.0.is_some())
+        }
+        fn size_held(&self) -> usize {
+            self.0.as_ref().map_or(0, Vec::len)
+        }
+        fn partial_decode_many(
+            &self,
+            byte_ranges: ByteRangeIterator<'_>,
+            _options: &CodecOptions,
+        ) -> Result<Option<Vec<Cow<'_, [u8]>>>, CodecError> {
+            let Some(ref data) = self.0 else {
+                return Ok(None);
+            };
+            let mut out = Vec::new();
+            for br in byte_ranges {
+                let slice = match br {
+                    ByteRange::FromStart(off, Some(len)) => {
+                        let s = (off as usize).min(data.len());
+                        let e = s.saturating_add(len as usize).min(data.len());
+                        Cow::Borrowed(&data[s..e])
+                    }
+                    ByteRange::FromStart(off, None) => {
+                        let s = (off as usize).min(data.len());
+                        Cow::Borrowed(&data[s..])
+                    }
+                    ByteRange::Suffix(len) => {
+                        let s = data.len().saturating_sub(len as usize);
+                        Cow::Borrowed(&data[s..])
+                    }
+                };
+                out.push(slice);
+            }
+            Ok(Some(out))
+        }
+        fn supports_partial_decode(&self) -> bool {
+            true
+        }
+    }
+
+    // 1. Valid 0D scalar Zarr array round-trip and subset read.
+    let store = Arc::new(MemoryStore::new());
+    let codec = Arc::new(LpcodecCodec::default());
+    let scalar_arr = ArrayBuilder::new(
+        Vec::<u64>::new(),
+        Vec::<u64>::new(),
+        data_type::int32(),
+        FillValue::from(-1i32),
+    )
+    .array_to_bytes_codec(codec.clone())
+        .build(store.clone(), "/scalar")
+        .unwrap();
+    scalar_arr.store_metadata().unwrap();
+    scalar_arr.store_chunk(&[], &[4242i32]).unwrap();
+    let got_scalar: Vec<i32> = scalar_arr
+        .retrieve_array_subset(&ArraySubset::new_with_shape(vec![]))
+        .unwrap();
+    assert_eq!(got_scalar, &[4242i32]);
+
+    // 2. Direct `partial_decoder` layout-overflow checks on 0D scalar (present AND missing chunk).
+    let raw_0d_bytes = store
+        .get(&StoreKey::new("scalar/c").unwrap())
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let opts = CodecOptions::default();
+    let pd_present = codec
+        .clone()
+        .partial_decoder(
+            Arc::new(SliceBytesHandle(Some(raw_0d_bytes))),
+            &[],
+            &data_type::int32(),
+            &FillValue::from(-1i32),
+            &opts,
+        )
+        .unwrap();
+    let pd_missing = codec
+        .clone()
+        .partial_decoder(
+            Arc::new(SliceBytesHandle(None)),
+            &[],
+            &data_type::int32(),
+            &FillValue::from(-1i32),
+            &opts,
+        )
+        .unwrap();
+
+    // Present scalar chunk builds a plan -> rejects everything above `MAX_PARTIAL_DECODE_REQS`.
+    for bad_present_len in [
+        (lpcodec::MAX_PARTIAL_DECODE_REQS as u64) + 1,
+        ((isize::MAX as usize) / core::mem::size_of::<usize>() + 1) as u64,
+        (isize::MAX as u64) + 1,
+        u64::MAX,
+    ] {
+        let idx = UniterableHugeIndexer {
+            ndim: 0,
+            len: bad_present_len,
+        };
+        assert!(
+            pd_present.partial_decode(&idx, &opts).is_err(),
+            "present scalar partial_decode must return Err for len={bad_present_len}"
+        );
+    }
+
+    // Missing scalar chunk (`int32`, `bw = 4`) needs no plan: rejects output-byte layout overflow
+    // (`> isize::MAX / bw`) without calling `iter_indices()`, while valid fill-only reads succeed!
+    for bad_missing_len in [
+        ((isize::MAX as usize) / 4 + 1) as u64,
+        (isize::MAX as u64) + 1,
+        u64::MAX,
+    ] {
+        let idx = UniterableHugeIndexer {
+            ndim: 0,
+            len: bad_missing_len,
+        };
+        assert!(
+            pd_missing.partial_decode(&idx, &opts).is_err(),
+            "missing scalar partial_decode must return Err for output-overflow len={bad_missing_len}"
+        );
+    }
+    let fill_5 = pd_missing
+        .partial_decode(&UniterableHugeIndexer { ndim: 0, len: 5 }, &opts)
+        .unwrap()
+        .into_fixed()
+        .unwrap();
+    assert_eq!(fill_5.len(), 5 * 4);
+
+    // On 32-bit targets, `MAX_PARTIAL_DECODE_REQS + 1` (89,478,486 bytes ~= 85.3 MiB for `uint8`)
+    // exceeds the planner cap but is a completely valid missing-chunk fill-only read!
+    #[cfg(target_pointer_width = "32")]
+    {
+        let pd_missing_u8 = codec
+            .clone()
+            .partial_decoder(
+                Arc::new(SliceBytesHandle(None)),
+                &[],
+                &data_type::uint8(),
+                &FillValue::from(0xABu8),
+                &opts,
+            )
+            .unwrap();
+        let above_plan_cap = (lpcodec::MAX_PARTIAL_DECODE_REQS as u64) + 1;
+        let fill_u8 = pd_missing_u8
+            .partial_decode(
+                &UniterableHugeIndexer {
+                    ndim: 0,
+                    len: above_plan_cap,
+                },
+                &opts,
+            )
+            .expect("32-bit missing uint8 fill-only read above planner cap must succeed")
+            .into_fixed()
+            .unwrap();
+        assert_eq!(fill_u8.len(), above_plan_cap as usize);
+        assert_eq!(fill_u8[0], 0xAB);
+    }
+
+    // 3. Multi-dimensional (8D) coordinate-buffer layout check portable to BOTH 32-bit & 64-bit:
+    //    `out_elems = isize::MAX / (8 * size_of::<usize>()) + 1` satisfies
+    //    `out_elems <= MAX_PARTIAL_DECODE_REQS` (`67,108,864 <= 89,478,485` on 32-bit;
+    //    `1.44e17 <= 3.84e17` on 64-bit) AND `out_elems * 8 <= usize::MAX`, while
+    //    `coords_cap * size_of::<usize>() > isize::MAX` fails `Layout::array::<usize>(coords_cap)`!
+    let nz2 = std::num::NonZeroU64::new(2).unwrap();
+    let chunk_8d = [nz2; 8];
+    let raw_8d = vec![0u8; 256 * 2];
+    let enc_8d = codec
+        .encode(
+            zarrs::array::ArrayBytes::from(raw_8d),
+            &chunk_8d,
+            &data_type::int16(),
+            &FillValue::from(0i16),
+            &opts,
+        )
+        .unwrap()
+        .into_owned();
+    let pd_8d = codec
+        .partial_decoder(
+            Arc::new(SliceBytesHandle(Some(enc_8d))),
+            &chunk_8d,
+            &data_type::int16(),
+            &FillValue::from(0i16),
+            &opts,
+        )
+        .unwrap();
+    let overflow_8d_elems =
+        ((isize::MAX as usize) / (8 * core::mem::size_of::<usize>()) + 1) as u64;
+    assert!((overflow_8d_elems as usize) <= lpcodec::MAX_PARTIAL_DECODE_REQS);
+    let coords_cap_8d = (overflow_8d_elems as usize).checked_mul(8).unwrap();
+    assert!(std::alloc::Layout::array::<usize>(coords_cap_8d).is_err());
+    let idx_8d = UniterableHugeIndexer {
+        ndim: 8,
+        len: overflow_8d_elems,
+    };
+    assert!(
+        pd_8d.partial_decode(&idx_8d, &opts).is_err(),
+        "8D coordinate buffer exceeding Layout::array::<usize> must return Err before allocating"
+    );
+    // Also verify via stock `zarrs::array::ArraySubset`!
+    let subset_8d = ArraySubset::new_with_ranges(&[
+        0..overflow_8d_elems,
+        0..1,
+        0..1,
+        0..1,
+        0..1,
+        0..1,
+        0..1,
+        0..1,
+    ]);
+    assert!(
+        pd_8d.partial_decode(&subset_8d, &opts).is_err(),
+        "stock 8D ArraySubset exceeding coordinate buffer layout must return Err before allocating"
+    );
+}

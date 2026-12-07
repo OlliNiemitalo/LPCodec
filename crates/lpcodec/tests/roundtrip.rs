@@ -1000,12 +1000,29 @@ fn verified_partial_decode_prefix_plan_and_gather() {
     .unwrap();
     assert_eq!(gathered_s, gathered);
 
-    // 3. 0D scalar & empty request & out-of-bounds rejection.
+    // 3. 0D scalar & empty request & out-of-bounds / layout-overflow rejection.
     let (enc_0d, _) = encode_array(&99i16.to_le_bytes(), Dtype::I16, &[], &EncodeConfig::default()).unwrap();
     let dir_0d = lpcodec::parse_chunk_directory_prefix(&enc_0d, 1).unwrap();
     let plan_0d = lpcodec::plan_partial_decode(&dir_0d, 2, &[]).unwrap();
     let out_0d = lpcodec::gather_partial_decode(&dir_0d, &plan_0d, &[&enc_0d[dir_0d.data_offset()..]]).unwrap();
     assert_eq!(out_0d, [99i16.to_le_bytes(), 99i16.to_le_bytes()].concat());
+
+    // Scalar layout-overflow regression: huge `num_reqs` with empty `coords_flat` MUST return `Err`
+    // immediately before reserving `Vec<usize>` buffers (never capacity-overflow panicking or allocating).
+    for bad_reqs in [
+        lpcodec::MAX_PARTIAL_DECODE_REQS + 1,
+        (isize::MAX as usize) / core::mem::size_of::<usize>() + 1,
+        isize::MAX as usize,
+        usize::MAX,
+    ] {
+        assert!(
+            matches!(
+                lpcodec::plan_partial_decode(&dir_0d, bad_reqs, &[]),
+                Err(LpcodecError::InvalidConfig(_))
+            ),
+            "expected Err(InvalidConfig) without allocating for scalar num_reqs={bad_reqs}"
+        );
+    }
 
     let plan_empty = lpcodec::plan_partial_decode(&pdir, 0, &[]).unwrap();
     assert!(plan_empty.tile_ids().is_empty());
@@ -1013,6 +1030,62 @@ fn verified_partial_decode_prefix_plan_and_gather() {
 
     assert!(lpcodec::plan_partial_decode(&pdir, 1, &[6, 0, 0]).is_err());
     assert!(lpcodec::plan_partial_decode(&pdir, 1, &[0, 0]).is_err());
+}
+
+#[test]
+fn partial_decode_above_65536_tiles_avoids_quadratic_lookup() {
+    // Regression test for > 65,536 sub-chunks: 70,000 1-element tiles, requesting 65,537 distinct
+    // tiles in scrambled order plus duplicates. Previously disabled the LUT above 65,536 tiles and
+    // performed > 2.1 billion linear-scan comparisons; `O(N log N)` sort-and-group finishes in ms.
+    let n = 70_000usize;
+    let raw: Vec<u8> = (0..n)
+        .flat_map(|i| ((i as u32).wrapping_mul(2654435761)).to_le_bytes())
+        .collect();
+    let cfg = EncodeConfig {
+        subchunk_shape: Some(vec![1]),
+        ..EncodeConfig::with_effort(Effort::Fast)
+    };
+    let (enc, stats) = encode_array(&raw, Dtype::U32, &[n], &cfg).unwrap();
+    assert_eq!(stats.num_subchunks, n);
+
+    let full = decode_array(&enc, n).unwrap();
+    let full_dir = parse_chunk_directory(&enc, n).unwrap();
+    let pdir = lpcodec::parse_chunk_directory_prefix(&enc[..full_dir.data_offset()], n).unwrap();
+
+    // Build 65,537 distinct coordinates in reverse order (worst case for linear scan) plus 128 duplicates.
+    let distinct = 65_537usize;
+    let mut coords_flat = Vec::with_capacity(distinct + 128);
+    for i in 0..distinct {
+        coords_flat.push(n - 1 - i);
+    }
+    for i in 0..128usize {
+        coords_flat.push(n - 1 - (i * 511));
+    }
+    let total_reqs = coords_flat.len();
+
+    let t0 = std::time::Instant::now();
+    let plan = lpcodec::plan_partial_decode(&pdir, total_reqs, &coords_flat).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "plan_partial_decode on {distinct} distinct tiles took {elapsed:?} (expected O(N log N) << 2s)"
+    );
+    assert_eq!(plan.tile_ids().len(), distinct);
+    assert!(
+        plan.tile_ids().windows(2).all(|w| w[0] < w[1]),
+        "tile_ids must be strictly sorted and deduplicated"
+    );
+
+    let slices: Vec<&[u8]> = plan
+        .tile_byte_ranges()
+        .iter()
+        .map(|&(off, len)| &enc[off as usize..(off + len.unwrap()) as usize])
+        .collect();
+    let gathered = lpcodec::gather_partial_decode(&pdir, &plan, &slices).unwrap();
+    assert_eq!(gathered.len(), total_reqs * 4);
+    for (r, &g) in coords_flat.iter().enumerate() {
+        assert_eq!(&gathered[r * 4..(r + 1) * 4], &full.data[g * 4..(g + 1) * 4]);
+    }
 }
 
 

@@ -955,15 +955,17 @@ pub(crate) fn audit_e2e_float_absolute(
 }
 
 /// 5. Unconstrained corrupt / arbitrary-input decoder safety & totality sentinel:
-/// Calls ALL FOUR public decoder entry points (`decode_array`, `parse_chunk_directory`,
-/// `parse_chunk_directory_prefix`, and `decode_one_subchunk`) with **ZERO `requires` preconditions**!
+/// Calls ALL SIX public decoder entry points (`decode_array`, `parse_chunk_directory`,
+/// `parse_chunk_directory_prefix`, `decode_one_subchunk`, `plan_partial_decode`, and
+/// `gather_partial_decode`) with **ZERO `requires` preconditions**!
 ///
 /// Because every decoder function in `crates/lpcodec/src/` sits inside `verus!` with zero
 /// `external_body`/`assume`/`admit`/`unsafe` and verified `decreases` on every loop, Verus
 /// deductively proves for EVERY possible byte slice `corrupt_bytes` of any length and EVERY
 /// `(max_elements, clipped, plan, dtype, nodata)` argument tuple that execution terminates without
 /// panicking, overflowing, dividing by zero, shifting out of range, or indexing out of bounds
-/// (subject only to Rust's global allocator aborting on OS OOM within the `max_elements` / `isize::MAX` cap).
+/// (including `isize::MAX` layout guards on 0D scalar and ND partial-decode requests; subject only
+/// to Rust's global allocator aborting on OS OOM within the `max_elements` / `isize::MAX` cap).
 pub(crate) fn audit_corrupt_input_decoder_no_panic(
     corrupt_bytes: &[u8],
     max_elements: usize,
@@ -976,6 +978,7 @@ pub(crate) fn audit_corrupt_input_decoder_no_panic(
     Result<ChunkDirectory, LpcodecError>,
     Result<ChunkDirectory, LpcodecError>,
     Result<Vec<u64>, LpcodecError>,
+    Option<Result<PartialDecodePlan, LpcodecError>>,
 ))
     ensures
         match res.0 {
@@ -1009,16 +1012,28 @@ pub(crate) fn audit_corrupt_input_decoder_no_panic(
             }
             Err(_) => true,
         },
+        match res.4 {
+            Some(Ok(p)) => {
+                p.num_reqs_spec() == max_elements
+                && p.num_reqs_spec() <= (isize::MAX as usize) / 24
+                && p.tile_ids_spec().len() <= (isize::MAX as usize) / 24
+            }
+            _ => true,
+        },
 {
     let r_arr = decode_array(corrupt_bytes, max_elements);
     let r_dir = parse_chunk_directory(corrupt_bytes, max_elements);
     let r_pre = parse_chunk_directory_prefix(corrupt_bytes, max_elements);
     let r_sc = decode_one_subchunk(corrupt_bytes, clipped, plan, dtype, nodata);
-    if let Ok(ref d) = r_pre {
-        if let Ok(ref p) = plan_partial_decode(d, 0, clipped) {
+    let r_plan = if let Ok(ref d) = r_pre {
+        let pr = plan_partial_decode(d, max_elements, clipped);
+        if let Ok(ref p) = pr {
             let _ = gather_partial_decode(d, p, &[]);
         }
-    }
+        Some(pr)
+    } else {
+        None
+    };
     proof {
         if let Ok(_) = &r_sc {
             assert(clipped@.subrange(0, clipped@.len() as int) =~= clipped@);
@@ -1028,7 +1043,7 @@ pub(crate) fn audit_corrupt_input_decoder_no_panic(
             lemma_audit_usize_sum_eq(g, 0);
         }
     }
-    (r_arr, r_dir, r_pre, r_sc)
+    (r_arr, r_dir, r_pre, r_sc, r_plan)
 }
 
 proof fn lemma_audit_coord_to_flat_eq(coord: Seq<usize>, shape: Seq<usize>)
@@ -1441,59 +1456,72 @@ proof fn lemma_audit_partial_gather_bridge(
 
 /// 6. End-to-end verified partial-decode sentinel:
 /// Given any prefix of a valid encoded chunk (where `parse_chunk_directory_prefix` and `decode_array`
-/// both succeed) and a planned coordinate subset, slicing `encoded` strictly at `plan.tile_byte_ranges()`
-/// and running `gather_partial_decode` succeeds unconditionally (`unwrap`) and returns elements
-/// bit-for-bit identical to indexing `decode_array(encoded, max_elements)`!
+/// both succeed) and ANY in-bounds, layout-valid coordinate subset, `plan_partial_decode`, slicing
+/// `encoded` strictly at `plan.tile_byte_ranges()`, and `gather_partial_decode` ALL succeed
+/// unconditionally (`.unwrap()` with zero `Option` / `Err` escape hatches) and return strictly
+/// deduplicated sorted tile IDs plus elements bit-for-bit identical to indexing `decode_array`!
 pub(crate) fn audit_e2e_partial_decode(
     prefix: &[u8],
     encoded: &[u8],
     max_elements: usize,
     num_reqs: usize,
     coords_flat: &[usize],
-) -> (res: (DecodedArray, Option<(PartialDecodePlan, Vec<u8>)>))
+) -> (res: (DecodedArray, PartialDecodePlan, Vec<u8>))
     requires
         prefix@.len() <= encoded@.len(),
         encoded@.subrange(0, prefix@.len() as int) =~= prefix@,
         crate::decoder::parse_chunk_header_prefix_spec(prefix@, max_elements).is_some(),
         crate::decoder::spec_decode_array(encoded@, max_elements).is_some(),
+        num_reqs <= (isize::MAX as usize) / 24,
         ({
-            let dt = crate::decoder::spec_decode_array(encoded@, max_elements).unwrap().0;
-            num_reqs <= (isize::MAX as usize) / (audit_byte_width(dt) as usize)
+            let shape = crate::decoder::spec_decode_array(encoded@, max_elements).unwrap().1;
+            let ndim = shape.len() as int;
+            coords_flat@.len() == (num_reqs as nat) * shape.len()
+            && (num_reqs > 0 ==> audit_shape_prod(shape) > 0)
+            && (forall|r: int, d: int| #![trigger coords_flat@[r * ndim + d]]
+                0 <= r < num_reqs && 0 <= d < ndim ==>
+                    coords_flat@[r * ndim + d] < shape[d])
         }),
     ensures
-        match res.1 {
-            None => true,
-            Some((_plan, out)) => {
-                let full = res.0;
-                let ndim = full.shape@.len() as int;
-                out@.len() == num_reqs * audit_byte_width(full.dtype)
-                && coords_flat@.len() == (num_reqs as nat) * full.shape@.len()
-                && (forall|r: int| #![trigger coords_flat@.subrange(r * ndim, (r + 1) * ndim)]
-                    0 <= r < num_reqs ==> ({
-                        let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
-                        (forall|d: int| 0 <= d < ndim ==> coord_r[d] < full.shape@[d])
-                        && audit_coord_to_flat(coord_r, full.shape@) < audit_shape_prod(full.shape@)
-                    }))
-                && (forall|r: int| #![trigger audit_le_elem_u64(out@, full.dtype, r)]
-                    0 <= r < num_reqs ==> ({
-                        let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
-                        let g_r = audit_coord_to_flat(coord_r, full.shape@);
-                        audit_le_elem_u64(out@, full.dtype, r)
-                            == audit_le_elem_u64(full.data@, full.dtype, g_r as int)
-                    }))
-            }
-        },
+        ({
+            let (full, plan, out) = res;
+            let ndim = full.shape@.len() as int;
+            plan.num_reqs_spec() == num_reqs
+            && out@.len() == num_reqs * audit_byte_width(full.dtype)
+            && coords_flat@.len() == (num_reqs as nat) * full.shape@.len()
+            && (forall|a: int, b: int| #![trigger plan.tile_ids_spec()[a], plan.tile_ids_spec()[b]]
+                0 <= a < b < plan.tile_ids_spec().len() ==>
+                    plan.tile_ids_spec()[a] < plan.tile_ids_spec()[b])
+            && (forall|r: int| #![trigger coords_flat@.subrange(r * ndim, (r + 1) * ndim)]
+                0 <= r < num_reqs ==> ({
+                    let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
+                    (forall|d: int| 0 <= d < ndim ==> coord_r[d] < full.shape@[d])
+                    && audit_coord_to_flat(coord_r, full.shape@) < audit_shape_prod(full.shape@)
+                }))
+            && (forall|r: int| #![trigger audit_le_elem_u64(out@, full.dtype, r)]
+                0 <= r < num_reqs ==> ({
+                    let coord_r = coords_flat@.subrange(r * ndim, (r + 1) * ndim);
+                    let g_r = audit_coord_to_flat(coord_r, full.shape@);
+                    audit_le_elem_u64(out@, full.dtype, r)
+                        == audit_le_elem_u64(full.data@, full.dtype, g_r as int)
+                }))
+        }),
 {
     let full = decode_array(encoded, max_elements).unwrap();
     let dir = parse_chunk_directory_prefix(prefix, max_elements).unwrap();
-    let plan = match plan_partial_decode(&dir, num_reqs, coords_flat) {
-        Ok(p) => p,
-        _ => return (full, None),
-    };
     proof {
         reveal(crate::decoder::spec_decode_array);
         crate::decoder::lemma_prefix_dir_agrees_with_full_chunk(prefix@, encoded@, max_elements);
+        assert(dir.shape_spec() =~= full.shape@);
+        assert(full.shape@.subrange(0, full.shape@.len() as int) =~= full.shape@);
+        lemma_audit_shape_prod_eq(full.shape@, full.shape@.len() as int);
+        assert(dir.num_elems_spec() as nat == audit_shape_prod(full.shape@));
+        assert(1 <= audit_byte_width(full.dtype) <= 8);
+        assert((isize::MAX as usize) / 24 <= (isize::MAX as usize) / (audit_byte_width(full.dtype) as usize))
+            by (nonlinear_arith)
+            requires 1 <= audit_byte_width(full.dtype) <= 8;
     }
+    let plan = plan_partial_decode(&dir, num_reqs, coords_flat).unwrap();
     let ranges = plan.tile_byte_ranges();
     let n_tiles = ranges.len();
     let enc_len = encoded.len();
@@ -1596,7 +1624,7 @@ pub(crate) fn audit_e2e_partial_decode(
         );
     }
     let out = gather_res.unwrap();
-    (full, Some((plan, out)))
+    (full, plan, out)
 }
 
 } // verus!

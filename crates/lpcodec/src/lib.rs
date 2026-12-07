@@ -29,9 +29,9 @@ pub(crate) mod tile_proof;
 mod unit_tests;
 
 pub use decoder::{
-    ChunkDirectory, DecodedArray, MAGIC, PartialDecodePlan, decode_array, decode_one_subchunk,
-    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
-    plan_partial_decode,
+    ChunkDirectory, DecodedArray, MAGIC, MAX_PARTIAL_DECODE_REQS, PartialDecodePlan, decode_array,
+    decode_one_subchunk, gather_partial_decode, parse_chunk_directory,
+    parse_chunk_directory_prefix, plan_partial_decode,
 };
 #[cfg(verus_only)]
 pub use decoder::{

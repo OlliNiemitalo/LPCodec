@@ -293,7 +293,7 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     assert_eq!(dec_fabs.data.len(), f32_bytes.len());
 
     let plan = DimPlan::identity(2);
-    let (r_arr, r_dir, r_pre, r_sc) = audit_corrupt_input_decoder_no_panic(
+    let (r_arr, r_dir, r_pre, r_sc, r_plan) = audit_corrupt_input_decoder_no_panic(
         b"LPCodecD\xff\x00\xab\xcd",
         64,
         &[2, 0],
@@ -304,7 +304,21 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     assert!(r_arr.is_err());
     assert!(r_dir.is_err());
     assert!(r_pre.is_err());
+    assert!(r_plan.is_none());
     let _ = r_sc;
+
+    let (enc_pd, _) = crate::nd::encode_array(&f32_bytes, Dtype::F32, &[2, 3], &EncodeConfig::default()).unwrap();
+    let dir_pd = crate::decoder::parse_chunk_directory(&enc_pd, 6).unwrap();
+    let (full_pd, plan_pd, out_pd) = crate::theorem_audit::audit_e2e_partial_decode(
+        &enc_pd[..dir_pd.data_offset()],
+        &enc_pd,
+        6,
+        2,
+        &[1, 2, 0, 1],
+    );
+    assert_eq!(plan_pd.num_reqs(), 2);
+    assert_eq!(&out_pd[0..4], &full_pd.data[5 * 4..6 * 4]);
+    assert_eq!(&out_pd[4..8], &full_pd.data[1 * 4..2 * 4]);
 }
 
 #[test]

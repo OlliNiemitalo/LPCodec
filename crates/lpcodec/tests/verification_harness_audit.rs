@@ -32,8 +32,9 @@ use std::fs;
 use std::path::Path;
 
 use lpcodec::{
-    DimPlan, Dtype, MAGIC, NodataValue, decode_array, decode_one_subchunk, parse_chunk_directory,
-    parse_chunk_directory_prefix,
+    DimPlan, Dtype, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, decode_array, decode_one_subchunk,
+    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_partial_decode,
 };
 
 /// Strip `//` line comments, `/* ... */` block comments (including nested), and string/char
@@ -645,12 +646,13 @@ fn tcb_and_verification_loophole_audit() {
             }
         } else {
             assert!(
-                !contains_ident(body, "Err"),
-                "Sentinel `{sentinel}` must unwrap unconditionally without matching `Err`!"
+                !contains_ident(body, "Err") && !contains_ident(sig, "Option"),
+                "Sentinel `{sentinel}` must unwrap unconditionally without `Err` or `Option` escape hatches!"
             );
+            let min_unwraps = if sentinel == "audit_e2e_partial_decode" { 4 } else { 2 };
             assert!(
-                body.matches(".unwrap()").count() >= 2,
-                "Sentinel `{sentinel}` must `.unwrap()` both producer and consumer!"
+                body.matches(".unwrap()").count() >= min_unwraps,
+                "Sentinel `{sentinel}` must have >= {min_unwraps} `.unwrap()` calls!"
             );
         }
     }
@@ -759,7 +761,19 @@ fn corrupt_and_adversarial_inputs_never_panic() {
             assert!(arr.data.len() <= max_elems.saturating_mul(arr.dtype.byte_width()));
         }
         let _ = parse_chunk_directory(&buf, max_elems);
-        let _ = parse_chunk_directory_prefix(&buf, max_elems);
+        if let Ok(pdir) = parse_chunk_directory_prefix(&buf, max_elems) {
+            for reqs in [
+                0usize,
+                1,
+                MAX_PARTIAL_DECODE_REQS + 1,
+                (isize::MAX as usize) / core::mem::size_of::<usize>() + 1,
+                usize::MAX,
+            ] {
+                if let Ok(plan) = plan_partial_decode(&pdir, reqs, &[]) {
+                    let _ = gather_partial_decode(&pdir, &plan, &[]);
+                }
+            }
+        }
 
         let dt = all_dtypes[iter % all_dtypes.len()];
         let sh = shapes[iter % shapes.len()];

@@ -10247,7 +10247,7 @@ fn encode_nonempty_subchunks_float_abs(
 }
 
 /// Verified integer `Tolerance::Absolute` encoder (`int_step_valid_for_dtype_spec`).
-#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[cfg_attr(verus_only, verifier::rlimit(40))]
 pub(crate) fn encode_array_int_abs_verified(
     data: &[u8],
     dtype: Dtype,

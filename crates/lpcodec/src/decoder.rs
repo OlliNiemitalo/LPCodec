@@ -70,6 +70,7 @@ pub struct ChunkDirectory {
     pub(crate) clamped_sc: Vec<usize>,
     pub(crate) data_offset: usize,
     pub(crate) sc_lens: Vec<usize>,
+    pub(crate) sc_prefix_sums: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1009,16 +1010,33 @@ impl ChunkDirectory {
         self.sc_lens@
     }
 
+    pub open(crate) spec fn sc_prefix_sums_spec(&self) -> Seq<usize> {
+        self.sc_prefix_sums@
+    }
+
+    #[cfg(verus_only)]
+    #[verifier::opaque]
+    pub open(crate) spec fn sc_prefix_sums_wf_spec(&self) -> bool {
+        self.sc_prefix_sums_spec().len() == self.sc_lens_spec().len()
+            && forall|t: int| #![trigger self.sc_prefix_sums_spec()[t]]
+                0 <= t < self.sc_lens_spec().len() ==>
+                    self.sc_prefix_sums_spec()[t] as nat == seq_usize_prefix_sum(self.sc_lens_spec(), t)
+    }
+
     #[cfg(verus_only)]
     pub open spec fn wf_spec(&self) -> bool {
         self.plan_spec().wf(self.shape_spec().len())
             && self.sc_shape_spec().len() == self.shape_spec().len()
             && self.num_elems_spec() as nat == shape_prod_spec(self.shape_spec(), self.shape_spec().len() as int)
             && self.nodata_spec().wf_for_dtype_spec(self.dtype_spec())
+            && (self.data_offset_spec() as nat)
+                + seq_usize_prefix_sum(self.sc_lens_spec(), self.sc_lens_spec().len() as int)
+                <= usize::MAX as nat
             && (self.num_elems_spec() == 0 ==> (
                 self.grid_dims_spec().len() == 0
                 && self.clamped_sc_spec().len() == 0
                 && self.sc_lens_spec().len() == 0
+                && self.sc_prefix_sums_spec().len() == 0
             ))
             && (self.num_elems_spec() > 0 ==> (
                 (forall|d: int| 0 <= d < self.shape_spec().len() ==> #[trigger] self.shape_spec()[d] >= 1 && self.sc_shape_spec()[d] >= 1)
@@ -1027,6 +1045,7 @@ impl ChunkDirectory {
                 && self.sc_lens_spec().len() >= 1
                 && self.sc_lens_spec().len() as nat == grid_tile_count_spec(self.shape_spec(), self.sc_shape_spec(), self.shape_spec().len() as int)
                 && self.sc_lens_spec().len() as nat == crate::order::shape_suffix_prod(self.grid_dims_spec(), 0)
+                && self.sc_prefix_sums_wf_spec()
                 && seq_usize_prefix_sum(self.sc_lens_spec(), self.sc_lens_spec().len() as int) <= usize::MAX as nat
                 && (self.sc_lens_spec().len() > 1 ==> all_lens_pos_spec(self.sc_lens_spec(), self.sc_lens_spec().len() as int))
             ))
@@ -1455,7 +1474,7 @@ pub open spec fn parse_subchunk_dir_prefix_spec(
                 let dir_end = dir_off + dir_bytes;
                 let all_pos = all_lens_pos_spec(lens, num_sc as int);
                 let total = seq_usize_prefix_sum(lens, num_sc as int);
-                if !all_pos || total > usize::MAX as nat {
+                if !all_pos || total > (usize::MAX - dir_end) as nat {
                     None
                 } else {
                     Some(ChunkHeaderSpec {
@@ -2328,6 +2347,9 @@ fn read_subchunk_directory<'a>(
         if require_full_payload && off != encoded.len() {
             return Err(LpcodecError::InvalidHeader("trailing bytes after empty chunk header"));
         }
+        proof {
+            assert(seq_usize_prefix_sum(Seq::<usize>::empty(), 0) == 0nat);
+        }
         return Ok(ChunkDirectory {
             dtype,
             shape,
@@ -2339,6 +2361,7 @@ fn read_subchunk_directory<'a>(
             clamped_sc: Vec::new(),
             data_offset: off,
             sc_lens: Vec::new(),
+            sc_prefix_sums: Vec::new(),
         });
     }
 
@@ -2367,8 +2390,10 @@ fn read_subchunk_directory<'a>(
     };
     let dir_off = reader.align_to_byte_offset()?;
 
-    let (data_off, sc_lens): (usize, Vec<usize>) = if num_subchunks == 1 {
+    let (data_off, sc_lens, sc_prefix_sums): (usize, Vec<usize>, Vec<usize>) = if num_subchunks == 1 {
         let mut single: Vec<usize> = Vec::with_capacity(1);
+        let mut single_ps: Vec<usize> = Vec::with_capacity(1);
+        single_ps.push(0);
         if require_full_payload {
             if dir_off >= encoded.len() {
                 return Err(LpcodecError::TruncatedInput);
@@ -2380,8 +2405,9 @@ fn read_subchunk_directory<'a>(
         proof {
             assert(seq_usize_prefix_sum(single@, 0) == 0nat);
             assert(seq_usize_prefix_sum(single@, 1) == single@[0] as nat);
+            assert(single_ps@[0] as nat == seq_usize_prefix_sum(single@, 0));
         }
-        (dir_off, single)
+        (dir_off, single, single_ps)
     } else {
         let entry_w: usize = if use_u32_lens { 4 } else { 2 };
         if num_subchunks > usize::MAX / entry_w {
@@ -2403,6 +2429,7 @@ fn read_subchunk_directory<'a>(
         let dir_end = dir_off + dir_bytes;
         let ghost spec_lens = Seq::new(num_subchunks as nat, |k: int| dir_entry_len_spec(encoded@, dir_off as int, k, use_u32_lens));
         let mut lens: Vec<usize> = Vec::with_capacity(num_subchunks);
+        let mut prefix_sums: Vec<usize> = Vec::with_capacity(num_subchunks);
         let mut payload_sum: usize = 0;
         let mut si: usize = 0;
         while si < num_subchunks
@@ -2425,13 +2452,17 @@ fn read_subchunk_directory<'a>(
                 dir_bytes <= encoded@.len() - dir_off,
                 dir_end == dir_off + dir_bytes,
                 dir_end <= encoded@.len(),
+                payload_sum <= usize::MAX - dir_end,
                 entry_w == (if use_u32_lens { 4usize } else { 2usize }),
                 spec_lens =~= Seq::new(num_subchunks as nat, |k: int| dir_entry_len_spec(encoded@, dir_off as int, k, use_u32_lens)),
                 lens@.len() == si,
+                prefix_sums@.len() == si,
                 payload_sum as nat == seq_usize_prefix_sum(lens@, si as int),
                 all_lens_pos_spec(spec_lens, si as int),
                 forall|k: int| #![trigger lens@[k]] 0 <= k < si ==>
                     lens@[k] >= 1 && lens@[k] == spec_lens[k],
+                forall|k: int| #![trigger prefix_sums@[k]] 0 <= k < si ==>
+                    prefix_sums@[k] as nat == seq_usize_prefix_sum(lens@, k),
             decreases num_subchunks - si,
         {
             proof {
@@ -2459,22 +2490,32 @@ fn read_subchunk_directory<'a>(
                 }
                 return Err(LpcodecError::InvalidHeader("zero-length subchunk entry"));
             }
-            if payload_sum > usize::MAX - len {
+            if len > (usize::MAX - dir_end) - payload_sum {
                 proof {
                     lemma_prefix_sum_eq(lens@, spec_lens, si as int);
                     assert(seq_usize_prefix_sum(spec_lens, (si + 1) as int)
                         == (payload_sum as nat) + (len as nat));
                     lemma_prefix_sum_monotone(spec_lens, (si + 1) as int, num_subchunks as int);
-                    assert((encoded@.len() - dir_end) as nat <= usize::MAX as nat);
+                    assert((encoded@.len() - dir_end) as nat <= (usize::MAX - dir_end) as nat);
                 }
                 return Err(LpcodecError::InvalidHeader("subchunk payload length overflow"));
             }
             let ghost prev_lens = lens@;
+            let ghost prev_ps = prefix_sums@;
+            prefix_sums.push(payload_sum);
             payload_sum += len;
             lens.push(len);
             proof {
                 assert(spec_lens[si as int] == len);
                 lemma_prefix_sum_push(prev_lens, len);
+                assert forall|k: int| #![trigger prefix_sums@[k]] 0 <= k <= si as int implies
+                    prefix_sums@[k] as nat == seq_usize_prefix_sum(lens@, k)
+                by {
+                    lemma_prefix_sum_eq(lens@, prev_lens, k);
+                    if k < si as int {
+                        assert(prefix_sums@[k] == prev_ps[k]);
+                    }
+                };
             }
             si += 1;
         }
@@ -2489,10 +2530,10 @@ fn read_subchunk_directory<'a>(
                 return Err(LpcodecError::InvalidHeader("trailing bytes after subchunk payload"));
             }
         }
-        (dir_end, lens)
+        (dir_end, lens, prefix_sums)
     };
 
-    Ok(ChunkDirectory {
+    let dir_out = ChunkDirectory {
         dtype,
         shape,
         sc_shape,
@@ -2503,7 +2544,12 @@ fn read_subchunk_directory<'a>(
         clamped_sc,
         data_offset: data_off,
         sc_lens,
-    })
+        sc_prefix_sums,
+    };
+    proof {
+        reveal(ChunkDirectory::sc_prefix_sums_wf_spec);
+    }
+    Ok(dir_out)
 }
 
 fn parse_chunk_directory_inner(
@@ -3210,78 +3256,556 @@ pub open spec fn partial_plan_matches_spec(
         }))
 }
 
-fn find_or_insert_tile_slot(
-    tile_ids: &mut Vec<usize>,
-    tile_to_slot: &mut Vec<usize>,
-    use_lut: bool,
-    tid: usize,
-) -> (res: (usize, bool))
+/// Maximum number of elements per partial-decode request so every per-request `Vec<usize>` (8B)
+/// and per-unique-tile `Vec<(u64, Option<u64>)>` / `Vec<Vec<usize>>` (24B) strictly satisfies
+/// Rust's `cap * size_of::<T>() <= isize::MAX` layout invariant on both 32-bit and 64-bit targets.
+pub const MAX_PARTIAL_DECODE_REQS: usize = (isize::MAX as usize) / 24;
+
+#[cfg_attr(verus_only, verifier::rlimit(30))]
+fn merge_into_range(
+    keys: &[usize],
+    order: &mut Vec<usize>,
+    scratch: &mut Vec<usize>,
+    lo: usize,
+    mid: usize,
+    hi: usize,
+) -> (res: Ghost<Seq<int>>)
     requires
-        use_lut ==> tid < old(tile_to_slot)@.len(),
-        use_lut ==> forall|t: int| #![trigger old(tile_to_slot)@[t]] 0 <= t < old(tile_to_slot)@.len() ==> (
-            old(tile_to_slot)@[t] == usize::MAX
-            || (old(tile_to_slot)@[t] < old(tile_ids)@.len() && old(tile_ids)@[old(tile_to_slot)@[t] as int] == t)
-        ),
+        keys@.len() == old(order)@.len(),
+        old(scratch)@.len() == old(order)@.len(),
+        0 <= lo < mid < hi <= old(order)@.len(),
+        forall|i: int| 0 <= i < old(order)@.len() ==> #[trigger] old(order)@[i] < keys@.len(),
+        forall|a: int, b: int| #![trigger old(order)@[a], old(order)@[b]]
+            lo <= a <= b < mid ==> keys@[old(order)@[a] as int] <= keys@[old(order)@[b] as int],
+        forall|a: int, b: int| #![trigger old(order)@[a], old(order)@[b]]
+            mid <= a <= b < hi ==> keys@[old(order)@[a] as int] <= keys@[old(order)@[b] as int],
     ensures
-        final(tile_ids)@.len() >= old(tile_ids)@.len(),
-        final(tile_ids)@.subrange(0, old(tile_ids)@.len() as int) =~= old(tile_ids)@,
-        res.0 < final(tile_ids)@.len(),
-        final(tile_ids)@[res.0 as int] == tid,
-        res.1 ==> (final(tile_ids)@.len() == old(tile_ids)@.len() + 1 && res.0 == old(tile_ids)@.len()),
-        !res.1 ==> final(tile_ids)@ =~= old(tile_ids)@,
-        use_lut ==> final(tile_to_slot)@.len() == old(tile_to_slot)@.len(),
-        use_lut ==> forall|t: int| #![trigger final(tile_to_slot)@[t]] 0 <= t < final(tile_to_slot)@.len() ==> (
-            final(tile_to_slot)@[t] == usize::MAX
-            || (final(tile_to_slot)@[t] < final(tile_ids)@.len() && final(tile_ids)@[final(tile_to_slot)@[t] as int] == t)
-        ),
+        final(order)@.len() == old(order)@.len(),
+        final(scratch)@.len() == old(scratch)@.len(),
+        forall|i: int| 0 <= i < final(order)@.len() ==> #[trigger] final(order)@[i] < keys@.len(),
+        forall|i: int| (0 <= i < lo || hi <= i < final(order)@.len()) ==>
+            #[trigger] final(order)@[i] == old(order)@[i],
+        forall|a: int, b: int| #![trigger final(order)@[a], final(order)@[b]]
+            lo <= a <= b < hi ==> keys@[final(order)@[a] as int] <= keys@[final(order)@[b] as int],
+        res@.len() == (hi - lo) as nat,
+        forall|k: int| 0 <= k < (hi - lo) as int ==>
+            lo <= #[trigger] res@[k] < hi && final(order)@[res@[k]] == old(order)@[(lo as int) + k],
 {
-    if use_lut {
-        let existing = tile_to_slot[tid];
-        if existing != usize::MAX {
-            return (existing, false);
-        }
-        let ghost pre_ids = tile_ids@;
-        let ghost pre_lut = tile_to_slot@;
-        let slot = tile_ids.len();
-        tile_ids.push(tid);
-        tile_to_slot.set(tid, slot);
-        proof {
-            assert forall|t: int| #![trigger tile_to_slot@[t]] 0 <= t < tile_to_slot@.len() implies (
-                tile_to_slot@[t] == usize::MAX
-                || (tile_to_slot@[t] < tile_ids@.len() && tile_ids@[tile_to_slot@[t] as int] == t)
-            ) by {
-                if t == tid as int {
-                    assert(tile_to_slot@[t] == slot);
-                    assert(tile_ids@[slot as int] == tid);
-                } else {
-                    assert(tile_to_slot@[t] == pre_lut[t]);
-                    if pre_lut[t] != usize::MAX {
-                        assert(pre_lut[t] < pre_ids.len());
-                        assert(tile_ids@[pre_lut[t] as int] == pre_ids[pre_lut[t] as int]);
+    let n = order.len();
+    let mut p: usize = lo;
+    let mut q: usize = mid;
+    let mut out: usize = lo;
+    let ghost mut map_seg: Seq<int> = Seq::new((hi - lo) as nat, |_k: int| lo as int);
+
+    while p < mid && q < hi
+        invariant
+            n == keys@.len(),
+            n == old(order)@.len(),
+            order@.len() == n,
+            order@ == old(order)@,
+            scratch@.len() == n,
+            0 <= lo < mid < hi <= n,
+            lo <= p <= mid,
+            mid <= q <= hi,
+            out == lo + (p - lo) + (q - mid),
+            lo <= out <= hi,
+            map_seg.len() == (hi - lo) as nat,
+            forall|i: int| 0 <= i < n ==> #[trigger] order@[i] < n,
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                lo <= a <= b < mid ==> keys@[order@[a] as int] <= keys@[order@[b] as int],
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                mid <= a <= b < hi ==> keys@[order@[a] as int] <= keys@[order@[b] as int],
+            forall|t: int| lo <= t < out ==> #[trigger] scratch@[t] < n,
+            forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < out ==> keys@[scratch@[a] as int] <= keys@[scratch@[b] as int],
+            p < mid ==> forall|a: int| lo <= a < out ==>
+                keys@[#[trigger] scratch@[a] as int] <= keys@[order@[p as int] as int],
+            q < hi ==> forall|a: int| lo <= a < out ==>
+                keys@[#[trigger] scratch@[a] as int] <= keys@[order@[q as int] as int],
+            forall|k: int| 0 <= k < (p - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+            forall|k: int| (mid - lo) as int <= k < (q - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+        decreases (mid - p) + (hi - q),
+    {
+        let idx_l = order[p];
+        let idx_r = order[q];
+        let kl = keys[idx_l];
+        let kr = keys[idx_r];
+        let ghost pre_s = scratch@;
+        let ghost pre_map = map_seg;
+        if kl <= kr {
+            scratch.set(out, idx_l);
+            proof {
+                map_seg = pre_map.update((p - lo) as int, out as int);
+                if p + 1 < mid {
+                    let _ = order@[p as int];
+                    let _ = order@[(p + 1) as int];
+                }
+                assert forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                    lo <= a <= b < (out + 1) as int
+                implies keys@[scratch@[a] as int] <= keys@[scratch@[b] as int] by {
+                    if b < out as int {
+                        assert(scratch@[a] == pre_s[a] && scratch@[b] == pre_s[b]);
+                    } else if a < out as int {
+                        assert(scratch@[a] == pre_s[a]);
+                        assert(scratch@[b] == idx_l);
                     }
+                };
+                assert forall|k: int| 0 <= k < ((p + 1) - lo) as int implies
+                    lo <= #[trigger] map_seg[k] < (out + 1) as int
+                    && scratch@[map_seg[k]] == order@[(lo as int) + k]
+                by {
+                    if k < (p - lo) as int {
+                        assert(map_seg[k] == pre_map[k]);
+                        assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+                    }
+                };
+                assert forall|k: int| (mid - lo) as int <= k < (q - lo) as int implies
+                    lo <= #[trigger] map_seg[k] < (out + 1) as int
+                    && scratch@[map_seg[k]] == order@[(lo as int) + k]
+                by {
+                    assert(map_seg[k] == pre_map[k]);
+                    assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+                };
+            }
+            p += 1;
+            out += 1;
+        } else {
+            scratch.set(out, idx_r);
+            proof {
+                map_seg = pre_map.update((q - lo) as int, out as int);
+                if q + 1 < hi {
+                    let _ = order@[q as int];
+                    let _ = order@[(q + 1) as int];
+                }
+                assert forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                    lo <= a <= b < (out + 1) as int
+                implies keys@[scratch@[a] as int] <= keys@[scratch@[b] as int] by {
+                    if b < out as int {
+                        assert(scratch@[a] == pre_s[a] && scratch@[b] == pre_s[b]);
+                    } else if a < out as int {
+                        assert(scratch@[a] == pre_s[a]);
+                        assert(scratch@[b] == idx_r);
+                    }
+                };
+                assert forall|k: int| 0 <= k < (p - lo) as int implies
+                    lo <= #[trigger] map_seg[k] < (out + 1) as int
+                    && scratch@[map_seg[k]] == order@[(lo as int) + k]
+                by {
+                    assert(map_seg[k] == pre_map[k]);
+                    assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+                };
+                assert forall|k: int| (mid - lo) as int <= k < ((q + 1) - lo) as int implies
+                    lo <= #[trigger] map_seg[k] < (out + 1) as int
+                    && scratch@[map_seg[k]] == order@[(lo as int) + k]
+                by {
+                    if k < (q - lo) as int {
+                        assert(map_seg[k] == pre_map[k]);
+                        assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+                    }
+                };
+            }
+            q += 1;
+            out += 1;
+        }
+    }
+
+    while p < mid
+        invariant
+            n == keys@.len(),
+            n == old(order)@.len(),
+            order@.len() == n,
+            order@ == old(order)@,
+            scratch@.len() == n,
+            0 <= lo < mid < hi <= n,
+            lo <= p <= mid,
+            mid <= q <= hi,
+            p < mid ==> q == hi,
+            out == lo + (p - lo) + (q - mid),
+            lo <= out <= hi,
+            map_seg.len() == (hi - lo) as nat,
+            forall|i: int| 0 <= i < n ==> #[trigger] order@[i] < n,
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                lo <= a <= b < mid ==> keys@[order@[a] as int] <= keys@[order@[b] as int],
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                mid <= a <= b < hi ==> keys@[order@[a] as int] <= keys@[order@[b] as int],
+            forall|t: int| lo <= t < out ==> #[trigger] scratch@[t] < n,
+            forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < out ==> keys@[scratch@[a] as int] <= keys@[scratch@[b] as int],
+            p < mid ==> forall|a: int| lo <= a < out ==>
+                keys@[#[trigger] scratch@[a] as int] <= keys@[order@[p as int] as int],
+            q < hi ==> forall|a: int| lo <= a < out ==>
+                keys@[#[trigger] scratch@[a] as int] <= keys@[order@[q as int] as int],
+            forall|k: int| 0 <= k < (p - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+            forall|k: int| (mid - lo) as int <= k < (q - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+        decreases mid - p,
+    {
+        let idx_l = order[p];
+        let ghost pre_s = scratch@;
+        let ghost pre_map = map_seg;
+        scratch.set(out, idx_l);
+        proof {
+            map_seg = pre_map.update((p - lo) as int, out as int);
+            if p + 1 < mid {
+                let _ = order@[p as int];
+                let _ = order@[(p + 1) as int];
+            }
+            assert forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < (out + 1) as int
+            implies keys@[scratch@[a] as int] <= keys@[scratch@[b] as int] by {
+                if b < out as int {
+                    assert(scratch@[a] == pre_s[a] && scratch@[b] == pre_s[b]);
+                } else if a < out as int {
+                    assert(scratch@[a] == pre_s[a]);
+                    assert(scratch@[b] == idx_l);
+                }
+            };
+            assert forall|k: int| 0 <= k < ((p + 1) - lo) as int implies
+                lo <= #[trigger] map_seg[k] < (out + 1) as int
+                && scratch@[map_seg[k]] == order@[(lo as int) + k]
+            by {
+                if k < (p - lo) as int {
+                    assert(map_seg[k] == pre_map[k]);
+                    assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+                }
+            };
+            assert forall|k: int| (mid - lo) as int <= k < (q - lo) as int implies
+                lo <= #[trigger] map_seg[k] < (out + 1) as int
+                && scratch@[map_seg[k]] == order@[(lo as int) + k]
+            by {
+                assert(map_seg[k] == pre_map[k]);
+                assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+            };
+        }
+        p += 1;
+        out += 1;
+    }
+
+    while q < hi
+        invariant
+            n == keys@.len(),
+            n == old(order)@.len(),
+            order@.len() == n,
+            order@ == old(order)@,
+            scratch@.len() == n,
+            0 <= lo < mid < hi <= n,
+            p == mid,
+            mid <= q <= hi,
+            out == lo + (mid - lo) + (q - mid),
+            lo <= out <= hi,
+            map_seg.len() == (hi - lo) as nat,
+            forall|i: int| 0 <= i < n ==> #[trigger] order@[i] < n,
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                mid <= a <= b < hi ==> keys@[order@[a] as int] <= keys@[order@[b] as int],
+            forall|t: int| lo <= t < out ==> #[trigger] scratch@[t] < n,
+            forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < out ==> keys@[scratch@[a] as int] <= keys@[scratch@[b] as int],
+            q < hi ==> forall|a: int| lo <= a < out ==>
+                keys@[#[trigger] scratch@[a] as int] <= keys@[order@[q as int] as int],
+            forall|k: int| 0 <= k < (mid - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+            forall|k: int| (mid - lo) as int <= k < (q - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < out && scratch@[map_seg[k]] == order@[(lo as int) + k],
+        decreases hi - q,
+    {
+        let idx_r = order[q];
+        let ghost pre_s = scratch@;
+        let ghost pre_map = map_seg;
+        scratch.set(out, idx_r);
+        proof {
+            map_seg = pre_map.update((q - lo) as int, out as int);
+            if q + 1 < hi {
+                let _ = order@[q as int];
+                let _ = order@[(q + 1) as int];
+            }
+            assert forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < (out + 1) as int
+            implies keys@[scratch@[a] as int] <= keys@[scratch@[b] as int] by {
+                if b < out as int {
+                    assert(scratch@[a] == pre_s[a] && scratch@[b] == pre_s[b]);
+                } else if a < out as int {
+                    assert(scratch@[a] == pre_s[a]);
+                    assert(scratch@[b] == idx_r);
+                }
+            };
+            assert forall|k: int| 0 <= k < (mid - lo) as int implies
+                lo <= #[trigger] map_seg[k] < (out + 1) as int
+                && scratch@[map_seg[k]] == order@[(lo as int) + k]
+            by {
+                assert(map_seg[k] == pre_map[k]);
+                assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
+            };
+            assert forall|k: int| (mid - lo) as int <= k < ((q + 1) - lo) as int implies
+                lo <= #[trigger] map_seg[k] < (out + 1) as int
+                && scratch@[map_seg[k]] == order@[(lo as int) + k]
+            by {
+                if k < (q - lo) as int {
+                    assert(map_seg[k] == pre_map[k]);
+                    assert(scratch@[map_seg[k]] == pre_s[pre_map[k]]);
                 }
             };
         }
-        (slot, true)
-    } else {
-        let n = tile_ids.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                !use_lut,
-                0 <= i <= n,
-                n == tile_ids@.len(),
-            decreases n - i,
-        {
-            if tile_ids[i] == tid {
-                return (i, false);
-            }
-            i += 1;
-        }
-        let slot = tile_ids.len();
-        tile_ids.push(tid);
-        (slot, true)
+        q += 1;
+        out += 1;
     }
+
+    let mut c: usize = lo;
+    while c < hi
+        invariant
+            n == keys@.len(),
+            n == old(order)@.len(),
+            order@.len() == n,
+            scratch@.len() == n,
+            0 <= lo <= c <= hi <= n,
+            map_seg.len() == (hi - lo) as nat,
+            forall|i: int| 0 <= i < lo || hi <= i < n ==>
+                #[trigger] order@[i] == old(order)@[i] && order@[i] < n,
+            forall|i: int| lo <= i < c ==>
+                #[trigger] order@[i] == scratch@[i] && order@[i] < n,
+            forall|i: int| c <= i < n ==>
+                #[trigger] order@[i] == old(order)@[i] && order@[i] < n,
+            forall|t: int| lo <= t < hi ==> #[trigger] scratch@[t] < n,
+            forall|a: int, b: int| #![trigger scratch@[a], scratch@[b]]
+                lo <= a <= b < hi ==> keys@[scratch@[a] as int] <= keys@[scratch@[b] as int],
+            forall|k: int| 0 <= k < (hi - lo) as int ==>
+                lo <= #[trigger] map_seg[k] < hi && scratch@[map_seg[k]] == old(order)@[(lo as int) + k],
+        decreases hi - c,
+    {
+        order.set(c, scratch[c]);
+        c += 1;
+    }
+
+    proof {
+        assert forall|a: int, b: int| #![trigger order@[a], order@[b]]
+            lo <= a <= b < hi
+        implies keys@[order@[a] as int] <= keys@[order@[b] as int] by {
+            assert(order@[a] == scratch@[a] && order@[b] == scratch@[b]);
+        };
+        assert forall|k: int| 0 <= k < (hi - lo) as int implies
+            lo <= #[trigger] map_seg[k] < hi && order@[map_seg[k]] == old(order)@[(lo as int) + k]
+        by {
+            let pos = map_seg[k];
+            assert(order@[pos] == scratch@[pos]);
+        };
+    }
+
+    Ghost(map_seg)
+}
+
+#[cfg_attr(verus_only, verifier::rlimit(25))]
+fn merge_sort_range(
+    keys: &[usize],
+    order: &mut Vec<usize>,
+    scratch: &mut Vec<usize>,
+    lo: usize,
+    hi: usize,
+) -> (res: Ghost<Seq<int>>)
+    requires
+        keys@.len() == old(order)@.len(),
+        old(scratch)@.len() == old(order)@.len(),
+        0 <= lo <= hi <= old(order)@.len(),
+        forall|i: int| 0 <= i < old(order)@.len() ==> #[trigger] old(order)@[i] < keys@.len(),
+    ensures
+        final(order)@.len() == old(order)@.len(),
+        final(scratch)@.len() == old(scratch)@.len(),
+        forall|i: int| 0 <= i < final(order)@.len() ==> #[trigger] final(order)@[i] < keys@.len(),
+        forall|i: int| (0 <= i < lo || hi <= i < final(order)@.len()) ==>
+            #[trigger] final(order)@[i] == old(order)@[i],
+        forall|a: int, b: int| #![trigger final(order)@[a], final(order)@[b]]
+            lo <= a <= b < hi ==> keys@[final(order)@[a] as int] <= keys@[final(order)@[b] as int],
+        res@.len() == (hi - lo) as nat,
+        forall|k: int| 0 <= k < (hi - lo) as int ==>
+            lo <= #[trigger] res@[k] < hi && final(order)@[res@[k]] == old(order)@[(lo as int) + k],
+    decreases hi - lo,
+{
+    if hi - lo <= 1 {
+        return Ghost(Seq::new((hi - lo) as nat, |k: int| (lo as int) + k));
+    }
+    let mid: usize = lo + (hi - lo) / 2;
+    let ghost pre = order@;
+    let Ghost(map_l) = merge_sort_range(keys, order, scratch, lo, mid);
+    let ghost mid_ord = order@;
+    let Ghost(map_r) = merge_sort_range(keys, order, scratch, mid, hi);
+    let ghost pre_merge = order@;
+    proof {
+        assert forall|a: int, b: int| #![trigger order@[a], order@[b]]
+            lo <= a <= b < mid
+        implies keys@[order@[a] as int] <= keys@[order@[b] as int] by {
+            assert(order@[a] == mid_ord[a] && order@[b] == mid_ord[b]);
+        };
+    }
+    let Ghost(map_m) = merge_into_range(keys, order, scratch, lo, mid, hi);
+    let ghost comp = Seq::new((hi - lo) as nat, |k: int| {
+        if k < (mid - lo) as int {
+            map_m[map_l[k] - (lo as int)]
+        } else {
+            map_m[map_r[k - ((mid - lo) as int)] - (lo as int)]
+        }
+    });
+    proof {
+        assert forall|k: int| 0 <= k < (hi - lo) as int implies
+            lo <= #[trigger] comp[k] < hi && order@[comp[k]] == pre[(lo as int) + k]
+        by {
+            if k < (mid - lo) as int {
+                let u = map_l[k];
+                assert(lo <= u < mid);
+                assert(pre_merge[u] == mid_ord[u]);
+                assert(mid_ord[u] == pre[(lo as int) + k]);
+                let v = map_m[u - (lo as int)];
+                assert(order@[v] == pre_merge[u]);
+            } else {
+                let kr = k - ((mid - lo) as int);
+                let u = map_r[kr];
+                assert(mid <= u < hi);
+                assert(pre_merge[u] == mid_ord[(mid as int) + kr]);
+                assert(mid_ord[(mid as int) + kr] == pre[(mid as int) + kr]);
+                let v = map_m[u - (lo as int)];
+                assert(order@[v] == pre_merge[u]);
+            }
+        };
+    }
+    Ghost(comp)
+}
+
+/// Sort request indices `0..keys.len()` by `keys[r]` in guaranteed `O(N log N)` time and `O(N)`
+/// scratch memory, returning `(order, Ghost(pos_of))` witnessing surjectivity onto `0..keys.len()`.
+fn sort_indices_by_key(keys: &[usize]) -> (res: (Vec<usize>, Ghost<Seq<int>>))
+    requires
+        keys@.len() <= MAX_PARTIAL_DECODE_REQS,
+    ensures
+        res.0@.len() == keys@.len(),
+        res.1@.len() == keys@.len(),
+        forall|i: int| 0 <= i < keys@.len() ==> #[trigger] res.0@[i] < keys@.len(),
+        forall|a: int, b: int| #![trigger res.0@[a], res.0@[b]]
+            0 <= a <= b < keys@.len() ==> keys@[res.0@[a] as int] <= keys@[res.0@[b] as int],
+        forall|r: int| 0 <= r < keys@.len() ==>
+            0 <= #[trigger] res.1@[r] < keys@.len() && res.0@[res.1@[r]] == r,
+{
+    let n = keys.len();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut scratch: Vec<usize> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            order@.len() == i,
+            scratch@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] order@[k] == k && order@[k] < n,
+        decreases n - i,
+    {
+        order.push(i);
+        scratch.push(0);
+        i += 1;
+    }
+    let Ghost(pos_of) = merge_sort_range(keys, &mut order, &mut scratch, 0, n);
+    (order, Ghost(pos_of))
+}
+
+fn compute_tile_clipped_shape(
+    dir: &ChunkDirectory,
+    grid_strides: &[usize],
+    tid: usize,
+) -> (res: Result<Vec<usize>, LpcodecError>)
+    requires
+        dir.sc_shape@.len() == dir.shape@.len(),
+        dir.grid_dims@.len() == dir.shape@.len(),
+        dir.clamped_sc@.len() == dir.shape@.len(),
+        grid_strides@.len() == dir.shape@.len(),
+        tid < dir.sc_lens@.len(),
+        forall|k: int| #![trigger dir.shape@[k]] 0 <= k < dir.shape@.len() ==> (
+            dir.shape@[k] >= 1
+            && 1 <= dir.clamped_sc@[k] <= dir.shape@[k]
+            && dir.grid_dims@[k] >= 1
+            && grid_strides@[k] as nat == crate::order::shape_suffix_prod(dir.grid_dims@, k + 1)
+        ),
+    ensures
+        dir.wf_spec() ==> res.is_ok(),
+        match res {
+            Ok(clip_vec) => {
+                clip_vec@.len() == dir.shape@.len()
+                && (dir.wf_spec() ==> clip_vec@ =~= crate::tile_proof::grid_tile_clipped_spec(
+                    dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid as nat,
+                ))
+            }
+            Err(_) => !dir.wf_spec(),
+        },
+{
+    let ndim = dir.shape.len();
+    let mut clip_vec: Vec<usize> = Vec::with_capacity(ndim);
+    let mut d: usize = 0;
+    while d < ndim
+        invariant
+            0 <= d <= ndim,
+            ndim == dir.shape@.len(),
+            dir.grid_dims@.len() == ndim,
+            dir.clamped_sc@.len() == ndim,
+            grid_strides@.len() == ndim,
+            tid < dir.sc_lens@.len(),
+            clip_vec@.len() == d,
+            forall|k: int| #![trigger dir.shape@[k]] 0 <= k < ndim ==> (
+                dir.shape@[k] >= 1
+                && 1 <= dir.clamped_sc@[k] <= dir.shape@[k]
+                && dir.grid_dims@[k] >= 1
+                && grid_strides@[k] as nat == crate::order::shape_suffix_prod(dir.grid_dims@, k + 1)
+            ),
+            dir.wf_spec() ==> forall|k: int| 0 <= k < d ==>
+                #[trigger] clip_vec@[k] == crate::tile_proof::grid_tile_clipped_spec(
+                    dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid as nat,
+                )[k],
+        decreases ndim - d,
+    {
+        proof {
+            assert forall|k: int| 0 <= k < ndim implies dir.grid_dims@[k] >= 1 by {
+                let _ = dir.shape@[k];
+            };
+            crate::order::lemma_suffix_prod_pos(dir.grid_dims@, (d + 1) as int);
+        }
+        let gs = grid_strides[d];
+        let gd = dir.grid_dims[d];
+        let f = dir.shape[d];
+        let s = dir.clamped_sc[d];
+        let tc = (tid / gs) % gd;
+        if tc > (f - 1) / s {
+            proof {
+                if dir.wf_spec() {
+                    let _ = dir.shape@[d as int];
+                    assert(dir.num_elems > 0);
+                    assert(gd as nat == ((f - 1) as nat) / (s as nat) + 1);
+                    assert(tc < gd);
+                    assert(false);
+                }
+            }
+            return Err(LpcodecError::InvalidHeader("tile origin exceeds shape"));
+        }
+        proof {
+            assert((tc as nat) * (s as nat) <= (f - 1) as nat) by (nonlinear_arith)
+                requires (tc as nat) <= ((f - 1) as nat) / (s as nat), s >= 1, f >= 1;
+        }
+        let orig_d = tc * s;
+        let rem_d = f - orig_d;
+        let cl_d = if rem_d < s { rem_d } else { s };
+        let ghost pre_clip = clip_vec@;
+        clip_vec.push(cl_d);
+        proof {
+            if dir.wf_spec() {
+                assert(tc as nat == crate::order::coord_at(tid as nat, dir.grid_dims@, d as int));
+                assert forall|k: int| 0 <= k < (d + 1) as int implies
+                    #[trigger] clip_vec@[k] == crate::tile_proof::grid_tile_clipped_spec(
+                        dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid as nat,
+                    )[k]
+                by {
+                    if k < d as int {
+                        assert(clip_vec@[k] == pre_clip[k]);
+                    }
+                };
+            }
+        }
+        d += 1;
+    }
+    Ok(clip_vec)
 }
 
 #[cfg_attr(verus_only, verifier::rlimit(40))]
@@ -3405,13 +3929,13 @@ proof fn lemma_tile_coord_div_mod_matches_spec(
     assert(spec_lc =~= lcn);
 }
 
-#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[cfg_attr(verus_only, verifier::rlimit(35))]
 fn map_one_coord_to_tile(
     dir: &ChunkDirectory,
     coord: &[usize],
     grid_strides: &[usize],
     num_tiles: usize,
-) -> (res: Result<(usize, usize, Vec<usize>), LpcodecError>)
+) -> (res: Result<(usize, usize), LpcodecError>)
     requires
         coord@.len() == dir.shape@.len(),
         dir.sc_shape@.len() == dir.shape@.len(),
@@ -3427,11 +3951,12 @@ fn map_one_coord_to_tile(
             && grid_strides@[k] as nat == crate::order::shape_suffix_prod(dir.grid_dims@, k + 1)
         ),
     ensures
+        (dir.wf_spec() && (forall|d: int| 0 <= d < dir.shape@.len() ==> coord@[d] < dir.shape@[d]))
+            ==> res.is_ok(),
         match res {
-            Ok((tile_flat, local_flat, clip_vec)) => {
+            Ok((tile_flat, local_flat)) => {
                 let ndim = dir.shape@.len();
                 tile_flat < num_tiles
-                && clip_vec@.len() == ndim
                 && (forall|d: int| 0 <= d < ndim ==> coord@[d] < dir.shape@[d])
                 && (dir.wf_spec() ==> ({
                     let g_r = coord_to_flat_spec(coord@, dir.shape@);
@@ -3440,12 +3965,14 @@ fn map_one_coord_to_tile(
                     let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
                     g_r < dir.num_elems as nat
                     && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_r)
-                    && clip_vec@ =~= clip
                     && (local_flat as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_r)
                     && (local_flat as nat) < crate::order::shape_suffix_prod(clip, 0)
                 }))
             }
-            Err(_) => true,
+            Err(_) => {
+                !dir.wf_spec()
+                || (exists|d: int| 0 <= d < dir.shape@.len() && #[trigger] coord@[d] >= dir.shape@[d])
+            }
         },
 {
     let ndim = dir.shape.len();
@@ -3469,6 +3996,8 @@ fn map_one_coord_to_tile(
             dir.grid_dims@.len() == ndim,
             dir.clamped_sc@.len() == ndim,
             grid_strides@.len() == ndim,
+            num_tiles == dir.sc_lens@.len(),
+            num_tiles >= 1,
             gstrides_nat =~= Seq::new(ndim as nat, |k: int| grid_strides@[k] as nat),
             tc_vec@.len() == d,
             lc_vec@.len() == d,
@@ -3506,6 +4035,9 @@ fn map_one_coord_to_tile(
         let c = coord[d];
         let f = dir.shape[d];
         if c >= f {
+            proof {
+                assert(0 <= d < dir.shape@.len() && coord@[d as int] >= dir.shape@[d as int]);
+            }
             return Err(LpcodecError::InvalidConfig("partial decode coordinate out of bounds"));
         }
         let s = dir.clamped_sc[d];
@@ -3520,7 +4052,54 @@ fn map_one_coord_to_tile(
         let rem_d = f - orig_d;
         let cl_d = if rem_d < s { rem_d } else { s };
         let gs = grid_strides[d];
+        let ghost prev_tc = Seq::new(ndim as nat, |i: int| if i < d as int { tc_vec@[i] as nat } else { 0nat });
+        let ghost next_tc = prev_tc.update(d as int, tc as nat);
+        proof {
+            crate::order::lemma_dot_from_update(prev_tc, gstrides_nat, 0, d as int, tc as nat);
+            assert(prev_tc[d as int] == 0nat);
+            assert(0nat * gstrides_nat[d as int] == 0nat) by (nonlinear_arith);
+            assert(gstrides_nat[d as int] == gs as nat);
+            if dir.wf_spec() {
+                assert(dir.num_elems > 0);
+                assert forall|i: int| 0 <= i < ndim implies
+                    dir.grid_dims@[i] >= 1 && next_tc[i] < dir.grid_dims@[i]
+                by {
+                    let _ = dir.shape@[i];
+                    let fi = dir.shape@[i] as nat;
+                    let si = dir.clamped_sc@[i] as nat;
+                    let gi = dir.grid_dims@[i] as nat;
+                    assert(gi == ((fi - 1) as nat) / si + 1);
+                    if i < d as int {
+                        let _ = tc_vec@[i];
+                        let ci = coord@[i] as nat;
+                        assert(ci / si <= ((fi - 1) as nat) / si) by (nonlinear_arith)
+                            requires ci < fi, fi >= 1, si >= 1;
+                    } else if i == d as int {
+                        let cd = c as nat;
+                        assert(cd / si <= ((fi - 1) as nat) / si) by (nonlinear_arith)
+                            requires cd < fi, fi >= 1, si >= 1;
+                    }
+                };
+                assert(gstrides_nat =~= Seq::new(dir.grid_dims@.len(), |k: int| crate::order::shape_suffix_prod(dir.grid_dims@, k + 1))) by {
+                    assert forall|k: int| 0 <= k < ndim implies
+                        gstrides_nat[k] == crate::order::shape_suffix_prod(dir.grid_dims@, k + 1)
+                    by {
+                        let _ = dir.shape@[k];
+                    };
+                };
+                crate::order::lemma_mixed_radix_decode(next_tc, dir.grid_dims@, 0);
+                assert(crate::order::dot_from(next_tc, gstrides_nat, 0) < num_tiles as nat);
+                assert((tile_flat as nat) + (tc as nat) * (gs as nat) < num_tiles as nat);
+            }
+        }
         if gs > 0 && tc > usize::MAX / gs {
+            proof {
+                if dir.wf_spec() {
+                    assert((tc as nat) * (gs as nat) > usize::MAX as nat) by (nonlinear_arith)
+                        requires gs >= 1, tc > usize::MAX / gs;
+                    assert(false);
+                }
+            }
             return Err(LpcodecError::InvalidHeader("tile index overflow"));
         }
         proof {
@@ -3531,10 +4110,11 @@ fn map_one_coord_to_tile(
         }
         let term = tc * gs;
         if term > usize::MAX - tile_flat {
+            proof {
+                assert(!dir.wf_spec());
+            }
             return Err(LpcodecError::InvalidHeader("tile index overflow"));
         }
-        let ghost prev_tc = Seq::new(ndim as nat, |i: int| if i < d as int { tc_vec@[i] as nat } else { 0nat });
-        let ghost next_tc = prev_tc.update(d as int, tc as nat);
         let ghost pre_tc_v = tc_vec@;
         let ghost pre_lc_v = lc_vec@;
         let ghost pre_cl_v = clip_vec@;
@@ -3543,10 +4123,6 @@ fn map_one_coord_to_tile(
         lc_vec.push(lc);
         clip_vec.push(cl_d);
         proof {
-            crate::order::lemma_dot_from_update(prev_tc, gstrides_nat, 0, d as int, tc as nat);
-            assert(prev_tc[d as int] == 0nat);
-            assert(0nat * gstrides_nat[d as int] == 0nat) by (nonlinear_arith);
-            assert(gstrides_nat[d as int] == gs as nat);
             assert(next_tc =~= Seq::new(ndim as nat, |i: int| if i < (d + 1) as int { tc_vec@[i] as nat } else { 0nat })) by {
                 assert forall|i: int| 0 <= i < ndim implies next_tc[i] == (if i < (d + 1) as int { tc_vec@[i] as nat } else { 0nat }) by {
                     if i < d as int {
@@ -3588,12 +4164,60 @@ fn map_one_coord_to_tile(
         }
     }
     if tile_flat >= num_tiles {
+        proof {
+            if dir.wf_spec() {
+                assert(dir.num_elems > 0);
+                let tcn = Seq::new(ndim as nat, |i: int| tc_vec@[i] as nat);
+                assert(Seq::new(ndim as nat, |i: int| if i < ndim as int { tc_vec@[i] as nat } else { 0nat }) =~= tcn);
+                assert forall|i: int| 0 <= i < ndim implies
+                    dir.grid_dims@[i] >= 1 && tcn[i] < dir.grid_dims@[i]
+                by {
+                    let _ = dir.shape@[i];
+                    let _ = tc_vec@[i];
+                    let fi = dir.shape@[i] as nat;
+                    let si = dir.clamped_sc@[i] as nat;
+                    let ci = coord@[i] as nat;
+                    assert(ci / si <= ((fi - 1) as nat) / si) by (nonlinear_arith)
+                        requires ci < fi, fi >= 1, si >= 1;
+                };
+                assert(gstrides_nat =~= Seq::new(dir.grid_dims@.len(), |k: int| crate::order::shape_suffix_prod(dir.grid_dims@, k + 1))) by {
+                    assert forall|k: int| 0 <= k < ndim implies
+                        gstrides_nat[k] == crate::order::shape_suffix_prod(dir.grid_dims@, k + 1)
+                    by {
+                        let _ = dir.shape@[k];
+                    };
+                };
+                crate::order::lemma_mixed_radix_decode(tcn, dir.grid_dims@, 0);
+                assert(false);
+            }
+        }
         return Err(LpcodecError::InvalidHeader("tile index out of directory bounds"));
     }
 
+    proof {
+        assert forall|k: int| 0 <= k < ndim implies
+            #[trigger] clip_vec@[k] >= 1 && lc_vec@[k] < clip_vec@[k]
+        by {
+            let _ = tc_vec@[k];
+        };
+        if dir.wf_spec() {
+            assert forall|k: int| 0 <= k < ndim implies #[trigger] clip_vec@[k] <= dir.shape@[k] by {
+                let _ = tc_vec@[k];
+                let _ = dir.shape@[k];
+            };
+            crate::order::lemma_suffix_prod_mono_pointwise(clip_vec@, dir.shape@, 0);
+            crate::order::lemma_shape_prod_eq_suffix_prod(dir.shape@);
+            assert(crate::order::shape_suffix_prod(clip_vec@, 0) <= dir.num_elems as nat);
+        }
+    }
     let clip_strides = match compute_strides_checked(clip_vec.as_slice()) {
         Some(s) => s,
-        None => return Err(LpcodecError::InvalidHeader("clipped tile strides overflow")),
+        None => {
+            proof {
+                assert(!dir.wf_spec());
+            }
+            return Err(LpcodecError::InvalidHeader("clipped tile strides overflow"));
+        }
     };
     let ghost cstrides_nat = Seq::new(ndim as nat, |k: int| clip_strides@[k] as nat);
     proof {
@@ -3608,8 +4232,12 @@ fn map_one_coord_to_tile(
             0 <= ld <= ndim,
             ndim == clip_vec@.len(),
             lc_vec@.len() == ndim,
+            tc_vec@.len() == ndim,
             clip_strides@.len() == ndim,
             cstrides_nat =~= Seq::new(ndim as nat, |k: int| clip_strides@[k] as nat),
+            forall|k: int| 0 <= k < ndim ==> #[trigger] clip_vec@[k] >= 1 && lc_vec@[k] < clip_vec@[k],
+            forall|k: int| 0 <= k < ndim ==> #[trigger] clip_strides@[k] as nat == crate::order::shape_suffix_prod(clip_vec@, k + 1),
+            dir.wf_spec() ==> crate::order::shape_suffix_prod(clip_vec@, 0) <= dir.num_elems as nat,
             local_flat as nat == crate::order::dot_from(
                 Seq::new(ndim as nat, |i: int| if i < ld as int { lc_vec@[i] as nat } else { 0nat }),
                 cstrides_nat,
@@ -3619,7 +4247,38 @@ fn map_one_coord_to_tile(
     {
         let lc = lc_vec[ld];
         let cs = clip_strides[ld];
+        let ghost prev_lc = Seq::new(ndim as nat, |i: int| if i < ld as int { lc_vec@[i] as nat } else { 0nat });
+        let ghost next_lc = prev_lc.update(ld as int, lc as nat);
+        proof {
+            crate::order::lemma_dot_from_update(prev_lc, cstrides_nat, 0, ld as int, lc as nat);
+            assert(prev_lc[ld as int] == 0nat);
+            assert(0nat * cstrides_nat[ld as int] == 0nat) by (nonlinear_arith);
+            assert(cstrides_nat[ld as int] == cs as nat);
+            if dir.wf_spec() {
+                assert forall|i: int| 0 <= i < ndim implies
+                    clip_vec@[i] >= 1 && next_lc[i] < clip_vec@[i]
+                by {
+                    let _ = clip_vec@[i];
+                };
+                assert(cstrides_nat =~= Seq::new(clip_vec@.len(), |k: int| crate::order::shape_suffix_prod(clip_vec@, k + 1))) by {
+                    assert forall|k: int| 0 <= k < ndim implies
+                        cstrides_nat[k] == crate::order::shape_suffix_prod(clip_vec@, k + 1)
+                    by {
+                        let _ = clip_strides@[k];
+                    };
+                };
+                crate::order::lemma_mixed_radix_decode(next_lc, clip_vec@, 0);
+                assert((local_flat as nat) + (lc as nat) * (cs as nat) < crate::order::shape_suffix_prod(clip_vec@, 0));
+            }
+        }
         if cs > 0 && lc > usize::MAX / cs {
+            proof {
+                if dir.wf_spec() {
+                    assert((lc as nat) * (cs as nat) > usize::MAX as nat) by (nonlinear_arith)
+                        requires cs >= 1, lc > usize::MAX / cs;
+                    assert(false);
+                }
+            }
             return Err(LpcodecError::InvalidHeader("local tile offset overflow"));
         }
         proof {
@@ -3630,16 +4289,13 @@ fn map_one_coord_to_tile(
         }
         let term = lc * cs;
         if term > usize::MAX - local_flat {
+            proof {
+                assert(!dir.wf_spec());
+            }
             return Err(LpcodecError::InvalidHeader("local tile offset overflow"));
         }
-        let ghost prev_lc = Seq::new(ndim as nat, |i: int| if i < ld as int { lc_vec@[i] as nat } else { 0nat });
-        let ghost next_lc = prev_lc.update(ld as int, lc as nat);
         local_flat += term;
         proof {
-            crate::order::lemma_dot_from_update(prev_lc, cstrides_nat, 0, ld as int, lc as nat);
-            assert(prev_lc[ld as int] == 0nat);
-            assert(0nat * cstrides_nat[ld as int] == 0nat) by (nonlinear_arith);
-            assert(cstrides_nat[ld as int] == cs as nat);
             assert(next_lc =~= Seq::new(ndim as nat, |i: int| if i < (ld + 1) as int { lc_vec@[i] as nat } else { 0nat }));
         }
         ld += 1;
@@ -3693,16 +4349,17 @@ fn map_one_coord_to_tile(
         }
     }
 
-    Ok((tile_flat, local_flat, clip_vec))
+    Ok((tile_flat, local_flat))
 }
 
 /// Plan a verified sub-chunk partial decode for `num_reqs` ND coordinates stored row-major in
 /// `coords_flat` (length `num_reqs * dir.shape().len()`).
 ///
-/// Formally verified with empty `requires`: panic-free, overflow-free, bounds-safe, and proved
-/// to map every valid coordinate to the exact owning tile, byte range, clipped shape, and local
-/// flat index matching `spec_decode_array`!
-#[cfg_attr(verus_only, verifier::rlimit(25))]
+/// Formally verified with empty `requires`: panic-free, overflow-free, bounds-safe, `isize::MAX`
+/// layout-safe before reservation (including 0D scalar requests), `O(num_reqs log num_reqs)`
+/// sort-and-group tile deduplication without quadratic fallback, and proved both **sound** AND
+/// **complete** (`Ok(plan)`) for all in-bounds, layout-valid requests on well-formed directories!
+#[cfg_attr(verus_only, verifier::rlimit(35))]
 pub fn plan_partial_decode(
     dir: &ChunkDirectory,
     num_reqs: usize,
@@ -3712,6 +4369,8 @@ pub fn plan_partial_decode(
         match res {
             Ok(plan) => {
                 plan.num_reqs_spec() == num_reqs
+                && plan.num_reqs_spec() <= MAX_PARTIAL_DECODE_REQS
+                && plan.tile_ids_spec().len() <= MAX_PARTIAL_DECODE_REQS
                 && plan.tile_byte_ranges_spec().len() == plan.tile_ids_spec().len()
                 && plan.tile_clipped_shapes_spec().len() == plan.tile_ids_spec().len()
                 && plan.req_tile_slots_spec().len() == num_reqs
@@ -3720,31 +4379,55 @@ pub fn plan_partial_decode(
                     plan.tile_ids_spec()[slot] < dir.sc_lens_spec().len()
                     && plan.tile_clipped_shapes_spec()[slot].len() == dir.shape_spec().len()
                 ))
+                && (forall|a: int, b: int| #![trigger plan.tile_ids_spec()[a], plan.tile_ids_spec()[b]]
+                    0 <= a < b < plan.tile_ids_spec().len() ==>
+                        plan.tile_ids_spec()[a] < plan.tile_ids_spec()[b])
                 && (forall|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < num_reqs ==>
                     plan.req_tile_slots_spec()[r] < plan.tile_ids_spec().len())
                 && (dir.wf_spec() ==> partial_plan_matches_spec(plan, *dir, num_reqs, coords_flat@))
             }
-            Err(_) => true,
+            Err(_) => {
+                !dir.wf_spec()
+                || num_reqs > MAX_PARTIAL_DECODE_REQS
+                || coords_flat@.len() != (num_reqs as nat) * dir.shape_spec().len()
+                || (num_reqs > 0 && dir.num_elems_spec() == 0)
+                || (exists|r: int, d: int|
+                    0 <= r < num_reqs
+                    && 0 <= d < dir.shape_spec().len()
+                    && #[trigger] coords_flat@[r * (dir.shape_spec().len() as int) + d] >= dir.shape_spec()[d])
+            }
         },
 {
     let ndim = dir.shape.len();
+    let coords_len = coords_flat.len();
     if dir.sc_shape.len() != ndim {
         return Err(LpcodecError::InvalidHeader("chunk directory shape mismatch"));
     }
+    if num_reqs > MAX_PARTIAL_DECODE_REQS {
+        return Err(LpcodecError::InvalidConfig(
+            "partial decode request count exceeds layout limit",
+        ));
+    }
     if ndim > 0 && num_reqs > usize::MAX / ndim {
+        proof {
+            assert((num_reqs as nat) * (ndim as nat) > usize::MAX as nat) by (nonlinear_arith)
+                requires ndim >= 1, num_reqs > usize::MAX / ndim;
+            assert(coords_flat@.len() == coords_len as nat);
+        }
         return Err(LpcodecError::InvalidConfig("coordinate buffer length overflow"));
     }
     proof {
         if ndim > 0 {
-            assert(num_reqs * ndim <= usize::MAX) by (nonlinear_arith)
+            assert((num_reqs as nat) * (ndim as nat) == (num_reqs * ndim) as nat
+                && num_reqs * ndim <= usize::MAX) by (nonlinear_arith)
                 requires ndim >= 1, num_reqs <= usize::MAX / ndim;
         }
     }
     let expected_coords_len = if ndim == 0 { 0usize } else { num_reqs * ndim };
-    if coords_flat.len() != expected_coords_len {
+    if coords_len != expected_coords_len {
         return Err(LpcodecError::ShapeMismatch {
             expected: expected_coords_len,
-            actual: coords_flat.len(),
+            actual: coords_len,
         });
     }
     if num_reqs == 0 {
@@ -3760,14 +4443,16 @@ pub fn plan_partial_decode(
     if dir.num_elems == 0 || dir.sc_lens.len() == 0 {
         return Err(LpcodecError::InvalidConfig("cannot index empty chunk"));
     }
-    if dir.grid_dims.len() != ndim || dir.clamped_sc.len() != ndim {
+    if dir.grid_dims.len() != ndim
+        || dir.clamped_sc.len() != ndim
+        || dir.sc_prefix_sums.len() != dir.sc_lens.len()
+    {
+        proof {
+            reveal(ChunkDirectory::sc_prefix_sums_wf_spec);
+        }
         return Err(LpcodecError::InvalidHeader("chunk directory grid mismatch"));
     }
     let num_tiles = dir.sc_lens.len();
-    let grid_strides = match compute_strides_checked(dir.grid_dims.as_slice()) {
-        Some(s) => s,
-        None => return Err(LpcodecError::InvalidHeader("grid strides overflow")),
-    };
     let mut di: usize = 0;
     while di < ndim
         invariant
@@ -3787,65 +4472,34 @@ pub fn plan_partial_decode(
             || dir.clamped_sc[di] > dir.shape[di]
             || dir.grid_dims[di] == 0
         {
+            proof {
+                if dir.wf_spec() {
+                    let _ = dir.shape@[di as int];
+                    assert(false);
+                }
+            }
             return Err(LpcodecError::InvalidHeader("invalid chunk directory axis"));
         }
         di += 1;
     }
-
-    // Precompute byte start offsets for all tiles in O(num_tiles).
-    let mut sc_offsets: Vec<u64> = Vec::with_capacity(num_tiles);
-    let mut cur_off: u64 = dir.data_offset as u64;
-    let mut ti: usize = 0;
-    while ti < num_tiles
-        invariant
-            0 <= ti <= num_tiles,
-            num_tiles == dir.sc_lens@.len(),
-            sc_offsets@.len() == ti,
-            cur_off as nat == (dir.data_offset as nat) + seq_usize_prefix_sum(dir.sc_lens@, ti as int),
-            forall|k: int| #![trigger sc_offsets@[k]] 0 <= k < ti ==>
-                sc_offsets@[k] as nat == (dir.data_offset as nat) + seq_usize_prefix_sum(dir.sc_lens@, k),
-        decreases num_tiles - ti,
-    {
-        sc_offsets.push(cur_off);
-        let len_u64 = dir.sc_lens[ti] as u64;
-        if cur_off > u64::MAX - len_u64 {
-            return Err(LpcodecError::InvalidHeader("subchunk byte offset overflow"));
+    let grid_strides = match compute_strides_checked(dir.grid_dims.as_slice()) {
+        Some(s) => s,
+        None => {
+            proof {
+                assert(!dir.wf_spec());
+            }
+            return Err(LpcodecError::InvalidHeader("grid strides overflow"));
         }
-        cur_off += len_u64;
-        ti += 1;
-    }
-
-    let use_lut = num_tiles <= 65_536;
-    let mut tile_to_slot: Vec<usize> = if use_lut {
-        let mut v: Vec<usize> = Vec::with_capacity(num_tiles);
-        let mut vi: usize = 0;
-        while vi < num_tiles
-            invariant
-                0 <= vi <= num_tiles,
-                v@.len() == vi,
-                forall|t: int| 0 <= t < vi ==> v@[t] == usize::MAX,
-            decreases num_tiles - vi,
-        {
-            v.push(usize::MAX);
-            vi += 1;
-        }
-        v
-    } else {
-        Vec::new()
     };
 
-    let mut tile_ids: Vec<usize> = Vec::new();
-    let mut tile_byte_ranges: Vec<(u64, Option<u64>)> = Vec::new();
-    let mut tile_clipped_shapes: Vec<Vec<usize>> = Vec::new();
-    let mut req_tile_slots: Vec<usize> = Vec::with_capacity(num_reqs);
+    // Pass 1: Map each request coordinate to `(tile_flat, local_flat)` in `O(num_reqs * ndim)`.
+    let mut req_tids: Vec<usize> = Vec::with_capacity(num_reqs);
     let mut req_local_flats: Vec<usize> = Vec::with_capacity(num_reqs);
-
-    let coords_len = coords_flat.len();
-    let single_sentinel = num_tiles == 1 && dir.sc_lens[0] == 0;
     let mut r: usize = 0;
     while r < num_reqs
         invariant
             0 <= r <= num_reqs,
+            num_reqs <= MAX_PARTIAL_DECODE_REQS,
             ndim == dir.shape@.len(),
             dir.sc_shape@.len() == ndim,
             dir.grid_dims@.len() == ndim,
@@ -3853,51 +4507,31 @@ pub fn plan_partial_decode(
             grid_strides@.len() == ndim,
             num_tiles == dir.sc_lens@.len(),
             num_tiles >= 1,
-            sc_offsets@.len() == num_tiles,
             coords_len == coords_flat@.len(),
             coords_flat@.len() == (num_reqs as nat) * ndim,
-            single_sentinel == (num_tiles == 1 && dir.sc_lens@[0] == 0),
             forall|d: int| #![trigger dir.shape@[d]] 0 <= d < ndim ==> (
                 dir.shape@[d] >= 1
                 && 1 <= dir.clamped_sc@[d] <= dir.shape@[d]
                 && dir.grid_dims@[d] >= 1
                 && grid_strides@[d] as nat == crate::order::shape_suffix_prod(dir.grid_dims@, d + 1)
             ),
-            forall|k: int| #![trigger sc_offsets@[k]] 0 <= k < num_tiles ==>
-                sc_offsets@[k] as nat == (dir.data_offset as nat) + seq_usize_prefix_sum(dir.sc_lens@, k),
-            use_lut ==> tile_to_slot@.len() == num_tiles,
-            use_lut ==> forall|t: int| #![trigger tile_to_slot@[t]] 0 <= t < num_tiles ==> (
-                tile_to_slot@[t] == usize::MAX
-                || (tile_to_slot@[t] < tile_ids@.len() && tile_ids@[tile_to_slot@[t] as int] == t)
-            ),
-            tile_byte_ranges@.len() == tile_ids@.len(),
-            tile_clipped_shapes@.len() == tile_ids@.len(),
-            req_tile_slots@.len() == r,
+            req_tids@.len() == r,
             req_local_flats@.len() == r,
-            forall|slot: int| #![trigger tile_ids@[slot]] 0 <= slot < tile_ids@.len() ==> (
-                tile_ids@[slot] < num_tiles
-                && tile_clipped_shapes@[slot]@.len() == ndim
-                && tile_byte_ranges@[slot] == dir_tile_byte_range_spec(dir.to_spec(), tile_ids@[slot] as nat)
-                && (dir.wf_spec() ==> tile_clipped_shapes@[slot]@ =~= crate::tile_proof::grid_tile_clipped_spec(
-                    dir.shape@, dir.grid_dims@, dir.clamped_sc@, tile_ids@[slot] as nat,
-                ))
+            forall|k: int| #![trigger req_tids@[k]] 0 <= k < r ==> (
+                req_tids@[k] < num_tiles
+                && (dir.wf_spec() ==> ({
+                    let coord_k = coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int));
+                    let g_k = coord_to_flat_spec(coord_k, dir.shape@);
+                    let tid = req_tids@[k] as nat;
+                    let orig = crate::tile_proof::grid_tile_origin_spec(dir.grid_dims@, dir.clamped_sc@, tid);
+                    let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
+                    (forall|d: int| 0 <= d < ndim ==> coord_k[d] < dir.shape@[d])
+                    && g_k < dir.num_elems as nat
+                    && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_k)
+                    && (req_local_flats@[k] as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_k)
+                    && (req_local_flats@[k] as nat) < crate::order::shape_suffix_prod(clip, 0)
+                }))
             ),
-            forall|k: int| #![trigger req_tile_slots@[k]] 0 <= k < r ==>
-                req_tile_slots@[k] < tile_ids@.len(),
-            dir.wf_spec() ==> forall|k: int| #![trigger req_tile_slots@[k]] 0 <= k < r ==> ({
-                let coord_k = coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int));
-                let g_k = coord_to_flat_spec(coord_k, dir.shape@);
-                let slot = req_tile_slots@[k] as int;
-                let tid = tile_ids@[slot] as nat;
-                let orig = crate::tile_proof::grid_tile_origin_spec(dir.grid_dims@, dir.clamped_sc@, tid);
-                let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
-                (forall|d: int| 0 <= d < ndim ==> coord_k[d] < dir.shape@[d])
-                && g_k < dir.num_elems as nat
-                && 0 <= slot < tile_ids@.len()
-                && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_k)
-                && (req_local_flats@[k] as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_k)
-                && (req_local_flats@[k] as nat) < crate::order::shape_suffix_prod(clip, 0)
-            }),
         decreases num_reqs - r,
     {
         proof {
@@ -3915,40 +4549,221 @@ pub fn plan_partial_decode(
                 requires base_c as int == (if ndim == 0 { 0int } else { (r as int) * (ndim as int) });
         }
         let coord_slice: &[usize] = &coords_flat[base_c..base_c + ndim];
-        let (tile_flat, local_flat, clip_vec) = map_one_coord_to_tile(
+        let (tile_flat, local_flat) = match map_one_coord_to_tile(
             dir,
             coord_slice,
             grid_strides.as_slice(),
             num_tiles,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                proof {
+                    if dir.wf_spec() {
+                        let bad_d = choose|d: int| 0 <= d < ndim && #[trigger] coord_slice@[d] >= dir.shape@[d];
+                        assert(coord_slice@[bad_d] == coords_flat@[(r as int) * (ndim as int) + bad_d]);
+                        assert(0 <= (r as int) < num_reqs && 0 <= bad_d < dir.shape_spec().len()
+                            && coords_flat@[(r as int) * (dir.shape_spec().len() as int) + bad_d] >= dir.shape_spec()[bad_d]);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let ghost pre_tids = req_tids@;
+        let ghost pre_locals = req_local_flats@;
+        req_tids.push(tile_flat);
+        req_local_flats.push(local_flat);
+        r += 1;
+        proof {
+            assert forall|k: int| #![trigger req_tids@[k]] 0 <= k < r implies (
+                req_tids@[k] < num_tiles
+                && (dir.wf_spec() ==> ({
+                    let coord_k = coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int));
+                    let g_k = coord_to_flat_spec(coord_k, dir.shape@);
+                    let tid = req_tids@[k] as nat;
+                    let orig = crate::tile_proof::grid_tile_origin_spec(dir.grid_dims@, dir.clamped_sc@, tid);
+                    let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
+                    (forall|d: int| 0 <= d < ndim ==> coord_k[d] < dir.shape@[d])
+                    && g_k < dir.num_elems as nat
+                    && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_k)
+                    && (req_local_flats@[k] as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_k)
+                    && (req_local_flats@[k] as nat) < crate::order::shape_suffix_prod(clip, 0)
+                }))
+            ) by {
+                if k < (r as int) - 1 {
+                    let _ = pre_tids[k];
+                    assert(req_tids@[k] == pre_tids[k]);
+                    assert(req_local_flats@[k] == pre_locals[k]);
+                } else {
+                    assert(k == (r as int) - 1);
+                    assert(coord_slice@ =~= coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int)));
+                    assert(req_tids@[k] == tile_flat);
+                    assert(req_local_flats@[k] == local_flat);
+                }
+            };
+        }
+    }
 
-        let ghost pre_ids = tile_ids@;
-        let ghost pre_brs = tile_byte_ranges@;
-        let ghost pre_clips = tile_clipped_shapes@;
-        let ghost pre_req_slots = req_tile_slots@;
-        let ghost pre_req_locals = req_local_flats@;
-        let (slot, is_new) = find_or_insert_tile_slot(&mut tile_ids, &mut tile_to_slot, use_lut, tile_flat);
+    // Pass 2: Sort request indices `0..num_reqs` by `req_tids[r]` in guaranteed `O(num_reqs log num_reqs)`.
+    let (order, Ghost(pos_of)) = sort_indices_by_key(req_tids.as_slice());
+
+    // Count exact number of unique tiles in `O(num_reqs)` so per-tile `Vec` capacities fit `isize::MAX`.
+    let mut unique_tiles: usize = 0;
+    let mut ci: usize = 0;
+    while ci < num_reqs
+        invariant
+            0 <= ci <= num_reqs,
+            unique_tiles <= ci,
+            order@.len() == num_reqs,
+            req_tids@.len() == num_reqs,
+            forall|k: int| 0 <= k < num_reqs ==> #[trigger] order@[k] < num_reqs,
+        decreases num_reqs - ci,
+    {
+        let r_idx = order[ci];
+        let tid = req_tids[r_idx];
+        if ci == 0 || req_tids[order[ci - 1]] != tid {
+            unique_tiles += 1;
+        }
+        ci += 1;
+    }
+
+    // Pass 3: Single linear scan over sorted `order` to emit strictly sorted unique `tile_ids`,
+    // `O(1)` byte ranges from `dir.sc_prefix_sums`, per-tile clipped shapes, and `req_tile_slots`.
+    let mut tile_ids: Vec<usize> = Vec::with_capacity(unique_tiles);
+    let mut tile_byte_ranges: Vec<(u64, Option<u64>)> = Vec::with_capacity(unique_tiles);
+    let mut tile_clipped_shapes: Vec<Vec<usize>> = Vec::with_capacity(unique_tiles);
+    let mut req_tile_slots: Vec<usize> = Vec::with_capacity(num_reqs);
+    let mut z: usize = 0;
+    while z < num_reqs
+        invariant
+            0 <= z <= num_reqs,
+            req_tile_slots@.len() == z,
+        decreases num_reqs - z,
+    {
+        req_tile_slots.push(0);
+        z += 1;
+    }
+
+    let single_sentinel = num_tiles == 1 && dir.sc_lens[0] == 0;
+    let mut si: usize = 0;
+    while si < num_reqs
+        invariant
+            0 <= si <= num_reqs,
+            num_reqs >= 1,
+            num_reqs <= MAX_PARTIAL_DECODE_REQS,
+            ndim == dir.shape@.len(),
+            dir.sc_shape@.len() == ndim,
+            dir.grid_dims@.len() == ndim,
+            dir.clamped_sc@.len() == ndim,
+            grid_strides@.len() == ndim,
+            num_tiles == dir.sc_lens@.len(),
+            dir.sc_prefix_sums@.len() == num_tiles,
+            num_tiles >= 1,
+            single_sentinel == (num_tiles == 1 && dir.sc_lens@[0] == 0),
+            req_tids@.len() == num_reqs,
+            order@.len() == num_reqs,
+            req_tile_slots@.len() == num_reqs,
+            tile_ids@.len() <= si,
+            tile_byte_ranges@.len() == tile_ids@.len(),
+            tile_clipped_shapes@.len() == tile_ids@.len(),
+            forall|d: int| #![trigger dir.shape@[d]] 0 <= d < ndim ==> (
+                dir.shape@[d] >= 1
+                && 1 <= dir.clamped_sc@[d] <= dir.shape@[d]
+                && dir.grid_dims@[d] >= 1
+                && grid_strides@[d] as nat == crate::order::shape_suffix_prod(dir.grid_dims@, d + 1)
+            ),
+            forall|k: int| #![trigger req_tids@[k]] 0 <= k < num_reqs ==> req_tids@[k] < num_tiles,
+            forall|k: int| 0 <= k < num_reqs ==> #[trigger] order@[k] < num_reqs,
+            forall|a: int, b: int| #![trigger order@[a], order@[b]]
+                0 <= a <= b < num_reqs ==> req_tids@[order@[a] as int] <= req_tids@[order@[b] as int],
+            si > 0 ==> (tile_ids@.len() >= 1 && tile_ids@[tile_ids@.len() as int - 1] == req_tids@[order@[si as int - 1] as int]),
+            forall|a: int, b: int| #![trigger tile_ids@[a], tile_ids@[b]]
+                0 <= a < b < tile_ids@.len() ==> tile_ids@[a] < tile_ids@[b],
+            forall|slot: int| #![trigger tile_ids@[slot]] 0 <= slot < tile_ids@.len() ==> (
+                tile_ids@[slot] < num_tiles
+                && tile_clipped_shapes@[slot]@.len() == ndim
+                && (dir.wf_spec() ==> (
+                    tile_byte_ranges@[slot] == dir_tile_byte_range_spec(dir.to_spec(), tile_ids@[slot] as nat)
+                    && tile_clipped_shapes@[slot]@ =~= crate::tile_proof::grid_tile_clipped_spec(
+                        dir.shape@, dir.grid_dims@, dir.clamped_sc@, tile_ids@[slot] as nat,
+                    )
+                ))
+            ),
+            forall|k: int| 0 <= k < si ==> (
+                req_tile_slots@[#[trigger] order@[k] as int] < tile_ids@.len()
+                && tile_ids@[req_tile_slots@[order@[k] as int] as int] == req_tids@[order@[k] as int]
+            ),
+        decreases num_reqs - si,
+    {
+        let r_idx = order[si];
+        let tid = req_tids[r_idx];
+        let is_new = if tile_ids.len() == 0 {
+            true
+        } else {
+            tile_ids[tile_ids.len() - 1] != tid
+        };
         if is_new {
+            let ghost pre_ids = tile_ids@;
+            let ghost pre_brs = tile_byte_ranges@;
+            let ghost pre_clips = tile_clipped_shapes@;
+            proof {
+                if pre_ids.len() > 0 {
+                    assert(si > 0);
+                    let _ = order@[si as int - 1];
+                    let _ = order@[si as int];
+                    assert(pre_ids[pre_ids.len() as int - 1] == req_tids@[order@[si as int - 1] as int]);
+                    assert(req_tids@[order@[si as int - 1] as int] <= tid);
+                    assert(pre_ids[pre_ids.len() as int - 1] < tid);
+                }
+            }
+            let ps = dir.sc_prefix_sums[tid];
+            if !single_sentinel && ps > usize::MAX - dir.data_offset {
+                proof {
+                    reveal(ChunkDirectory::sc_prefix_sums_wf_spec);
+                    if dir.wf_spec() {
+                        let _ = dir.sc_prefix_sums_spec()[tid as int];
+                        lemma_prefix_sum_monotone(dir.sc_lens@, tid as int, num_tiles as int);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidHeader("subchunk byte offset overflow"));
+            }
             let br = if single_sentinel {
                 (dir.data_offset as u64, None)
             } else {
-                (sc_offsets[tile_flat], Some(dir.sc_lens[tile_flat] as u64))
+                let start_usize: usize = dir.data_offset + ps;
+                (start_usize as u64, Some(dir.sc_lens[tid] as u64))
             };
+            let clip_vec = compute_tile_clipped_shape(dir, grid_strides.as_slice(), tid)?;
+            tile_ids.push(tid);
             tile_byte_ranges.push(br);
             tile_clipped_shapes.push(clip_vec);
             proof {
-                assert(tile_byte_ranges@[slot as int] == dir_tile_byte_range_spec(dir.to_spec(), tile_flat as nat)) by {
-                    if !single_sentinel {
-                        assert(sc_offsets@[tile_flat as int] as nat
-                            == (dir.data_offset as nat) + seq_usize_prefix_sum(dir.sc_lens@, tile_flat as int));
+                if dir.wf_spec() && !single_sentinel {
+                    reveal(ChunkDirectory::sc_prefix_sums_wf_spec);
+                    let _ = dir.sc_prefix_sums_spec()[tid as int];
+                    assert(((dir.data_offset + ps) as u64)
+                        == (((dir.data_offset as nat) + seq_usize_prefix_sum(dir.sc_lens@, tid as int)) as u64));
+                }
+                assert forall|a: int, b: int| #![trigger tile_ids@[a], tile_ids@[b]]
+                    0 <= a < b < tile_ids@.len()
+                implies tile_ids@[a] < tile_ids@[b] by {
+                    if b < pre_ids.len() {
+                        assert(tile_ids@[a] == pre_ids[a] && tile_ids@[b] == pre_ids[b]);
+                    } else if a < pre_ids.len() - 1 {
+                        let last = pre_ids.len() - 1;
+                        assert(tile_ids@[a] == pre_ids[a] && pre_ids[a] < pre_ids[last]);
+                    } else {
+                        assert(tile_ids@[a] == pre_ids[a]);
                     }
                 };
                 assert forall|sl: int| #![trigger tile_ids@[sl]] 0 <= sl < tile_ids@.len() implies (
                     tile_ids@[sl] < num_tiles
                     && tile_clipped_shapes@[sl]@.len() == ndim
-                    && tile_byte_ranges@[sl] == dir_tile_byte_range_spec(dir.to_spec(), tile_ids@[sl] as nat)
-                    && (dir.wf_spec() ==> tile_clipped_shapes@[sl]@ =~= crate::tile_proof::grid_tile_clipped_spec(
-                        dir.shape@, dir.grid_dims@, dir.clamped_sc@, tile_ids@[sl] as nat,
+                    && (dir.wf_spec() ==> (
+                        tile_byte_ranges@[sl] == dir_tile_byte_range_spec(dir.to_spec(), tile_ids@[sl] as nat)
+                        && tile_clipped_shapes@[sl]@ =~= crate::tile_proof::grid_tile_clipped_spec(
+                            dir.shape@, dir.grid_dims@, dir.clamped_sc@, tile_ids@[sl] as nat,
+                        )
                     ))
                 ) by {
                     if sl < pre_ids.len() {
@@ -3957,41 +4772,62 @@ pub fn plan_partial_decode(
                         assert(tile_clipped_shapes@[sl] == pre_clips[sl]);
                     }
                 };
-            }
-        }
-        req_tile_slots.push(slot);
-        req_local_flats.push(local_flat);
-        r += 1;
-        proof {
-            if dir.wf_spec() {
-                assert forall|k: int| #![trigger req_tile_slots@[k]] 0 <= k < r implies ({
-                    let coord_k = coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int));
-                    let g_k = coord_to_flat_spec(coord_k, dir.shape@);
-                    let sl = req_tile_slots@[k] as int;
-                    let tid = tile_ids@[sl] as nat;
-                    let orig = crate::tile_proof::grid_tile_origin_spec(dir.grid_dims@, dir.clamped_sc@, tid);
-                    let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
-                    (forall|d: int| 0 <= d < ndim ==> coord_k[d] < dir.shape@[d])
-                    && g_k < dir.num_elems as nat
-                    && 0 <= sl < tile_ids@.len()
-                    && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_k)
-                    && (req_local_flats@[k] as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_k)
-                    && (req_local_flats@[k] as nat) < crate::order::shape_suffix_prod(clip, 0)
-                }) by {
-                    if k < (r as int) - 1 {
-                        let old_sl = pre_req_slots[k] as int;
-                        assert(req_tile_slots@[k] == pre_req_slots[k]);
-                        assert(req_local_flats@[k] == pre_req_locals[k]);
-                        assert(tile_ids@[old_sl] == pre_ids[old_sl]);
-                    } else {
-                        assert(k == (r as int) - 1);
-                        assert(coord_slice@ =~= coords_flat@.subrange(k * (ndim as int), (k + 1) * (ndim as int)));
-                        assert(req_tile_slots@[k] == slot);
-                        assert(req_local_flats@[k] == local_flat);
-                        assert(tile_ids@[slot as int] == tile_flat);
-                    }
+                assert forall|k: int| 0 <= k < si implies (
+                    req_tile_slots@[#[trigger] order@[k] as int] < tile_ids@.len()
+                    && tile_ids@[req_tile_slots@[order@[k] as int] as int] == req_tids@[order@[k] as int]
+                ) by {
+                    let old_sl = req_tile_slots@[order@[k] as int] as int;
+                    assert(tile_ids@[old_sl] == pre_ids[old_sl]);
                 };
             }
+        }
+        let slot: usize = tile_ids.len() - 1;
+        let ghost pre_slots = req_tile_slots@;
+        req_tile_slots.set(r_idx, slot);
+        proof {
+            assert(tile_ids@[slot as int] == tid);
+            assert forall|k: int| 0 <= k < (si + 1) as int implies (
+                req_tile_slots@[#[trigger] order@[k] as int] < tile_ids@.len()
+                && tile_ids@[req_tile_slots@[order@[k] as int] as int] == req_tids@[order@[k] as int]
+            ) by {
+                if k < si as int {
+                    let ok = order@[k] as int;
+                    if ok != r_idx as int {
+                        assert(req_tile_slots@[ok] == pre_slots[ok]);
+                    } else {
+                        assert(req_tile_slots@[ok] == slot);
+                    }
+                }
+            };
+        }
+        si += 1;
+    }
+
+    proof {
+        assert forall|r: int| #![trigger req_tile_slots@[r]] 0 <= r < num_reqs implies (
+            req_tile_slots@[r] < tile_ids@.len()
+            && tile_ids@[req_tile_slots@[r] as int] == req_tids@[r]
+        ) by {
+            let k = pos_of[r];
+            assert(0 <= k < num_reqs && order@[k] == r);
+        };
+        if dir.wf_spec() {
+            assert forall|r: int| #![trigger req_tile_slots@[r]] 0 <= r < num_reqs implies ({
+                let coord_r = coords_flat@.subrange(r * (ndim as int), (r + 1) * (ndim as int));
+                let g_r = coord_to_flat_spec(coord_r, dir.shape@);
+                let sl = req_tile_slots@[r] as int;
+                let tid = tile_ids@[sl] as nat;
+                let orig = crate::tile_proof::grid_tile_origin_spec(dir.grid_dims@, dir.clamped_sc@, tid);
+                let clip = crate::tile_proof::grid_tile_clipped_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, tid);
+                (forall|d: int| 0 <= d < ndim ==> coord_r[d] < dir.shape@[d])
+                && g_r < dir.num_elems as nat
+                && 0 <= sl < tile_ids@.len()
+                && tid == crate::tile_proof::elem_tile_id_spec(dir.shape@, dir.grid_dims@, dir.clamped_sc@, g_r)
+                && (req_local_flats@[r] as nat) == crate::tile_proof::tile_local_idx_spec(dir.shape@, orig, clip, g_r)
+                && (req_local_flats@[r] as nat) < crate::order::shape_suffix_prod(clip, 0)
+            }) by {
+                let _ = req_tids@[r];
+            };
         }
     }
 
@@ -4122,7 +4958,11 @@ pub fn gather_partial_decode(
         NodataValue::None => 0,
     };
 
-    let mut decoded_tiles: Vec<Vec<u64>> = Vec::with_capacity(num_tiles);
+    let mut decoded_tiles: Vec<Vec<u64>> = if num_tiles <= MAX_PARTIAL_DECODE_REQS {
+        Vec::with_capacity(num_tiles)
+    } else {
+        Vec::new()
+    };
     let mut ti: usize = 0;
     while ti < num_tiles
         invariant
