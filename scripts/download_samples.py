@@ -31,6 +31,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -552,10 +553,16 @@ def compute_array_metadata(
         mask = np.zeros(arr.shape, dtype=bool)
     nodata_fraction = float(mask.mean()) if arr.size else 0.0
     valid = arr[~mask]
-    if np.issubdtype(arr.dtype, np.floating):
+    if np.issubdtype(arr.dtype, np.complexfloating):
         valid = valid[np.isfinite(valid)]
-    vmin = float(valid.min()) if valid.size else None
-    vmax = float(valid.max()) if valid.size else None
+        mags = np.abs(valid)
+        vmin = float(mags.min()) if mags.size else None
+        vmax = float(mags.max()) if mags.size else None
+    else:
+        if np.issubdtype(arr.dtype, np.floating):
+            valid = valid[np.isfinite(valid)]
+        vmin = float(valid.min()) if valid.size else None
+        vmax = float(valid.max()) if valid.size else None
 
     npy_hash = file_sha256(out_path)
     data_hash = array_data_sha256(arr)
@@ -1470,6 +1477,120 @@ def build_wb2_ifs_ens_5d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
     ]
 
 
+UMBRA_SAR_SLC_SRC = PINNED_SOURCES["umbra_sar_slc"]
+COMPLEX_MRI_SRC = PINNED_SOURCES["complex_mri"]
+
+
+def build_umbra_sar_slc(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    bucket = UMBRA_SAR_SLC_SRC["bucket"]
+    key = UMBRA_SAR_SLC_SRC["key"]
+    ncols = int(UMBRA_SAR_SLC_SRC["num_cols"])
+    data_offset = int(UMBRA_SAR_SLC_SRC["data_offset"])
+    r0 = int(UMBRA_SAR_SLC_SRC["row_start"])
+    nr = 1024 if full else int(UMBRA_SAR_SLC_SRC["row_count"])
+    c0 = int(UMBRA_SAR_SLC_SRC["col_start"])
+    nc = 2048 if full else int(UMBRA_SAR_SLC_SRC["col_count"])
+
+    url = f"https://{bucket}.s3.amazonaws.com/{urllib.parse.quote(key, safe='/')}"
+    start = data_offset + r0 * ncols * 8
+    end = start + nr * ncols * 8 - 1
+    raw = http_request(url, headers={"Range": f"bytes={start}-{end}"}, timeout=max(ctx.timeout, 120.0))
+    slc = np.frombuffer(raw, dtype=">c8").reshape(nr, ncols)[:, c0 : c0 + nc].astype("<c8")
+
+    return [
+        save_sample_array(
+            ctx,
+            name="umbra_sar_slc_2d",
+            arr=slc,
+            axes=["azimuth", "range"],
+            nodata="NaN",
+            source_name="Umbra Open Data X-band Spotlight SAR SICD (Melbourne, Australia, VV, AWS Open Data)",
+            source_url=url,
+            license_or_origin="CC BY 4.0 (Umbra Space Open Data)",
+            description=(
+                f"2D X-band Spotlight SAR Single-Look Complex ({nr}x{nc}, native RE32F_IM32F complex64): "
+                "coherent speckled radar with urban point scatterers spanning 5+ decades and non-zero carrier phase offset."
+            ),
+            regime_tags=["2d", "complex64", "sar", "slc", "speckle", "complex_valued"],
+        )
+    ]
+
+
+def build_complex_mri(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    kspace_url = COMPLEX_MRI_SRC["zenodo_kspace_url"]
+    mag_url = COMPLEX_MRI_SRC["openneuro_t2star_mag_url"]
+    phase_url = COMPLEX_MRI_SRC["openneuro_t2star_phase_url"]
+
+    raw_kspace = ctx.raw_dir / "zenodo_19086853_demo_breast_data.h5"
+    raw_mag = ctx.raw_dir / "openneuro_ds003990_sub01_ses01_part-mag_T2starw.nii.gz"
+    raw_phase = ctx.raw_dir / "openneuro_ds003990_sub01_ses01_part-phase_T2starw.nii.gz"
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(download_to_file, kspace_url, raw_kspace, timeout=max(ctx.timeout, 180.0))
+            f2 = pool.submit(download_to_file, mag_url, raw_mag, timeout=max(ctx.timeout, 120.0))
+            f3 = pool.submit(download_to_file, phase_url, raw_phase, timeout=max(ctx.timeout, 120.0))
+            f1.result()
+            f2.result()
+            f3.result()
+
+        with netCDF4.Dataset(raw_kspace, "r") as ds:
+            ks_raw = ds.variables["kspace"][:]
+            ks_full = (ks_raw["r"] + 1j * ks_raw["i"]).reshape(24, 320, 532)
+        if full:
+            ks = ks_full.astype("<c16", copy=False)
+        else:
+            n_coils = int(COMPLEX_MRI_SRC["kspace_coils"])
+            l0 = int(COMPLEX_MRI_SRC["kspace_line_start"])
+            l1 = int(COMPLEX_MRI_SRC["kspace_line_end"])
+            ks = ks_full[:n_coils, :, l0:l1].astype("<c16", copy=False)
+
+        mag = read_nifti_gz(raw_mag).astype(np.float32, copy=False)  # (28, 768, 768)
+        phase = read_nifti_gz(raw_phase).astype(np.float32, copy=False)
+        if not full:
+            y0, y1, x0, x1 = [int(v) for v in COMPLEX_MRI_SRC["t2star_crop"]]
+            mag = mag[:, y0:y1, x0:x1]
+            phase = phase[:, y0:y1, x0:x1]
+        # Combine native magnitude and radians phase into spatial-domain complex64 MRI volume.
+        phase_f64 = phase.astype(np.float64)
+        t2star_complex = (mag.astype(np.float64) * np.exp(1j * phase_f64)).astype("<c8")
+
+        return [
+            save_sample_array(
+                ctx,
+                name="mri_kspace_complex_3d",
+                arr=ks,
+                axes=["coil", "kx", "ky_line"],
+                nodata="NaN",
+                source_name="Zenodo 19086853 Multi-Coil Free-Breathing Breast MRI k-space (Isaieva et al., MRM 2023)",
+                source_url=kspace_url,
+                license_or_origin="CC BY 4.0 (Zenodo)",
+                description=(
+                    f"3D raw multi-coil MRI k-space ({ks.shape[0]}x{ks.shape[1]}x{ks.shape[2]}, native complex128): "
+                    "centered on k=0 DC peak with strong cross-component linear phase rotation (angle ~107 deg along kx)."
+                ),
+                regime_tags=["3d", "complex128", "medical_imaging", "mri", "kspace", "complex_valued"],
+            ),
+            save_sample_array(
+                ctx,
+                name="openneuro_mri_t2star_complex_3d",
+                arr=t2star_complex,
+                axes=["z", "y", "x"],
+                nodata="NaN",
+                source_name="OpenNeuro ds003990 sub-01 7T T2*w Complex Brain MRI (part-mag + part-phase, AWS Open Data)",
+                source_url=mag_url,
+                license_or_origin="CC0 (OpenNeuro)",
+                description=(
+                    f"3D 7-Tesla T2*-weighted spatial-domain complex brain MRI ({t2star_complex.shape[0]}x"
+                    f"{t2star_complex.shape[1]}x{t2star_complex.shape[2]}, complex64): smooth anatomical magnitude, "
+                    "susceptibility phase wraps, and ~6% exact 0+0j air background."
+                ),
+                regime_tags=["3d", "complex64", "medical_imaging", "mri", "spatial_complex", "complex_valued"],
+            ),
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, [raw_kspace, raw_mag, raw_phase])
+
+
 DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="jason3",
@@ -1716,6 +1837,33 @@ DATASET_SPECS: List[DatasetSpec] = [
             {"name": "openneuro_fmri_bold_4d", "ndim": 4, "dtype": "int16"},
         ],
         builder=build_medical_mri,
+    ),
+    DatasetSpec(
+        group="umbra_sar_slc",
+        domain="eo",
+        description="2D Umbra X-band Spotlight SAR Single-Look Complex (Melbourne, native RE32F_IM32F complex64)",
+        source_name="Umbra Space Open Data (AWS Open Data)",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=41.3,
+        recipe_inputs=UMBRA_SAR_SLC_SRC,
+        outputs=[
+            {"name": "umbra_sar_slc_2d", "ndim": 2, "dtype": "complex64"},
+        ],
+        builder=build_umbra_sar_slc,
+    ),
+    DatasetSpec(
+        group="complex_mri",
+        domain="medical",
+        description="3D multi-coil raw MRI k-space (Zenodo 19086853, complex128) + 3D 7T T2*w complex brain MRI (OpenNeuro ds003990, complex64)",
+        source_name="Zenodo 19086853 & OpenNeuro ds003990",
+        license_or_origin="CC BY 4.0 / CC0",
+        approx_download_mb=103.0,
+        recipe_inputs=COMPLEX_MRI_SRC,
+        outputs=[
+            {"name": "mri_kspace_complex_3d", "ndim": 3, "dtype": "complex128"},
+            {"name": "openneuro_mri_t2star_complex_3d", "ndim": 3, "dtype": "complex64"},
+        ],
+        builder=build_complex_mri,
     ),
 ]
 

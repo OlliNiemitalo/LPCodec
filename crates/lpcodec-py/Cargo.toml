@@ -1,0 +1,17 @@
+[package]
+name = "lpcodec-py"
+version = "0.1.0"
+edition = "2024"
+license = "CC0-1.0"
+description = "Python, numcodecs, and Zarr v3 bindings for LPCodec (draft LPCodecD)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "_lpcodec"
+crate-type = ["cdylib"]
+
+[dependencies]
+lpcodec = { path = "../lpcodec" }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }

@@ -1088,4 +1088,57 @@ fn partial_decode_above_65536_tiles_avoids_quadratic_lookup() {
     }
 }
 
+#[test]
+fn transpose_invariant_subchunk_shaping_avoids_power_of_two_aliasing() {
+    // Regression test for linear-stride aliasing in `probe_axis_correlations` on power-of-two
+    // grids (`num_elems / 4096` divisible by 128) and length-1 axis placement in `GreedyCorr`.
+    // Comparing `(8, 64, 64, 2)` vs. transposed `(2, 8, 64, 64)` where the length-2 axis is
+    // uncorrelated (`Re` vs. `Im`-like) and `x == 0` is zero air border.
+    let (nz, ny, nx) = (8usize, 64usize, 64usize);
+    let n_vox = nz * ny * nx;
+    let mut inter = Vec::with_capacity(n_vox * 2 * 4);
+    let mut planar = vec![0u8; n_vox * 2 * 4];
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let (re, im): (f32, f32) = if x < 4 {
+                    (0.0, 0.0)
+                } else {
+                    let phase = (z as f32) * 0.25 + (y as f32) * 0.08 + (x as f32) * 0.05;
+                    let amp = 500.0 + (y as f32) * 4.0 + (x as f32) * 2.0;
+                    (amp * phase.cos(), amp * phase.sin())
+                };
+                inter.extend_from_slice(&re.to_le_bytes());
+                inter.extend_from_slice(&im.to_le_bytes());
+                let vox = (z * ny + y) * nx + x;
+                planar[vox * 4..(vox + 1) * 4].copy_from_slice(&re.to_le_bytes());
+                planar[(n_vox + vox) * 4..(n_vox + vox + 1) * 4].copy_from_slice(&im.to_le_bytes());
+            }
+        }
+    }
+
+    let cfg = EncodeConfig::with_effort(Effort::Fast);
+    let (enc_inter, st_inter) = encode_array(&inter, Dtype::F32, &[nz, ny, nx, 2], &cfg).unwrap();
+    let (enc_planar, st_planar) =
+        encode_array(&planar, Dtype::F32, &[2, nz, ny, nx], &cfg).unwrap();
+
+    // Both layouts must shrink the uncorrelated length-2 axis to 1 and agree on transposed subchunk_shape.
+    assert_eq!(st_inter.subchunk_shape[3], 1, "inter sc={:?}", st_inter.subchunk_shape);
+    assert_eq!(st_planar.subchunk_shape[0], 1, "planar sc={:?}", st_planar.subchunk_shape);
+    assert_eq!(
+        &st_inter.subchunk_shape[0..3],
+        &st_planar.subchunk_shape[1..4],
+        "transposed subchunk shapes must agree: inter={:?} vs planar={:?}",
+        st_inter.subchunk_shape,
+        st_planar.subchunk_shape
+    );
+    // And trivial length-1 axis must not occupy first or last slot (preserving FirstAxis/LastAxis slice-k).
+    assert_ne!(st_inter.chosen_plan.perm()[0], 3);
+    assert_ne!(*st_inter.chosen_plan.perm().last().unwrap(), 3);
+    assert_ne!(st_planar.chosen_plan.perm()[0], 0);
+    assert_ne!(*st_planar.chosen_plan.perm().last().unwrap(), 0);
+    assert_eq!(enc_inter.len(), enc_planar.len());
+}
+
+
 

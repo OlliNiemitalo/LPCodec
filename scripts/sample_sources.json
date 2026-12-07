@@ -452,5 +452,25 @@
     "S1A_IW_GRDH_1SDV_20240819T043417_20240819T043442_055277_06BD30_rtc",
     "S1A_IW_GRDH_1SDV_20240831T043417_20240831T043442_055452_06C39E_rtc",
     "S1A_IW_GRDH_1SDV_20240912T043418_20240912T043443_055627_06CA8C_rtc"
-  ]
+  ],
+  "umbra_sar_slc": {
+    "bucket": "umbra-open-data-catalog",
+    "key": "sar-data/tasks/Melbourne, Australia/02a3d6c7-d9e1-4a50-be13-5b2112a3ec1e/2023-02-08-11-51-12_UMBRA-04/2023-02-08-11-51-12_UMBRA-04_SICD.nitf",
+    "num_rows": 10273,
+    "num_cols": 10077,
+    "data_offset": 929,
+    "row_start": 4880,
+    "row_count": 512,
+    "col_start": 4526,
+    "col_count": 1024
+  },
+  "complex_mri": {
+    "zenodo_kspace_url": "https://zenodo.org/api/records/19086853/files/demo_breast_data.h5/content",
+    "kspace_coils": 8,
+    "kspace_line_start": 139,
+    "kspace_line_end": 395,
+    "openneuro_t2star_mag_url": "https://s3.amazonaws.com/openneuro.org/ds003990/sub-01/ses-01/anat/sub-01_ses-01_part-mag_T2starw.nii.gz",
+    "openneuro_t2star_phase_url": "https://s3.amazonaws.com/openneuro.org/ds003990/sub-01/ses-01/anat/sub-01_ses-01_part-phase_T2starw.nii.gz",
+    "t2star_crop": [80, 336, 128, 384]
+  }
 }

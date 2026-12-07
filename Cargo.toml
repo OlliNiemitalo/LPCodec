@@ -6,6 +6,9 @@ members = [
     "crates/lpcodec-bench",
     "crates/lpcodec-zarrs",
 ]
+exclude = [
+    "crates/lpcodec-py",
+]
 
 [workspace.package]
 edition = "2024"

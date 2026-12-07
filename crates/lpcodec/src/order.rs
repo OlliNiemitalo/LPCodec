@@ -2733,8 +2733,24 @@ pub fn select_order_greedy_corr(
             .then_with(|| a.cmp(&b))
     });
 
+    // Keep trivial length-1 axes off the first and last positions when >= 2 non-trivial axes exist,
+    // so both `FirstAxis` and `LastAxis` per-slice `k` operate on real (>1) axes.
+    let (non_trivial, trivial): (Vec<usize>, Vec<usize>) =
+        axes.into_iter().partition(|&d| axis_max_len[d] > 1);
+    let perm = if non_trivial.len() >= 2 && !trivial.is_empty() {
+        let mut p = Vec::with_capacity(ndim);
+        p.push(non_trivial[0]);
+        p.extend(trivial);
+        p.extend_from_slice(&non_trivial[1..]);
+        p
+    } else {
+        let mut p = non_trivial;
+        p.extend(trivial);
+        p
+    };
+
     DimPlan {
-        perm: axes,
+        perm,
         groups: vec![1; ndim],
     }
 }

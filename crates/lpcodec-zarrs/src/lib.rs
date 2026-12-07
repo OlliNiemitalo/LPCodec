@@ -522,7 +522,12 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
         let expected_elems = usize::try_from(shape.num_elements_u64())
             .map_err(|_| CodecError::Other("chunk element count exceeds usize".into()))?;
-        let dir = fetch_chunk_directory(&*input_handle, expected_elems, dtype, &expected_shape, options)?;
+        let fetched_dir =
+            fetch_chunk_directory(&*input_handle, expected_elems, dtype, &expected_shape, options)?;
+        let (dir, cached_full) = match fetched_dir {
+            Some(f) => (Some(f.dir), f.cached_full),
+            None => (None, None),
+        };
         Ok(Arc::new(LpcodecPartialDecoder {
             input_handle,
             data_type: data_type.clone(),
@@ -530,26 +535,64 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             dtype,
             ndim: expected_shape.len(),
             dir,
+            cached_full,
         }))
     }
 }
 
+struct FetchedDirectory {
+    dir: ChunkDirectory,
+    cached_full: Option<Vec<u8>>,
+}
+
+/// Returns `true` when a speculative `ByteRange::FromStart(0, Some(prefix_len))` failed solely
+/// because the stored chunk is shorter than `prefix_len` (e.g., `zarrs_filesystem`'s `read_exact_at`
+/// `UnexpectedEof` or `InvalidByteRangeError`).
+fn is_prefix_past_eof_error(err: &CodecError) -> bool {
+    match err {
+        CodecError::InvalidByteRangeError(_) => true,
+        CodecError::IOError(io_err) => io_err.kind() == std::io::ErrorKind::UnexpectedEof,
+        CodecError::StorageError(StorageError::InvalidByteRangeError(_)) => true,
+        CodecError::StorageError(StorageError::IOError(io_err)) => {
+            io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        }
+        _ => false,
+    }
+}
+
 /// Fetch and parse only the `LPCodecD` header + sub-chunk byte-length directory using bounded prefix reads.
+///
+/// If a chunk is smaller than the speculative prefix window on a strict `ByteRange` store (such as
+/// `FilesystemStore` or `MemoryStore`), falls back cleanly to a single full-chunk read and returns
+/// those bytes so subsequent sub-chunk gathers need no extra I/O.
 fn fetch_chunk_directory(
     input_handle: &dyn BytesPartialDecoderTraits,
     max_elements: usize,
     expected_dtype: Dtype,
     expected_shape: &[usize],
     options: &CodecOptions,
-) -> Result<Option<ChunkDirectory>, CodecError> {
+) -> Result<Option<FetchedDirectory>, CodecError> {
     // 16 KiB covers header + directory for up to ~8,000 sub-chunks in a single range request
-    // (for smaller chunks this initial window may also overlap early payload bytes).
+    // (for smaller chunks, falls back to reading the entire <16 KiB chunk once).
     let mut prefix_len: u64 = 16_384;
+    let mut cached_full: Option<Vec<u8>> = None;
     let dir = loop {
-        let maybe_bytes = input_handle.partial_decode(
-            ByteRange::FromStart(0, Some(prefix_len)),
-            options,
-        )?;
+        let maybe_bytes = match input_handle
+            .partial_decode(ByteRange::FromStart(0, Some(prefix_len)), options)
+        {
+            Ok(b) => b,
+            Err(ref e) if is_prefix_past_eof_error(e) => {
+                let Some(full) = input_handle.decode(options)? else {
+                    return Ok(None);
+                };
+                let d = parse_chunk_directory_prefix(&full, max_elements).map_err(|err| {
+                    CodecError::Other(format!("lpcodec directory parse error: {err}"))
+                })?;
+                cached_full = Some(full.into_owned());
+                break d;
+            }
+            Err(e) => return Err(e),
+        };
         let Some(prefix) = maybe_bytes else {
             return Ok(None);
         };
@@ -585,7 +628,7 @@ fn fetch_chunk_directory(
         )));
     }
 
-    Ok(Some(dir))
+    Ok(Some(FetchedDirectory { dir, cached_full }))
 }
 
 /// True sub-chunk partial decoder for `LPCodecD` chunks in `zarrs`.
@@ -600,6 +643,8 @@ pub struct LpcodecPartialDecoder {
     dtype: Dtype,
     ndim: usize,
     dir: Option<ChunkDirectory>,
+    /// Populated when the chunk was smaller than the prefix probe and fetched in full.
+    cached_full: Option<Vec<u8>>,
 }
 
 impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
@@ -612,10 +657,12 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
     }
 
     fn size_held(&self) -> usize {
-        match &self.dir {
+        let dir_bytes = match &self.dir {
             Some(d) => std::mem::size_of_val(d.sc_lens()).saturating_mul(2),
             None => 0,
-        }
+        };
+        let full_bytes = self.cached_full.as_ref().map_or(0, Vec::len);
+        dir_bytes.saturating_add(full_bytes)
     }
 
     fn supports_partial_decode(&self) -> bool {
@@ -696,20 +743,46 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         let plan = plan_partial_decode(dir, out_elems, &coords_flat)
             .map_err(|e| CodecError::Other(format!("lpcodec partial decode plan error: {e}")))?;
 
-        let byte_ranges: Vec<ByteRange> = plan
-            .tile_byte_ranges()
-            .iter()
-            .map(|&(off, len)| ByteRange::FromStart(off, len))
-            .collect();
+        let out_le = if let Some(ref full) = self.cached_full {
+            let mut fetched_slices: Vec<&[u8]> = Vec::with_capacity(plan.tile_byte_ranges().len());
+            for &(off, len_opt) in plan.tile_byte_ranges() {
+                let start = usize::try_from(off)
+                    .map_err(|_| CodecError::Other("tile offset exceeds usize".into()))?;
+                let slice = match len_opt {
+                    Some(len) => {
+                        let len_usize = usize::try_from(len)
+                            .map_err(|_| CodecError::Other("tile length exceeds usize".into()))?;
+                        let end = start
+                            .checked_add(len_usize)
+                            .ok_or_else(|| CodecError::Other("tile range overflow".into()))?;
+                        full.get(start..end).ok_or_else(|| {
+                            CodecError::Other("lpcodec tile byte range past EOF".into())
+                        })?
+                    }
+                    None => full.get(start..).ok_or_else(|| {
+                        CodecError::Other("lpcodec tile offset past EOF".into())
+                    })?,
+                };
+                fetched_slices.push(slice);
+            }
+            gather_partial_decode(dir, &plan, &fetched_slices)
+                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?
+        } else {
+            let byte_ranges: Vec<ByteRange> = plan
+                .tile_byte_ranges()
+                .iter()
+                .map(|&(off, len)| ByteRange::FromStart(off, len))
+                .collect();
 
-        let fetched = self
-            .input_handle
-            .partial_decode_many(Box::new(byte_ranges.into_iter()), options)?
-            .ok_or_else(|| CodecError::Other("chunk vanished during partial decode".into()))?;
+            let fetched = self
+                .input_handle
+                .partial_decode_many(Box::new(byte_ranges.into_iter()), options)?
+                .ok_or_else(|| CodecError::Other("chunk vanished during partial decode".into()))?;
 
-        let fetched_slices: Vec<&[u8]> = fetched.iter().map(|b| b.as_ref()).collect();
-        let out_le = gather_partial_decode(dir, &plan, &fetched_slices)
-            .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?;
+            let fetched_slices: Vec<&[u8]> = fetched.iter().map(|b| b.as_ref()).collect();
+            gather_partial_decode(dir, &plan, &fetched_slices)
+                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?
+        };
 
         Ok(ArrayBytes::from(le_to_ne_vec(out_le, bw)))
     }

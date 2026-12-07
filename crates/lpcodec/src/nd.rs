@@ -166,6 +166,39 @@ pub(crate) fn compute_subchunk_shape(shape: &[usize], target_elems: usize) -> Ve
     sc
 }
 
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Deterministic golden-ratio coprime step so `k * step mod num_elems` visits `MAX_PROBES`
+/// distinct indices uniformly across every axis without power-of-two / composite-stride aliasing.
+fn coprime_golden_step(num_elems: usize) -> usize {
+    if num_elems <= 2 {
+        return 1;
+    }
+    let approx = ((num_elems as f64) * 0.618_033_988_749_894_9).round() as usize;
+    let base = approx.clamp(1, num_elems - 1);
+    if gcd_usize(base, num_elems) == 1 {
+        return base;
+    }
+    let mut delta = 1usize;
+    while delta < num_elems {
+        if base + delta < num_elems && gcd_usize(base + delta, num_elems) == 1 {
+            return base + delta;
+        }
+        if base > delta && gcd_usize(base - delta, num_elems) == 1 {
+            return base - delta;
+        }
+        delta += 1;
+    }
+    1
+}
+
 /// Robust strided lag-1 correlation probe (60th-percentile / MAD ratio) for sub-chunk shaping.
 fn probe_axis_correlations(
     data: &[u8],
@@ -183,10 +216,15 @@ fn probe_axis_correlations(
     }
 
     const MAX_PROBES: usize = 4096;
-    let step = (num_elems / MAX_PROBES).max(1);
-    let mut global_vals: Vec<f64> = Vec::with_capacity(MAX_PROBES.min(num_elems));
+    let n_probes = MAX_PROBES.min(num_elems);
+    let step = if num_elems <= MAX_PROBES {
+        1
+    } else {
+        coprime_golden_step(num_elems)
+    };
+    let mut global_vals: Vec<f64> = Vec::with_capacity(n_probes);
     let mut axis_diffs: Vec<Vec<f64>> = (0..ndim)
-        .map(|_| Vec::with_capacity(MAX_PROBES.min(num_elems)))
+        .map(|_| Vec::with_capacity(n_probes))
         .collect();
 
     let int_step = if !dtype.is_float() {
@@ -233,8 +271,9 @@ fn probe_axis_correlations(
     };
 
     let mut coord = vec![0usize; ndim];
+    let mut probe = 0usize;
     let mut idx = 0usize;
-    while idx < num_elems {
+    while probe < n_probes {
         if let Some(x) = read_f64(idx) {
             global_vals.push(x);
             let mut rem = idx;
@@ -254,7 +293,11 @@ fn probe_axis_correlations(
                 d += 1;
             }
         }
-        idx = idx.saturating_add(step);
+        probe += 1;
+        idx += step;
+        if idx >= num_elems {
+            idx -= num_elems;
+        }
     }
 
     if global_vals.len() < 4 {
@@ -1242,7 +1285,25 @@ fn select_order_greedy_forward(
                     raw, sc_shape, &plan2, dtype, config,
                 );
             }
-            return if bytes2 < bytes1 { plan2 } else { plan1 };
+            let greedy_plan = if bytes2 < bytes1 { plan2 } else { plan1 };
+            let greedy_bytes = bytes1.min(bytes2);
+            let corr_samples: Vec<(Vec<i64>, Vec<bool>, Vec<usize>)> = mapped_samples
+                .iter()
+                .map(|(v, m, s, _)| (v.clone(), m.clone(), s.clone()))
+                .collect();
+            let corr_plan = select_order_greedy_corr(&corr_samples, ndim);
+            if corr_plan.perm != greedy_plan.perm {
+                let mut corr_bytes = 0usize;
+                for (raw, sc_shape) in raw_samples {
+                    corr_bytes += crate::lp_encode::encode_one_subchunk_for_order_trial(
+                        raw, sc_shape, &corr_plan, dtype, config,
+                    );
+                }
+                if corr_bytes < greedy_bytes {
+                    return corr_plan;
+                }
+            }
+            return greedy_plan;
         }
 
         let mut best_ci = 0usize;
@@ -1344,6 +1405,31 @@ pub(crate) fn choose_subchunk_shape_outside(
     }
 }
 
+/// Quasi-random tile sampler using `coprime_golden_step` so small sample budgets (e.g. 6 tiles)
+/// spread across all axes of a multi-dimensional tile grid instead of aliasing on power-of-two strides.
+fn select_sample_tile_indices_spread(num_tiles: usize, max_samples: usize) -> Vec<usize> {
+    if num_tiles == 0 {
+        return vec![];
+    }
+    if max_samples == 0 || num_tiles <= max_samples {
+        return (0..num_tiles).collect();
+    }
+    let step = coprime_golden_step(num_tiles);
+    let mut out = Vec::with_capacity(max_samples);
+    let mut idx = step / 2;
+    let mut i = 0;
+    while i < max_samples {
+        out.push(idx);
+        idx += step;
+        if idx >= num_tiles {
+            idx -= num_tiles;
+        }
+        i += 1;
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Untrusted heuristic axis-order proposer (validated inside verified `encode_array_lossless`).
 pub(crate) fn choose_order_plan_outside(
     data: &[u8],
@@ -1364,8 +1450,10 @@ pub(crate) fn choose_order_plan_outside(
     match &cfg.order_strategy {
         OrderStrategy::Fixed(p) => p.clone(),
         OrderStrategy::GreedyCorr => {
-            let idxs =
-                select_sample_tile_indices(grid.total_tiles(), cfg.order_sample_subchunks);
+            let idxs = select_sample_tile_indices_spread(
+                grid.total_tiles(),
+                cfg.order_sample_subchunks,
+            );
             let mut samples = Vec::with_capacity(idxs.len());
             for idx in idxs {
                 let (origin, clipped) = grid.tile_at(idx);
@@ -1384,8 +1472,10 @@ pub(crate) fn choose_order_plan_outside(
             select_order_greedy_corr(&samples, ndim)
         }
         OrderStrategy::GreedyForward => {
-            let idxs =
-                select_sample_tile_indices(grid.total_tiles(), cfg.order_sample_subchunks);
+            let idxs = select_sample_tile_indices_spread(
+                grid.total_tiles(),
+                cfg.order_sample_subchunks,
+            );
             let mut raw_samples = Vec::with_capacity(idxs.len());
             let mut mapped_samples = Vec::with_capacity(idxs.len());
             for idx in idxs {
@@ -1406,8 +1496,10 @@ pub(crate) fn choose_order_plan_outside(
             select_order_greedy_forward(&raw_samples, &mapped_samples, ndim, dtype, &cfg)
         }
         OrderStrategy::Exhaustive => {
-            let idxs =
-                select_sample_tile_indices(grid.total_tiles(), cfg.order_sample_subchunks);
+            let idxs = select_sample_tile_indices_spread(
+                grid.total_tiles(),
+                cfg.order_sample_subchunks,
+            );
             let mut samples = Vec::with_capacity(idxs.len());
             for idx in idxs {
                 let (origin, clipped) = grid.tile_at(idx);

@@ -59,6 +59,7 @@ def get_valid_mask(arr: np.ndarray, nodata: Any) -> np.ndarray:
 
 def compute_axis_rhos(arr: np.ndarray, valid_mask: np.ndarray) -> List[float]:
     rhos: List[float] = []
+    is_complex = np.issubdtype(arr.dtype, np.complexfloating)
     for ax in range(arr.ndim):
         if arr.shape[ax] < 2:
             rhos.append(float("nan"))
@@ -71,8 +72,10 @@ def compute_axis_rhos(arr: np.ndarray, valid_mask: np.ndarray) -> List[float]:
         if int(np.sum(m)) < 10:
             rhos.append(float("nan"))
             continue
-        a = arr[tuple(sl0)][m].astype(np.float64)
-        b = arr[tuple(sl1)][m].astype(np.float64)
+        a_raw = arr[tuple(sl0)][m]
+        b_raw = arr[tuple(sl1)][m]
+        a = (a_raw.real if is_complex else a_raw).astype(np.float64)
+        b = (b_raw.real if is_complex else b_raw).astype(np.float64)
         if a.size > 250_000:
             step = a.size // 250_000
             a, b = a[::step], b[::step]
@@ -84,6 +87,58 @@ def compute_axis_rhos(arr: np.ndarray, valid_mask: np.ndarray) -> List[float]:
     return rhos
 
 
+def compute_complex_axis_metrics(
+    arr: np.ndarray, valid_mask: np.ndarray
+) -> Tuple[List[Optional[float]], List[Optional[float]], List[Optional[float]], List[Optional[float]]]:
+    """Compute (rho_im, rho_abs, |rho_C|, angle_deg) per axis for complex arrays."""
+    rhos_im: List[Optional[float]] = []
+    rhos_abs: List[Optional[float]] = []
+    rhos_c_abs: List[Optional[float]] = []
+    rhos_c_deg: List[Optional[float]] = []
+    for ax in range(arr.ndim):
+        if arr.shape[ax] < 2:
+            rhos_im.append(None)
+            rhos_abs.append(None)
+            rhos_c_abs.append(None)
+            rhos_c_deg.append(None)
+            continue
+        sl0 = [slice(None)] * arr.ndim
+        sl1 = [slice(None)] * arr.ndim
+        sl0[ax] = slice(0, -1)
+        sl1[ax] = slice(1, None)
+        m = valid_mask[tuple(sl0)] & valid_mask[tuple(sl1)]
+        if int(np.sum(m)) < 10:
+            rhos_im.append(None)
+            rhos_abs.append(None)
+            rhos_c_abs.append(None)
+            rhos_c_deg.append(None)
+            continue
+        a = arr[tuple(sl0)][m].astype(np.complex128)
+        b = arr[tuple(sl1)][m].astype(np.complex128)
+        if a.size > 250_000:
+            step = a.size // 250_000
+            a, b = a[::step], b[::step]
+        ai, bi = a.imag, b.imag
+        rhos_im.append(
+            None if ai.std() == 0 or bi.std() == 0 else round(float(np.corrcoef(ai, bi)[0, 1]), 4)
+        )
+        aa, ba = np.abs(a), np.abs(b)
+        rhos_abs.append(
+            None if aa.std() == 0 or ba.std() == 0 else round(float(np.corrcoef(aa, ba)[0, 1]), 4)
+        )
+        a0 = a - a.mean()
+        b0 = b - b.mean()
+        denom = float(np.sqrt(np.real(np.vdot(a0, a0)) * np.real(np.vdot(b0, b0))))
+        if denom == 0.0:
+            rhos_c_abs.append(None)
+            rhos_c_deg.append(None)
+        else:
+            cc = np.vdot(b0, a0) / denom
+            rhos_c_abs.append(round(float(abs(cc)), 4))
+            rhos_c_deg.append(round(float(np.degrees(np.angle(cc))), 1))
+    return rhos_im, rhos_abs, rhos_c_abs, rhos_c_deg
+
+
 def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
     valid_mask = get_valid_mask(arr, meta["nodata"])
     vals = arr[valid_mask]
@@ -91,8 +146,9 @@ def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
     n_val = vals.size
     nd_pct = 100.0 * (1.0 - n_val / n_tot)
     zero_pct = 100.0 * float(np.sum(vals == 0)) / n_tot if n_val > 0 else 0.0
+    is_complex = np.issubdtype(arr.dtype, np.complexfloating)
     if n_val > 0:
-        fvals = vals.astype(np.float64)
+        fvals = np.abs(vals).astype(np.float64) if is_complex else vals.astype(np.float64)
         qs = [float(x) for x in np.percentile(fvals, [0, 1, 5, 50, 95, 99, 100])]
         sample = vals if n_val <= 250_000 else vals[:: max(1, n_val // 250_000)]
         nuniq = int(len(np.unique(sample)))
@@ -100,15 +156,21 @@ def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
         qs = [0.0] * 7
         nuniq = 0
     rhos = compute_axis_rhos(arr, valid_mask)
+    rhos_im: Optional[List[Optional[float]]] = None
+    rhos_abs: Optional[List[Optional[float]]] = None
+    rhos_c_abs: Optional[List[Optional[float]]] = None
+    rhos_c_deg: Optional[List[Optional[float]]] = None
+    if is_complex:
+        rhos_im, rhos_abs, rhos_c_abs, rhos_c_deg = compute_complex_axis_metrics(arr, valid_mask)
 
     min_tz: Optional[int] = None
-    if arr.dtype == np.float32 and n_val > 0:
+    if arr.dtype in (np.float32, np.complex64) and n_val > 0:
         bits = vals.view(np.uint32)
         nz = bits[(bits & np.uint32(0x7FFF_FFFF)) != 0]
         if nz.size > 0:
             or_all = int(np.bitwise_or.reduce(nz))
             min_tz = (or_all & -or_all).bit_length() - 1 if or_all else 32
-    elif arr.dtype == np.float64 and n_val > 0:
+    elif arr.dtype in (np.float64, np.complex128) and n_val > 0:
         bits = vals.view(np.uint64)
         nz = bits[(bits & np.uint64(0x7FFF_FFFF_FFFF_FFFF)) != 0]
         if nz.size > 0:
@@ -123,6 +185,7 @@ def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
         "shape": meta["shape"],
         "axes": meta["axes"],
         "dtype": meta["dtype"],
+        "is_complex": bool(is_complex),
         "nodata": meta["nodata"],
         "nodata_pct": round(nd_pct, 2),
         "zero_pct": round(zero_pct, 2),
@@ -136,6 +199,10 @@ def compute_stats(arr: np.ndarray, meta: Dict[str, Any]) -> Dict[str, Any]:
         "p99": qs[5],
         "p100": qs[6],
         "rhos": [None if np.isnan(r) else round(r, 4) for r in rhos],
+        "rhos_im": rhos_im,
+        "rhos_abs": rhos_abs,
+        "rhos_complex_abs": rhos_c_abs,
+        "rhos_complex_deg": rhos_c_deg,
         "min_tz": min_tz,
         "description": meta["description"],
         "source_name": meta["source_name"],
@@ -790,6 +857,127 @@ def plot_5d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
     plt.close(fig)
 
 
+def plot_complex(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    """Tailored 3-panel figure for complex64 / complex128 SAR & MRI datasets."""
+    name = meta["name"]
+    valid = get_valid_mask(arr, meta["nodata"])
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.8, 4.0))
+    fig.subplots_adjust(left=0.05, right=0.985, bottom=0.13, top=0.84, wspace=0.28)
+    ax0, ax1, ax2 = axes
+
+    if name == "umbra_sar_slc_2d":
+        mag_db = 20.0 * np.log10(np.maximum(np.abs(arr), 1e-6))
+        vmin, vmax = robust_vmin_vmax(mag_db, p_low=2.0, p_high=99.5)
+        im0 = ax0.imshow(mag_db, cmap=make_cmap("gray"), vmin=vmin, vmax=vmax, aspect="auto")
+        ax0.set_title("Amplitude 20·log₁₀|z| (dB)")
+        ax0.set_xlabel("range")
+        ax0.set_ylabel("azimuth")
+        fig.colorbar(im0, ax=ax0, fraction=0.046, pad=0.03)
+
+        # Zoom 128x128 phase patch so coherent phase & speckle are visible
+        patch = arr[192:320, 448:576]
+        im1 = ax1.imshow(np.angle(patch), cmap="twilight", vmin=-np.pi, vmax=np.pi, aspect="equal")
+        ax1.set_title("Phase arg(z) zoom [192:320, 448:576]")
+        ax1.set_xlabel("range offset")
+        ax1.set_ylabel("azimuth offset")
+        cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
+        cbar1.set_ticks([-np.pi, 0.0, np.pi])
+        cbar1.set_ticklabels(["-π", "0", "+π"])
+    elif name == "mri_kspace_complex_3d":
+        sl = arr[0]  # coil 0: (kx=320, ky_line=256)
+        log_mag = np.log10(np.maximum(np.abs(sl), 1e-12))
+        vmin, vmax = robust_vmin_vmax(log_mag, p_low=1.0, p_high=99.8)
+        im0 = ax0.imshow(log_mag, cmap=make_cmap("magma"), vmin=vmin, vmax=vmax, aspect="auto")
+        ax0.set_title("Coil 0 log₁₀|k| (centered on DC)")
+        ax0.set_xlabel("ky_line")
+        ax0.set_ylabel("kx (readout)")
+        fig.colorbar(im0, ax=ax0, fraction=0.046, pad=0.03)
+
+        # Zoom 96x96 around DC peak to expose the ~107 deg/step kx linear phase fringes
+        r_mid, c_mid = sl.shape[0] // 2, sl.shape[1] // 2
+        patch = sl[r_mid - 48 : r_mid + 48, c_mid - 48 : c_mid + 48]
+        im1 = ax1.imshow(np.angle(patch), cmap="twilight", vmin=-np.pi, vmax=np.pi, aspect="equal")
+        ax1.set_title("Coil 0 phase arg(k) zoom near DC")
+        ax1.set_xlabel("ky_line offset")
+        ax1.set_ylabel("kx offset")
+        cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
+        cbar1.set_ticks([-np.pi, 0.0, np.pi])
+        cbar1.set_ticklabels(["-π", "0", "+π"])
+    else:
+        # Spatial complex 3D MRI (openneuro_mri_t2star_complex_3d): mid-z magnitude & phase
+        z_mid = arr.shape[0] // 2
+        sl = arr[z_mid]
+        mag = np.abs(sl).astype(np.float64)
+        mag_masked = np.where(mag == 0.0, np.nan, mag)
+        vmin, vmax = robust_vmin_vmax(mag_masked, p_low=1.0, p_high=99.5)
+        im0 = ax0.imshow(mag_masked, cmap=make_cmap("gray"), vmin=vmin, vmax=vmax, aspect="equal")
+        ax0.set_title(f"Mid-slice z={z_mid} magnitude |z|")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+        fig.colorbar(im0, ax=ax0, fraction=0.046, pad=0.03)
+
+        phs = np.where(mag == 0.0, np.nan, np.angle(sl))
+        im1 = ax1.imshow(phs, cmap=make_cmap("twilight"), vmin=-np.pi, vmax=np.pi, aspect="equal")
+        ax1.set_title(f"Mid-slice z={z_mid} phase arg(z)")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("y")
+        cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
+        cbar1.set_ticks([-np.pi, 0.0, np.pi])
+        cbar1.set_ticklabels(["-π", "0", "+π"])
+
+    # Right-hand panel: top = log10|z| distribution, bottom = grouped Re / |ρ_C| / |z| lag-1 bars
+    pos = ax2.get_position()
+    ax2.set_visible(False)
+    ax_top = fig.add_axes([pos.x0, pos.y0 + pos.height * 0.60, pos.width, pos.height * 0.40])
+    ax_bot = fig.add_axes([pos.x0, pos.y0, pos.width, pos.height * 0.31])
+
+    vals = arr[valid]
+    if vals.size > 300_000:
+        vals = vals[:: max(1, vals.size // 300_000)]
+    mags = np.abs(vals)
+    pos_mags = mags[mags > 0]
+    if pos_mags.size > 0:
+        ax_top.hist(np.log10(pos_mags), bins=50, color="#3b6ea5", alpha=0.85, edgecolor="none")
+        ax_top.set_xlabel("log₁₀|z|", fontsize=7.5, labelpad=1)
+    ax_top.set_yticks([])
+    title_bits = []
+    if stats["nodata_pct"] > 0.0:
+        title_bits.append(f"nodata {stats['nodata_pct']:.1f}%")
+    if stats["zero_pct"] >= 1.0:
+        title_bits.append(f"exact 0: {stats['zero_pct']:.1f}%")
+    if stats["min_tz"] is not None and stats["min_tz"] >= 4:
+        title_bits.append(f"min_tz={stats['min_tz']}")
+    suffix = f" ({', '.join(title_bits)})" if title_bits else ""
+    ax_top.set_title(f"Magnitude distribution{suffix}", fontsize=8.5, pad=3)
+
+    axes_names = stats["axes"]
+    y_pos = np.arange(len(axes_names))
+    h = 0.25
+    r_re = [0.0 if r is None else r for r in stats["rhos"]]
+    r_ca = [0.0 if r is None else r for r in (stats["rhos_complex_abs"] or [])]
+    r_ab = [0.0 if r is None else r for r in (stats["rhos_abs"] or [])]
+    degs = stats["rhos_complex_deg"] or [None] * len(axes_names)
+
+    ax_bot.barh(y_pos - h, r_re, color="#4c78a8", height=h, label="ρ(Re)")
+    ax_bot.barh(y_pos, r_ca, color="#f58518", height=h, label="|ρ_C|")
+    ax_bot.barh(y_pos + h, r_ab, color="#54a24b", height=h, label="ρ(|z|)")
+    ax_bot.axvline(0.0, color="#444444", linewidth=0.7)
+    ax_bot.set_xlim(-0.30, 1.52)
+    ax_bot.set_yticks(y_pos)
+    ax_bot.set_yticklabels(axes_names, fontsize=7.5)
+    ax_bot.invert_yaxis()
+    ax_bot.set_xlabel("Lag-1 correlation", fontsize=7.5)
+    ax_bot.legend(frameon=False, loc="lower center", fontsize=7.0, ncol=3, bbox_to_anchor=(0.5, 1.02))
+    for idx, (ca, dg) in enumerate(zip(r_ca, degs)):
+        ang_txt = f" ({dg:+.0f}°)" if dg is not None else ""
+        ax_bot.text(max(ca, 0.0) + 0.02, idx, f"{ca:.2f}{ang_txt}", va="center", ha="left", fontsize=6.6, color="#a64d00")
+
+    add_header(fig, stats)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
 def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     """Create a corpus-wide overview figure: sparsity (nodata + exact 0) and axis autocorrelation range."""
     # Sort by domain order matching README, then ndim, then name
@@ -802,8 +990,8 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     valid_nz = np.maximum(0.0, 100.0 - nd_pcts - z0_pcts)
 
     y = np.arange(len(ordered))
-    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.2, 8.2), sharey=True)
-    fig.subplots_adjust(left=0.28, right=0.985, bottom=0.08, top=0.92, wspace=0.08)
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.4, 8.8), sharey=True)
+    fig.subplots_adjust(left=0.29, right=0.985, bottom=0.08, top=0.92, wspace=0.08)
 
     # Left: stacked composition bar (valid non-zero / exact zero / nodata)
     ax0.barh(y, valid_nz, color="#4c78a8", height=0.72, label="Valid non-zero")
@@ -826,22 +1014,32 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
         if len(vals) > 1:
             ax1.plot([min(vals), max(vals)], [idx, idx], color="#999999", linewidth=1.6, zorder=1)
         ax1.scatter(vals, [idx] * len(vals), color="#1f77b4", s=24, zorder=2)
+        cvals = [r for r in (s.get("rhos_complex_abs") or []) if r is not None]
+        if cvals:
+            ax1.scatter(cvals, [idx] * len(cvals), color="#f58518", marker="D", s=22, zorder=3)
         # Annotate max-rho axis name on the right if helpful
         best_i = int(np.argmax(vals))
         valid_axes = [ax for ax, r in zip(s["axes"], s["rhos"]) if r is not None]
         worst_i = int(np.argmin(vals))
-        if len(vals) == 1:
+        if cvals:
+            c_best_i = int(np.argmax(cvals))
+            lbl = f"Re:{valid_axes[best_i]}({vals[best_i]:.2f}), |ρ_C|max:{valid_axes[c_best_i]}({cvals[c_best_i]:.2f})"
+        elif len(vals) == 1:
             lbl = f"{valid_axes[0]}={vals[0]:.2f}"
         else:
             lbl = f"max:{valid_axes[best_i]}({vals[best_i]:.2f}), min:{valid_axes[worst_i]}({vals[worst_i]:.2f})"
         ax1.text(1.03, idx, lbl, va="center", ha="left", fontsize=7.0, color="#333333")
 
-    ax1.set_xlim(-0.30, 2.15)
+    ax1.set_xlim(-0.30, 2.25)
     ax1.set_xticks([-0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
-    ax1.set_xlabel("Lag-1 autocorrelation (ρ) across axes")
+    ax1.set_xlabel("Lag-1 autocorrelation (ρ) across axes (orange ◆ = complex |ρ_C|)")
     ax1.set_title("Directional predictability (each dot = one axis)")
 
-    fig.suptitle("LPCodec 30-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview", fontweight="bold", y=0.965)
+    fig.suptitle(
+        f"LPCodec {len(all_stats)}-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview",
+        fontweight="bold",
+        y=0.965,
+    )
     fig.savefig(out_path)
     plt.close(fig)
 
@@ -865,7 +1063,9 @@ def main() -> None:
         out_png = args.out_dir / f"{meta['name']}.png"
 
         ndim = meta["ndim"]
-        if ndim == 1:
+        if stats["is_complex"]:
+            plot_complex(arr, meta, stats, out_png)
+        elif ndim == 1:
             plot_1d(arr, meta, stats, out_png)
         elif ndim == 2:
             plot_2d(arr, meta, stats, out_png)

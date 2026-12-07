@@ -1,0 +1,472 @@
+"""Shared dtype, tolerance, and nodata normalization matching `crates/lpcodec-zarrs`."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from ._lpcodec import (
+    LPCODEC_V3_NAME,
+    LPCODEC_V3_URI,
+    MAGIC,
+    py_validate_dim_order,
+)
+
+SUPPORTED_DTYPES: tuple[str, ...] = (
+    "int8",
+    "uint8",
+    "int16",
+    "uint16",
+    "int32",
+    "uint32",
+    "int64",
+    "uint64",
+    "float16",
+    "bfloat16",
+    "float32",
+    "float64",
+)
+
+FLOAT_DTYPES: frozenset[str] = frozenset({"float16", "bfloat16", "float32", "float64"})
+
+VALID_EFFORTS: frozenset[str] = frozenset({"fast", "default", "best"})
+VALID_NODATA_MODES: frozenset[str] = frozenset({"fill_value", "nan_only", "none"})
+VALID_TOLERANCE_MODES: frozenset[str] = frozenset(
+    {
+        "lossless",
+        "absolute",
+        "relative_keepbits",
+        "relative_max_error",
+        "relative_db",
+        "noise_sigma",
+    }
+)
+
+_NUMPY_TO_LPCODEC_DTYPE: dict[str, str] = {
+    "int8": "int8",
+    "uint8": "uint8",
+    "int16": "int16",
+    "uint16": "uint16",
+    "int32": "int32",
+    "uint32": "uint32",
+    "int64": "int64",
+    "uint64": "uint64",
+    "float16": "float16",
+    "bfloat16": "bfloat16",
+    "float32": "float32",
+    "float64": "float64",
+}
+
+_LPCODEC_TO_LE_NUMPY_STR: dict[str, str] = {
+    "int8": "|i1",
+    "uint8": "|u1",
+    "int16": "<i2",
+    "uint16": "<u2",
+    "int32": "<i4",
+    "uint32": "<u4",
+    "int64": "<i8",
+    "uint64": "<u8",
+    "float16": "<f2",
+    "float32": "<f4",
+    "float64": "<f8",
+}
+
+_LPCODEC_TO_NATIVE_NUMPY: dict[str, np.dtype[Any]] = {
+    "int8": np.dtype(np.int8),
+    "uint8": np.dtype(np.uint8),
+    "int16": np.dtype(np.int16),
+    "uint16": np.dtype(np.uint16),
+    "int32": np.dtype(np.int32),
+    "uint32": np.dtype(np.uint32),
+    "int64": np.dtype(np.int64),
+    "uint64": np.dtype(np.uint64),
+    "float16": np.dtype(np.float16),
+    "float32": np.dtype(np.float32),
+    "float64": np.dtype(np.float64),
+}
+
+
+def _get_bfloat16_dtype() -> np.dtype[Any]:
+    try:
+        import ml_dtypes  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Decoding or constructing 'bfloat16' NumPy arrays requires the 'ml-dtypes' package "
+            "(pip install ml-dtypes)."
+        ) from exc
+    return np.dtype(ml_dtypes.bfloat16)
+
+
+def numpy_dtype_to_lpcodec(dtype: np.dtype[Any]) -> str:
+    """Convert a NumPy (or ml_dtypes) dtype to its canonical LPCodec dtype string."""
+    dt = np.dtype(dtype)
+    name = dt.name
+    mapped = _NUMPY_TO_LPCODEC_DTYPE.get(name)
+    if mapped is None:
+        raise ValueError(
+            f"Unsupported dtype {dt!r} for LPCodec; supported dtypes are {SUPPORTED_DTYPES}"
+        )
+    return mapped
+
+
+def lpcodec_dtype_to_numpy(name: str, *, little_endian: bool = False) -> np.dtype[Any]:
+    """Convert a canonical LPCodec dtype string to a NumPy dtype."""
+    if name == "bfloat16":
+        dt = _get_bfloat16_dtype()
+        return dt.newbyteorder("<") if little_endian else dt
+    if little_endian:
+        s = _LPCODEC_TO_LE_NUMPY_STR.get(name)
+        if s is None:
+            raise ValueError(f"Unsupported LPCodec dtype: {name!r}")
+        return np.dtype(s)
+    dt_opt = _LPCODEC_TO_NATIVE_NUMPY.get(name)
+    if dt_opt is None:
+        raise ValueError(f"Unsupported LPCodec dtype: {name!r}")
+    return dt_opt
+
+
+def array_to_le_bytes(arr: np.ndarray[Any, Any]) -> tuple[bytes, str, tuple[int, ...]]:
+    """Return `(le_contiguous_bytes, lpcodec_dtype, shape)` for a NumPy array."""
+    lp_dtype = numpy_dtype_to_lpcodec(arr.dtype)
+    le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
+    if arr.dtype != le_dt or not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr, dtype=le_dt)
+    return arr.tobytes(), lp_dtype, tuple(int(s) for s in arr.shape)
+
+
+def le_bytes_to_array(
+    raw_le: bytes,
+    lp_dtype: str,
+    shape: tuple[int, ...],
+    *,
+    target_dtype: np.dtype[Any] | None = None,
+) -> np.ndarray[Any, Any]:
+    """Reinterpret little-endian decoded bytes as a NumPy ndarray in native (or target) dtype."""
+    le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
+    arr = np.frombuffer(raw_le, dtype=le_dt).reshape(shape)
+    out_dt = target_dtype if target_dtype is not None else lpcodec_dtype_to_numpy(lp_dtype)
+    if arr.dtype != out_dt:
+        return arr.astype(out_dt, copy=True)
+    # Return a writable copy so callers (and Zarr buffers) can mutate safely if needed.
+    return arr.copy()
+
+
+def is_float_nan_bits(lp_dtype: str, raw_le_u64: int) -> bool:
+    """Bit-exact check matching `lpcodec::NodataValue::FloatNaN::is_nodata_raw`."""
+    if lp_dtype == "float16":
+        return (raw_le_u64 & 0x7C00) == 0x7C00 and (raw_le_u64 & 0x03FF) != 0
+    if lp_dtype == "bfloat16":
+        return (raw_le_u64 & 0x7F80) == 0x7F80 and (raw_le_u64 & 0x007F) != 0
+    if lp_dtype == "float32":
+        return (raw_le_u64 & 0x7F80_0000) == 0x7F80_0000 and (raw_le_u64 & 0x007F_FFFF) != 0
+    if lp_dtype == "float64":
+        return (
+            (raw_le_u64 & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000
+            and (raw_le_u64 & 0x000F_FFFF_FFFF_FFFF) != 0
+        )
+    return False
+
+
+def scalar_to_nodata_args(
+    lp_dtype: str,
+    nodata: Any,
+) -> tuple[str, int]:
+    """Convert a Python/NumPy scalar (or `None` / `'nan'`) into `(nodata_kind, nodata_bits)`."""
+    if nodata is None:
+        return ("none", 0)
+    if isinstance(nodata, str):
+        if nodata.lower() == "nan":
+            if lp_dtype not in FLOAT_DTYPES:
+                raise ValueError(f"NaN nodata is only valid for float dtypes, got {lp_dtype!r}")
+            return ("float_nan", 0)
+        raise ValueError(f"Unsupported string nodata value: {nodata!r}")
+
+    le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
+    if isinstance(nodata, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(nodata)
+        if len(raw_bytes) != le_dt.itemsize:
+            raise ValueError(
+                f"nodata byte length {len(raw_bytes)} != dtype byte width {le_dt.itemsize}"
+            )
+    else:
+        scalar_arr = np.asarray(nodata, dtype=le_dt)
+        if scalar_arr.ndim != 0:
+            raise ValueError(f"nodata value must be a scalar, got shape {scalar_arr.shape}")
+        raw_bytes = scalar_arr.tobytes()
+
+    raw_le = int.from_bytes(raw_bytes, byteorder="little", signed=False)
+    if lp_dtype in FLOAT_DTYPES and is_float_nan_bits(lp_dtype, raw_le):
+        return ("float_nan", 0)
+    return ("bits", raw_le)
+
+
+def map_fill_value_to_nodata_args(
+    lp_dtype: str,
+    fill_value: Any,
+    nodata_mode: str,
+) -> tuple[str, int]:
+    """Match `crates/lpcodec-zarrs::map_fill_value_to_nodata` exactly."""
+    if nodata_mode == "none":
+        return ("none", 0)
+    if nodata_mode == "nan_only":
+        return ("float_nan", 0) if lp_dtype in FLOAT_DTYPES else ("none", 0)
+    if nodata_mode == "fill_value":
+        if fill_value is None:
+            return ("none", 0)
+        return scalar_to_nodata_args(lp_dtype, fill_value)
+    raise ValueError(
+        f"Invalid nodata_mode {nodata_mode!r}; expected one of {sorted(VALID_NODATA_MODES)}"
+    )
+
+
+def _check_finite_nonneg(val: float, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(val).__name__}")
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+    return f
+
+
+def _check_finite_pos(val: float, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(val).__name__}")
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    return f
+
+
+@dataclass(frozen=True)
+class Tolerance:
+    """Immutable, hashable accuracy / bounded-error tolerance matching `LpcodecToleranceConfig`."""
+
+    mode: str = "lossless"
+    max_error: float | None = None
+    keepbits: int | None = None
+    max_rel_error: float | None = None
+    max_error_db: float | None = None
+    noise_sigma: float | None = None
+    factor: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in VALID_TOLERANCE_MODES:
+            raise ValueError(
+                f"Invalid tolerance mode {self.mode!r}; expected one of {sorted(VALID_TOLERANCE_MODES)}"
+            )
+        if self.mode == "lossless":
+            for fld in (
+                "max_error",
+                "keepbits",
+                "max_rel_error",
+                "max_error_db",
+                "noise_sigma",
+                "factor",
+            ):
+                if getattr(self, fld) is not None:
+                    raise ValueError(f"lossless tolerance does not accept {fld!r}")
+        elif self.mode == "absolute":
+            if self.max_error is None:
+                raise ValueError("absolute tolerance requires 'max_error'")
+            object.__setattr__(self, "max_error", _check_finite_nonneg(self.max_error, "max_error"))
+        elif self.mode == "relative_keepbits":
+            if self.keepbits is None or isinstance(self.keepbits, bool) or not isinstance(self.keepbits, int):
+                raise ValueError("relative_keepbits tolerance requires integer 'keepbits'")
+            if self.keepbits < 0 or self.keepbits > 0xFFFF_FFFF:
+                raise ValueError(f"keepbits must be in 0..=2^32-1, got {self.keepbits!r}")
+        elif self.mode == "relative_max_error":
+            if self.max_rel_error is None:
+                raise ValueError("relative_max_error tolerance requires 'max_rel_error'")
+            object.__setattr__(
+                self, "max_rel_error", _check_finite_pos(self.max_rel_error, "max_rel_error")
+            )
+        elif self.mode == "relative_db":
+            if self.max_error_db is None:
+                raise ValueError("relative_db tolerance requires 'max_error_db'")
+            object.__setattr__(
+                self, "max_error_db", _check_finite_pos(self.max_error_db, "max_error_db")
+            )
+        elif self.mode == "noise_sigma":
+            if self.noise_sigma is None or self.factor is None:
+                raise ValueError("noise_sigma tolerance requires 'noise_sigma' and 'factor'")
+            object.__setattr__(
+                self, "noise_sigma", _check_finite_nonneg(self.noise_sigma, "noise_sigma")
+            )
+            object.__setattr__(self, "factor", _check_finite_nonneg(self.factor, "factor"))
+
+    @classmethod
+    def lossless(cls) -> Tolerance:
+        return cls(mode="lossless")
+
+    @classmethod
+    def absolute(cls, max_error: float) -> Tolerance:
+        return cls(mode="absolute", max_error=max_error)
+
+    @classmethod
+    def relative_keepbits(cls, keepbits: int) -> Tolerance:
+        return cls(mode="relative_keepbits", keepbits=keepbits)
+
+    @classmethod
+    def relative_max_error(cls, max_rel_error: float) -> Tolerance:
+        return cls(mode="relative_max_error", max_rel_error=max_rel_error)
+
+    @classmethod
+    def relative_db(cls, max_error_db: float) -> Tolerance:
+        return cls(mode="relative_db", max_error_db=max_error_db)
+
+    @classmethod
+    def from_noise_sigma(cls, noise_sigma: float, factor: float) -> Tolerance:
+        return cls(mode="noise_sigma", noise_sigma=noise_sigma, factor=factor)
+
+    @classmethod
+    def from_dict(cls, data: Tolerance | dict[str, Any] | None) -> Tolerance:
+        if data is None:
+            return cls.lossless()
+        if isinstance(data, Tolerance):
+            return data
+        if not isinstance(data, dict):
+            raise TypeError(f"tolerance must be a Tolerance or dict, got {type(data).__name__}")
+        if "mode" not in data:
+            raise ValueError("tolerance dictionary must include 'mode'")
+        mode = data["mode"]
+        extra_keys = set(data.keys()) - {"mode"}
+        if mode == "lossless":
+            if extra_keys:
+                raise ValueError(f"Unknown fields for lossless tolerance: {sorted(extra_keys)}")
+            return cls.lossless()
+        if mode == "absolute":
+            if extra_keys != {"max_error"}:
+                raise ValueError(f"absolute tolerance requires exactly {{'max_error'}}, got {sorted(extra_keys)}")
+            return cls.absolute(data["max_error"])
+        if mode == "relative_keepbits":
+            if extra_keys != {"keepbits"}:
+                raise ValueError(
+                    f"relative_keepbits tolerance requires exactly {{'keepbits'}}, got {sorted(extra_keys)}"
+                )
+            return cls.relative_keepbits(data["keepbits"])
+        if mode == "relative_max_error":
+            if extra_keys != {"max_rel_error"}:
+                raise ValueError(
+                    f"relative_max_error tolerance requires exactly {{'max_rel_error'}}, got {sorted(extra_keys)}"
+                )
+            return cls.relative_max_error(data["max_rel_error"])
+        if mode == "relative_db":
+            if extra_keys != {"max_error_db"}:
+                raise ValueError(
+                    f"relative_db tolerance requires exactly {{'max_error_db'}}, got {sorted(extra_keys)}"
+                )
+            return cls.relative_db(data["max_error_db"])
+        if mode == "noise_sigma":
+            if extra_keys != {"noise_sigma", "factor"}:
+                raise ValueError(
+                    f"noise_sigma tolerance requires exactly {{'noise_sigma', 'factor'}}, got {sorted(extra_keys)}"
+                )
+            return cls.from_noise_sigma(data["noise_sigma"], data["factor"])
+        raise ValueError(
+            f"Invalid tolerance mode {mode!r}; expected one of {sorted(VALID_TOLERANCE_MODES)}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON matching `crates/lpcodec-zarrs::LpcodecToleranceConfig`."""
+        if self.mode == "lossless":
+            return {"mode": "lossless"}
+        if self.mode == "absolute":
+            return {"mode": "absolute", "max_error": self.max_error}
+        if self.mode == "relative_keepbits":
+            return {"mode": "relative_keepbits", "keepbits": self.keepbits}
+        if self.mode == "relative_max_error":
+            return {"mode": "relative_max_error", "max_rel_error": self.max_rel_error}
+        if self.mode == "relative_db":
+            return {"mode": "relative_db", "max_error_db": self.max_error_db}
+        if self.mode == "noise_sigma":
+            return {
+                "mode": "noise_sigma",
+                "noise_sigma": self.noise_sigma,
+                "factor": self.factor,
+            }
+        raise ValueError(f"Unknown tolerance mode: {self.mode!r}")
+
+    def to_rust_args(self) -> tuple[str, float | None, float | None, int | None]:
+        """Convert to `(mode, param_a, param_b, keepbits)` for `_lpcodec.encode_bytes`."""
+        if self.mode == "lossless":
+            return ("lossless", None, None, None)
+        if self.mode == "absolute":
+            return ("absolute", self.max_error, None, None)
+        if self.mode == "relative_keepbits":
+            return ("relative_keepbits", None, None, self.keepbits)
+        if self.mode == "relative_max_error":
+            return ("relative_max_error", self.max_rel_error, None, None)
+        if self.mode == "relative_db":
+            return ("relative_db", self.max_error_db, None, None)
+        if self.mode == "noise_sigma":
+            return ("noise_sigma", self.noise_sigma, self.factor, None)
+        raise ValueError(f"Unknown tolerance mode: {self.mode!r}")
+
+
+def validate_effort(effort: str) -> str:
+    if effort not in VALID_EFFORTS:
+        raise ValueError(
+            f"Invalid effort {effort!r}; expected one of {sorted(VALID_EFFORTS)}"
+        )
+    return effort
+
+
+def validate_nodata_mode(nodata_mode: str) -> str:
+    if nodata_mode not in VALID_NODATA_MODES:
+        raise ValueError(
+            f"Invalid nodata_mode {nodata_mode!r}; expected one of {sorted(VALID_NODATA_MODES)}"
+        )
+    return nodata_mode
+
+
+def validate_subchunk_target_elems(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"subchunk_target_elems must be an integer >= 1, got {value!r}")
+    return value
+
+
+def validate_subchunk_shape(value: Any) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    out = tuple(int(x) for x in value)
+    if any(isinstance(x, bool) or x < 1 for x in value):
+        raise ValueError(f"subchunk_shape entries must be integers >= 1, got {value!r}")
+    return out
+
+
+def validate_dim_order(value: Any) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in value):
+        raise ValueError(f"dim_order entries must be non-negative integers, got {value!r}")
+    out = tuple(int(x) for x in value)
+    py_validate_dim_order(list(out))
+    return out
+
+
+__all__ = [
+    "FLOAT_DTYPES",
+    "LPCODEC_V3_NAME",
+    "LPCODEC_V3_URI",
+    "MAGIC",
+    "SUPPORTED_DTYPES",
+    "Tolerance",
+    "VALID_EFFORTS",
+    "VALID_NODATA_MODES",
+    "VALID_TOLERANCE_MODES",
+    "array_to_le_bytes",
+    "is_float_nan_bits",
+    "le_bytes_to_array",
+    "lpcodec_dtype_to_numpy",
+    "map_fill_value_to_nodata_args",
+    "numpy_dtype_to_lpcodec",
+    "scalar_to_nodata_args",
+    "validate_dim_order",
+    "validate_effort",
+    "validate_nodata_mode",
+    "validate_subchunk_shape",
+    "validate_subchunk_target_elems",
+]

@@ -3,5 +3,9 @@ unittest
 *~
 tmp
 /target
+/crates/lpcodec-py/target
 __pycache__/
 *.pyc
+.pytest_cache/
+*.so
+*.pyd

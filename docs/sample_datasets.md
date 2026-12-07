@@ -1,12 +1,12 @@
-# LPCodec Evaluation Corpus: Visual Tour of the 30 Sample Datasets
+# LPCodec Evaluation Corpus: Visual Tour of the 33 Sample Datasets
 
-This document provides a visual reference for every array in LPCodec's 1D–5D evaluation corpus (30 arrays, ~155 MB uncompressed, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
+This document provides a visual reference for every array in LPCodec's 1D–5D evaluation corpus (33 arrays — 30 real-valued and 3 complex-valued SAR/MRI arrays — ~183 MB uncompressed, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
 
 Each figure is designed so readers can directly inspect the underlying data geometry — spatial/spectral/temporal structure, `nodata`/`NaN` masks, exact-zero sparsity, trends, cycles, outliers, and directional correlation — without artificial highlighting:
 
-- **Left & middle panels**: Representative slices, cross-sections, 1D traces, spectra, or bit-plane occupancies. Missing (`nodata`/`NaN`) samples are left blank (white in 2D images, broken lines in 1D traces).
-- **Right panel (top)**: Valid-value distribution (clipped to the 0.5–99.5th percentiles for readability; log-scaled where spanning multiple decades), with `nodata`, exact-zero, and float trailing-zero (`min_tz`) counts where applicable.
-- **Right panel (bottom)**: Lag-1 Pearson autocorrelation ($\rho$) computed over valid adjacent pairs along every axis, showing which dimensions carry strong predictable structure and which are weakly correlated or independent.
+- **Left & middle panels**: Representative slices, cross-sections, 1D traces, spectra, or (for complex datasets) amplitude $|z|$ and cyclic phase $\arg(z)$. Missing (`nodata`/`NaN`) samples are left blank (white in 2D images, broken lines in 1D traces).
+- **Right panel (top)**: Valid-value (or $\log_{10}|z|$ magnitude) distribution (clipped to the 0.5–99.5th percentiles for readability; log-scaled where spanning multiple decades), with `nodata`, exact-zero, and float trailing-zero (`min_tz`) counts where applicable.
+- **Right panel (bottom)**: Lag-1 Pearson autocorrelation ($\rho$) computed over valid adjacent pairs along every axis — and for complex datasets, grouped bars comparing real-part $\rho(\text{Re})$, complex autocorrelation magnitude $|\rho_{\mathbb{C}}|$ with phase-rotation angle $\theta$, and magnitude $\rho(|z|)$.
 
 All figures can be regenerated deterministically from `./tmp/sample_data/` with:
 
@@ -29,6 +29,7 @@ uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
 | **EO** | 2D | [`jason3_waveforms_2d`](#jason3_waveforms_2d) | `4096 × 104` | `int32` | 1.62 MB | 0.0% | 9.3% | `shot=0.61, range_gate=0.78` |
 | **EO** | 2D | [`tropomi_co_2d`](#tropomi_co_2d) | `372 × 215` | `float32` | 312 KB | 36.2% | 0.0% | `scanline=0.82, ground_pixel=0.41` |
 | **EO** | 2D | [`tropomi_co_qa_2d`](#tropomi_co_qa_2d) | `372 × 215` | `float32` | 312 KB | 50.9% | 0.0% | `scanline=0.83, ground_pixel=0.44` |
+| **EO** | 2D | [`umbra_sar_slc_2d`](#umbra_sar_slc_2d) | `512 × 1024` | `complex64` | 4.00 MB | 0.0% | 0.0% | `azimuth: Re=0.25, |ρ_C|=0.24 (-8°), |z|=0.60; range: Re=0.19, |ρ_C|=0.32 (-14°), |z|=0.75` |
 | **EO** | 3D | [`aviris_cuprite_3d`](#aviris_cuprite_3d) | `128 × 128 × 224` | `int16` | 7.00 MB | 8.0% | 0.0% | `y=0.85, x=0.84, wavelength=0.67` |
 | **EO** | 3D | [`goes18_abi_limb_3d`](#goes18_abi_limb_3d) | `36 × 256 × 256` | `uint16` | 4.50 MB | 19.2% | 0.0% | `time=0.95, y=0.87, x=0.94` |
 | **EO** | 3D | [`goes18_abi_rrqpe_3d`](#goes18_abi_rrqpe_3d) | `36 × 256 × 256` | `uint16` | 4.50 MB | 0.0% | 69.3% | `time=0.95, y=0.98, x=0.94` |
@@ -50,7 +51,9 @@ uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
 | **Embeddings** | 4D | [`tessera_embeddings_4d`](#tessera_embeddings_4d) | `9 × 64 × 128 × 128` | `int8` | 9.00 MB | 0.0% | 0.9% | `year=0.69, y=0.94, x=0.95, channel=0.03` |
 | **Microscopy** | 3D | [`janelia_fibsem_3d`](#janelia_fibsem_3d) | `128 × 128 × 128` | `uint8` | 2.00 MB | 0.0% | 0.0% | `z=0.73, y=0.77, x=0.73` |
 | **Microscopy** | 4D | [`cells3d_confocal_4d`](#cells3d_confocal_4d) | `60 × 2 × 128 × 128` | `uint16` | 3.75 MB | 0.0% | 0.0% | `z=0.95, channel=-0.21, y=0.94, x=0.94` |
+| **Medical** | 3D | [`mri_kspace_complex_3d`](#mri_kspace_complex_3d) | `8 × 320 × 256` | `complex128` | 10.00 MB | 0.0% | 0.0% | `coil: |ρ_C|=0.18 (+55°); kx: Re=-0.17, |ρ_C|=0.53 (+107°), |z|=0.94; ky_line: |ρ_C|=0.51 (+50°), |z|=0.94` |
 | **Medical** | 3D | [`openneuro_mri_t1w_3d`](#openneuro_mri_t1w_3d) | `128 × 160 × 160` | `int16` | 6.25 MB | 12.2% | 0.0% | `z=0.94, y=0.94, x=0.96` |
+| **Medical** | 3D | [`openneuro_mri_t2star_complex_3d`](#openneuro_mri_t2star_complex_3d) | `28 × 256 × 256` | `complex64` | 14.00 MB | 0.0% | 6.0% | `z: |ρ_C|=0.82 (+4°); y: |ρ_C|=0.98 (-1°); x: |ρ_C|=0.98 (-0°)` |
 | **Medical** | 4D | [`openneuro_fmri_bold_4d`](#openneuro_fmri_bold_4d) | `121 × 32 × 48 × 40` | `int16` | 14.18 MB | 2.5% | 0.0% | `time=1.00, z=0.96, y=0.97, x=0.96` |
 
 ---
@@ -118,6 +121,14 @@ Total-column carbon monoxide over a push-broom orbital swath. Missing values for
 ![tropomi_co_qa_2d](images/samples/tropomi_co_qa_2d.png)
 
 The same CO swath after quality-assurance filtering, raising `NaN` sparsity from 36.2% to 50.9% and fragmenting valid runs even further while preserving the anisotropic `scanline` vs. `ground_pixel` correlation structure.
+
+#### `umbra_sar_slc_2d`
+- **Array**: `2D (512 × 1024)` `[azimuth, range]`, `complex64` (4.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: Umbra Space Open Data X-band Spotlight SAR SICD (`RE32F_IM32F`, Melbourne, Australia, VV polarization, AWS Open Data, CC BY 4.0).
+
+![umbra_sar_slc_2d](images/samples/umbra_sar_slc_2d.png)
+
+Native `complex64` Single-Look Complex (SLC) X-band Spotlight SAR over urban Melbourne. The amplitude image shows sharp street grids, buildings, and bright point-target sidelobes spanning >5 decades ($2.6 \times 10^{-5}$ to $25.2$), while phase varies rapidly across coherent speckle with modest complex autocorrelation ($|\rho_{\mathbb{C}}| = 0.24$ in azimuth at $-8^\circ$, $0.32$ in range at $-14^\circ$) and strong amplitude envelope correlation ($\rho_{|z|} = 0.60 / 0.75$). Nearly half of adjacent real/imaginary pairs cross zero (`47.6%`).
 
 ---
 
@@ -330,3 +341,20 @@ Isotropic 3D structural brain scan (`int16`). Exact-zero air background outside 
 ![openneuro_fmri_bold_4d](images/samples/openneuro_fmri_bold_4d.png)
 
 Four-dimensional functional MRI volume (`121` repetition times × `32 × 48 × 40` voxels). Each voxel's BOLD trace fluctuates only slightly around a nearly constant baseline intensity ($\rho_t = 1.00$), making `time` by far the strongest prediction axis alongside smooth 3D anatomy ($\rho_{z,y,x} \in [0.96, 0.97]$).
+
+#### `mri_kspace_complex_3d`
+- **Array**: `3D (8 × 320 × 256)` `[coil, kx, ky_line]`, `complex128` (10.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: Zenodo `19086853` Multi-Coil Free-Breathing Breast MRI k-space (Isaieva et al., MRM 2023, CC BY 4.0).
+
+![mri_kspace_complex_3d](images/samples/mri_kspace_complex_3d.png)
+
+Raw multi-coil scanner k-space in native `complex128` centered on the $k=0$ DC peak (6 decades of magnitude range, $5.7\times 10^{-9}$ to $7.2\times 10^{-3}$). An off-center anatomical field of view induces a strong linear phase ramp across k-space: along `kx`, real-only autocorrelation looks weakly negative ($\rho_{\text{Re}} = -0.17$), whereas complex autocorrelation is strong ($|\rho_{\mathbb{C}}| = 0.53$ at $+107^\circ$ rotation per sample; $+50^\circ$ along `ky_line`, $|\rho_{\mathbb{C}}| = 0.51$) and magnitude envelope correlation exceeds `0.93` on both spatial frequency axes.
+
+#### `openneuro_mri_t2star_complex_3d`
+- **Array**: `3D (28 × 256 × 256)` `[z, y, x]`, `complex64` (14.00 MB), `nodata=NaN` (0.0% missing, `6.0%` exact `0+0j`).
+- **Source**: OpenNeuro `ds003990` sub-01 7-Tesla T2\*-weighted Complex Brain MRI (`part-mag` + `part-phase`, AWS Open Data, CC0).
+
+![openneuro_mri_t2star_complex_3d](images/samples/openneuro_mri_t2star_complex_3d.png)
+
+Spatial-domain 7-Tesla high-resolution complex brain MRI combining native magnitude and phase images. Unlike raw k-space or SAR SLC, both real and imaginary components are smooth across cortical and vascular anatomy ($\rho_{y,x} \approx 0.98$, $\rho_z \approx 0.82$, negligible inter-voxel phase offset $\theta \in [-1^\circ, +4^\circ]$), punctuated by smooth $2\pi$ magnetic-susceptibility phase wraps and `6.0%` exact `0+0j` air background outside the skull.
+

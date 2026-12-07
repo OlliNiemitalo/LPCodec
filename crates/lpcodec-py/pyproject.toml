@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "lpcodec"
+version = "0.1.0"
+description = "Python, numcodecs, and Zarr v3 bindings for LPCodec (draft LPCodecD)"
+license = "CC0-1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+zarr = ["zarr>=3.0"]
+numcodecs = ["numcodecs>=0.13"]
+bfloat16 = ["ml-dtypes>=0.4"]
+dev = ["zarr>=3.0", "numcodecs>=0.13", "ml-dtypes>=0.4", "pytest>=8.0"]
+
+[project.entry-points."zarr.codecs"]
+"lpcodec.draft" = "lpcodec.zarr3:LpcodecCodec"
+"https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft" = "lpcodec.zarr3:LpcodecCodec"
+
+[project.entry-points."numcodecs.codecs"]
+"lpcodec.draft" = "lpcodec.numcodecs:LPCodec"
+
+[tool.maturin]
+python-source = "python"
+module-name = "lpcodec._lpcodec"
+features = ["pyo3/extension-module"]

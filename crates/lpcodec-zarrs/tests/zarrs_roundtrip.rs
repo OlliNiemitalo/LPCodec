@@ -626,3 +626,93 @@ fn zarrs_v3_scalar_and_nd_partial_decode_layout_overflow_returns_err_without_all
         "stock 8D ArraySubset exceeding coordinate buffer layout must return Err before allocating"
     );
 }
+
+#[test]
+fn zarrs_v3_small_chunk_partial_decode_on_filesystem_and_memory_stores() {
+    use zarrs::filesystem::FilesystemStore;
+
+    // A highly compressible 3D ramp compresses well below the 16 KiB speculative prefix probe,
+    // exercising the strict-ByteRange EOF fallback (`UnexpectedEof` / `InvalidByteRangeError`)
+    // on both `FilesystemStore` and `MemoryStore`.
+    let cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Fast,
+        tolerance: LpcodecToleranceConfig::Lossless,
+        nodata_mode: LpcodecNodataMode::FillValue,
+        subchunk_target_elems: 4096,
+        subchunk_shape: Some(vec![8, 16, 16]),
+        dim_order: None,
+    };
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+    let mut vol = Vec::with_capacity(32 * 64 * 64);
+    for z in 0..32i32 {
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                vol.push((z * 30 + y * 7 + x * 2) as i16);
+            }
+        }
+    }
+    let subset = ArraySubset::new_with_ranges(&[10..12, 20..24, 36..40]);
+    let mut expected = Vec::new();
+    for z in 10..12usize {
+        for y in 20..24usize {
+            for x in 36..40usize {
+                expected.push(vol[(z * 64 + y) * 64 + x]);
+            }
+        }
+    }
+
+    // 1. MemoryStore
+    {
+        let store = Arc::new(MemoryStore::new());
+        let array = ArrayBuilder::new(
+            vec![32, 64, 64],
+            vec![32, 64, 64],
+            data_type::int16(),
+            FillValue::from(-9999i16),
+        )
+        .array_to_bytes_codec(codec.clone())
+        .build(store.clone(), "/small_mem")
+        .unwrap();
+        array.store_metadata().unwrap();
+        array.store_chunk(&[0, 0, 0], &vol).unwrap();
+        let sz = store
+            .size_key(&StoreKey::new("small_mem/c/0/0/0").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(sz < 16_384, "expected small compressed chunk (<16 KiB), got {sz}");
+        let reopened = Array::open(store, "/small_mem").unwrap();
+        let got: Vec<i16> = reopened.retrieve_array_subset(&subset).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    // 2. FilesystemStore
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "lpcodec_zarrs_small_chunk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(FilesystemStore::new(&dir).unwrap());
+        let array = ArrayBuilder::new(
+            vec![32, 64, 64],
+            vec![32, 64, 64],
+            data_type::int16(),
+            FillValue::from(-9999i16),
+        )
+        .array_to_bytes_codec(codec)
+        .build(store.clone(), "/small_fs")
+        .unwrap();
+        array.store_metadata().unwrap();
+        array.store_chunk(&[0, 0, 0], &vol).unwrap();
+        let sz = store
+            .size_key(&StoreKey::new("small_fs/c/0/0/0").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(sz < 16_384, "expected small compressed chunk (<16 KiB), got {sz}");
+        let reopened = Array::open(store, "/small_fs").unwrap();
+        let got: Vec<i16> = reopened.retrieve_array_subset(&subset).unwrap();
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,604 @@
+#![forbid(unsafe_code)]
+
+//! PyO3 bindings exposing the Verus-verified `lpcodec` core (`LPCodecD` draft) to Python.
+
+use std::borrow::Cow;
+
+use lpcodec::{
+    ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, EncodeStats, LpcodecError, MAGIC,
+    MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
+    decode_array, decode_one_subchunk, encode_array, gather_partial_decode,
+    parse_chunk_directory, parse_chunk_directory_prefix, plan_partial_decode,
+};
+use pyo3::buffer::PyBuffer;
+use pyo3::create_exception;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PySequence};
+
+/// Zarr v3 codec identifier for the draft `LPCodecD` bitstream (matches `crates/lpcodec-zarrs`).
+pub const LPCODEC_V3_NAME: &str = "lpcodec.draft";
+/// Experimental URI alias for `LPCodecD` in Zarr v3 metadata (matches `crates/lpcodec-zarrs`).
+pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft";
+
+create_exception!(_lpcodec, TruncatedInputError, PyValueError);
+
+fn map_lpcodec_err(err: LpcodecError) -> PyErr {
+    match err {
+        LpcodecError::TruncatedInput => TruncatedInputError::new_err(err.to_string()),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
+fn parse_dtype(name: &str) -> PyResult<Dtype> {
+    match name {
+        "int8" | "i8" => Ok(Dtype::I8),
+        "uint8" | "u8" => Ok(Dtype::U8),
+        "int16" | "i16" => Ok(Dtype::I16),
+        "uint16" | "u16" => Ok(Dtype::U16),
+        "int32" | "i32" => Ok(Dtype::I32),
+        "uint32" | "u32" => Ok(Dtype::U32),
+        "int64" | "i64" => Ok(Dtype::I64),
+        "uint64" | "u64" => Ok(Dtype::U64),
+        "float16" | "f16" => Ok(Dtype::F16),
+        "bfloat16" | "bf16" => Ok(Dtype::BF16),
+        "float32" | "f32" => Ok(Dtype::F32),
+        "float64" | "f64" => Ok(Dtype::F64),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported LPCodec dtype: {other:?}"
+        ))),
+    }
+}
+
+fn dtype_to_name(dtype: Dtype) -> &'static str {
+    match dtype {
+        Dtype::I8 => "int8",
+        Dtype::U8 => "uint8",
+        Dtype::I16 => "int16",
+        Dtype::U16 => "uint16",
+        Dtype::I32 => "int32",
+        Dtype::U32 => "uint32",
+        Dtype::I64 => "int64",
+        Dtype::U64 => "uint64",
+        Dtype::F16 => "float16",
+        Dtype::BF16 => "bfloat16",
+        Dtype::F32 => "float32",
+        Dtype::F64 => "float64",
+    }
+}
+
+fn parse_effort(name: &str) -> PyResult<Effort> {
+    match name {
+        "fast" => Ok(Effort::Fast),
+        "default" => Ok(Effort::Default),
+        "best" => Ok(Effort::Best),
+        other => Err(PyValueError::new_err(format!(
+            "invalid effort {other:?}: expected 'fast', 'default', or 'best'"
+        ))),
+    }
+}
+
+fn parse_tolerance(
+    mode: &str,
+    param_a: Option<f64>,
+    param_b: Option<f64>,
+    keepbits: Option<u32>,
+) -> PyResult<Tolerance> {
+    match mode {
+        "lossless" => Ok(Tolerance::Lossless),
+        "absolute" => {
+            let max_error = param_a
+                .ok_or_else(|| PyValueError::new_err("absolute tolerance requires max_error"))?;
+            if !max_error.is_finite() || max_error < 0.0 {
+                return Err(PyValueError::new_err(
+                    "absolute max_error must be finite and >= 0",
+                ));
+            }
+            Ok(Tolerance::Absolute { max_error })
+        }
+        "relative_keepbits" => {
+            let kb = keepbits.ok_or_else(|| {
+                PyValueError::new_err("relative_keepbits tolerance requires keepbits")
+            })?;
+            Ok(Tolerance::Relative { keepbits: kb })
+        }
+        "relative_max_error" => {
+            let max_rel = param_a.ok_or_else(|| {
+                PyValueError::new_err("relative_max_error tolerance requires max_rel_error")
+            })?;
+            if !max_rel.is_finite() || max_rel <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "relative max_rel_error must be finite and > 0",
+                ));
+            }
+            Ok(Tolerance::relative_max_error(max_rel))
+        }
+        "relative_db" => {
+            let max_db = param_a
+                .ok_or_else(|| PyValueError::new_err("relative_db tolerance requires max_error_db"))?;
+            if !max_db.is_finite() || max_db <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "relative max_error_db must be finite and > 0",
+                ));
+            }
+            Ok(Tolerance::relative_db(max_db))
+        }
+        "noise_sigma" => {
+            let noise_sigma = param_a.ok_or_else(|| {
+                PyValueError::new_err("noise_sigma tolerance requires noise_sigma")
+            })?;
+            let factor = param_b
+                .ok_or_else(|| PyValueError::new_err("noise_sigma tolerance requires factor"))?;
+            if !noise_sigma.is_finite()
+                || noise_sigma < 0.0
+                || !factor.is_finite()
+                || factor < 0.0
+            {
+                return Err(PyValueError::new_err(
+                    "noise_sigma and factor must be finite and >= 0",
+                ));
+            }
+            Ok(Tolerance::from_noise_sigma(noise_sigma, factor))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid tolerance mode: {other:?}"
+        ))),
+    }
+}
+
+fn parse_nodata(kind: &str, bits: u64, dtype: Dtype) -> PyResult<NodataValue> {
+    match kind {
+        "none" => Ok(NodataValue::None),
+        "float_nan" => {
+            if !dtype.is_float() {
+                return Err(PyValueError::new_err(
+                    "nodata kind 'float_nan' is only valid for floating-point dtypes",
+                ));
+            }
+            Ok(NodataValue::FloatNaN)
+        }
+        "bits" => Ok(NodataValue::Bits(bits)),
+        other => Err(PyValueError::new_err(format!(
+            "invalid nodata kind {other:?}: expected 'none', 'float_nan', or 'bits'"
+        ))),
+    }
+}
+
+/// Extract read-only bytes from `bytes` (zero-copy) or any Python buffer-protocol object.
+fn extract_bytes<'a, 'py>(py: Python<'py>, obj: &'a Bound<'py, PyAny>) -> PyResult<Cow<'a, [u8]>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(Cow::Borrowed(b.as_bytes()));
+    }
+    let buf = PyBuffer::<u8>::get(obj)?;
+    let vec = buf.to_vec(py)?;
+    Ok(Cow::Owned(vec))
+}
+
+#[pyclass(name = "EncodeStats", frozen, from_py_object)]
+#[derive(Clone, Debug)]
+struct PyEncodeStats {
+    #[pyo3(get)]
+    perm: Vec<usize>,
+    #[pyo3(get)]
+    groups: Vec<usize>,
+    #[pyo3(get)]
+    subchunk_shape: Vec<usize>,
+    #[pyo3(get)]
+    num_subchunks: usize,
+    #[pyo3(get)]
+    mode_all_nodata: usize,
+    #[pyo3(get)]
+    mode_constant: usize,
+    #[pyo3(get)]
+    mode_raw: usize,
+    #[pyo3(get)]
+    mode_lp: usize,
+}
+
+impl From<EncodeStats> for PyEncodeStats {
+    fn from(s: EncodeStats) -> Self {
+        Self {
+            perm: s.chosen_plan.perm().to_vec(),
+            groups: s.chosen_plan.groups().to_vec(),
+            subchunk_shape: s.subchunk_shape,
+            num_subchunks: s.num_subchunks,
+            mode_all_nodata: s.mode_all_nodata,
+            mode_constant: s.mode_constant,
+            mode_raw: s.mode_raw,
+            mode_lp: s.mode_lp,
+        }
+    }
+}
+
+#[pymethods]
+impl PyEncodeStats {
+    fn __repr__(&self) -> String {
+        format!(
+            "EncodeStats(perm={:?}, groups={:?}, subchunk_shape={:?}, num_subchunks={}, mode_all_nodata={}, mode_constant={}, mode_raw={}, mode_lp={})",
+            self.perm,
+            self.groups,
+            self.subchunk_shape,
+            self.num_subchunks,
+            self.mode_all_nodata,
+            self.mode_constant,
+            self.mode_raw,
+            self.mode_lp
+        )
+    }
+}
+
+#[pyclass(name = "ChunkDirectory", frozen)]
+struct PyChunkDirectory {
+    inner: ChunkDirectory,
+}
+
+#[pymethods]
+impl PyChunkDirectory {
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        dtype_to_name(self.inner.dtype())
+    }
+
+    #[getter]
+    fn byte_width(&self) -> usize {
+        self.inner.dtype().byte_width()
+    }
+
+    #[getter]
+    fn shape(&self) -> Vec<usize> {
+        self.inner.shape().to_vec()
+    }
+
+    #[getter]
+    fn sc_shape(&self) -> Vec<usize> {
+        self.inner.sc_shape().to_vec()
+    }
+
+    #[getter]
+    fn clamped_sc(&self) -> Vec<usize> {
+        self.inner.clamped_sc().to_vec()
+    }
+
+    #[getter]
+    fn grid_dims(&self) -> Vec<usize> {
+        self.inner.grid_dims().to_vec()
+    }
+
+    #[getter]
+    fn perm(&self) -> Vec<usize> {
+        self.inner.plan().perm().to_vec()
+    }
+
+    #[getter]
+    fn groups(&self) -> Vec<usize> {
+        self.inner.plan().groups().to_vec()
+    }
+
+    #[getter]
+    fn num_elems(&self) -> usize {
+        self.inner.num_elems()
+    }
+
+    #[getter]
+    fn num_subchunks(&self) -> usize {
+        self.inner.sc_lens().len()
+    }
+
+    #[getter]
+    fn data_offset(&self) -> usize {
+        self.inner.data_offset()
+    }
+
+    #[getter]
+    fn sc_lens(&self) -> Vec<usize> {
+        self.inner.sc_lens().to_vec()
+    }
+
+    #[getter]
+    fn nodata_kind(&self) -> &'static str {
+        match self.inner.nodata() {
+            NodataValue::None => "none",
+            NodataValue::Bits(_) => "bits",
+            NodataValue::FloatNaN => "float_nan",
+        }
+    }
+
+    #[getter]
+    fn nodata_bits(&self) -> Option<u64> {
+        match self.inner.nodata() {
+            NodataValue::Bits(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ChunkDirectory(dtype={:?}, shape={:?}, sc_shape={:?}, num_subchunks={}, data_offset={})",
+            self.dtype(),
+            self.inner.shape(),
+            self.inner.sc_shape(),
+            self.inner.sc_lens().len(),
+            self.inner.data_offset()
+        )
+    }
+}
+
+#[pyclass(name = "PartialDecodePlan", frozen)]
+struct PyPartialDecodePlan {
+    inner: PartialDecodePlan,
+}
+
+#[pymethods]
+impl PyPartialDecodePlan {
+    #[getter]
+    fn num_reqs(&self) -> usize {
+        self.inner.num_reqs()
+    }
+
+    #[getter]
+    fn tile_ids(&self) -> Vec<usize> {
+        self.inner.tile_ids().to_vec()
+    }
+
+    #[getter]
+    fn tile_byte_ranges(&self) -> Vec<(u64, Option<u64>)> {
+        self.inner.tile_byte_ranges().to_vec()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PartialDecodePlan(num_reqs={}, num_tiles={})",
+            self.inner.num_reqs(),
+            self.inner.tile_ids().len()
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    dtype,
+    shape,
+    *,
+    effort = "default",
+    tolerance_mode = "lossless",
+    tolerance_param_a = None,
+    tolerance_param_b = None,
+    tolerance_keepbits = None,
+    nodata_kind = "none",
+    nodata_bits = 0,
+    subchunk_target_elems = 16384,
+    subchunk_shape = None,
+    dim_order = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn encode_bytes<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    dtype: &str,
+    shape: Vec<usize>,
+    effort: &str,
+    tolerance_mode: &str,
+    tolerance_param_a: Option<f64>,
+    tolerance_param_b: Option<f64>,
+    tolerance_keepbits: Option<u32>,
+    nodata_kind: &str,
+    nodata_bits: u64,
+    subchunk_target_elems: usize,
+    subchunk_shape: Option<Vec<usize>>,
+    dim_order: Option<Vec<usize>>,
+) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
+    let dt = parse_dtype(dtype)?;
+    let eff = parse_effort(effort)?;
+    let tol = parse_tolerance(
+        tolerance_mode,
+        tolerance_param_a,
+        tolerance_param_b,
+        tolerance_keepbits,
+    )?;
+    let nodata = parse_nodata(nodata_kind, nodata_bits, dt)?;
+    if subchunk_target_elems == 0 {
+        return Err(PyValueError::new_err("subchunk_target_elems must be >= 1"));
+    }
+    if let Some(ref sc) = subchunk_shape {
+        if sc.len() != shape.len() {
+            return Err(PyValueError::new_err(format!(
+                "subchunk_shape length {} does not match shape dimensionality {}",
+                sc.len(),
+                shape.len()
+            )));
+        }
+        if sc.contains(&0) {
+            return Err(PyValueError::new_err(
+                "subchunk_shape entries must be >= 1",
+            ));
+        }
+    }
+
+    let mut cfg = EncodeConfig::with_effort(eff);
+    cfg.tolerance = tol;
+    cfg.nodata = nodata;
+    cfg.subchunk_target_elems = subchunk_target_elems;
+    cfg.subchunk_shape = subchunk_shape;
+    if let Some(perm) = dim_order {
+        let plan = DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
+        if plan.perm().len() != shape.len() {
+            return Err(PyValueError::new_err(format!(
+                "dim_order length {} does not match shape dimensionality {}",
+                plan.perm().len(),
+                shape.len()
+            )));
+        }
+        cfg.order_strategy = OrderStrategy::Fixed(plan);
+    }
+
+    let raw = extract_bytes(py, data)?;
+    let (encoded, stats) = py
+        .detach(|| encode_array(raw.as_ref(), dt, &shape, &cfg))
+        .map_err(map_lpcodec_err)?;
+    Ok((PyBytes::new(py, &encoded), PyEncodeStats::from(stats)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (encoded, max_elements = usize::MAX))]
+fn decode_bytes<'py>(
+    py: Python<'py>,
+    encoded: &Bound<'py, PyAny>,
+    max_elements: usize,
+) -> PyResult<(String, Vec<usize>, Bound<'py, PyBytes>)> {
+    let raw = extract_bytes(py, encoded)?;
+    let decoded = py
+        .detach(|| decode_array(raw.as_ref(), max_elements))
+        .map_err(map_lpcodec_err)?;
+    let dtype_name = dtype_to_name(decoded.dtype).to_string();
+    Ok((dtype_name, decoded.shape, PyBytes::new(py, &decoded.data)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (encoded, max_elements = usize::MAX))]
+fn py_parse_chunk_directory<'py>(
+    py: Python<'py>,
+    encoded: &Bound<'py, PyAny>,
+    max_elements: usize,
+) -> PyResult<PyChunkDirectory> {
+    let raw = extract_bytes(py, encoded)?;
+    let dir = py
+        .detach(|| parse_chunk_directory(raw.as_ref(), max_elements))
+        .map_err(map_lpcodec_err)?;
+    Ok(PyChunkDirectory { inner: dir })
+}
+
+#[pyfunction]
+#[pyo3(signature = (prefix, max_elements = usize::MAX))]
+fn py_parse_chunk_directory_prefix<'py>(
+    py: Python<'py>,
+    prefix: &Bound<'py, PyAny>,
+    max_elements: usize,
+) -> PyResult<PyChunkDirectory> {
+    let raw = extract_bytes(py, prefix)?;
+    let dir = py
+        .detach(|| parse_chunk_directory_prefix(raw.as_ref(), max_elements))
+        .map_err(map_lpcodec_err)?;
+    Ok(PyChunkDirectory { inner: dir })
+}
+
+/// Plan sub-chunk partial decode from a contiguous little-endian `uint64` coordinate buffer
+/// of length `num_reqs * ndim * 8` bytes.
+#[pyfunction]
+fn py_plan_partial_decode<'py>(
+    py: Python<'py>,
+    dir: &PyChunkDirectory,
+    num_reqs: usize,
+    coords_u64_le: &Bound<'py, PyAny>,
+) -> PyResult<PyPartialDecodePlan> {
+    let raw = extract_bytes(py, coords_u64_le)?;
+    let ndim = dir.inner.shape().len();
+    let expected_coords = num_reqs
+        .checked_mul(ndim)
+        .ok_or_else(|| PyValueError::new_err("coordinate count overflow"))?;
+    let expected_bytes = expected_coords
+        .checked_mul(8)
+        .ok_or_else(|| PyValueError::new_err("coordinate byte length overflow"))?;
+    if raw.len() != expected_bytes {
+        return Err(PyValueError::new_err(format!(
+            "coords_u64_le byte length {} != expected {} ({} * {} * 8)",
+            raw.len(),
+            expected_bytes,
+            num_reqs,
+            ndim
+        )));
+    }
+    let dir_ref = &dir.inner;
+    let plan = py
+        .detach(|| -> Result<PartialDecodePlan, String> {
+            let mut coords = Vec::with_capacity(expected_coords);
+            for chunk in raw.chunks_exact(8) {
+                let v = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let idx = usize::try_from(v).map_err(|_| format!("coordinate {v} exceeds usize"))?;
+                coords.push(idx);
+            }
+            plan_partial_decode(dir_ref, num_reqs, &coords).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)?;
+    Ok(PyPartialDecodePlan { inner: plan })
+}
+
+#[pyfunction]
+fn py_gather_partial_decode<'py>(
+    py: Python<'py>,
+    dir: &PyChunkDirectory,
+    plan: &PyPartialDecodePlan,
+    fetched_tiles: &Bound<'py, PySequence>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let n = fetched_tiles.len()?;
+    let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
+    for i in 0..n {
+        items.push(fetched_tiles.get_item(i)?);
+    }
+    let mut cows: Vec<Cow<'_, [u8]>> = Vec::with_capacity(n);
+    for item in &items {
+        cows.push(extract_bytes(py, item)?);
+    }
+    let slices: Vec<&[u8]> = cows.iter().map(|c| c.as_ref()).collect();
+    let dir_ref = &dir.inner;
+    let plan_ref = &plan.inner;
+    let out = py
+        .detach(|| gather_partial_decode(dir_ref, plan_ref, &slices))
+        .map_err(map_lpcodec_err)?;
+    Ok(PyBytes::new(py, &out))
+}
+
+#[pyfunction]
+fn py_decode_one_subchunk<'py>(
+    py: Python<'py>,
+    sc_bytes: &Bound<'py, PyAny>,
+    clipped: Vec<usize>,
+    dir: &PyChunkDirectory,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let raw = extract_bytes(py, sc_bytes)?;
+    let dtype = dir.inner.dtype();
+    let nodata = dir.inner.nodata();
+    let plan = dir.inner.plan();
+    let out = py
+        .detach(|| -> Result<Vec<u8>, LpcodecError> {
+            let vals = decode_one_subchunk(raw.as_ref(), &clipped, plan, dtype, nodata)?;
+            let bw = dtype.byte_width();
+            let mut bytes = Vec::with_capacity(vals.len().saturating_mul(bw));
+            for v in vals {
+                let le = v.to_le_bytes();
+                bytes.extend_from_slice(&le[..bw]);
+            }
+            Ok(bytes)
+        })
+        .map_err(map_lpcodec_err)?;
+    Ok(PyBytes::new(py, &out))
+}
+
+#[pyfunction]
+fn py_validate_dim_order(perm: Vec<usize>) -> PyResult<()> {
+    DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
+    Ok(())
+}
+
+#[pymodule]
+fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("MAGIC", PyBytes::new(py, &MAGIC))?;
+    m.add("LPCODEC_V3_NAME", LPCODEC_V3_NAME)?;
+    m.add("LPCODEC_V3_URI", LPCODEC_V3_URI)?;
+    m.add("MAX_PARTIAL_DECODE_REQS", MAX_PARTIAL_DECODE_REQS)?;
+    m.add("TruncatedInputError", py.get_type::<TruncatedInputError>())?;
+    m.add_class::<PyEncodeStats>()?;
+    m.add_class::<PyChunkDirectory>()?;
+    m.add_class::<PyPartialDecodePlan>()?;
+    m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(py_parse_chunk_directory, m)?)?;
+    m.add_function(wrap_pyfunction!(py_parse_chunk_directory_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(py_plan_partial_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gather_partial_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_one_subchunk, m)?)?;
+    m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
+    Ok(())
+}

@@ -1,0 +1,540 @@
+"""Zarr v3 `ArrayBytesCodec` + partial-decode adapter for `LPCodecD` (draft).
+
+Matches `crates/lpcodec-zarrs` metadata and semantics 1-to-1:
+- Codec name: `"lpcodec.draft"` (URI alias `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft"`).
+- Configuration keys: `effort`, `tolerance`, `nodata_mode`, `subchunk_target_elems`,
+  optional `subchunk_shape` and `dim_order`.
+- Implements `ArrayBytesCodecPartialDecodeMixin` so subset reads fetch and decode only the
+  intersecting ND sub-chunks via `lpcodec`'s Verus-verified `parse_chunk_directory_prefix`,
+  `plan_partial_decode`, and `gather_partial_decode`.
+
+Note for Zarr-Python v3 users:
+Because LPCodec is a self-compressing array-to-bytes codec, pass `compressors=None` when calling
+`zarr.create_array(..., serializer=LpcodecCodec(), compressors=None)` to avoid double-compressing
+with Zarr's default Zstd compressor (which also disables sub-chunk partial decoding).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Self
+
+import numpy as np
+from zarr.abc.codec import ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin
+from zarr.abc.store import ByteGetter, OffsetByteRequest, RangeByteRequest
+from zarr.core.array_spec import ArraySpec
+from zarr.core.buffer import Buffer, NDBuffer
+from zarr.core.common import JSON
+from zarr.core.dtype import ZDType
+from zarr.registry import register_codec
+from zarr.storage import StorePath
+
+from ._lpcodec import (
+    LPCODEC_V3_NAME,
+    LPCODEC_V3_URI,
+    MAX_PARTIAL_DECODE_REQS,
+    ChunkDirectory,
+    TruncatedInputError,
+    decode_bytes,
+    encode_bytes,
+    py_gather_partial_decode,
+    py_parse_chunk_directory_prefix,
+    py_plan_partial_decode,
+)
+from ._types import (
+    Tolerance,
+    array_to_le_bytes,
+    le_bytes_to_array,
+    lpcodec_dtype_to_numpy,
+    map_fill_value_to_nodata_args,
+    numpy_dtype_to_lpcodec,
+    validate_dim_order,
+    validate_effort,
+    validate_nodata_mode,
+    validate_subchunk_shape,
+    validate_subchunk_target_elems,
+)
+
+_ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "effort",
+        "tolerance",
+        "nodata_mode",
+        "subchunk_target_elems",
+        "subchunk_shape",
+        "dim_order",
+    }
+)
+
+_INITIAL_PREFIX_BYTES: int = 16_384
+_MAX_PREFIX_BYTES: int = 64 * 1024 * 1024
+
+
+def _zdtype_to_lpcodec(zdtype: ZDType[Any, Any]) -> str:
+    """Resolve a Zarr v3 ZDType to an LPCodec dtype string."""
+    native = zdtype.to_native_dtype()
+    return numpy_dtype_to_lpcodec(native)
+
+
+def _is_full_chunk_selection(selection: Any, chunk_shape: tuple[int, ...]) -> bool:
+    """Return True iff `selection` selects every element of `chunk_shape` in canonical order."""
+    ndim = len(chunk_shape)
+    if ndim == 0:
+        return selection == () or selection == (slice(None),) or selection is Ellipsis
+    if not isinstance(selection, tuple):
+        if selection is Ellipsis:
+            return True
+        if ndim == 1 and isinstance(selection, slice):
+            return selection.indices(chunk_shape[0]) == (0, chunk_shape[0], 1)
+        return False
+    if len(selection) != ndim:
+        return False
+    for sel, dim_len in zip(selection, chunk_shape, strict=True):
+        if not isinstance(sel, slice):
+            return False
+        if sel.indices(dim_len) != (0, dim_len, 1):
+            return False
+    return True
+
+
+def _selection_to_coords_and_shape(
+    selection: Any, chunk_shape: tuple[int, ...]
+) -> tuple[np.ndarray[Any, Any], tuple[int, ...]] | None:
+    """Convert a Zarr chunk `selection` into `(coords_u64_2d, out_shape)`.
+
+    Returns `None` if `selection` uses an exotic mix not handled directly (caller falls back to
+    full-chunk decode + NumPy indexing). Never allocates a full `chunk_shape` array.
+    """
+    ndim = len(chunk_shape)
+    if not isinstance(selection, tuple):
+        selection = (selection,)
+
+    # Expand Ellipsis if present.
+    if any(s is Ellipsis for s in selection):
+        ellipsis_count = sum(1 for s in selection if s is Ellipsis)
+        if ellipsis_count > 1:
+            return None
+        idx = selection.index(Ellipsis)
+        missing = ndim - (len(selection) - 1)
+        if missing < 0:
+            return None
+        selection = selection[:idx] + (slice(None),) * missing + selection[idx + 1 :]
+
+    if len(selection) < ndim:
+        selection = selection + (slice(None),) * (ndim - len(selection))
+    elif len(selection) > ndim:
+        return None
+
+    # Case 1: Basic indexing (only slices and ints) — covers 99% of reads without intermediate grids.
+    if all(isinstance(s, (slice, int, np.integer)) and not isinstance(s, bool) for s in selection):
+        axis_coords: list[np.ndarray[Any, Any]] = []
+        out_shape_list: list[int] = []
+        for sel, dim_len in zip(selection, chunk_shape, strict=True):
+            if isinstance(sel, slice):
+                start, stop, step = sel.indices(dim_len)
+                vec = np.arange(start, stop, step, dtype=np.uint64)
+                axis_coords.append(vec)
+                out_shape_list.append(int(vec.shape[0]))
+            else:
+                iv = int(sel)
+                if iv < 0:
+                    iv += dim_len
+                if iv < 0 or iv >= dim_len:
+                    raise IndexError(f"index {sel} out of bounds for axis with size {dim_len}")
+                axis_coords.append(np.array([iv], dtype=np.uint64))
+
+        out_shape = tuple(out_shape_list)
+        total = int(np.prod(out_shape, dtype=np.int64)) if out_shape else 1
+        if total == 0:
+            return np.empty((0, ndim), dtype=np.uint64), out_shape
+
+        coords = np.empty((total, ndim), dtype=np.uint64)
+        # Fill each column via broadcast/repeat with exact C-order semantics.
+        after = total
+        for d, (sel, vec) in enumerate(zip(selection, axis_coords, strict=True)):
+            if isinstance(sel, slice):
+                k = int(vec.shape[0])
+                after //= k
+                before = total // (k * after)
+                view = coords[:, d].reshape(before, k, after)
+                view[:] = vec[None, :, None]
+            else:
+                coords[:, d] = vec[0]
+        return coords, out_shape
+
+    # Case 2: Fancy / orthogonal / coordinate / mask selections emitted by Zarr's indexers:
+    # tuple of broadcastable integer ndarrays and/or ints (already normalized by Zarr!).
+    if all(
+        (isinstance(s, (int, np.integer)) and not isinstance(s, bool))
+        or (isinstance(s, np.ndarray) and np.issubdtype(s.dtype, np.integer))
+        for s in selection
+    ):
+        norm_arrays: list[np.ndarray[Any, Any]] = []
+        for sel, dim_len in zip(selection, chunk_shape, strict=True):
+            arr = np.asarray(sel, dtype=np.int64)
+            if arr.size > 0:
+                neg = arr < 0
+                if np.any(neg):
+                    arr = np.where(neg, arr + dim_len, arr)
+                if np.any((arr < 0) | (arr >= dim_len)):
+                    raise IndexError(f"index out of bounds for axis with size {dim_len}")
+            norm_arrays.append(arr.astype(np.uint64, copy=False))
+        bcast = np.broadcast_arrays(*norm_arrays)
+        out_shape = tuple(int(s) for s in bcast[0].shape)
+        total = int(bcast[0].size)
+        if total == 0:
+            return np.empty((0, ndim), dtype=np.uint64), out_shape
+        coords = np.empty((total, ndim), dtype=np.uint64)
+        for d, a in enumerate(bcast):
+            coords[:, d] = a.reshape(-1)
+        return coords, out_shape
+
+    return None
+
+
+@dataclass(frozen=True)
+class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
+    """Zarr v3 `ArrayBytesCodec` wrapping the Verus-verified `LPCodecD` (draft) engine."""
+
+    is_fixed_size: bool = False
+
+    effort: str = "default"
+    tolerance: Tolerance = Tolerance()
+    nodata_mode: str = "fill_value"
+    subchunk_target_elems: int = 16_384
+    subchunk_shape: tuple[int, ...] | None = None
+    dim_order: tuple[int, ...] | None = None
+
+    def __init__(
+        self,
+        *,
+        effort: str = "default",
+        tolerance: Tolerance | dict[str, Any] | None = None,
+        nodata_mode: str = "fill_value",
+        subchunk_target_elems: int = 16_384,
+        subchunk_shape: Sequence[int] | None = None,
+        dim_order: Sequence[int] | None = None,
+    ) -> None:
+        eff = validate_effort(effort)
+        tol = Tolerance.from_dict(tolerance)
+        nm = validate_nodata_mode(nodata_mode)
+        target = validate_subchunk_target_elems(subchunk_target_elems)
+        sc = validate_subchunk_shape(subchunk_shape)
+        order = validate_dim_order(dim_order)
+        object.__setattr__(self, "effort", eff)
+        object.__setattr__(self, "tolerance", tol)
+        object.__setattr__(self, "nodata_mode", nm)
+        object.__setattr__(self, "subchunk_target_elems", target)
+        object.__setattr__(self, "subchunk_shape", sc)
+        object.__setattr__(self, "dim_order", order)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, JSON]) -> Self:
+        if not isinstance(data, dict):
+            raise TypeError(f"Expected dict for LpcodecCodec metadata, got {type(data).__name__}")
+        name = data.get("name")
+        if name not in (LPCODEC_V3_NAME, LPCODEC_V3_URI):
+            raise ValueError(
+                f"Expected codec name {LPCODEC_V3_NAME!r} or {LPCODEC_V3_URI!r}, got {name!r}"
+            )
+        unknown_top = set(data.keys()) - {"name", "configuration"}
+        if unknown_top:
+            raise ValueError(f"Unknown top-level codec metadata fields: {sorted(unknown_top)}")
+        cfg = data.get("configuration")
+        if cfg is None:
+            return cls()
+        if not isinstance(cfg, dict):
+            raise TypeError(
+                f"Expected dict for LpcodecCodec 'configuration', got {type(cfg).__name__}"
+            )
+        unknown_cfg = set(cfg.keys()) - _ALLOWED_CONFIG_KEYS
+        if unknown_cfg:
+            raise ValueError(
+                f"Unknown LpcodecCodec configuration fields: {sorted(unknown_cfg)}"
+            )
+        return cls(
+            effort=cfg.get("effort", "default"),  # type: ignore[arg-type]
+            tolerance=cfg.get("tolerance"),  # type: ignore[arg-type]
+            nodata_mode=cfg.get("nodata_mode", "fill_value"),  # type: ignore[arg-type]
+            subchunk_target_elems=cfg.get("subchunk_target_elems", 16_384),  # type: ignore[arg-type]
+            subchunk_shape=cfg.get("subchunk_shape"),  # type: ignore[arg-type]
+            dim_order=cfg.get("dim_order"),  # type: ignore[arg-type]
+        )
+
+    def to_dict(self) -> dict[str, JSON]:
+        cfg: dict[str, JSON] = {
+            "effort": self.effort,
+            "tolerance": self.tolerance.to_dict(),
+            "nodata_mode": self.nodata_mode,
+            "subchunk_target_elems": self.subchunk_target_elems,
+        }
+        if self.subchunk_shape is not None:
+            cfg["subchunk_shape"] = list(self.subchunk_shape)
+        if self.dim_order is not None:
+            cfg["dim_order"] = list(self.dim_order)
+        return {
+            "name": LPCODEC_V3_NAME,
+            "configuration": cfg,
+        }
+
+    def validate(
+        self,
+        *,
+        shape: tuple[int, ...],
+        dtype: ZDType[Any, Any],
+        chunk_grid: Any,
+    ) -> None:
+        _zdtype_to_lpcodec(dtype)
+        ndim = len(shape)
+        if ndim > 15:
+            raise ValueError(f"LPCodec supports at most 15 dimensions, got {ndim}")
+        if self.subchunk_shape is not None and len(self.subchunk_shape) != ndim:
+            raise ValueError(
+                f"subchunk_shape length {len(self.subchunk_shape)} != array ndim {ndim}"
+            )
+        if self.dim_order is not None and len(self.dim_order) != ndim:
+            raise ValueError(
+                f"dim_order length {len(self.dim_order)} != array ndim {ndim}"
+            )
+
+    def compute_encoded_size(self, input_byte_length: int, chunk_spec: ArraySpec) -> int:
+        raise NotImplementedError("LPCodec has variable-size encoded output")
+
+    def _encode_sync(self, chunk_array: NDBuffer, chunk_spec: ArraySpec) -> Buffer:
+        arr = np.asarray(chunk_array.as_ndarray_like())
+        le_raw, lp_dtype, shape = array_to_le_bytes(arr)
+        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
+        if lp_dtype != expected_dtype:
+            raise ValueError(
+                f"Chunk array dtype {lp_dtype!r} != chunk_spec dtype {expected_dtype!r}"
+            )
+        if shape != tuple(chunk_spec.shape):
+            raise ValueError(
+                f"Chunk array shape {shape} != chunk_spec shape {chunk_spec.shape}"
+            )
+        nodata_kind, nodata_bits = map_fill_value_to_nodata_args(
+            lp_dtype, chunk_spec.fill_value, self.nodata_mode
+        )
+        tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
+        encoded, _stats = encode_bytes(
+            le_raw,
+            lp_dtype,
+            list(shape),
+            effort=self.effort,
+            tolerance_mode=tol_mode,
+            tolerance_param_a=tol_a,
+            tolerance_param_b=tol_b,
+            tolerance_keepbits=tol_kb,
+            nodata_kind=nodata_kind,
+            nodata_bits=nodata_bits,
+            subchunk_target_elems=self.subchunk_target_elems,
+            subchunk_shape=list(self.subchunk_shape) if self.subchunk_shape is not None else None,
+            dim_order=list(self.dim_order) if self.dim_order is not None else None,
+        )
+        return chunk_spec.prototype.buffer.from_bytes(encoded)
+
+    def _decode_sync(self, chunk_bytes: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
+        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
+        expected_shape = tuple(int(s) for s in chunk_spec.shape)
+        expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+        raw_encoded = chunk_bytes.to_bytes()
+        decoded_dtype, decoded_shape, raw_le = decode_bytes(raw_encoded, expected_elems)
+        if decoded_dtype != expected_dtype:
+            raise ValueError(
+                f"lpcodec dtype mismatch: chunk has {decoded_dtype!r}, "
+                f"Zarr metadata expects {expected_dtype!r}"
+            )
+        if tuple(decoded_shape) != expected_shape:
+            raise ValueError(
+                f"lpcodec shape mismatch: chunk has {tuple(decoded_shape)}, "
+                f"Zarr metadata expects {expected_shape}"
+            )
+        target_dt = chunk_spec.dtype.to_native_dtype()
+        arr = le_bytes_to_array(raw_le, decoded_dtype, expected_shape, target_dtype=target_dt)
+        return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
+
+    async def _encode_single(self, chunk_array: NDBuffer, chunk_spec: ArraySpec) -> Buffer | None:
+        return await asyncio.to_thread(self._encode_sync, chunk_array, chunk_spec)
+
+    async def _decode_single(self, chunk_bytes: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
+        return await asyncio.to_thread(self._decode_sync, chunk_bytes, chunk_spec)
+
+    async def _fetch_directory_prefix(
+        self,
+        byte_getter: ByteGetter,
+        chunk_spec: ArraySpec,
+        expected_elems: int,
+        expected_dtype: str,
+        expected_shape: tuple[int, ...],
+    ) -> tuple[ChunkDirectory, bytes, int] | None:
+        """Fetch and parse only the LPCodecD header + sub-chunk directory via bounded prefix reads."""
+        prefix_len = _INITIAL_PREFIX_BYTES
+        while True:
+            buf = await byte_getter.get(
+                chunk_spec.prototype,
+                RangeByteRequest(0, prefix_len),
+            )
+            if buf is None:
+                return None
+            prefix = buf.to_bytes()
+            try:
+                directory = py_parse_chunk_directory_prefix(prefix, expected_elems)
+                break
+            except TruncatedInputError:
+                if len(prefix) == prefix_len and prefix_len < _MAX_PREFIX_BYTES:
+                    prefix_len = min(prefix_len * 4, _MAX_PREFIX_BYTES)
+                    continue
+                raise
+
+        if directory.dtype != expected_dtype:
+            raise ValueError(
+                f"lpcodec dtype mismatch: chunk has {directory.dtype!r}, "
+                f"expected {expected_dtype!r}"
+            )
+        if tuple(directory.shape) != expected_shape:
+            raise ValueError(
+                f"lpcodec shape mismatch: chunk has {tuple(directory.shape)}, "
+                f"expected {expected_shape}"
+            )
+        return directory, prefix, prefix_len
+
+    async def _decode_partial_single(
+        self,
+        byte_getter: ByteGetter,
+        selection: Any,
+        chunk_spec: ArraySpec,
+    ) -> NDBuffer | None:
+        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
+        expected_shape = tuple(int(s) for s in chunk_spec.shape)
+        expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+        target_dt = chunk_spec.dtype.to_native_dtype()
+
+        # Fast path: full-chunk selection -> single read + full decode (no directory overhead).
+        if _is_full_chunk_selection(selection, expected_shape):
+            buf = await byte_getter.get(chunk_spec.prototype)
+            if buf is None:
+                return None
+            return await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
+
+        coords_and_shape = _selection_to_coords_and_shape(selection, expected_shape)
+        if coords_and_shape is None:
+            # Exotic selection fallback: decode full chunk and apply NumPy indexing.
+            buf = await byte_getter.get(chunk_spec.prototype)
+            if buf is None:
+                return None
+            full = await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
+            sliced = np.asarray(full.as_ndarray_like())[selection]
+            return chunk_spec.prototype.nd_buffer.from_ndarray_like(np.ascontiguousarray(sliced))
+
+        coords, out_shape = coords_and_shape
+        num_reqs = int(coords.shape[0])
+
+        # Fall back to full decode if request exceeds planner cap (still preserves exact semantics).
+        if num_reqs > MAX_PARTIAL_DECODE_REQS:
+            buf = await byte_getter.get(chunk_spec.prototype)
+            if buf is None:
+                return None
+            full = await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
+            sliced = np.asarray(full.as_ndarray_like())[selection]
+            return chunk_spec.prototype.nd_buffer.from_ndarray_like(np.ascontiguousarray(sliced))
+
+        dir_res = await self._fetch_directory_prefix(
+            byte_getter, chunk_spec, expected_elems, expected_dtype, expected_shape
+        )
+        if dir_res is None:
+            return None
+        directory, prefix, prefix_len = dir_res
+
+        if num_reqs == 0:
+            empty = np.empty(out_shape, dtype=target_dt)
+            return chunk_spec.prototype.nd_buffer.from_ndarray_like(empty)
+
+        coords_le = np.ascontiguousarray(coords, dtype="<u8")
+        plan = await asyncio.to_thread(
+            py_plan_partial_decode, directory, num_reqs, coords_le.tobytes()
+        )
+        ranges = plan.tile_byte_ranges
+
+        # Satisfy any sub-chunks already captured inside the initial prefix window directly,
+        # and fetch only the remaining intersecting sub-chunks from storage!
+        prefix_is_whole_chunk = len(prefix) < prefix_len
+        fetched_tiles: list[bytes | None] = [None] * len(ranges)
+        missing_indices: list[int] = []
+        missing_requests: list[RangeByteRequest | OffsetByteRequest] = []
+
+        for idx, (off, length) in enumerate(ranges):
+            if length is None:
+                if prefix_is_whole_chunk and off <= len(prefix):
+                    fetched_tiles[idx] = prefix[off:]
+                else:
+                    missing_indices.append(idx)
+                    missing_requests.append(OffsetByteRequest(off))
+            else:
+                end = off + length
+                if end <= len(prefix):
+                    fetched_tiles[idx] = prefix[off:end]
+                else:
+                    missing_indices.append(idx)
+                    missing_requests.append(RangeByteRequest(off, end))
+
+        if missing_indices:
+            can_coalesce = isinstance(byte_getter, StorePath) and all(
+                isinstance(r, RangeByteRequest) for r in missing_requests
+            )
+            if can_coalesce:
+                assert isinstance(byte_getter, StorePath)
+                range_reqs: list[RangeByteRequest] = [
+                    r for r in missing_requests if isinstance(r, RangeByteRequest)
+                ]
+                try:
+                    async for group in byte_getter.store.get_ranges(
+                        byte_getter.path,
+                        range_reqs,
+                        prototype=chunk_spec.prototype,
+                        max_gap_bytes=chunk_spec.config.sharding_coalesce_max_gap_bytes,
+                        max_coalesced_bytes=chunk_spec.config.sharding_coalesce_max_bytes,
+                    ):
+                        for req_pos, buf in group:
+                            if buf is None:
+                                return None
+                            fetched_tiles[missing_indices[req_pos]] = buf.to_bytes()
+                except BaseExceptionGroup as eg:
+                    _, rest = eg.split(FileNotFoundError)
+                    if rest is not None:
+                        raise rest from None
+                    return None
+            else:
+                results = await asyncio.gather(
+                    *(
+                        byte_getter.get(chunk_spec.prototype, req)
+                        for req in missing_requests
+                    )
+                )
+                for req_pos, buf in enumerate(results):
+                    if buf is None:
+                        return None
+                    fetched_tiles[missing_indices[req_pos]] = buf.to_bytes()
+
+        if any(t is None for t in fetched_tiles):
+            return None
+        tile_bytes_list: list[bytes] = [t for t in fetched_tiles if t is not None]
+
+        out_le = await asyncio.to_thread(
+            py_gather_partial_decode, directory, plan, tile_bytes_list
+        )
+        arr = le_bytes_to_array(out_le, expected_dtype, out_shape, target_dtype=target_dt)
+        return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
+
+
+# Register immediately on import in addition to pyproject.toml entry points so interactive
+# imports work even without package metadata reload.
+register_codec(LPCODEC_V3_NAME, LpcodecCodec)
+register_codec(LPCODEC_V3_URI, LpcodecCodec)
+
+__all__ = [
+    "LPCODEC_V3_NAME",
+    "LPCODEC_V3_URI",
+    "LpcodecCodec",
+]

@@ -213,6 +213,17 @@
       "data_sha256": "1f2f49bac27b907aaf5cbe2dc12f432695223b0b062a9c88143ebd69d55cfd9d",
       "npy_sha256": "883354dce50f51d3654afbc11c461686396b8e6fb92ffad266fbfaaf89ff1f7c"
     },
+    "mri_kspace_complex_3d": {
+      "group": "complex_mri",
+      "shape": [
+        8,
+        320,
+        256
+      ],
+      "dtype": "complex128",
+      "data_sha256": "a4989dc65918e58a40b103dd583cc5e28d988d62af7a4fe0dc8f70fe8d21147d",
+      "npy_sha256": "da482a6df6351072438a28b2201f64f63a1668756b08a16052cf4dd3d6491153"
+    },
     "noaa_ssh_sla_3d": {
       "group": "noaa_ssh",
       "shape": [
@@ -246,6 +257,17 @@
       "dtype": "int16",
       "data_sha256": "6c5780b9a125e8f1b92f2cb4a6826e8b6d5b60af6f43819d39c2938ef477e6b2",
       "npy_sha256": "3af5d4d4f8e167fab8eb2e34b50cbbfe48d06837b841ea7ea2192c4123632541"
+    },
+    "openneuro_mri_t2star_complex_3d": {
+      "group": "complex_mri",
+      "shape": [
+        28,
+        256,
+        256
+      ],
+      "dtype": "complex64",
+      "data_sha256": "ea2c44ddb2775f690dec253ddba508fbfb6e7c2141787f17bf147252ba544362",
+      "npy_sha256": "fe47418658237343c3644abb6bc4f27dcda8af289d0aa7500564e0d50882a98e"
     },
     "sentinel1_rtc_4d": {
       "group": "sentinel1_rtc",
@@ -324,6 +346,16 @@
       "dtype": "float32",
       "data_sha256": "1f81bf0292da65e703eb001b58fcb4f3ebc5dc646d7ed4279b1fe00144efce28",
       "npy_sha256": "81df9261e6742d1a2db3050e83b87c1f1894778d42efac4a06423e1796c9a4cf"
+    },
+    "umbra_sar_slc_2d": {
+      "group": "umbra_sar_slc",
+      "shape": [
+        512,
+        1024
+      ],
+      "dtype": "complex64",
+      "data_sha256": "0cfb98d0edecd24d82b85839369ee4dc6807fe87184452cd73179cee30a9a49b",
+      "npy_sha256": "c5e699df69c0ae69ddb9e07ea42e4acf8242a4373063a6499511608f5efb938d"
     },
     "wb2_ifs_ens_5d": {
       "group": "wb2_ifs_ens",

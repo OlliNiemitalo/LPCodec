@@ -49,3 +49,34 @@ jobs:
 
       - name: Run legacy C++ baseline tests
         run: make test
+
+  python-zarr-interop:
+    name: Python, numcodecs, Zarr v3 & Rust zarrs Interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          toolchain: stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python build and test dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin numpy zarr numcodecs ml-dtypes pytest
+
+      - name: Run Clippy on Python bindings
+        run: cargo clippy --manifest-path crates/lpcodec-py/Cargo.toml --no-deps -- -D warnings
+
+      - name: Build and install lpcodec Python package
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path crates/lpcodec-py/Cargo.toml
+
+      - name: Run Python, Zarr v3, numcodecs, and Rust zarrs interop tests
+        run: .venv/bin/pytest -v crates/lpcodec-py/tests
