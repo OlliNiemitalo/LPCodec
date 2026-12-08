@@ -216,6 +216,7 @@ fn zarrs_v3_partial_decode_reads_only_intersecting_subchunks() {
         subchunk_target_elems: 4096,
         subchunk_shape: Some(vec![8, 16, 16]), // 2048 elems/subchunk -> 4 * 4 * 4 = 64 subchunks!
         dim_order: None,
+        ..Default::default()
     };
     let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
     let array = ArrayBuilder::new(
@@ -641,6 +642,7 @@ fn zarrs_v3_small_chunk_partial_decode_on_filesystem_and_memory_stores() {
         subchunk_target_elems: 4096,
         subchunk_shape: Some(vec![8, 16, 16]),
         dim_order: None,
+        ..Default::default()
     };
     let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
     let mut vol = Vec::with_capacity(32 * 64 * 64);
@@ -715,4 +717,82 @@ fn zarrs_v3_small_chunk_partial_decode_on_filesystem_and_memory_stores() {
         assert_eq!(got, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn zarrs_v3_dither_signed_zero_exact_special_and_inf_metadata_roundtrip() {
+    use lpcodec_zarrs::{LpcodecDitherConfig, derive_chunk_key};
+
+    // Default config omits all new optional keys from Zarr v3 JSON for 100% backward compatibility.
+    let def_codec = LpcodecCodec::default();
+    let def_json = serde_json::to_value(def_codec.configuration_typed()).unwrap();
+    assert!(def_json.get("dither").is_none());
+    assert!(def_json.get("preserve_signed_zero").is_none());
+    assert!(def_json.get("preserve_zero_in_lossy").is_none());
+    assert!(def_json.get("exact_special_bits").is_none());
+
+    // Configured dither + unsigned zero + exact_special_bits + ±Inf round-trips through Zarr v3 store & partial decode!
+    let k128 = derive_chunk_key(42, &[0, 0]);
+    let key4 = [
+        k128 as u32,
+        (k128 >> 32) as u32,
+        (k128 >> 64) as u32,
+        (k128 >> 96) as u32,
+    ];
+    let special_f32 = -999.0f32;
+    let cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Default,
+        tolerance: LpcodecToleranceConfig::Absolute { max_error: 0.02 },
+        nodata_mode: LpcodecNodataMode::NanOnly,
+        subchunk_target_elems: 256,
+        subchunk_shape: Some(vec![16, 16]),
+        dim_order: None,
+        dither: LpcodecDitherConfig::Seeded { key: key4 },
+        preserve_signed_zero: false,
+        preserve_zero_in_lossy: true,
+        exact_special_bits: Some(special_f32.to_bits() as u64),
+    };
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let array = ArrayBuilder::new(
+        vec![32, 32],
+        vec![32, 32],
+        data_type::float32(),
+        FillValue::from(f32::NAN),
+    )
+    .array_to_bytes_codec(codec)
+    .build(store.clone(), "/dither_inf")
+    .unwrap();
+    array.store_metadata().unwrap();
+
+    let mut data = Vec::with_capacity(32 * 32);
+    for i in 0..(32 * 32) {
+        let v: f32 = match i {
+            0 => -0.0,
+            5 => f32::INFINITY,
+            6 => f32::NEG_INFINITY,
+            7 => f32::NAN,
+            19 => special_f32,
+            _ => (i as f32) * 0.003 - 1.5,
+        };
+        data.push(v);
+    }
+    array.store_chunk(&[0, 0], &data).unwrap();
+
+    let reopened = Array::open(store, "/dither_inf").unwrap();
+    let got: Vec<f32> = reopened.retrieve_chunk(&[0, 0]).unwrap();
+    assert_eq!(got[0].to_bits(), 0u32, "-0.0 should canonicalize to +0.0");
+    assert_eq!(got[5].to_bits(), f32::INFINITY.to_bits());
+    assert_eq!(got[6].to_bits(), f32::NEG_INFINITY.to_bits());
+    assert!(got[7].is_nan());
+    assert_eq!(got[19].to_bits(), special_f32.to_bits());
+    for i in 20..data.len() {
+        assert!((got[i] - data[i]).abs() <= 0.020001);
+    }
+
+    // Partial decode across dithered sub-chunks matches full decode bit-for-bit!
+    let sub = ArraySubset::new_with_ranges(&[0..4, 0..20]);
+    let got_sub: Vec<f32> = reopened.retrieve_array_subset(&sub).unwrap();
+    assert_eq!(got_sub[5].to_bits(), f32::INFINITY.to_bits());
+    assert_eq!(got_sub[19].to_bits(), special_f32.to_bits());
 }

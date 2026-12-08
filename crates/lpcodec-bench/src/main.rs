@@ -1,4 +1,6 @@
 mod baselines;
+mod dither;
+mod dither_rng_boundary;
 mod npy;
 
 use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
@@ -19,19 +21,19 @@ struct Manifest {
 }
 
 #[derive(Debug, Deserialize)]
-struct DatasetEntry {
-    name: String,
-    file: String,
-    ndim: usize,
+pub(crate) struct DatasetEntry {
+    pub(crate) name: String,
+    pub(crate) file: String,
+    pub(crate) ndim: usize,
     #[allow(dead_code)]
-    shape: Vec<usize>,
-    axes: Vec<String>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) axes: Vec<String>,
     #[allow(dead_code)]
-    dtype: String,
-    nodata: serde_json::Value,
-    nodata_fraction: f64,
-    valid_min: Option<f64>,
-    valid_max: Option<f64>,
+    pub(crate) dtype: String,
+    pub(crate) nodata: serde_json::Value,
+    pub(crate) nodata_fraction: f64,
+    pub(crate) valid_min: Option<f64>,
+    pub(crate) valid_max: Option<f64>,
     #[allow(dead_code)]
     domain: String,
 }
@@ -67,10 +69,10 @@ impl DatasetEntry {
     }
 }
 
-struct LoadedDataset {
-    meta: DatasetEntry,
-    arr: NpyArray,
-    nodata: NodataValue,
+pub(crate) struct LoadedDataset {
+    pub(crate) meta: DatasetEntry,
+    pub(crate) arr: NpyArray,
+    pub(crate) nodata: NodataValue,
 }
 
 fn load_datasets(
@@ -784,11 +786,11 @@ fn run_kalman_ablation(datasets: &[LoadedDataset]) {
     );
 }
 
-fn to_prod_dtype(d: Dtype) -> lpcodec::Dtype {
+pub(crate) fn to_prod_dtype(d: Dtype) -> lpcodec::Dtype {
     lpcodec::Dtype::from_id(d.to_id()).expect("matching dtype id")
 }
 
-fn to_prod_nodata(nd: NodataValue) -> lpcodec::NodataValue {
+pub(crate) fn to_prod_nodata(nd: NodataValue) -> lpcodec::NodataValue {
     match nd {
         NodataValue::None => lpcodec::NodataValue::None,
         NodataValue::Bits(b) => lpcodec::NodataValue::Bits(b),
@@ -2253,7 +2255,8 @@ fn verify_and_time_tolerance(
                 max_error
             );
         }
-        lpcodec::Tolerance::Relative { keepbits } => {
+        lpcodec::Tolerance::Relative { keepbits }
+        | lpcodec::Tolerance::RelativeUnsignedZero { keepbits } => {
             let bound = 2.0_f64.powi(-(keepbits as i32) - 1) * (1.0 + 1e-6);
             assert!(
                 max_rel_err <= bound,
@@ -2263,7 +2266,7 @@ fn verify_and_time_tolerance(
                 bound
             );
         }
-        lpcodec::Tolerance::Lossless => {}
+        lpcodec::Tolerance::Lossless | lpcodec::Tolerance::LosslessUnsignedZero => {}
     }
 
     let rmse = if n_valid > 0 {
@@ -2276,7 +2279,7 @@ fn verify_and_time_tolerance(
 
 /// Primary-source physical noise-floor calibration for each dataset:
 /// returns `(regime_label, conservative_tol_0.5sigma, moderate_tol_1.0sigma)`.
-fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::Tolerance, lpcodec::Tolerance) {
+pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::Tolerance, lpcodec::Tolerance) {
     use lpcodec::Tolerance;
     match name {
         // Categorical / already noise-matched / already bit-groomed: keep Lossless at 0.5σ!
@@ -3208,7 +3211,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcodec-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|complex|signmag] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcodec-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -3259,6 +3262,8 @@ fn main() {
         "pareto" => run_pareto_sweep(&datasets),
         "efforts" => run_efforts_matrix(&datasets),
         "tolerance" => run_tolerance_benchmark(&datasets),
+        "dither" => dither::run_dither_benchmark(&datasets),
+        "dither-rng" => dither_rng_boundary::run_dither_rng_and_boundary_study(&datasets),
         "complex" => run_complex_benchmark(&datasets),
         "signmag" => run_signmag_corpus_ablation(&datasets),
         "all" => {

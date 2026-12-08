@@ -422,6 +422,28 @@ fn lpcodecd_golden_wire_compatibility() {
     )
     .unwrap();
     assert_eq!(dec_raw_sc, &[0x1234u64, 0x5678u64]);
+
+    // 8. Dithered sub-chunk mode (`0xA6` `SC_TAG_DITHERED` + Threefry-4x32-12 header + core payload).
+    let dith_in: [i16; 8] = [0, 10, 20, 30, 40, 50, 60, 70];
+    let dith_in_bytes: Vec<u8> = dith_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cfg_dith_golden = lpcodec::EncodeConfig {
+        tolerance: lpcodec::Tolerance::Absolute { max_error: 2.0 },
+        dither: lpcodec::DitherMode::Seeded([0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]),
+        ..lpcodec::EncodeConfig::default()
+    };
+    // Small 8-element `I16` array has `1 + 16 = 17` raw bytes (< 36-byte dither header -> raw fallback on dithered values);
+    // 64-element `I16` array (`129` raw bytes) emits `0xA6` (`SC_TAG_DITHERED`) directly:
+    let dith_in64: Vec<u8> = (0..64i16).flat_map(|i| (i * 5).to_le_bytes()).collect();
+    let (enc_dith64, _) =
+        lpcodec::encode_array(&dith_in64, Dtype::I16, &[64], &cfg_dith_golden).unwrap();
+    let dir_d64 = parse_chunk_directory(&enc_dith64, 64).unwrap();
+    let sc_d64 = &enc_dith64[dir_d64.data_offset()..];
+    assert_eq!(sc_d64[0], 0xA6, "expected SC_TAG_DITHERED (0xA6)");
+    assert_eq!(sc_d64[1], 0, "expected DITHER_KIND_INT_ABS (0)");
+    let dec_d64 = decode_array(&enc_dith64, 64).unwrap();
+    assert_eq!(dec_d64.dtype, Dtype::I16);
+    assert_eq!(dec_d64.shape, &[64]);
+    let _ = dith_in_bytes;
 }
 
 #[test]
@@ -438,6 +460,7 @@ fn tcb_and_verification_loophole_audit() {
         ("lp_encode.rs", "choose_subchunk_shape_hint"),
         ("lp_encode.rs", "choose_order_plan_hint"),
         ("lp_encode.rs", "float_abs_decimal_hint"),
+        ("dither.rs", "auto_dither_key_hint"),
     ]
     .into_iter()
     .collect();
@@ -445,6 +468,7 @@ fn tcb_and_verification_loophole_audit() {
     let public_api_files: BTreeSet<&'static str> = [
         "lib.rs",
         "decoder.rs",
+        "dither.rs",
         "dtype.rs",
         "error.rs",
         "nd.rs",

@@ -19,6 +19,7 @@ from ._lpcodec import (
     decode_bytes,
     encode_bytes,
     py_decode_one_subchunk,
+    py_derive_chunk_key,
     py_gather_partial_decode,
     py_parse_chunk_directory,
     py_parse_chunk_directory_prefix,
@@ -26,15 +27,28 @@ from ._lpcodec import (
 )
 from ._types import (
     SUPPORTED_DTYPES,
+    Dither,
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
+    resolve_exact_special_bits,
     scalar_to_nodata_args,
+    validate_bool_flag,
     validate_dim_order,
     validate_effort,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
 )
+
+
+def derive_chunk_key(dataset_seed: int, chunk_coords: Sequence[int]) -> int:
+    """Derive a deterministic 128-bit Zarr chunk dither key from `(dataset_seed, chunk_coords)`."""
+    if isinstance(dataset_seed, bool) or not isinstance(dataset_seed, int) or dataset_seed < 0 or dataset_seed >= (1 << 128):
+        raise ValueError(f"dataset_seed must be an integer in 0..2^128, got {dataset_seed!r}")
+    coords = [int(c) for c in chunk_coords]
+    if any(isinstance(c, bool) or c < 0 or c > 0xFFFF_FFFF_FFFF_FFFF for c in chunk_coords):
+        raise ValueError(f"chunk_coords entries must be integers in 0..=2^64-1, got {chunk_coords!r}")
+    return py_derive_chunk_key(dataset_seed, coords)
 
 
 def encode_with_stats(
@@ -46,17 +60,27 @@ def encode_with_stats(
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
     dim_order: Sequence[int] | None = None,
+    dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
+    preserve_signed_zero: bool = True,
+    preserve_zero_in_lossy: bool = True,
+    exact_value: Any = None,
+    exact_special_bits: int | None = None,
 ) -> tuple[bytes, EncodeStats]:
     """Encode an ND NumPy array into a self-describing `LPCodecD` chunk plus `EncodeStats`."""
     arr = np.asarray(array)
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
     eff = validate_effort(effort)
     tol = Tolerance.from_dict(tolerance)
+    dith = Dither.coerce(dither)
+    psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
+    pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
+    spec_bits = resolve_exact_special_bits(lp_dtype, exact_value, exact_special_bits)
     target = validate_subchunk_target_elems(subchunk_target_elems)
     sc = validate_subchunk_shape(subchunk_shape)
     order = validate_dim_order(dim_order)
     nodata_kind, nodata_bits = scalar_to_nodata_args(lp_dtype, nodata)
     tol_mode, tol_a, tol_b, tol_kb = tol.to_rust_args()
+    dith_mode, dith_key = dith.to_rust_args()
     return encode_bytes(
         le_raw,
         lp_dtype,
@@ -71,6 +95,11 @@ def encode_with_stats(
         subchunk_target_elems=target,
         subchunk_shape=list(sc) if sc is not None else None,
         dim_order=list(order) if order is not None else None,
+        dither_mode=dith_mode,
+        dither_key=dith_key,
+        preserve_signed_zero=psz,
+        preserve_zero_in_lossy=pzl,
+        exact_special_bits=spec_bits,
     )
 
 
@@ -83,6 +112,11 @@ def encode(
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
     dim_order: Sequence[int] | None = None,
+    dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
+    preserve_signed_zero: bool = True,
+    preserve_zero_in_lossy: bool = True,
+    exact_value: Any = None,
+    exact_special_bits: int | None = None,
 ) -> bytes:
     """Encode an ND NumPy array into a self-describing `LPCodecD` chunk."""
     encoded, _stats = encode_with_stats(
@@ -93,6 +127,11 @@ def encode(
         subchunk_target_elems=subchunk_target_elems,
         subchunk_shape=subchunk_shape,
         dim_order=dim_order,
+        dither=dither,
+        preserve_signed_zero=preserve_signed_zero,
+        preserve_zero_in_lossy=preserve_zero_in_lossy,
+        exact_value=exact_value,
+        exact_special_bits=exact_special_bits,
     )
     return encoded
 
@@ -168,6 +207,7 @@ def decode_one_subchunk(
 
 __all__ = [
     "ChunkDirectory",
+    "Dither",
     "EncodeStats",
     "LPCODEC_V3_NAME",
     "LPCODEC_V3_URI",
@@ -179,6 +219,7 @@ __all__ = [
     "TruncatedInputError",
     "decode",
     "decode_one_subchunk",
+    "derive_chunk_key",
     "encode",
     "encode_with_stats",
     "gather_partial_decode",

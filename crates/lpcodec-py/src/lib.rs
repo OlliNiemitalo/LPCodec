@@ -5,9 +5,9 @@
 use std::borrow::Cow;
 
 use lpcodec::{
-    ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, EncodeStats, LpcodecError, MAGIC,
-    MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
-    decode_array, decode_one_subchunk, encode_array, gather_partial_decode,
+    ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, EncodeStats, LpcodecError,
+    MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
+    decode_array, decode_one_subchunk, derive_chunk_key, encode_array, gather_partial_decode,
     parse_chunk_directory, parse_chunk_directory_prefix, plan_partial_decode,
 };
 use pyo3::buffer::PyBuffer;
@@ -142,6 +142,27 @@ fn parse_tolerance(
         }
         other => Err(PyValueError::new_err(format!(
             "invalid tolerance mode: {other:?}"
+        ))),
+    }
+}
+
+fn parse_dither(mode: &str, key: Option<[u32; 4]>) -> PyResult<DitherMode> {
+    match mode {
+        "none" => Ok(DitherMode::None),
+        "auto" => Ok(DitherMode::Auto),
+        "auto_with_relative" => Ok(DitherMode::AutoWithRelative),
+        "seeded" => {
+            let k = key.ok_or_else(|| PyValueError::new_err("seeded dither requires 4-word key"))?;
+            Ok(DitherMode::Seeded(k))
+        }
+        "seeded_with_relative" => {
+            let k = key.ok_or_else(|| {
+                PyValueError::new_err("seeded_with_relative dither requires 4-word key")
+            })?;
+            Ok(DitherMode::SeededWithRelative(k))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid dither mode: {other:?}"
         ))),
     }
 }
@@ -370,6 +391,11 @@ impl PyPartialDecodePlan {
     subchunk_target_elems = 16384,
     subchunk_shape = None,
     dim_order = None,
+    dither_mode = "auto",
+    dither_key = None,
+    preserve_signed_zero = true,
+    preserve_zero_in_lossy = true,
+    exact_special_bits = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_bytes<'py>(
@@ -387,15 +413,30 @@ fn encode_bytes<'py>(
     subchunk_target_elems: usize,
     subchunk_shape: Option<Vec<usize>>,
     dim_order: Option<Vec<usize>>,
+    dither_mode: &str,
+    dither_key: Option<[u32; 4]>,
+    preserve_signed_zero: bool,
+    preserve_zero_in_lossy: bool,
+    exact_special_bits: Option<u64>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
     let dt = parse_dtype(dtype)?;
     let eff = parse_effort(effort)?;
-    let tol = parse_tolerance(
+    let base_tol = parse_tolerance(
         tolerance_mode,
         tolerance_param_a,
         tolerance_param_b,
         tolerance_keepbits,
     )?;
+    let tol = if !preserve_signed_zero && dt.is_float() {
+        match base_tol {
+            Tolerance::Lossless => Tolerance::LosslessUnsignedZero,
+            Tolerance::Relative { keepbits } => Tolerance::RelativeUnsignedZero { keepbits },
+            other => other,
+        }
+    } else {
+        base_tol
+    };
+    let dither = parse_dither(dither_mode, dither_key)?;
     let nodata = parse_nodata(nodata_kind, nodata_bits, dt)?;
     if subchunk_target_elems == 0 {
         return Err(PyValueError::new_err("subchunk_target_elems must be >= 1"));
@@ -418,6 +459,10 @@ fn encode_bytes<'py>(
     let mut cfg = EncodeConfig::with_effort(eff);
     cfg.tolerance = tol;
     cfg.nodata = nodata;
+    cfg.dither = dither;
+    cfg.preserve_signed_zero = Some(preserve_signed_zero);
+    cfg.preserve_zero_in_lossy = preserve_zero_in_lossy;
+    cfg.exact_special_bits = exact_special_bits;
     cfg.subchunk_target_elems = subchunk_target_elems;
     cfg.subchunk_shape = subchunk_shape;
     if let Some(perm) = dim_order {
@@ -582,6 +627,11 @@ fn py_validate_dim_order(perm: Vec<usize>) -> PyResult<()> {
     Ok(())
 }
 
+#[pyfunction]
+fn py_derive_chunk_key(dataset_seed: u128, chunk_coords: Vec<u64>) -> u128 {
+    derive_chunk_key(dataset_seed, &chunk_coords)
+}
+
 #[pymodule]
 fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAGIC", PyBytes::new(py, &MAGIC))?;
@@ -600,5 +650,6 @@ fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gather_partial_decode, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_one_subchunk, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
+    m.add_function(wrap_pyfunction!(py_derive_chunk_key, m)?)?;
     Ok(())
 }

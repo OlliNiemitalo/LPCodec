@@ -1249,6 +1249,444 @@ fn sign_split_centered_mag_all_float_dtypes_and_specials() {
     }
 }
 
+#[test]
+fn threefry_kat_subtractive_dither_and_boundary_seam_invariants() {
+    use lpcodec::{DitherMode, derive_chunk_key, derive_subchunk_key, threefry4x32_12};
+
+    // 1. Official Random123 Threefry-4x32-12 Known-Answer Tests (Salmon et al. SC 2011).
+    assert_eq!(
+        threefry4x32_12([0, 0, 0, 0], [0, 0, 0, 0]),
+        [0xa973_28cd, 0xa9a9_5582, 0x2e34_d974, 0xfe50_811e]
+    );
+    assert_eq!(
+        threefry4x32_12([u32::MAX; 4], [u32::MAX; 4]),
+        [0x38b6_81eb, 0x8b62_116d, 0xac2f_a06f, 0x2958_7bf8]
+    );
+    assert_eq!(
+        threefry4x32_12(
+            [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+            [0xa409_3822, 0x299f_31d0, 0x082e_fa98, 0xec4e_6c89]
+        ),
+        [0x4bb9_2e3f, 0xcded_8007, 0xbdc4_20f4, 0x030a_1f3d]
+    );
+
+    // 2. Smooth 2D ramp: subtractive dithering eliminates quantization-error autocorrelation & terracing,
+    //    holds strict pointwise |x_hat - x| <= max_error, matches RPDF RMSE = Δ / sqrt(12),
+    //    and produces bit-identical output across Effort::Fast / Default / Best!
+    let (h, w) = (64usize, 64usize);
+    let n = h * w;
+    let max_error = 0.005f64; // Δ ≈ 0.01
+    let mut ramp_f32 = Vec::with_capacity(n * 4);
+    let mut orig = Vec::with_capacity(n);
+    for y in 0..h {
+        for x in 0..w {
+            let v = (1.0017 + 0.00021 * (x as f64) + 0.00013 * (y as f64)) as f32;
+            orig.push(v as f64);
+            ramp_f32.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let lag1_ac_and_zero_grad = |rec: &[f64]| -> (f64, f64, f64) {
+        let mut errs = vec![0.0f64; n];
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        for i in 0..n {
+            let e = rec[i] - orig[i];
+            assert!(
+                e.abs() <= max_error * (1.0 + 1e-7),
+                "error {e} exceeded max_error {max_error}"
+            );
+            errs[i] = e;
+            sum += e;
+            sum_sq += e * e;
+        }
+        let mean = sum / (n as f64);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        let mut zg = 0usize;
+        let mut pairs = 0usize;
+        for y in 0..h {
+            for x in 0..(w - 1) {
+                let i = y * w + x;
+                num += (errs[i] - mean) * (errs[i + 1] - mean);
+                den += (errs[i] - mean).powi(2);
+                if (rec[i + 1] - rec[i]).abs() == 0.0 {
+                    zg += 1;
+                }
+                pairs += 1;
+            }
+        }
+        (
+            num / den.max(1e-30),
+            (zg as f64) / (pairs as f64),
+            (sum_sq / (n as f64)).sqrt(),
+        )
+    };
+
+    let cfg_undith = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error },
+        dither: DitherMode::None,
+        subchunk_shape: Some(vec![32, 32]),
+        ..EncodeConfig::default()
+    };
+    let (enc_u, _) = encode_array(&ramp_f32, Dtype::F32, &[h, w], &cfg_undith).unwrap();
+    let dec_u: Vec<f64> = decode_array(&enc_u, n)
+        .unwrap()
+        .data
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+        .collect();
+    let (ac_u, zg_u, _) = lag1_ac_and_zero_grad(&dec_u);
+    assert!(ac_u > 0.5 && zg_u > 0.80, "expected strong undithered ramp artifacts: ac={ac_u}, zg={zg_u}");
+
+    let seed = [0x1234_5678, 0x9abc_def0, 0x1357_9bdf, 0x2468_ace0];
+    let mut effort_outputs = Vec::new();
+    for effort in [Effort::Fast, Effort::Default, Effort::Best] {
+        let mut cfg_d = EncodeConfig::with_effort(effort);
+        cfg_d.tolerance = Tolerance::Absolute { max_error };
+        cfg_d.dither = DitherMode::Seeded(seed);
+        cfg_d.subchunk_shape = Some(vec![32, 32]);
+        let (enc_d, _) = encode_array(&ramp_f32, Dtype::F32, &[h, w], &cfg_d).unwrap();
+        let dec_raw = decode_array(&enc_d, n).unwrap().data;
+        effort_outputs.push(dec_raw);
+    }
+    assert_eq!(effort_outputs[0], effort_outputs[1], "dither realization must be Effort-invariant");
+    assert_eq!(effort_outputs[1], effort_outputs[2], "dither realization must be Effort-invariant");
+
+    let dec_d: Vec<f64> = effort_outputs[0]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+        .collect();
+    let (ac_d, zg_d, rmse_d) = lag1_ac_and_zero_grad(&dec_d);
+    let rpdf_target = (2.0 * max_error) / 12.0f64.sqrt();
+    assert!(ac_d.abs() < 0.08, "subtractive dither must kill lag-1 error autocorrelation, got {ac_d}");
+    assert!(zg_d < 0.01, "subtractive dither must eliminate zero-gradient terracing, got {zg_d}");
+    assert!(
+        (rmse_d - rpdf_target).abs() / rpdf_target < 0.08,
+        "RMSE {rmse_d} should match single-RPDF Δ/sqrt(12) = {rpdf_target}"
+    );
+
+    // 3. Trap 1 regression: Bright star (1500.0) in tile (0, 0) must NOT create a sky-RMSE halo vs tiles (0,1)/(1,0)/(1,1).
+    let mut star_img = Vec::with_capacity(n * 4);
+    let mut star_orig = Vec::with_capacity(n);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if y == 10 && x == 10 {
+                1500.0f32
+            } else {
+                (0.0041 + 0.00003 * (x as f64) - 0.00002 * (y as f64)) as f32
+            };
+            star_orig.push(v as f64);
+            star_img.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let cfg_star = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.001 },
+        dither: DitherMode::Seeded(seed),
+        subchunk_shape: Some(vec![32, 32]),
+        ..EncodeConfig::default()
+    };
+    let (enc_star, _) = encode_array(&star_img, Dtype::F32, &[h, w], &cfg_star).unwrap();
+    let dec_star: Vec<f64> = decode_array(&enc_star, n)
+        .unwrap()
+        .data
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+        .collect();
+    let mut sq_star_tile = 0.0f64;
+    let mut cnt_star_tile = 0usize;
+    let mut sq_sky_tiles = 0.0f64;
+    let mut cnt_sky_tiles = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let err = dec_star[i] - star_orig[i];
+            assert!(err.abs() <= 0.001 * (1.0 + 1e-7));
+            if y == 10 && x == 10 {
+                continue;
+            }
+            if y < 32 && x < 32 {
+                sq_star_tile += err * err;
+                cnt_star_tile += 1;
+            } else {
+                sq_sky_tiles += err * err;
+                cnt_sky_tiles += 1;
+            }
+        }
+    }
+    let rmse_star_tile = (sq_star_tile / (cnt_star_tile as f64)).sqrt();
+    let rmse_sky_tiles = (sq_sky_tiles / (cnt_sky_tiles as f64)).sqrt();
+    let halo_ratio = rmse_star_tile / rmse_sky_tiles;
+    assert!(
+        (0.85..=1.15).contains(&halo_ratio),
+        "bright star caused subchunk sky-RMSE halo! ratio = {halo_ratio}"
+    );
+
+    // 4. Trap 2 & Trap 4: Constant non-zero chunks with DitherMode::Auto or derive_chunk_key
+    //    must maintain non-zero RPDF variance across flat & tiny remainder tiles AND stay uncorrelated across chunks!
+    let const_f32: Vec<u8> = (0..1089).flat_map(|_| (2.5f32).to_le_bytes()).collect(); // 33x33 -> 32x32 + 1x32 + 32x1 + 1x1 border tiles!
+    let cfg_c0 = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.01 },
+        dither: DitherMode::seeded_u128(derive_chunk_key(0xCAFE_BABE, &[0, 0])),
+        subchunk_shape: Some(vec![32, 32]),
+        ..EncodeConfig::default()
+    };
+    let cfg_c1 = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.01 },
+        dither: DitherMode::seeded_u128(derive_chunk_key(0xCAFE_BABE, &[0, 1])),
+        subchunk_shape: Some(vec![32, 32]),
+        ..EncodeConfig::default()
+    };
+    let (enc_c0, _) = encode_array(&const_f32, Dtype::F32, &[33, 33], &cfg_c0).unwrap();
+    let (enc_c1, _) = encode_array(&const_f32, Dtype::F32, &[33, 33], &cfg_c1).unwrap();
+    assert_ne!(enc_c0, enc_c1, "distinct chunk coordinates must produce distinct dither keys");
+    let d0: Vec<f64> = decode_array(&enc_c0, 1089)
+        .unwrap()
+        .data
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 - 2.5)
+        .collect();
+    let d1: Vec<f64> = decode_array(&enc_c1, 1089)
+        .unwrap()
+        .data
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 - 2.5)
+        .collect();
+    // Even the 1x1 corner remainder tile (last element `1088`) gets dithered!
+    assert!(d0[1088].abs() > 0.0 && d0[1088].abs() <= 0.01);
+    let cov: f64 = d0.iter().zip(&d1).map(|(a, b)| a * b).sum::<f64>();
+    let v0: f64 = d0.iter().map(|a| a * a).sum::<f64>();
+    let v1: f64 = d1.iter().map(|b| b * b).sum::<f64>();
+    let cross_corr = cov / (v0 * v1).sqrt();
+    assert!(cross_corr.abs() < 0.10, "cross-chunk dither correlation too high: {cross_corr}");
+    assert_ne!(derive_subchunk_key(seed, 0), derive_subchunk_key(seed, 1));
+
+    // 5. Integer & Relative subtractive dithering (`IntAbs` & `AutoWithRelative` / `SeededWithRelative`).
+    let mut i16_ramp = Vec::with_capacity(512 * 2);
+    for i in 0..512i16 {
+        let v = if i % 17 == 0 { 0 } else { (i - 256) * 3 };
+        i16_ramp.extend_from_slice(&v.to_le_bytes());
+    }
+    let cfg_id = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 4.0 }, // step = 9
+        dither: DitherMode::Seeded(seed),
+        ..EncodeConfig::default()
+    };
+    let (enc_id, _) = encode_array(&i16_ramp, Dtype::I16, &[32, 16], &cfg_id).unwrap();
+    let dec_id = decode_array(&enc_id, 512).unwrap();
+    for (i, c) in dec_id.data.chunks_exact(2).enumerate() {
+        let got = i16::from_le_bytes([c[0], c[1]]);
+        let exp = if (i as i16) % 17 == 0 { 0 } else { ((i as i16) - 256) * 3 };
+        if exp == 0 {
+            assert_eq!(got, 0, "exact 0 must be preserved in IntAbs dither");
+        } else {
+            assert!((got as i32 - exp as i32).abs() <= 4);
+        }
+    }
+
+    let cfg_reld = EncodeConfig {
+        tolerance: Tolerance::Relative { keepbits: 10 },
+        dither: DitherMode::SeededWithRelative(seed),
+        ..EncodeConfig::default()
+    };
+    let (enc_rd, _) = encode_array(&ramp_f32, Dtype::F32, &[h, w], &cfg_reld).unwrap();
+    let dec_rd = decode_array(&enc_rd, n).unwrap();
+    let max_rel = 1.0f64 / ((1u64 << 11) as f64 + 1.0);
+    for (i, c) in dec_rd.data.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+        let rel = (got - orig[i]).abs() / orig[i].abs();
+        assert!(rel <= max_rel * (1.0 + 1e-7), "rel error {rel} > {max_rel}");
+    }
+}
+
+#[test]
+fn signed_zero_exact_special_bits_inf_isolation_and_robust_ols() {
+    use lpcodec::DitherMode;
+
+    // 1. Float zero-sign preservation vs canonicalization (`Lossless`, `LosslessUnsignedZero`,
+    //    `Relative`, `RelativeUnsignedZero`, and `Absolute` with `preserve_signed_zero`).
+    let vals_f32: [f32; 16] = [
+        0.0, -0.0, 1.25, -2.5, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY,
+        f32::NAN, -0.0, 3.75, -0.0, 0.5, -0.5, 0.0, -0.0,
+    ];
+    let raw_f32: Vec<u8> = vals_f32.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+
+    // Lossless preserves `-0.0` bit-for-bit:
+    let (enc_ll, _) = encode_array(
+        &raw_f32,
+        Dtype::F32,
+        &[4, 4],
+        &EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            ..EncodeConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(decode_array(&enc_ll, 16).unwrap().data, raw_f32);
+
+    // LosslessUnsignedZero turns `-0.0 -> +0.0` while keeping `+Inf`, `-Inf`, `NaN`, and all finite non-zeros bit-exact:
+    let (enc_ll_uz, _) = encode_array(
+        &raw_f32,
+        Dtype::F32,
+        &[4, 4],
+        &EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: Tolerance::LosslessUnsignedZero,
+            ..EncodeConfig::default()
+        },
+    )
+    .unwrap();
+    let dec_ll_uz = decode_array(&enc_ll_uz, 16).unwrap();
+    for (i, c) in dec_ll_uz.data.chunks_exact(4).enumerate() {
+        let got_bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let orig_bits = vals_f32[i].to_bits();
+        if orig_bits == (-0.0f32).to_bits() {
+            assert_eq!(got_bits, 0u32, "expected -0.0 canonicalized to +0.0 at index {i}");
+        } else if vals_f32[i].is_nan() {
+            assert!(f32::from_bits(got_bits).is_nan());
+        } else {
+            assert_eq!(got_bits, orig_bits, "mismatch at index {i}");
+        }
+    }
+
+    // RelativeUnsignedZero canonicalizes `-0.0 -> +0.0` while Relative keeps `-0.0`:
+    let (enc_rel_sz, _) = encode_array(
+        &raw_f32,
+        Dtype::F32,
+        &[4, 4],
+        &EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: Tolerance::Relative { keepbits: 10 },
+            ..EncodeConfig::default()
+        },
+    )
+    .unwrap();
+    let dec_rel_sz = decode_array(&enc_rel_sz, 16).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(dec_rel_sz.data[4..8].try_into().unwrap()),
+        (-0.0f32).to_bits()
+    );
+
+    let (enc_rel_uz, _) = encode_array(
+        &raw_f32,
+        Dtype::F32,
+        &[4, 4],
+        &EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: Tolerance::RelativeUnsignedZero { keepbits: 10 },
+            ..EncodeConfig::default()
+        },
+    )
+    .unwrap();
+    let dec_rel_uz = decode_array(&enc_rel_uz, 16).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(dec_rel_uz.data[4..8].try_into().unwrap()),
+        0u32
+    );
+
+    // Absolute with `preserve_signed_zero = Some(true)` vs `Some(false)` (both dithered & undithered):
+    for dither in [DitherMode::None, DitherMode::Seeded([1, 2, 3, 4])] {
+        for keep_sz in [true, false] {
+            let cfg_abs = EncodeConfig {
+                nodata: NodataValue::FloatNaN,
+                tolerance: Tolerance::Absolute { max_error: 0.05 },
+                dither,
+                preserve_signed_zero: Some(keep_sz),
+                preserve_zero_in_lossy: true,
+                ..EncodeConfig::default()
+            };
+            let (enc_a, _) = encode_array(&raw_f32, Dtype::F32, &[4, 4], &cfg_abs).unwrap();
+            let dec_a = decode_array(&enc_a, 16).unwrap();
+            let got_neg0 = u32::from_le_bytes(dec_a.data[4..8].try_into().unwrap());
+            let got_pinf = u32::from_le_bytes(dec_a.data[24..28].try_into().unwrap());
+            let got_ninf = u32::from_le_bytes(dec_a.data[28..32].try_into().unwrap());
+            assert_eq!(got_pinf, f32::INFINITY.to_bits());
+            assert_eq!(got_ninf, f32::NEG_INFINITY.to_bits());
+            if keep_sz {
+                assert_eq!(got_neg0, (-0.0f32).to_bits());
+            } else {
+                assert_eq!(got_neg0, 0u32);
+            }
+        }
+    }
+
+    // 2. `exact_special_bits`: keep a non-nodata special sentinel (e.g. `-32768i16` alongside `nodata = -9999`,
+    //    or `-999.0f32` alongside `nodata = FloatNaN`) 100% bit-exact in lossy modes!
+    let mut i16_spec = Vec::with_capacity(256 * 2);
+    for i in 0..256usize {
+        let v: i16 = if i == 13 {
+            -9999
+        } else if i == 77 || i == 199 {
+            -32768
+        } else {
+            (i as i16) * 5 - 500
+        };
+        i16_spec.extend_from_slice(&v.to_le_bytes());
+    }
+    for dither in [DitherMode::None, DitherMode::Seeded([9, 8, 7, 6])] {
+        let cfg_sp = EncodeConfig {
+            nodata: NodataValue::Bits((-9999i16 as u16) as u64),
+            tolerance: Tolerance::Absolute { max_error: 6.0 },
+            dither,
+            exact_special_bits: Some((-32768i16 as u16) as u64),
+            ..EncodeConfig::default()
+        };
+        let (enc_sp, _) = encode_array(&i16_spec, Dtype::I16, &[16, 16], &cfg_sp).unwrap();
+        let dec_sp = decode_array(&enc_sp, 256).unwrap();
+        let got_77 = i16::from_le_bytes(dec_sp.data[77 * 2..77 * 2 + 2].try_into().unwrap());
+        let got_199 = i16::from_le_bytes(dec_sp.data[199 * 2..199 * 2 + 2].try_into().unwrap());
+        let got_13 = i16::from_le_bytes(dec_sp.data[13 * 2..13 * 2 + 2].try_into().unwrap());
+        assert_eq!(got_13, -9999);
+        assert_eq!(got_77, -32768);
+        assert_eq!(got_199, -32768);
+    }
+
+    // 3. `±Inf` isolation in large smooth tiles (`FloatNaN` AND `NodataValue::None`) + outlier-robust OLS:
+    //    A single `+Inf` or `-Inf` in a 64x64 smooth wave must NOT force lossless fallback in `Tolerance::Absolute`
+    //    and must preserve `+Inf` / `-Inf` bit-for-bit!
+    let mut wave_inf = Vec::with_capacity(4096 * 4);
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let v: f32 = if y == 20 && x == 20 {
+                f32::INFINITY
+            } else if y == 45 && x == 45 {
+                f32::NEG_INFINITY
+            } else {
+                (((x as f64) * 0.09).sin() + ((y as f64) * 0.07).cos()) as f32
+            };
+            wave_inf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for nd in [NodataValue::FloatNaN, NodataValue::None] {
+        for dither in [DitherMode::None, DitherMode::Seeded([5, 6, 7, 8])] {
+            let cfg_inf = EncodeConfig {
+                nodata: nd,
+                tolerance: Tolerance::Absolute { max_error: 0.01 },
+                dither,
+                ..EncodeConfig::default()
+            };
+            let (enc_inf, _) = encode_array(&wave_inf, Dtype::F32, &[64, 64], &cfg_inf).unwrap();
+            assert!(
+                enc_inf.len() < 4096,
+                "single ±Inf must not drop sub-chunk back to lossless ({} bytes, nd={nd:?}, dither={dither:?})",
+                enc_inf.len()
+            );
+            let dec_inf = decode_array(&enc_inf, 4096).unwrap();
+            let p_idx = (20 * 64 + 20) * 4;
+            let n_idx = (45 * 64 + 45) * 4;
+            assert_eq!(
+                u32::from_le_bytes(dec_inf.data[p_idx..p_idx + 4].try_into().unwrap()),
+                f32::INFINITY.to_bits()
+            );
+            assert_eq!(
+                u32::from_le_bytes(dec_inf.data[n_idx..n_idx + 4].try_into().unwrap()),
+                f32::NEG_INFINITY.to_bits()
+            );
+        }
+    }
+}
+
+
 
 
 

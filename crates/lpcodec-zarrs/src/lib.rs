@@ -18,10 +18,11 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use lpcodec::{
-    ChunkDirectory, DimPlan, Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS, NodataValue,
-    OrderStrategy, Tolerance, decode_array, encode_array, gather_partial_decode,
-    parse_chunk_directory_prefix, plan_partial_decode,
+pub use lpcodec::{
+    ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS,
+    NodataValue, OrderStrategy, Tolerance, decode_array, derive_chunk_key, derive_subchunk_key,
+    encode_array, gather_partial_decode, parse_chunk_directory_prefix, plan_partial_decode,
+    threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
@@ -140,6 +141,48 @@ fn default_subchunk_target_elems() -> usize {
     16_384
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// Pseudorandom `Threefry-4x32-12` subtractive dithering configuration in Zarr v3 JSON metadata.
+/// Uses `[u32; 4]` for seeded 128-bit keys so every element is `< 2^32 < 2^53` (100% IEEE-754 JSON-safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LpcodecDitherConfig {
+    /// Disable subtractive dithering (`DitherMode::None`).
+    None,
+    /// Default: 128-bit `Threefry-4x32-12` subtractive RPDF dithering on `Absolute` / `NoiseSigma`.
+    #[default]
+    Auto,
+    /// Enable `Auto` subtractive dithering on both `Absolute` and `Relative*` tolerances.
+    AutoWithRelative,
+    /// Deterministic 128-bit key `[u32; 4]` on `Absolute` / `NoiseSigma`.
+    Seeded { key: [u32; 4] },
+    /// Deterministic 128-bit key `[u32; 4]` on both `Absolute` and `Relative*` tolerances.
+    SeededWithRelative { key: [u32; 4] },
+}
+
+impl LpcodecDitherConfig {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn to_dither_mode(self) -> DitherMode {
+        match self {
+            Self::None => DitherMode::None,
+            Self::Auto => DitherMode::Auto,
+            Self::AutoWithRelative => DitherMode::AutoWithRelative,
+            Self::Seeded { key } => DitherMode::Seeded(key),
+            Self::SeededWithRelative { key } => DitherMode::SeededWithRelative(key),
+        }
+    }
+}
+
 /// JSON configuration for `LpcodecCodec` in Zarr v3 metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +205,18 @@ pub struct LpcodecCodecConfiguration {
     /// Optional fixed axis cascade permutation overriding automatic ordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim_order: Option<Vec<usize>>,
+    /// Pseudorandom `Threefry-4x32-12` subtractive dithering configuration (defaults to `"auto"`).
+    #[serde(default, skip_serializing_if = "LpcodecDitherConfig::is_default")]
+    pub dither: LpcodecDitherConfig,
+    /// Whether floating-point `-0.0` vs `+0.0` sign bits are preserved (default: `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub preserve_signed_zero: bool,
+    /// Whether exact `0` / `±0.0` values are kept un-dithered in float `Absolute` dither (default: `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub preserve_zero_in_lossy: bool,
+    /// Optional non-`nodata` special scalar raw bit pattern kept 100% bit-exact in lossy modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_special_bits: Option<u64>,
 }
 
 impl Default for LpcodecCodecConfiguration {
@@ -173,6 +228,10 @@ impl Default for LpcodecCodecConfiguration {
             subchunk_target_elems: default_subchunk_target_elems(),
             subchunk_shape: None,
             dim_order: None,
+            dither: LpcodecDitherConfig::Auto,
+            preserve_signed_zero: true,
+            preserve_zero_in_lossy: true,
+            exact_special_bits: None,
         }
     }
 }
@@ -234,7 +293,19 @@ impl LpcodecCodec {
         fill_value: &FillValue,
     ) -> Result<EncodeConfig, CodecError> {
         let mut cfg = EncodeConfig::with_effort(self.config.effort.into());
-        cfg.tolerance = self.tolerance;
+        cfg.tolerance = if !self.config.preserve_signed_zero && dtype.is_float() {
+            match self.tolerance {
+                Tolerance::Lossless => Tolerance::LosslessUnsignedZero,
+                Tolerance::Relative { keepbits } => Tolerance::RelativeUnsignedZero { keepbits },
+                other => other,
+            }
+        } else {
+            self.tolerance
+        };
+        cfg.dither = self.config.dither.to_dither_mode();
+        cfg.preserve_signed_zero = Some(self.config.preserve_signed_zero);
+        cfg.preserve_zero_in_lossy = self.config.preserve_zero_in_lossy;
+        cfg.exact_special_bits = self.config.exact_special_bits;
         cfg.subchunk_target_elems = self.config.subchunk_target_elems;
         cfg.subchunk_shape = self.config.subchunk_shape.clone();
         cfg.nodata = map_fill_value_to_nodata(dtype, fill_value, self.config.nodata_mode)?;

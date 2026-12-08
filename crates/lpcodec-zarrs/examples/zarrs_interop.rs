@@ -157,6 +157,7 @@ fn run_write(store_dir: &Path, expected_dir: &Path) {
             subchunk_target_elems: 4096,
             subchunk_shape: Some(vec![8, 16, 16]),
             dim_order: Some(vec![2, 1, 0]),
+            ..Default::default()
         };
         let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
         let fv = FillValue::from(-9999i16);
@@ -248,6 +249,7 @@ fn run_write(store_dir: &Path, expected_dir: &Path) {
             subchunk_target_elems: 16_384,
             subchunk_shape: None,
             dim_order: None,
+            ..Default::default()
         };
         let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
         let fv = FillValue::from(f32::NAN);

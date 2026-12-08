@@ -44,14 +44,17 @@ from ._lpcodec import (
     py_plan_partial_decode,
 )
 from ._types import (
+    Dither,
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
     lpcodec_dtype_to_numpy,
     map_fill_value_to_nodata_args,
     numpy_dtype_to_lpcodec,
+    validate_bool_flag,
     validate_dim_order,
     validate_effort,
+    validate_exact_special_bits,
     validate_nodata_mode,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
@@ -65,6 +68,10 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "subchunk_target_elems",
         "subchunk_shape",
         "dim_order",
+        "dither",
+        "preserve_signed_zero",
+        "preserve_zero_in_lossy",
+        "exact_special_bits",
     }
 )
 
@@ -206,6 +213,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
     subchunk_target_elems: int = 16_384
     subchunk_shape: tuple[int, ...] | None = None
     dim_order: tuple[int, ...] | None = None
+    dither: Dither = Dither()
+    preserve_signed_zero: bool = True
+    preserve_zero_in_lossy: bool = True
+    exact_special_bits: int | None = None
 
     def __init__(
         self,
@@ -216,6 +227,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         subchunk_target_elems: int = 16_384,
         subchunk_shape: Sequence[int] | None = None,
         dim_order: Sequence[int] | None = None,
+        dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
+        preserve_signed_zero: bool = True,
+        preserve_zero_in_lossy: bool = True,
+        exact_special_bits: int | None = None,
     ) -> None:
         eff = validate_effort(effort)
         tol = Tolerance.from_dict(tolerance)
@@ -223,12 +238,20 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         target = validate_subchunk_target_elems(subchunk_target_elems)
         sc = validate_subchunk_shape(subchunk_shape)
         order = validate_dim_order(dim_order)
+        dith = Dither.coerce(dither)
+        psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
+        pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
+        esb = validate_exact_special_bits(exact_special_bits)
         object.__setattr__(self, "effort", eff)
         object.__setattr__(self, "tolerance", tol)
         object.__setattr__(self, "nodata_mode", nm)
         object.__setattr__(self, "subchunk_target_elems", target)
         object.__setattr__(self, "subchunk_shape", sc)
         object.__setattr__(self, "dim_order", order)
+        object.__setattr__(self, "dither", dith)
+        object.__setattr__(self, "preserve_signed_zero", psz)
+        object.__setattr__(self, "preserve_zero_in_lossy", pzl)
+        object.__setattr__(self, "exact_special_bits", esb)
 
     @classmethod
     def from_dict(cls, data: dict[str, JSON]) -> Self:
@@ -261,6 +284,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             subchunk_target_elems=cfg.get("subchunk_target_elems", 16_384),  # type: ignore[arg-type]
             subchunk_shape=cfg.get("subchunk_shape"),  # type: ignore[arg-type]
             dim_order=cfg.get("dim_order"),  # type: ignore[arg-type]
+            dither=cfg.get("dither", "auto"),  # type: ignore[arg-type]
+            preserve_signed_zero=cfg.get("preserve_signed_zero", True),  # type: ignore[arg-type]
+            preserve_zero_in_lossy=cfg.get("preserve_zero_in_lossy", True),  # type: ignore[arg-type]
+            exact_special_bits=cfg.get("exact_special_bits"),  # type: ignore[arg-type]
         )
 
     def to_dict(self) -> dict[str, JSON]:
@@ -274,6 +301,14 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             cfg["subchunk_shape"] = list(self.subchunk_shape)
         if self.dim_order is not None:
             cfg["dim_order"] = list(self.dim_order)
+        if not self.dither.is_default():
+            cfg["dither"] = self.dither.to_dict()
+        if not self.preserve_signed_zero:
+            cfg["preserve_signed_zero"] = False
+        if not self.preserve_zero_in_lossy:
+            cfg["preserve_zero_in_lossy"] = False
+        if self.exact_special_bits is not None:
+            cfg["exact_special_bits"] = self.exact_special_bits
         return {
             "name": LPCODEC_V3_NAME,
             "configuration": cfg,
@@ -318,6 +353,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             lp_dtype, chunk_spec.fill_value, self.nodata_mode
         )
         tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
+        dith_mode, dith_key = self.dither.to_rust_args()
         encoded, _stats = encode_bytes(
             le_raw,
             lp_dtype,
@@ -332,6 +368,11 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             subchunk_target_elems=self.subchunk_target_elems,
             subchunk_shape=list(self.subchunk_shape) if self.subchunk_shape is not None else None,
             dim_order=list(self.dim_order) if self.dim_order is not None else None,
+            dither_mode=dith_mode,
+            dither_key=dith_key,
+            preserve_signed_zero=self.preserve_signed_zero,
+            preserve_zero_in_lossy=self.preserve_zero_in_lossy,
+            exact_special_bits=self.exact_special_bits,
         )
         return chunk_spec.prototype.buffer.from_bytes(encoded)
 

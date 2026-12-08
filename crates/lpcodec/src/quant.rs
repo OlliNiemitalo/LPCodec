@@ -13,14 +13,18 @@ use vstd::prelude::*;
 /// preserving `nodata`, `NaN` (including non-canonical payloads), and `±Inf` bit-exact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tolerance {
-    /// 100% bit-exact lossless (`decode_array(encode_array(x)) == Ok(x)`).
+    /// 100% bit-exact lossless (`decode_array(encode_array(x)) == Ok(x)`, including `-0.0` vs `+0.0`).
     Lossless,
+    /// Value-exact lossless on all elements, canonicalizing non-nodata `-0.0` to `+0.0` on float dtypes.
+    LosslessUnsignedZero,
     /// Uniform absolute maximum error `|x_hat - x| <= max_error` in stored array units.
     /// Supported on all 12 dtypes (`I8..U64`, `F16`, `BF16`, `F32`, `F64`).
     Absolute { max_error: f64 },
     /// Multiplicative / constant-SNR relative bound on floating-point arrays (`F16`/`BF16`/`F32`/`F64`):
-    /// rounds mantissas to `keepbits` bits so `|x_hat - x| <= 2^(-keepbits - 1) * |x|`.
+    /// rounds mantissas to `keepbits` bits so `|x_hat - x| <= 2^(-keepbits - 1) * |x|` (`±0.0` sign preserved).
     Relative { keepbits: u32 },
+    /// Multiplicative relative bound canonicalizing non-nodata `-0.0` to `+0.0`.
+    RelativeUnsignedZero { keepbits: u32 },
 }
 
 impl Default for Tolerance {
@@ -34,6 +38,11 @@ impl Tolerance {
     #[inline]
     pub const fn lossless() -> Self {
         Self::Lossless
+    }
+
+    #[inline]
+    pub const fn lossless_unsigned_zero() -> Self {
+        Self::LosslessUnsignedZero
     }
 
     #[inline]
@@ -64,6 +73,11 @@ impl Tolerance {
     #[inline]
     pub const fn relative_keepbits(keepbits: u32) -> Self {
         Self::Relative { keepbits }
+    }
+
+    #[inline]
+    pub const fn relative_keepbits_unsigned_zero(keepbits: u32) -> Self {
+        Self::RelativeUnsignedZero { keepbits }
     }
 
     /// Derive the minimum `keepbits` (`0..=52`, or `Tolerance::Lossless` when stricter than
@@ -2708,6 +2722,330 @@ pub(crate) fn float_abs_error_check_exec(
         }
         ok
     }
+}
+
+/// Pure-integer spec canonicalizing `-0.0` to `+0.0` (`0u64`) on floating-point dtypes while
+/// leaving all non-zero, `NaN`, `±Inf`, and integer bit patterns untouched.
+pub open spec fn canonicalize_float_zero_raw_spec(dtype: Dtype, raw: u64) -> u64 {
+    if dtype.is_float_spec() && float_is_zero_spec(dtype, raw) {
+        0u64
+    } else {
+        raw & dtype.width_mask_spec()
+    }
+}
+
+/// Verified FPU-free canonicalization of `-0.0` -> `+0.0` on one width-masked scalar word.
+#[inline]
+pub fn canonicalize_float_zero_raw(dtype: Dtype, raw: u64) -> (res: u64)
+    ensures
+        res == canonicalize_float_zero_raw_spec(dtype, raw),
+        (res & dtype.width_mask_spec()) == res,
+        dtype.is_float_spec() && float_is_finite_spec(dtype, raw) ==> (
+            float_is_finite_spec(dtype, res)
+            && float_scaled_int_spec(dtype, res) == float_scaled_int_spec(dtype, raw)
+        ),
+        dtype.is_float_spec() && !float_is_finite_spec(dtype, raw) ==> res == (raw & dtype.width_mask_spec()),
+{
+    let wm = dtype.width_mask();
+    let r = raw & wm;
+    if !dtype.is_float() {
+        proof {
+            assert(((raw & wm) & wm) == (raw & wm)) by (bit_vector);
+        }
+        return r;
+    }
+    let mag_mask: u64 = match dtype {
+        Dtype::F16 | Dtype::BF16 => 0x7FFFu64,
+        Dtype::F32 => 0x7FFF_FFFFu64,
+        _ => 0x7FFF_FFFF_FFFF_FFFFu64,
+    };
+    if (r & mag_mask) == 0 {
+        proof {
+            let m = float_mant_bits_spec(dtype);
+            let em = float_exp_mask_spec(dtype);
+            let mm = float_mant_mask_spec(dtype);
+            assert((((r & mag_mask) == 0u64) <==> ((((raw >> m) & em) == 0u64) && ((raw & mm) == 0u64)))
+                && (0u64 & wm) == 0u64
+                && ((0u64 >> m) & em) == 0u64
+                && (0u64 & mm) == 0u64)
+                by (bit_vector)
+                requires r == (raw & wm),
+                         (wm == 0xFFFFu64 && mag_mask == 0x7FFFu64 && m == 10u32 && em == 0x1Fu64 && mm == 0x3FFu64)
+                         || (wm == 0xFFFFu64 && mag_mask == 0x7FFFu64 && m == 7u32 && em == 0xFFu64 && mm == 0x7Fu64)
+                         || (wm == 0xFFFF_FFFFu64 && mag_mask == 0x7FFF_FFFFu64 && m == 23u32 && em == 0xFFu64 && mm == 0x7F_FFFFu64)
+                         || (wm == 0xFFFF_FFFF_FFFF_FFFFu64 && mag_mask == 0x7FFF_FFFF_FFFF_FFFFu64 && m == 52u32 && em == 0x7FFu64 && mm == 0x000F_FFFF_FFFF_FFFFu64);
+            assert(float_exp_spec(dtype, raw) == 0u64 && float_mant_spec(dtype, raw) == 0u64);
+            assert(float_exp_spec(dtype, 0u64) == 0u64 && float_mant_spec(dtype, 0u64) == 0u64);
+            assert(float_exp_mask_spec(dtype) >= 1u64);
+            let (_, s0, sh0) = float_dyadic_shifted_spec(dtype, raw);
+            let (_, s1, sh1) = float_dyadic_shifted_spec(dtype, 0u64);
+            assert(s0 == 0nat && s1 == 0nat);
+            assert(0nat * vstd::arithmetic::power2::pow2(sh0) == 0nat) by (nonlinear_arith);
+            assert(0nat * vstd::arithmetic::power2::pow2(sh1) == 0nat) by (nonlinear_arith);
+        }
+        0
+    } else {
+        proof {
+            let m = float_mant_bits_spec(dtype);
+            let em = float_exp_mask_spec(dtype);
+            let mm = float_mant_mask_spec(dtype);
+            let w = dtype.bit_width_spec();
+            assert(((raw & wm) & wm) == (raw & wm)
+                && (((r & mag_mask) != 0u64) <==> !((((raw >> m) & em) == 0u64) && ((raw & mm) == 0u64)))
+                && (((r >> m) & em) == ((raw >> m) & em))
+                && ((r & mm) == (raw & mm))
+                && ((r & (1u64 << sub(w, 1u32))) == (raw & (1u64 << sub(w, 1u32)))))
+                by (bit_vector)
+                requires r == (raw & wm),
+                         (w == 16u32 && wm == 0xFFFFu64 && mag_mask == 0x7FFFu64 && m == 10u32 && em == 0x1Fu64 && mm == 0x3FFu64)
+                         || (w == 16u32 && wm == 0xFFFFu64 && mag_mask == 0x7FFFu64 && m == 7u32 && em == 0xFFu64 && mm == 0x7Fu64)
+                         || (w == 32u32 && wm == 0xFFFF_FFFFu64 && mag_mask == 0x7FFF_FFFFu64 && m == 23u32 && em == 0xFFu64 && mm == 0x7F_FFFFu64)
+                         || (w == 64u32 && wm == 0xFFFF_FFFF_FFFF_FFFFu64 && mag_mask == 0x7FFF_FFFF_FFFF_FFFFu64 && m == 52u32 && em == 0x7FFu64 && mm == 0x000F_FFFF_FFFF_FFFFu64);
+        }
+        r
+    }
+}
+
+/// Canonicalize non-nodata `-0.0` to `+0.0` across a C-contiguous byte buffer (no-op on integer dtypes).
+pub fn canonicalize_float_zeros_buffer(
+    data: &[u8],
+    dtype: Dtype,
+    nodata: NodataValue,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    ensures
+        match res {
+            Ok(out) => {
+                out@.len() == data@.len()
+                && data@.len() % (dtype.byte_width_spec() as nat) == 0
+                && ({
+                    let bw = dtype.byte_width_spec() as int;
+                    let n = data@.len() / (bw as nat);
+                    forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, dtype, i * bw)]
+                        0 <= i < n ==> ({
+                            let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                            let r1 = crate::dtype::le_bytes_to_u64_spec(out@, dtype, i * bw);
+                            r1 == (if nodata.is_nodata_raw_spec(dtype, r0) {
+                                r0
+                            } else {
+                                canonicalize_float_zero_raw_spec(dtype, r0)
+                            })
+                        })
+                })
+            }
+            Err(_) => data@.len() % (dtype.byte_width_spec() as nat) != 0,
+        },
+{
+    let bw = dtype.byte_width();
+    if data.len() % bw != 0 {
+        let q_len = data.len() / bw;
+        proof {
+            assert(q_len * bw <= data@.len()) by (nonlinear_arith)
+                requires bw >= 1, q_len == data@.len() / (bw as nat);
+        }
+        return Err(LpcodecError::ShapeMismatch {
+            expected: q_len * bw,
+            actual: data.len(),
+        });
+    }
+    let n = data.len() / bw;
+    proof {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(data@.len() as int, bw as int);
+        assert(data@.len() == (n as nat) * (bw as nat)) by (nonlinear_arith)
+            requires data@.len() as int == (bw as int) * (n as int) + ((data@.len() % (bw as nat)) as int),
+                     data@.len() % (bw as nat) == 0;
+    }
+    let mut out = crate::decoder::make_u8_zeros(data.len());
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            bw == dtype.byte_width_spec(),
+            data@.len() == n * bw,
+            out@.len() == data@.len(),
+            forall|j: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, dtype, j * (bw as int))]
+                0 <= j < i ==> ({
+                    let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, j * (bw as int));
+                    let r1 = crate::dtype::le_bytes_to_u64_spec(out@, dtype, j * (bw as int));
+                    r1 == (if nodata.is_nodata_raw_spec(dtype, r0) {
+                        r0
+                    } else {
+                        canonicalize_float_zero_raw_spec(dtype, r0)
+                    })
+                }),
+        decreases n - i,
+    {
+        proof {
+            assert((i as nat) * (bw as nat) + (bw as nat) <= (n as nat) * (bw as nat)) by (nonlinear_arith)
+                requires i < n, bw >= 1;
+        }
+        let raw = read_raw_element(data, dtype, i);
+        let r = if nodata.is_nodata_raw(dtype, raw) {
+            raw
+        } else {
+            canonicalize_float_zero_raw(dtype, raw)
+        };
+        let ghost pre_out = out@;
+        write_raw_element(&mut out, dtype, i, r);
+        proof {
+            assert((r & dtype.width_mask_spec()) == r);
+            assert forall|j: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, dtype, j * (bw as int))]
+                0 <= j < i implies
+                    crate::dtype::le_bytes_to_u64_spec(out@, dtype, j * (bw as int))
+                        == crate::dtype::le_bytes_to_u64_spec(pre_out, dtype, j * (bw as int))
+            by {
+                assert(j * (bw as int) + (bw as int) <= (i as int) * (bw as int)) by (nonlinear_arith)
+                    requires 0 <= j < i, bw >= 1;
+                let off_j = j * (bw as int);
+                assert forall|k: int| off_j <= k < off_j + (bw as int) implies out@[k] == pre_out[k] by {};
+            };
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Pure-integer runtime verifier for `int_abs_elem_ok`.
+#[inline]
+pub(crate) fn int_abs_elem_check_exec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    int_step: u64,
+) -> (ok: bool)
+    requires
+        !dtype.is_float_spec(),
+        (raw & dtype.width_mask_spec()) == raw,
+        (recon & dtype.width_mask_spec()) == recon,
+        1u64 <= int_step,
+    ensures
+        ok ==> int_abs_elem_ok(dtype, nodata, raw, recon, int_step),
+{
+    if nodata.is_nodata_raw(dtype, raw) {
+        return recon == raw;
+    }
+    if raw == 0 && recon != 0 {
+        return false;
+    }
+    let half: i128 = (int_step / 2) as i128;
+    let v0: i128 = if dtype.is_unsigned_int() {
+        raw as i128
+    } else {
+        crate::dtype::int_raw_to_signed(dtype, raw) as i128
+    };
+    let v1: i128 = if dtype.is_unsigned_int() {
+        recon as i128
+    } else {
+        crate::dtype::int_raw_to_signed(dtype, recon) as i128
+    };
+    proof {
+        assert(-0x8000_0000_0000_0000i128 <= v0 && v0 <= 0xFFFF_FFFF_FFFF_FFFFi128);
+        assert(-0x8000_0000_0000_0000i128 <= v1 && v1 <= 0xFFFF_FFFF_FFFF_FFFFi128);
+        assert(-0x1_8000_0000_0000_0000i128 <= v1 - v0 && v1 - v0 <= 0x1_8000_0000_0000_0000i128)
+            by (nonlinear_arith)
+            requires -0x8000_0000_0000_0000i128 <= v0 && v0 <= 0xFFFF_FFFF_FFFF_FFFFi128,
+                     -0x8000_0000_0000_0000i128 <= v1 && v1 <= 0xFFFF_FFFF_FFFF_FFFFi128;
+    }
+    let diff = v1 - v0;
+    -half <= diff && diff <= half
+}
+
+/// Pure-integer runtime verifier for `bitround_rel_bound_ok`.
+pub(crate) fn float_rel_bound_check_exec(
+    dtype: Dtype,
+    raw: u64,
+    r_hat: u64,
+    keepbits: u32,
+) -> (ok: bool)
+    requires
+        dtype.is_float_spec(),
+        (raw & dtype.width_mask_spec()) == raw,
+        (r_hat & dtype.width_mask_spec()) == r_hat,
+    ensures
+        ok ==> bitround_rel_bound_ok(dtype, raw, r_hat, keepbits),
+{
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let exp_mask: u64 = match dtype {
+        Dtype::F16 => 0x1Fu64,
+        Dtype::BF16 | Dtype::F32 => 0xFFu64,
+        _ => 0x7FFu64,
+    };
+    let mant_mask: u64 = match dtype {
+        Dtype::F16 => 0x3FFu64,
+        Dtype::BF16 => 0x7Fu64,
+        Dtype::F32 => 0x7F_FFFFu64,
+        _ => 0x000F_FFFF_FFFF_FFFFu64,
+    };
+    let exp0 = (raw >> m) & exp_mask;
+    let mant0 = raw & mant_mask;
+    if exp0 == exp_mask || (exp0 == 0 && mant0 == 0) || keepbits > 52 {
+        let eq = r_hat == raw;
+        proof {
+            if eq && exp0 < exp_mask && !(exp0 == 0 && mant0 == 0) {
+                let s0_n = float_sig_spec(dtype, raw);
+                assert(0nat * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1nat) == 0nat)
+                    by (nonlinear_arith);
+                lemma_mant_mask_pow2(dtype);
+                if exp0 == 0 {
+                    assert(s0_n >= 1nat);
+                } else {
+                    vstd::arithmetic::power2::lemma_pow2_pos(m as nat);
+                    assert(s0_n >= 1nat);
+                }
+            }
+        }
+        return eq;
+    }
+    let exp1 = (r_hat >> m) & exp_mask;
+    let mant1 = r_hat & mant_mask;
+    proof {
+        lemma_mant_mask_pow2(dtype);
+        crate::bitstream::lemma_pow2_eq_u64_shift(m);
+        crate::bitstream::lemma_pow2_eq_u64_shift((keepbits + 1) as u32);
+        assert(mant0 <= mant_mask && mant1 <= mant_mask && exp0 <= exp_mask && exp1 <= exp_mask)
+            by (bit_vector)
+            requires mant0 == (raw & mant_mask), mant1 == (r_hat & mant_mask),
+                     exp0 == ((raw >> m) & exp_mask), exp1 == ((r_hat >> m) & exp_mask);
+    }
+    let sign0 = (raw & (1u64 << (w - 1))) != 0;
+    let sign1 = (r_hat & (1u64 << (w - 1))) != 0;
+    if exp1 == exp_mask || (exp1 == 0 && mant1 == 0) || sign0 != sign1 {
+        return false;
+    }
+    let e0: u64 = if exp0 == 0 { 0 } else { exp0 - 1 };
+    let e1: u64 = if exp1 == 0 { 0 } else { exp1 - 1 };
+    if e0 >= 0x7FF || !(e1 == e0 || e1 == e0 + 1) {
+        return false;
+    }
+    let s0: u64 = if exp0 == 0 { mant0 } else { (1u64 << m) + mant0 };
+    let s1: u64 = if exp1 == 0 { mant1 } else { (1u64 << m) + mant1 };
+    let v1: u64 = if e1 == e0 { s1 } else { 2 * s1 };
+    let diff: u128 = if v1 >= s0 { (v1 - s0) as u128 } else { (s0 - v1) as u128 };
+    let kp1: u32 = keepbits + 1;
+    proof {
+        assert(kp1 <= 53u32 ==> (1u128 << kp1) <= 0x20_0000_0000_0000u128) by (bit_vector);
+    }
+    let denom: u128 = (1u128 << kp1) + 1;
+    proof {
+        assert(s0 < 0x20_0000_0000_0000u64 && s1 < 0x20_0000_0000_0000u64);
+        assert(diff <= 0x40_0000_0000_0000u128 && denom <= 0x20_0000_0000_0001u128);
+        assert(diff * denom <= 0x8_0000_0000_0000_4000_0000_0000_0000u128) by (nonlinear_arith)
+            requires diff <= 0x40_0000_0000_0000u128, denom <= 0x20_0000_0000_0001u128;
+    }
+    let ok = diff * denom <= (s0 as u128);
+    proof {
+        if ok {
+            let p_kp1 = vstd::arithmetic::power2::pow2(kp1 as nat);
+            assert((1u128 << kp1) == ((1u64 << kp1) as u128)) by (bit_vector)
+                requires kp1 <= 53u32;
+            assert(((1u128 << kp1) as nat) == p_kp1);
+            assert((denom as nat) == p_kp1 + 1nat);
+            assert(((diff * denom) as nat) == (diff as nat) * (denom as nat)) by (nonlinear_arith)
+                requires diff <= 0x40_0000_0000_0000u128, denom <= 0x20_0000_0000_0001u128;
+        }
+    }
+    ok
 }
 
 /// Per-element verified accuracy predicate for integer `Tolerance::Absolute` with step `int_step >= 1`.

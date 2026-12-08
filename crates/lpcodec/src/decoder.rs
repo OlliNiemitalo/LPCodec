@@ -5548,7 +5548,7 @@ pub(crate) proof fn lemma_full_dir_total_le_encoded(encoded: Seq<u8>, max_elemen
     }
 }
 
-proof fn lemma_spec_decode_one_subchunk_len(
+pub(crate) proof fn lemma_spec_decode_core_subchunk_len(
     sc_bytes: Seq<u8>,
     clipped: Seq<usize>,
     perm: Seq<usize>,
@@ -5559,13 +5559,12 @@ proof fn lemma_spec_decode_one_subchunk_len(
     out: Seq<u64>,
 )
     requires
-        crate::lp_decode::spec_decode_one_subchunk_seq(
+        crate::lp_decode::spec_decode_core_subchunk_seq(
             sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
         ) == Some(out),
     ensures
         out.len() == shape_prod_spec(clipped, clipped.len() as int),
 {
-    reveal(crate::lp_decode::spec_decode_one_subchunk_seq);
     reveal(crate::lp_decode::spec_decode_subchunk_lp_body);
     let n_prod = shape_prod_spec(clipped, clipped.len() as int);
     let n = n_prod as usize;
@@ -5624,6 +5623,39 @@ proof fn lemma_spec_decode_one_subchunk_len(
         let rec = rec_opt.unwrap();
         let perm_raw = crate::lp_decode::reconstruct_lp_elements_spec(pre, rec.vals, dtype, nodata).unwrap();
         lemma_reconstruct_lp_spec_len(pre, rec.vals, dtype, nodata, perm_raw, n);
+    }
+}
+
+proof fn lemma_spec_decode_one_subchunk_len(
+    sc_bytes: Seq<u8>,
+    clipped: Seq<usize>,
+    perm: Seq<usize>,
+    groups: Seq<usize>,
+    dtype: Dtype,
+    nodata: NodataValue,
+    default_nodata_bits: u64,
+    out: Seq<u64>,
+)
+    requires
+        crate::lp_decode::spec_decode_one_subchunk_seq(
+            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
+        ) == Some(out),
+    ensures
+        out.len() == shape_prod_spec(clipped, clipped.len() as int),
+{
+    reveal(crate::lp_decode::spec_decode_one_subchunk_seq);
+    let bb = bytes_bits(sc_bytes);
+    if wbits(bb, 0, 2) == (SC_MODE_RAW as nat)
+        && sc_bytes.len() >= 1
+        && sc_bytes[0] == crate::dither::SC_TAG_DITHERED
+    {
+        crate::dither::lemma_spec_decode_dithered_subchunk_len(
+            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits, out,
+        );
+    } else {
+        lemma_spec_decode_core_subchunk_len(
+            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits, out,
+        );
     }
 }
 

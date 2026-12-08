@@ -171,3 +171,50 @@ def test_corrupt_input_and_max_elements_errors() -> None:
         decode(enc[:-1])
     with pytest.raises(ValueError):
         decode(enc + b"\x00")
+
+
+def test_python_dither_signed_zero_exact_value_and_inf() -> None:
+    from lpcodec import Dither, derive_chunk_key
+
+    # 1. Subtractive dithering eliminates ramp terracing and obeys exact bound + deterministic seed.
+    y, x = np.meshgrid(np.arange(32), np.arange(32), indexing="ij")
+    ramp = (1.0 + 0.0002 * x + 0.00013 * y).astype(np.float32)
+    k0 = derive_chunk_key(999, [0, 0])
+    k1 = derive_chunk_key(999, [0, 1])
+    assert k0 != k1
+
+    enc_u = encode(ramp, tolerance=Tolerance.absolute(0.005), dither=False)
+    enc_d1 = encode(ramp, tolerance=Tolerance.absolute(0.005), dither=Dither.seeded(k0))
+    enc_d2 = encode(ramp, tolerance=Tolerance.absolute(0.005), dither=Dither.seeded(k0))
+    assert enc_d1 == enc_d2
+    got_u = decode(enc_u)
+    got_d = decode(enc_d1)
+    assert np.max(np.abs(got_d - ramp)) <= 0.005 * (1.0 + 1e-6)
+    assert np.mean(np.diff(got_u, axis=1) == 0) > 0.75
+    assert np.mean(np.diff(got_d, axis=1) == 0) < 0.02
+
+    # 2. Signed zero preservation vs canonicalization + ±Inf + exact_value.
+    arr = np.array(
+        [[0.0, -0.0, np.inf, -np.inf], [np.nan, -999.0, 1.25, -2.5]],
+        dtype=np.float32,
+    )
+    got_ll_uz = decode(encode(arr, nodata="nan", preserve_signed_zero=False))
+    assert np.copysign(1.0, got_ll_uz[0, 1]) == 1.0  # -0.0 -> +0.0
+    assert np.isposinf(got_ll_uz[0, 2]) and np.isneginf(got_ll_uz[0, 3])
+    assert np.isnan(got_ll_uz[1, 0])
+
+    got_abs = decode(
+        encode(
+            arr,
+            nodata="nan",
+            tolerance=Tolerance.absolute(0.05),
+            dither=Dither.seeded(12345),
+            preserve_signed_zero=False,
+            exact_value=-999.0,
+        )
+    )
+    assert np.copysign(1.0, got_abs[0, 1]) == 1.0
+    assert np.isposinf(got_abs[0, 2]) and np.isneginf(got_abs[0, 3])
+    assert np.isnan(got_abs[1, 0])
+    assert got_abs[1, 1] == np.float32(-999.0)
+

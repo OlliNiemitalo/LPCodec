@@ -1975,12 +1975,190 @@ fn float_scale_bits_le(dtype: Dtype, target: f64, ulp_margin: f64, max_two_err: 
     Some(bits)
 }
 
+/// Select data-independent `scale_bits` purely from `(dtype, max_error)` (`margin = max_two_err / 256`),
+/// stepping down to `ulp(max_abs_x)` ONLY when the bulk field itself (`> 3%` of finite samples) has
+/// `ulp(x) > margin` (eliminating bright-star sub-chunk/chunk `scale_bits` halos!).
+fn select_float_abs_scale_bits(
+    raw_vals: &[u64],
+    valid: &[bool],
+    dtype: Dtype,
+    max_error: f64,
+) -> Option<(u64, f64)> {
+    let two_err = 2.0 * max_error;
+    let min_ulp = dtype_ulp_at(dtype, 0.0);
+    if !two_err.is_finite() || !min_ulp.is_finite() || two_err <= min_ulp {
+        return None;
+    }
+
+    let indep_margin = (two_err * (1.0 / 256.0)).max(min_ulp);
+    let indep_opt = float_scale_bits_le(dtype, two_err - indep_margin, indep_margin, two_err);
+
+    let mut max_abs_x = 0.0f64;
+    let mut n_finite = 0usize;
+    let mut n_exceed_indep = 0usize;
+    let mut i = 0usize;
+    while i < raw_vals.len() {
+        if valid[i] {
+            let x = raw_float_to_f64(dtype, raw_vals[i]);
+            if x.is_finite() {
+                n_finite += 1;
+                let ax = x.abs();
+                if ax > max_abs_x {
+                    max_abs_x = ax;
+                }
+                if dtype_ulp_at(dtype, ax) > indep_margin {
+                    n_exceed_indep += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(sb) = indep_opt
+        && n_exceed_indep * 2 <= n_finite
+    {
+        let sc = raw_float_to_f64(dtype, sb);
+        if sc > 0.0 && sc.is_finite() {
+            return Some((sb, sc));
+        }
+    }
+
+    let ulp_max = dtype_ulp_at(dtype, max_abs_x);
+    if !ulp_max.is_finite() || two_err <= ulp_max {
+        return None;
+    }
+    let sb = float_scale_bits_le(dtype, two_err - ulp_max, ulp_max, two_err)?;
+    let sc = raw_float_to_f64(dtype, sb);
+    if sc > 0.0 && sc.is_finite() {
+        Some((sb, sc))
+    } else {
+        None
+    }
+}
+
+/// Untrusted encoder hint computing `(scale_sub_bits, b_bits, q_id, q_cands)` for `Threefry-4x32-12`
+/// subtractive dithering in unpermuted sub-chunk order (`raw_orig`).
+/// Also checks whether lossless `DecimalScale` already represents the sub-chunk with `0` error at a
+/// coarser grid than `2 * max_error` (avoiding injecting noise into already pre-quantized coarse grids).
+pub(crate) fn compute_float_abs_dither_hint(
+    raw_orig: &[u64],
+    dtype: Dtype,
+    nodata: NodataValue,
+    max_error: f64,
+    sc_key: [u32; 4],
+) -> Option<(u64, u32, u8, Vec<i64>)> {
+    if !(max_error > 0.0) || !max_error.is_finite() {
+        return None;
+    }
+    let n = raw_orig.len();
+    let m = mantissa_bits(dtype);
+    let eb = exp_bits(dtype);
+    let exp_mask = (1u64 << eb) - 1;
+    let mut valid = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        let r = raw_orig[i];
+        let nonfinite_masked =
+            matches!(nodata, NodataValue::FloatNaN) && ((r >> m) & exp_mask) == exp_mask;
+        valid[i] = !nodata.is_nodata_raw(dtype, r) && !nonfinite_masked;
+        i += 1;
+    }
+    // Only skip dithering when the input is genuinely pre-quantized on a coarse decimal sensor grid
+    // (`>= 8` distinct values AND exact multiples of `exact_sc >= 2 * max_error`), NEVER on constant
+    // or near-constant sky/ocean tiles (avoiding Trap 2 sub-chunk variance cliffs!).
+    let mut distinct_probe = [0u64; 8];
+    let mut n_distinct = 0usize;
+    let mut di = 0usize;
+    while di < n && n_distinct < 8 {
+        if valid[di] {
+            let rv = raw_orig[di];
+            if !distinct_probe[..n_distinct].contains(&rv) {
+                distinct_probe[n_distinct] = rv;
+                n_distinct += 1;
+            }
+        }
+        di += 1;
+    }
+    if n_distinct >= 8
+        && let Some((exact_sb, _, _, _, true)) =
+            detect_decimal_scale(raw_orig, &valid, dtype, dtype.bit_width())
+    {
+        let exact_sc = raw_float_to_f64(dtype, exact_sb);
+        if exact_sc >= 2.0 * max_error {
+            return None;
+        }
+    }
+
+    let (scale_bits, scale) = select_float_abs_scale_bits(raw_orig, &valid, dtype, max_error)?;
+    let m = mantissa_bits(dtype);
+    let eb = exp_bits(dtype);
+    let exp_mask = (1u64 << eb) - 1;
+    let s_exp = ((scale_bits >> m) & exp_mask) as u32;
+    if s_exp <= 2 || (s_exp as u64) >= exp_mask {
+        return None;
+    }
+    let b_bits = 12u32.min((s_exp - 1).saturating_sub(1));
+    if b_bits == 0 {
+        return None;
+    }
+    let sub_shift = b_bits + 1;
+    let scale_sub_bits = scale_bits - ((sub_shift as u64) << m);
+    let denom = (1u64 << sub_shift) as f64;
+
+    let mut q_cands = vec![0i64; n];
+    let mut max_abs_q = 0u64;
+    let mut idx = 0usize;
+    while idx < n {
+        if valid[idx] {
+            let x = raw_float_to_f64(dtype, raw_orig[idx]);
+            if x.is_finite() {
+                let r64 = crate::dither::dither_u64_at(sc_key, idx);
+                let u_odd = crate::dither::dither_dyadic_odd(r64, b_bits);
+                let u_phys = (u_odd as f64 / denom) * scale;
+                let qf = ((x + u_phys) / scale).round();
+                if qf.is_finite() && qf.abs() <= (1u64 << 46) as f64 {
+                    let q0 = qf as i64;
+                    let mut chosen = q0;
+                    for qc in [q0, q0.saturating_sub(1), q0.saturating_add(1)] {
+                        let hb =
+                            crate::dither::float_abs_dither_recon(dtype, qc, scale_sub_bits, b_bits, r64);
+                        let hv = raw_float_to_f64(dtype, hb);
+                        if hv.is_finite() && (hv - x).abs() <= max_error {
+                            chosen = qc;
+                            break;
+                        }
+                    }
+                    q_cands[idx] = chosen;
+                    max_abs_q = max_abs_q.max(chosen.unsigned_abs());
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let q_id: u8 = if max_abs_q <= 126 {
+        0u8
+    } else if max_abs_q <= 32766 {
+        1u8
+    } else if max_abs_q <= 0x7FFF_FFFE {
+        2u8
+    } else {
+        3u8
+    };
+    let max_q_id: u8 = match dtype.byte_width() {
+        2 => 1u8,
+        4 => 2u8,
+        _ => 3u8,
+    };
+    let q_id = q_id.min(max_q_id);
+    Some((scale_sub_bits, b_bits, q_id, q_cands))
+}
+
 /// Quantize valid float elements using native `DecimalScale` (`soft_ieee_mul_i64(q, scale_bits)`)
 /// guaranteeing `|x_hat - x| <= max_error` on every finite valid element and bit-exact on `±Inf`/unmasked `NaN`.
 ///
-/// Accounts for `dtype` rounding ULP at `max_abs_x` so finite midpoints never fail `matched`,
-/// returns `None` when `2 * max_error <= ulp(max_abs_x)` (finer than native representation),
-/// and holds `last_q` on rare non-finite elements to avoid injecting spikes into LP.
+/// Uses data-independent `(dtype, max_error)` `scale_bits` (eliminating bright-star sub-chunk halos)
+/// and holds `last_q` on rare non-finite or extreme-star elements (`ulp_errs`) so LP coasts smoothly.
 fn quantize_float_absolute(
     raw_vals: &[u64],
     valid: &[bool],
@@ -1989,33 +2167,7 @@ fn quantize_float_absolute(
     tz_eff_w: u32,
 ) -> Option<(u64, Vec<i64>, Vec<i64>, u32, bool)> {
     let w = dtype.bit_width();
-    let mut max_abs_x = 0.0f64;
-    let mut i = 0usize;
-    while i < raw_vals.len() {
-        if valid[i] {
-            let x = raw_float_to_f64(dtype, raw_vals[i]);
-            if x.is_finite() {
-                let ax = x.abs();
-                if ax > max_abs_x {
-                    max_abs_x = ax;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let ulp_max = dtype_ulp_at(dtype, max_abs_x);
-    let two_err = 2.0 * max_error;
-    // Skip quantization if tolerance is finer than (or equal to) the native ULP at `max_abs_x`.
-    if !ulp_max.is_finite() || two_err <= ulp_max {
-        return None;
-    }
-    let target_scale = two_err - ulp_max;
-    let scale_bits = float_scale_bits_le(dtype, target_scale, ulp_max, two_err)?;
-    let scale = raw_float_to_f64(dtype, scale_bits);
-    if !(scale > 0.0) || !scale.is_finite() {
-        return None;
-    }
+    let (scale_bits, scale) = select_float_abs_scale_bits(raw_vals, valid, dtype, max_error)?;
 
     let mut qvals = vec![0i64; raw_vals.len()];
     let mut ulp_errs = vec![0i64; raw_vals.len()];
@@ -2051,8 +2203,8 @@ fn quantize_float_absolute(
                 }
             }
             if !matched {
-                // Rare non-finite (`±Inf`/unmasked `NaN`) or extreme `|x / scale| > 2^44`:
-                // hold `last_q` so LP does not see a spike to 0, and code exact ULP difference.
+                // Rare non-finite (`±Inf`/unmasked `NaN`) or extreme star (`ulp(x) > 2*max_error - scale`):
+                // hold `last_q` so LP coasts with Δq = 0, and code exact ULP difference!
                 let hat_bits = soft_ieee_mul_i64(last_q, scale_bits, dtype);
                 let err = wrap_sub(total_order_encode(r, w), total_order_encode(hat_bits, w), w);
                 qvals[idx] = last_q;
@@ -2303,6 +2455,37 @@ pub fn float_forward_with_tolerance(
                 .collect();
             &rounded_storage
         }
+        Tolerance::RelativeUnsignedZero { keepbits } => {
+            rounded_storage = raw_vals
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    if valid[i] {
+                        crate::quant::canonicalize_float_zero_raw(
+                            dtype,
+                            bitround_raw(dtype, r, keepbits),
+                        )
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            &rounded_storage
+        }
+        Tolerance::LosslessUnsignedZero => {
+            rounded_storage = raw_vals
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    if valid[i] {
+                        crate::quant::canonicalize_float_zero_raw(dtype, r)
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            &rounded_storage
+        }
         _ => raw_vals,
     };
 
@@ -2400,7 +2583,7 @@ pub fn float_forward_with_tolerance(
         }
     }
 
-    if matches!(tolerance, Tolerance::Lossless)
+    if matches!(tolerance, Tolerance::Lossless | Tolerance::LosslessUnsignedZero)
         && enable_decimal
         && let Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero)) =
             detect_decimal_scale(src_vals, valid, dtype, tz_eff_w)

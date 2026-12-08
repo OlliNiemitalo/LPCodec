@@ -23,6 +23,7 @@ pub use crate::decoder::{
     ChunkDirectory, DecodedArray, MAGIC, MAX_CHANNEL_SLICES, MAX_PER_SLICE_K, decode_array,
     decode_one_subchunk, parse_chunk_directory,
 };
+use crate::dither::DitherMode;
 use crate::dtype::{
     Dtype, NodataValue, bf16_bits_to_f64, checked_num_elements, f16_bits_to_f64, int_raw_to_signed,
     read_raw_element,
@@ -33,7 +34,7 @@ use crate::framing_proof::{
     assemble_chunk_frame, encode_subchunk_raw_verified, extract_subchunk_raw_verified,
 };
 use crate::mask::encode_mask;
-use crate::ols::{Ar2Gram, fit_cross_gain};
+use crate::ols::{Ar2Gram, fit_cross_gain, fit_cross_gain_robust};
 use crate::order::{
     DimPlan, OrderStrategy, compute_strides, permute_slice, select_order_greedy_corr,
 };
@@ -85,6 +86,16 @@ pub struct EncodeConfig {
     pub enable_slice_k: bool,
     /// Enable `sparse_zero` layer coding and `dominant_bg` pre-masking (encoder-only choice).
     pub enable_sparse_bg: bool,
+    /// Pseudorandom `Threefry-4x32-12` subtractive dithering mode for bounded-error tolerances.
+    pub dither: DitherMode,
+    /// Optional override for float signed-zero (`-0.0` vs `+0.0`) preservation in `Tolerance::Absolute`.
+    /// (`Tolerance::Lossless` and `Tolerance::Relative` always preserve `-0.0`; use
+    /// `Tolerance::LosslessUnsignedZero` or `Tolerance::RelativeUnsignedZero` to canonicalize `-0.0 -> +0.0`.)
+    pub preserve_signed_zero: Option<bool>,
+    /// Keep exact `0` / `±0.0` values un-dithered (`SUBTRACTIVE_DITHER_2`, default `true`) in float `Absolute` dither.
+    pub preserve_zero_in_lossy: bool,
+    /// Optional non-`nodata` special scalar raw bit pattern (e.g. `0` or domain sentinel) kept 100% bit-exact in lossy modes.
+    pub exact_special_bits: Option<u64>,
 }
 
 /// Summary metadata returned alongside encoded `LPCodecD` bytes.
@@ -130,6 +141,10 @@ impl Default for EncodeConfig {
             enable_rice: true,
             enable_slice_k: true,
             enable_sparse_bg: true,
+            dither: DitherMode::Auto,
+            preserve_signed_zero: None,
+            preserve_zero_in_lossy: true,
+            exact_special_bits: None,
         }
     }
 }
@@ -245,7 +260,9 @@ fn probe_axis_correlations(
             return None;
         }
         if dtype.is_float() {
-            if let Tolerance::Relative { keepbits } = tolerance {
+            if let Tolerance::Relative { keepbits } | Tolerance::RelativeUnsignedZero { keepbits } =
+                tolerance
+            {
                 raw = bitround_raw(dtype, raw, keepbits);
             }
             let f = match dtype {
@@ -471,10 +488,11 @@ fn coef_bit_cost(coefs: Ar2Coefs) -> u64 {
     1 + signed_subexp_len(d1, k, w1) as u64 + signed_subexp_len(d2, k, w2) as u64
 }
 
-fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize) -> Ar2Coefs {
+fn fit_body_ar2_pair(layers: &[Layer], eff_shape: &[usize], p: usize) -> (Ar2Coefs, Ar2Coefs) {
     let axis_len = eff_shape[p];
     if axis_len < 3 {
-        return Ar2Coefs::default();
+        let z = Ar2Coefs::default();
+        return (z, z);
     }
     let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
@@ -504,11 +522,16 @@ fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize) -> Ar2Coefs {
         }
         li += 1;
     }
-    gram.solve()
+    (gram.solve(), gram.solve_robust())
 }
 
-fn fit_channel_gains(layers: &[Layer], c_len: usize) -> Vec<i32> {
+fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize) -> Ar2Coefs {
+    fit_body_ar2_pair(layers, eff_shape, p).0
+}
+
+fn fit_channel_gains_pair(layers: &[Layer], c_len: usize) -> (Vec<i32>, Vec<i32>) {
     let mut gains = vec![0i32; c_len - 1];
+    let mut gains_rob = vec![0i32; c_len - 1];
     let mut prev_v = Vec::new();
     let mut prev_m = Vec::new();
     let mut cur_v = Vec::new();
@@ -535,19 +558,21 @@ fn fit_channel_gains(layers: &[Layer], c_len: usize) -> Vec<i32> {
             li += 1;
         }
         gains[c - 1] = fit_cross_gain(&prev_v, &prev_m, &cur_v, &cur_m);
+        gains_rob[c - 1] = fit_cross_gain_robust(&prev_v, &prev_m, &cur_v, &cur_m);
         c += 1;
     }
-    gains
+    (gains, gains_rob)
 }
 
-fn fit_undiff_delta_ar2(
+fn fit_undiff_delta_ar2_pair(
     undiff: &Layer,
     axis_len: usize,
     tail_len: usize,
     eff_width: u32,
-) -> Ar2Coefs {
+) -> (Ar2Coefs, Ar2Coefs) {
     if axis_len < 4 || axis_len * tail_len < 16 {
-        return Ar2Coefs::default();
+        let z = Ar2Coefs::default();
+        return (z, z);
     }
     let mut gram = Ar2Gram::new();
     let mut fvals = vec![0i64; axis_len];
@@ -564,7 +589,16 @@ fn fit_undiff_delta_ar2(
         gram.push_delta_fiber(&fvals, &fvalid, eff_width, true);
         i += 1;
     }
-    gram.solve()
+    (gram.solve(), gram.solve_robust())
+}
+
+fn fit_undiff_delta_ar2(
+    undiff: &Layer,
+    axis_len: usize,
+    tail_len: usize,
+    eff_width: u32,
+) -> Ar2Coefs {
+    fit_undiff_delta_ar2_pair(undiff, axis_len, tail_len, eff_width).0
 }
 
 #[inline]
@@ -789,42 +823,26 @@ pub(crate) fn choose_pass_hint_outside(
     let axis_len = eff_shape[p];
     let tail_len = shape_product(&eff_shape[p + 1..]);
     let can_channel = p + 1 == m && axis_len <= MAX_CHANNEL_SLICES && !diff_layers.is_empty();
-    let body_pass = if diff_layers.is_empty() {
-        BodyPass::Identity
-    } else if !can_channel {
-        let coefs = fit_body_ar2(diff_layers, eff_shape, p);
-        if coefs.is_zero() {
-            BodyPass::Identity
-        } else {
-            BodyPass::Homogeneous(coefs)
-        }
-    } else {
-        let coefs_h = fit_body_ar2(diff_layers, eff_shape, p);
-        let mut trial_h = diff_layers.to_vec();
+    let eval_homog_cost = |c: Ar2Coefs| -> u64 {
+        let mut trial = diff_layers.to_vec();
         let mut li = 0;
-        while li < trial_h.len() {
-            apply_ar2_forward_layer(&mut trial_h[li], eff_shape, p, coefs_h, eff_width);
+        while li < trial.len() {
+            apply_ar2_forward_layer(&mut trial[li], eff_shape, p, c, eff_width);
             li += 1;
         }
-        let mut cost_h = coef_bit_cost(coefs_h);
+        let mut cost = coef_bit_cost(c);
         let mut li = 0;
-        while li < trial_h.len() {
-            cost_h += choose_layer_entropy(
-                &trial_h[li],
-                eff_shape,
-                eff_width,
-                enable_rice,
-                enable_slice_k,
-            )
-            .3;
+        while li < trial.len() {
+            cost += choose_layer_entropy(&trial[li], eff_shape, eff_width, enable_rice, enable_slice_k).3;
             li += 1;
         }
-
-        let gains = fit_channel_gains(diff_layers, axis_len);
+        cost
+    };
+    let eval_chan_cost = |gains: &[i32]| -> u64 {
         let mut trial_c = diff_layers.to_vec();
         let mut li = 0;
         while li < trial_c.len() {
-            apply_channel_forward_layer(&mut trial_c[li], axis_len, &gains, eff_width);
+            apply_channel_forward_layer(&mut trial_c[li], axis_len, gains, eff_width);
             li += 1;
         }
         let mut cost_c = 0u64;
@@ -851,6 +869,49 @@ pub(crate) fn choose_pass_hint_outside(
             .3;
             li += 1;
         }
+        cost_c
+    };
+
+    let body_pass = if diff_layers.is_empty() {
+        BodyPass::Identity
+    } else if !can_channel {
+        let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p);
+        let coefs = if c_rob != c_ols && eval_homog_cost(c_rob) < eval_homog_cost(c_ols) {
+            c_rob
+        } else {
+            c_ols
+        };
+        if coefs.is_zero() {
+            BodyPass::Identity
+        } else {
+            BodyPass::Homogeneous(coefs)
+        }
+    } else {
+        let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p);
+        let cost_ols = eval_homog_cost(c_ols);
+        let (coefs_h, cost_h) = if c_rob != c_ols {
+            let cost_rob = eval_homog_cost(c_rob);
+            if cost_rob < cost_ols {
+                (c_rob, cost_rob)
+            } else {
+                (c_ols, cost_ols)
+            }
+        } else {
+            (c_ols, cost_ols)
+        };
+
+        let (gains_ols, gains_rob) = fit_channel_gains_pair(diff_layers, axis_len);
+        let cost_c_ols = eval_chan_cost(&gains_ols);
+        let (gains, cost_c) = if gains_rob != gains_ols {
+            let cost_c_rob = eval_chan_cost(&gains_rob);
+            if cost_c_rob < cost_c_ols {
+                (gains_rob, cost_c_rob)
+            } else {
+                (gains_ols, cost_c_ols)
+            }
+        } else {
+            (gains_ols, cost_c_ols)
+        };
 
         if cost_c < cost_h {
             BodyPass::Channel(gains)
@@ -864,18 +925,29 @@ pub(crate) fn choose_pass_hint_outside(
     let mut use_delta = false;
     let mut chosen_coefs = Ar2Coefs::default();
     if let Some(u) = undiff {
-        let c_ols = fit_undiff_delta_ar2(u, axis_len, tail_len, eff_width);
+        let (c_ols, c_rob) = fit_undiff_delta_ar2_pair(u, axis_len, tail_len, eff_width);
         let (mut next_u_d, body_d) =
             peel_undiff_forward(u, p, axis_len, tail_len, c_ols, eff_width);
         let (cnt_o, _) = layer_counts(&body_d.vals, &body_d.valid, eff_width);
         let mut c_delta = c_ols;
         let mut bits_d_total = coef_bit_cost(c_ols) + best_signed_subexp_k(&cnt_o, eff_width, 0).1;
 
+        if axis_len >= 4 && c_rob != c_ols {
+            let (nur, br) = peel_undiff_forward(u, p, axis_len, tail_len, c_rob, eff_width);
+            let (cntr, _) = layer_counts(&br.vals, &br.valid, eff_width);
+            let bitsr = coef_bit_cost(c_rob) + best_signed_subexp_k(&cntr, eff_width, 0).1;
+            if bitsr < bits_d_total {
+                c_delta = c_rob;
+                next_u_d = nur;
+                bits_d_total = bitsr;
+            }
+        }
+
         let c_d2 = Ar2Coefs {
             c1: COEF_DIVISOR,
             c2: 0,
         };
-        if axis_len >= 4 && c_ols != c_d2 {
+        if axis_len >= 4 && c_delta != c_d2 {
             let (nu2, b2) = peel_undiff_forward(u, p, axis_len, tail_len, c_d2, eff_width);
             let (cnt2, _) = layer_counts(&b2.vals, &b2.valid, eff_width);
             let bits2 = coef_bit_cost(c_d2) + best_signed_subexp_k(&cnt2, eff_width, 0).1;
@@ -927,11 +999,24 @@ pub(crate) fn choose_pass_hint_outside(
         };
         let cost_delta = bits_d_total + anchor_est;
 
-        let c_nodelta = fit_body_ar2(core::slice::from_ref(u), eff_shape, p);
+        let (c_nd_ols, c_nd_rob) = fit_body_ar2_pair(core::slice::from_ref(u), eff_shape, p);
         let mut u_nd = u.clone();
-        apply_ar2_forward_layer(&mut u_nd, eff_shape, p, c_nodelta, eff_width);
+        apply_ar2_forward_layer(&mut u_nd, eff_shape, p, c_nd_ols, eff_width);
         let (cnt_nd, _) = layer_counts(&u_nd.vals, &u_nd.valid, eff_width);
-        let cost_nodelta = coef_bit_cost(c_nodelta) + best_signed_subexp_k(&cnt_nd, eff_width, 0).1;
+        let mut c_nodelta = c_nd_ols;
+        let mut cost_nodelta =
+            coef_bit_cost(c_nd_ols) + best_signed_subexp_k(&cnt_nd, eff_width, 0).1;
+        if c_nd_rob != c_nd_ols {
+            let mut u_ndr = u.clone();
+            apply_ar2_forward_layer(&mut u_ndr, eff_shape, p, c_nd_rob, eff_width);
+            let (cnt_ndr, _) = layer_counts(&u_ndr.vals, &u_ndr.valid, eff_width);
+            let cost_ndr =
+                coef_bit_cost(c_nd_rob) + best_signed_subexp_k(&cnt_ndr, eff_width, 0).1;
+            if cost_ndr < cost_nodelta {
+                c_nodelta = c_nd_rob;
+                cost_nodelta = cost_ndr;
+            }
+        }
 
         use_delta = cost_delta <= cost_nodelta;
         chosen_coefs = if use_delta { c_delta } else { c_nodelta };
@@ -1077,7 +1162,13 @@ fn map_subchunk_values(
         );
         if enable_sign_mag
             && !meta.is_decimal_scale
-            && matches!(tolerance, Tolerance::Lossless | Tolerance::Relative { .. })
+            && matches!(
+                tolerance,
+                Tolerance::Lossless
+                    | Tolerance::LosslessUnsignedZero
+                    | Tolerance::Relative { .. }
+                    | Tolerance::RelativeUnsignedZero { .. }
+            )
             && crate::float_map::screen_sign_mag_gate(raw, &valid, dtype)
                 != crate::float_map::SignMagGate::OnlyTotalOrder
         {
@@ -1651,7 +1742,8 @@ pub open spec fn valid_encode_input(
     valid_encode_input_shape_spec(data, dtype, shape, config)
         && match config.tolerance {
             Tolerance::Lossless => true,
-            Tolerance::Relative { .. } => dtype.is_float_spec(),
+            Tolerance::LosslessUnsignedZero => dtype.is_float_spec(),
+            Tolerance::Relative { .. } | Tolerance::RelativeUnsignedZero { .. } => dtype.is_float_spec(),
             Tolerance::Absolute { max_error } => crate::quant::abs_tol_is_valid_f64_spec(max_error),
         }
 }
@@ -1716,6 +1808,41 @@ pub fn encode_array(
                 }
                 Err(_) => true,
             },
+            Tolerance::LosslessUnsignedZero => match res {
+                Ok((encoded, _stats)) => {
+                    dtype.is_float_spec()
+                    && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                    && ({
+                        let num_elems = crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize;
+                        let bw = dtype.byte_width_spec() as int;
+                        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                        match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                            Some((d_dt, d_sh, dec_bytes)) => {
+                                d_dt == dtype
+                                && d_sh == shape@
+                                && dec_bytes.len() == data@.len()
+                                && (forall|max_elems: usize|
+                                    #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                    max_elems >= num_elems ==>
+                                        crate::decoder::spec_decode_array(encoded@, max_elems)
+                                            == Some((dtype, shape@, dec_bytes)))
+                                && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                    0 <= i < num_elems as int ==> ({
+                                        let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                                        let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                                        r1 == (if nd.is_nodata_raw_spec(dtype, r0) {
+                                            r0
+                                        } else {
+                                            crate::quant::canonicalize_float_zero_raw_spec(dtype, r0)
+                                        })
+                                    }))
+                            }
+                            None => false,
+                        }
+                    })
+                }
+                Err(_) => true,
+            },
             Tolerance::Relative { keepbits } => match res {
                 Ok((encoded, _stats)) => {
                     dtype.is_float_spec()
@@ -1742,6 +1869,47 @@ pub fn encode_array(
                                         crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
                                         keepbits,
                                     ))
+                            }
+                            None => false,
+                        }
+                    })
+                }
+                Err(_) => true,
+            },
+            Tolerance::RelativeUnsignedZero { keepbits } => match res {
+                Ok((encoded, _stats)) => {
+                    dtype.is_float_spec()
+                    && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                    && ({
+                        let num_elems = crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize;
+                        let bw = dtype.byte_width_spec() as int;
+                        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                        match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                            Some((d_dt, d_sh, dec_bytes)) => {
+                                d_dt == dtype
+                                && d_sh == shape@
+                                && dec_bytes.len() == data@.len()
+                                && (forall|max_elems: usize|
+                                    #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                    max_elems >= num_elems ==>
+                                        crate::decoder::spec_decode_array(encoded@, max_elems)
+                                            == Some((dtype, shape@, dec_bytes)))
+                                && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                    0 <= i < num_elems as int ==> ({
+                                        let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                                        let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                                        crate::quant::float_rel_elem_ok(
+                                            dtype,
+                                            nd,
+                                            if nd.is_nodata_raw_spec(dtype, r0) {
+                                                r0
+                                            } else {
+                                                crate::quant::canonicalize_float_zero_raw_spec(dtype, r0)
+                                            },
+                                            r1,
+                                            keepbits,
+                                        )
+                                    }))
                             }
                             None => false,
                         }
@@ -1808,8 +1976,16 @@ pub fn encode_array(
 {
     match config.tolerance {
         Tolerance::Lossless => crate::lp_encode::encode_array_lossless(data, dtype, shape, config),
+        Tolerance::LosslessUnsignedZero => {
+            crate::lp_encode::encode_array_lossless_unsigned_zero_verified(data, dtype, shape, config)
+        }
         Tolerance::Relative { keepbits } => {
             crate::lp_encode::encode_array_relative_verified(data, dtype, shape, config, keepbits)
+        }
+        Tolerance::RelativeUnsignedZero { keepbits } => {
+            crate::lp_encode::encode_array_relative_unsigned_zero_verified(
+                data, dtype, shape, config, keepbits,
+            )
         }
         Tolerance::Absolute { max_error } => {
             let b = validate_abs_tolerance_boundary(dtype, max_error)?;

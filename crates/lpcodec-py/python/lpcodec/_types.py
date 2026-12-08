@@ -437,6 +437,141 @@ def validate_subchunk_shape(value: Any) -> tuple[int, ...] | None:
     return out
 
 
+def u128_to_key4(seed: int) -> tuple[int, int, int, int]:
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed >= (1 << 128):
+        raise ValueError(f"dither seed must be an integer in 0..2^128, got {seed!r}")
+    return (
+        seed & 0xFFFF_FFFF,
+        (seed >> 32) & 0xFFFF_FFFF,
+        (seed >> 64) & 0xFFFF_FFFF,
+        (seed >> 96) & 0xFFFF_FFFF,
+    )
+
+
+def _validate_key4(key: Any) -> tuple[int, int, int, int]:
+    if not isinstance(key, (list, tuple)) or len(key) != 4:
+        raise ValueError(f"dither key must be a 4-element u32 sequence, got {key!r}")
+    out: list[int] = []
+    for x in key:
+        if isinstance(x, bool) or not isinstance(x, int) or x < 0 or x > 0xFFFF_FFFF:
+            raise ValueError(f"dither key words must be integers in 0..=2^32-1, got {x!r}")
+        out.append(int(x))
+    return (out[0], out[1], out[2], out[3])
+
+
+@dataclass(frozen=True)
+class Dither:
+    """Immutable `Threefry-4x32-12` subtractive dithering configuration matching `LpcodecDitherConfig`."""
+
+    mode: str = "auto"
+    key: tuple[int, int, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        valid = {"none", "auto", "auto_with_relative", "seeded", "seeded_with_relative"}
+        if self.mode not in valid:
+            raise ValueError(f"Invalid dither mode {self.mode!r}; expected one of {sorted(valid)}")
+        if self.mode in ("seeded", "seeded_with_relative"):
+            if self.key is None:
+                raise ValueError(f"{self.mode} dither requires a 4-word u32 'key'")
+            object.__setattr__(self, "key", _validate_key4(self.key))
+        elif self.key is not None:
+            raise ValueError(f"{self.mode} dither does not accept 'key'")
+
+    @classmethod
+    def none(cls) -> Dither:
+        return cls(mode="none")
+
+    @classmethod
+    def auto(cls) -> Dither:
+        return cls(mode="auto")
+
+    @classmethod
+    def auto_with_relative(cls) -> Dither:
+        return cls(mode="auto_with_relative")
+
+    @classmethod
+    def seeded(cls, seed_or_key: int | list[int] | tuple[int, ...]) -> Dither:
+        if isinstance(seed_or_key, (list, tuple)):
+            return cls(mode="seeded", key=_validate_key4(seed_or_key))
+        return cls(mode="seeded", key=u128_to_key4(seed_or_key))
+
+    @classmethod
+    def seeded_with_relative(cls, seed_or_key: int | list[int] | tuple[int, ...]) -> Dither:
+        if isinstance(seed_or_key, (list, tuple)):
+            return cls(mode="seeded_with_relative", key=_validate_key4(seed_or_key))
+        return cls(mode="seeded_with_relative", key=u128_to_key4(seed_or_key))
+
+    @classmethod
+    def coerce(cls, value: Any) -> Dither:
+        if value is None or value == "auto" or value is True:
+            return cls.auto()
+        if value is False or value == "none":
+            return cls.none()
+        if isinstance(value, Dither):
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return cls.seeded(value)
+        if isinstance(value, str):
+            return cls(mode=value)
+        if isinstance(value, dict):
+            if "mode" not in value:
+                raise ValueError("dither dict must include 'mode'")
+            m = value["mode"]
+            extra = set(value.keys()) - {"mode"}
+            if m in ("none", "auto", "auto_with_relative"):
+                if extra:
+                    raise ValueError(f"Unexpected keys for dither {m!r}: {sorted(extra)}")
+                return cls(mode=m)
+            if m in ("seeded", "seeded_with_relative"):
+                if extra != {"key"}:
+                    raise ValueError(f"dither {m!r} requires exactly {{'key'}}, got {sorted(extra)}")
+                return cls(mode=m, key=_validate_key4(value["key"]))
+            raise ValueError(f"Invalid dither mode {m!r}")
+        raise TypeError(f"Invalid dither specification: {value!r}")
+
+    def is_default(self) -> bool:
+        return self.mode == "auto"
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.key is not None:
+            return {"mode": self.mode, "key": list(self.key)}
+        return {"mode": self.mode}
+
+    def to_rust_args(self) -> tuple[str, list[int] | None]:
+        return (self.mode, list(self.key) if self.key is not None else None)
+
+
+def validate_bool_flag(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def validate_exact_special_bits(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFF_FFFF_FFFF_FFFF:
+        raise ValueError(f"exact_special_bits must be an integer in 0..=2^64-1, got {value!r}")
+    return int(value)
+
+
+def resolve_exact_special_bits(
+    lp_dtype: str,
+    exact_value: Any,
+    exact_special_bits: int | None,
+) -> int | None:
+    if exact_value is not None and exact_special_bits is not None:
+        raise ValueError("Specify at most one of 'exact_value' or 'exact_special_bits'")
+    if exact_special_bits is not None:
+        return validate_exact_special_bits(exact_special_bits)
+    if exact_value is None:
+        return None
+    kind, bits = scalar_to_nodata_args(lp_dtype, exact_value)
+    if kind == "float_nan":
+        raise ValueError("exact_value cannot be generic NaN; pass nodata='nan' or exact_special_bits")
+    return bits
+
+
 def validate_dim_order(value: Any) -> tuple[int, ...] | None:
     if value is None:
         return None
@@ -448,6 +583,7 @@ def validate_dim_order(value: Any) -> tuple[int, ...] | None:
 
 
 __all__ = [
+    "Dither",
     "FLOAT_DTYPES",
     "LPCODEC_V3_NAME",
     "LPCODEC_V3_URI",

@@ -58,6 +58,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
   - If float, `has_nodata`, and `nodata == FloatNaN`: `all_nans_canonical` (1 bit) + optional raw $W$-bit payloads for invalid positions.
   - `val_raw` ($W$ bits): exact raw little-endian bits of every valid element.
 - **`2` (`SC_MODE_RAW`)**: 1 exact mode/alignment byte (`0x02`, upper 6 padding bits MUST be `0`) followed by exactly $N \cdot (W/8)$ uncompressed raw little-endian bytes in unpermuted sub-chunk raster order (exact length `1 + N * (W/8)` bytes, zero trailing bytes).
+- **`0xA6` (`SC_TAG_DITHERED`, low 2 bits `== 2`)**: 36-byte outer FPU-free `Threefry-4x32-12` subtractive-dithering envelope followed by optional passthrough raw words and an inner core (`ALL_NODATA`/`CONSTANT`/`RAW`/`LP`) sub-chunk (Section 8). Any other byte with low 2 bits `== 2` is rejected.
 - **`3` (`SC_MODE_LP`)**: Predictive ND cascade sub-chunk (Section 4).
 
 ## 4. `SC_MODE_LP` Body
@@ -123,3 +124,27 @@ For width $W \in \{1, \dots, 64\}$, parameter $k \in \{0, \dots, W - 1\}$, and `
 - Read truncated unary prefix `u = read_unary_ones_capped(16)`:
   - If `u < 16`: read `rem = read_bits(k)`, set $z = (u \ll k) \mid \text{rem}$ (rejecting $z \ge 2^W$ when $W < 64$), return $x(z)$.
   - If `u == 16`: read raw `z = read_bits(W)` (escape — no terminating `0` bit), return $x(z)$.
+
+## 8. `SC_TAG_DITHERED` (`0xA6`) Outer Sub-Chunk Envelope & `Threefry-4x32-12`
+
+When `sc_bytes[0] == 0xA6` (`SC_TAG_DITHERED`), the sub-chunk has length $\ge 37$ bytes and begins with a fixed 36-byte little-endian header:
+
+1. `tag` (`1` byte): `0xA6`.
+2. `kind` (`1` byte): `0 = DITHER_KIND_INT_ABS`, `1 = DITHER_KIND_FLOAT_ABS`, `2 = DITHER_KIND_FLOAT_REL`.
+3. `aux` (`1` byte):
+   - `kind == 0`: `q_id` (`0=I8, 1=I16, 2=I32, 3=I64`).
+   - `kind == 1`: `(q_id << 4) | b_bits` (`q_id <= 3`, $1 \le b_{\text{bits}} \le 12$).
+   - `kind == 2`: `drop_dith` ($1 \le \text{drop\_dith} < M$).
+4. `pt_mode` (`1` byte): `0` = single shared passthrough word `pt_hdr`, `1` = explicit passthrough slice of `pt_hdr` raw $W$-bit words immediately following byte `36` (`pt_mode == 0` required for `kind == 2`).
+5. `sc_key[0..4]` (`16` bytes, four little-endian `u32` words): 128-bit sub-chunk `Threefry-4x32-12` key (derived by the encoder via `derive_subchunk_key(chunk_key, tile_id)`).
+6. `param_u64` (`8` bytes, little-endian `u64`): odd `int_step >= 3` (`kind == 0`), normal positive `scale_sub_bits` (`kind == 1`), or `0` (`kind == 2`).
+7. `pt_hdr` (`8` bytes, little-endian `u64`): width-masked `pt_default` (`pt_mode == 0`) or exact passthrough word count $P \le N$ (`pt_mode == 1`).
+
+For each **unpermuted** sub-chunk index $i \in \{0, \dots, N - 1\}$, let $r_i \in [0, 2^{64})$ be the 64-bit word from `Threefry-4x32-12(sc_key, [i >> 1, (i >> 1) >> 32, 0, 0])` (`out[0..2]` for even $i$, `out[2..4]` for odd $i$):
+- **`kind == 0` (`IntAbs`) & `kind == 1` (`FloatAbs`)**: decode the inner core sub-chunk as `q_dtype` with sentinel `nodata = Bits(-2^(W_q - 1))`. Where `q_raw[i] == sentinel`, emit `pt_default` (`pt_mode == 0`) or the next word from `pt_slice` (`pt_mode == 1`; exact consumption of all $P$ words required). Otherwise:
+  - `kind == 0`: let $d_i = \lfloor (r_i \cdot \text{step}) / 2^{64} \rfloor - \lfloor \text{step}/2 \rfloor \in [-k, +k]$ (`dither_int_mulhi64`), reconstructing $\operatorname{clamp}(q_i \cdot \text{step} - d_i)$ (centered by $m = \lfloor q_{\max}/2 \rfloor$ on unsigned integers).
+  - `kind == 1`: let $u_i = 2(r_i \mathbin{\&} (2^B - 1)) + 1 - 2^B \in [-(2^B - 1), +(2^B - 1)]$, reconstructing `soft_ieee_mul_i64((clamp(q_i) << (B + 1)) - u_i, scale_sub_bits, dtype)` (100% FPU-free single IEEE 754 rounding).
+- **`kind == 2` (`FloatRel`)**: decode the inner core sub-chunk as `dtype` (`nodata`), passing through `nodata` and exponents $e < 2$ or $e + 1 \ge e_{\max}$, and otherwise subtracting the centered mantissa dither $(r_i \mathbin{\&} (2^{\text{drop}} - 1)) + ((r_i \gg 56) \mathbin{\&} 1) - 2^{\text{drop}-1}$ in pure integer arithmetic with exact octave-underflow/overflow normalization.
+
+*(Encoder note on `±Inf` under `nodata == FloatNaN`)*: In both `Lossless` and bounded-error modes, when `nodata == FloatNaN` the encoder masks all non-finite values (`NaN` and `±Inf`) in `nodata_valid` and records exact `±Inf` / non-canonical `NaN` bit patterns in `nan_payloads` (`all_nans_canonical = 0`), coasting the predictor across `±Inf` singularities with `ZeroReset` velocity while preserving `+Inf` and `-Inf` bit-for-bit with zero decoder format changes.
+

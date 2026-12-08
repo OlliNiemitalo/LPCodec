@@ -8,6 +8,7 @@ pub(crate) mod bitstream;
 pub(crate) mod cascade_exec;
 pub(crate) mod cascade_proofs;
 pub(crate) mod decoder;
+pub(crate) mod dither;
 pub(crate) mod dtype;
 pub(crate) mod error;
 pub(crate) mod float_map;
@@ -33,6 +34,7 @@ pub use decoder::{
     decode_one_subchunk, gather_partial_decode, parse_chunk_directory,
     parse_chunk_directory_prefix, plan_partial_decode,
 };
+pub use dither::{DitherMode, derive_chunk_key, derive_subchunk_key, threefry4x32_12};
 #[cfg(verus_only)]
 pub use decoder::{
     coord_to_flat_spec, dir_tile_byte_range_spec, dir_tile_slice_spec,
@@ -53,7 +55,10 @@ pub use nd::{
     lemma_encode_decode_lossless_roundtrip, valid_encode_input, valid_lossless_encode_input,
 };
 pub use order::{DimPlan, OrderStrategy, compute_strides_checked};
-pub use quant::{Tolerance, bitround_buffer, bitround_raw};
+pub use quant::{
+    Tolerance, bitround_buffer, bitround_raw, canonicalize_float_zero_raw,
+    canonicalize_float_zeros_buffer,
+};
 #[cfg(verus_only)]
 pub use quant::{
     abs_tol_is_valid_f64_spec, bitround_raw_spec, bitround_rel_bound_ok, float_abs_elem_ok,

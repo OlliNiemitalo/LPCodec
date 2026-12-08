@@ -2843,9 +2843,8 @@ pub open spec fn merge_constant_into_spec(
     }
 }
 
-/// Complete pure specification of `decode_one_subchunk` parameterized by pure `(perm, groups)` sequences.
-#[verifier::opaque]
-pub open spec fn spec_decode_one_subchunk_seq(
+/// Pure specification of core (`ALL_NODATA`, `CONSTANT`, `RAW = 0x02`, `LP`) sub-chunks.
+pub open spec fn spec_decode_core_subchunk_seq(
     sc_bytes: Seq<u8>,
     clipped: Seq<usize>,
     perm: Seq<usize>,
@@ -2997,6 +2996,72 @@ pub open spec fn spec_decode_one_subchunk_seq(
             }
         }
     }
+}
+
+/// Complete pure specification of `decode_one_subchunk` parameterized by pure `(perm, groups)` sequences
+/// (dispatching `SC_TAG_DITHERED = 0x06` to `dither::spec_decode_dithered_subchunk_seq` and all core
+/// modes to `spec_decode_core_subchunk_seq`).
+#[verifier::opaque]
+pub open spec fn spec_decode_one_subchunk_seq(
+    sc_bytes: Seq<u8>,
+    clipped: Seq<usize>,
+    perm: Seq<usize>,
+    groups: Seq<usize>,
+    dtype: Dtype,
+    nodata: NodataValue,
+    default_nodata_bits: u64,
+) -> Option<Seq<u64>> {
+    if sc_bytes.len() > (usize::MAX / 8) as nat {
+        None
+    } else {
+        let n_prod = shape_prod_spec(clipped, clipped.len() as int);
+        if n_prod > ((isize::MAX as usize) / 8) as nat {
+            None
+        } else {
+            match crate::order::effective_shape_from_seqs_spec(perm, groups, clipped) {
+                None => None,
+                Some(_eff_shape) => {
+                    let bb = bytes_bits(sc_bytes);
+                    if 2 > bb.len() {
+                        None
+                    } else if wbits(bb, 0, 2) == (SC_MODE_RAW as nat)
+                        && sc_bytes.len() >= 1
+                        && sc_bytes[0] == crate::dither::SC_TAG_DITHERED
+                    {
+                        crate::dither::spec_decode_dithered_subchunk_seq(
+                            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
+                        )
+                    } else {
+                        spec_decode_core_subchunk_seq(
+                            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) proof fn lemma_core_eq_one_subchunk_non_dithered(
+    sc_bytes: Seq<u8>,
+    clipped: Seq<usize>,
+    perm: Seq<usize>,
+    groups: Seq<usize>,
+    dtype: Dtype,
+    nodata: NodataValue,
+    default_nodata_bits: u64,
+)
+    requires
+        sc_bytes.len() >= 1,
+        sc_bytes[0] != crate::dither::SC_TAG_DITHERED,
+    ensures
+        spec_decode_core_subchunk_seq(
+            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
+        ) == spec_decode_one_subchunk_seq(
+            sc_bytes, clipped, perm, groups, dtype, nodata, default_nodata_bits,
+        ),
+{
+    reveal(spec_decode_one_subchunk_seq);
 }
 
 pub open spec fn spec_decode_one_subchunk(
@@ -3275,9 +3340,8 @@ fn decode_subchunk_constant_body(
     Ok(perm_raw)
 }
 
-/// Verified implementation of `decode_one_subchunk` with **both soundness and completeness**
-/// against `spec_decode_one_subchunk`!
-pub(crate) fn decode_one_subchunk_verified(
+/// Verified implementation of core (`ALL_NODATA`, `CONSTANT`, `RAW = 0x02`, `LP`) sub-chunk decoding.
+pub(crate) fn decode_core_subchunk_verified(
     sc_bytes: &[u8],
     clipped: &[usize],
     plan: &DimPlan,
@@ -3291,8 +3355,9 @@ pub(crate) fn decode_one_subchunk_verified(
         match res {
             Ok(out) => {
                 out@.len() as nat == shape_prod_spec(clipped@, clipped@.len() as int)
-                && spec_decode_one_subchunk(
-                    sc_bytes@, clipped@, *plan, dtype, nodata, default_nodata_bits,
+                && spec_decode_core_subchunk_seq(
+                    sc_bytes@, clipped@, plan.perm_spec(), plan.groups_spec(),
+                    dtype, nodata, default_nodata_bits,
                 ) == Some(out@)
                 && (sc_bytes@.len() >= 1 && sc_bytes@[0] == SC_MODE_RAW as u8
                     && sc_bytes@.len() == 1 + out@.len() * dtype.byte_width_spec()
@@ -3304,13 +3369,13 @@ pub(crate) fn decode_one_subchunk_verified(
                         ))
             }
             Err(_) => {
-                spec_decode_one_subchunk(
-                    sc_bytes@, clipped@, *plan, dtype, nodata, default_nodata_bits,
+                spec_decode_core_subchunk_seq(
+                    sc_bytes@, clipped@, plan.perm_spec(), plan.groups_spec(),
+                    dtype, nodata, default_nodata_bits,
                 ).is_none()
             }
         },
 {
-    proof { reveal(spec_decode_one_subchunk_seq); }
     if sc_bytes.len() > usize::MAX / 8 {
         return Err(LpcodecError::InvalidHeader("subchunk exceeds max bit length"));
     }
@@ -3407,6 +3472,72 @@ pub(crate) fn decode_one_subchunk_verified(
         }
         _ => Err(LpcodecError::InvalidHeader("invalid subchunk mode")),
     }
+}
+
+/// Verified implementation of `decode_one_subchunk` with **both soundness and completeness**
+/// against `spec_decode_one_subchunk`!
+pub(crate) fn decode_one_subchunk_verified(
+    sc_bytes: &[u8],
+    clipped: &[usize],
+    plan: &DimPlan,
+    dtype: Dtype,
+    nodata: NodataValue,
+    default_nodata_bits: u64,
+) -> (res: Result<Vec<u64>, LpcodecError>)
+    requires
+        plan.wf(clipped@.len()),
+    ensures
+        match res {
+            Ok(out) => {
+                out@.len() as nat == shape_prod_spec(clipped@, clipped@.len() as int)
+                && spec_decode_one_subchunk(
+                    sc_bytes@, clipped@, *plan, dtype, nodata, default_nodata_bits,
+                ) == Some(out@)
+                && (sc_bytes@.len() >= 1 && sc_bytes@[0] == SC_MODE_RAW as u8
+                    && sc_bytes@.len() == 1 + out@.len() * dtype.byte_width_spec()
+                    ==> forall|i: int| #![trigger out@[i]] 0 <= i < out@.len() ==>
+                        out@[i] == le_bytes_to_u64_spec(
+                            sc_bytes@.subrange(1, sc_bytes@.len() as int),
+                            dtype,
+                            i * dtype.byte_width_spec(),
+                        ))
+            }
+            Err(_) => {
+                spec_decode_one_subchunk(
+                    sc_bytes@, clipped@, *plan, dtype, nodata, default_nodata_bits,
+                ).is_none()
+            }
+        },
+{
+    proof { reveal(spec_decode_one_subchunk_seq); }
+    if sc_bytes.len() > usize::MAX / 8 {
+        return Err(LpcodecError::InvalidHeader("subchunk exceeds max bit length"));
+    }
+    let n = shape_product_checked(clipped)?;
+    if n > (isize::MAX as usize) / 8 {
+        return Err(LpcodecError::InvalidHeader("subchunk element count exceeds layout limit"));
+    }
+    let _eff_shape = plan.effective_shape_checked_wf(clipped)?;
+    if !sc_bytes.is_empty() && sc_bytes[0] == crate::dither::SC_TAG_DITHERED {
+        proof {
+            let bb = bytes_bits(sc_bytes@);
+            lemma_bytes_bits(sc_bytes@);
+            assert(wbits(bb, 8 * 0int, 8) == 166nat);
+            assert(wbits(bb, 0, 8) == 166nat);
+            crate::bitstream::lemma_wbits_split(bb, 0, 2, 6);
+            crate::bitstream::lemma_wbits_bound(bb, 0, 2);
+            vstd::arithmetic::power2::lemma2_to64();
+            // 166 == 2 + 4 * 41; since wbits(bb, 0, 2) < 4, wbits(bb, 0, 2) == 2!
+            assert(wbits(bb, 0, 2) == 2nat) by (nonlinear_arith)
+                requires wbits(bb, 0, 8) == 166nat,
+                         wbits(bb, 0, 8) == wbits(bb, 0, 2) + 4nat * wbits(bb, 2, 6),
+                         wbits(bb, 0, 2) < 4nat;
+        }
+        return crate::dither::decode_dithered_subchunk_verified(
+            sc_bytes, clipped, plan, dtype, nodata, default_nodata_bits, n,
+        );
+    }
+    decode_core_subchunk_verified(sc_bytes, clipped, plan, dtype, nodata, default_nodata_bits)
 }
 
 } // verus!

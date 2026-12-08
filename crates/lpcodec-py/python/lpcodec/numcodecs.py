@@ -12,12 +12,16 @@ from numcodecs.registry import register_codec
 
 from ._lpcodec import LPCODEC_V3_NAME, decode_bytes, encode_bytes
 from ._types import (
+    Dither,
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
+    resolve_exact_special_bits,
     scalar_to_nodata_args,
+    validate_bool_flag,
     validate_dim_order,
     validate_effort,
+    validate_exact_special_bits,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
 )
@@ -41,6 +45,11 @@ class LPCodec(Codec):
         subchunk_target_elems: int = 16_384,
         subchunk_shape: Sequence[int] | None = None,
         dim_order: Sequence[int] | None = None,
+        dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
+        preserve_signed_zero: bool = True,
+        preserve_zero_in_lossy: bool = True,
+        exact_value: Any = None,
+        exact_special_bits: int | None = None,
     ) -> None:
         self.effort = validate_effort(effort)
         self._tolerance = Tolerance.from_dict(tolerance)
@@ -51,6 +60,14 @@ class LPCodec(Codec):
         self.subchunk_shape = list(sc) if sc is not None else None
         order = validate_dim_order(dim_order)
         self.dim_order = list(order) if order is not None else None
+        self._dither = Dither.coerce(dither)
+        self.dither = self._dither.to_dict()
+        self.preserve_signed_zero = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
+        self.preserve_zero_in_lossy = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
+        if exact_value is not None and exact_special_bits is not None:
+            raise ValueError("Specify at most one of 'exact_value' or 'exact_special_bits'")
+        self.exact_value = exact_value
+        self.exact_special_bits = validate_exact_special_bits(exact_special_bits)
 
     def encode(self, buf: Any) -> bytes:
         if isinstance(buf, np.ndarray):
@@ -63,6 +80,8 @@ class LPCodec(Codec):
 
         nodata_kind, nodata_bits = scalar_to_nodata_args(lp_dtype, self.nodata)
         tol_mode, tol_a, tol_b, tol_kb = self._tolerance.to_rust_args()
+        dith_mode, dith_key = self._dither.to_rust_args()
+        spec_bits = resolve_exact_special_bits(lp_dtype, self.exact_value, self.exact_special_bits)
         encoded, _stats = encode_bytes(
             le_raw,
             lp_dtype,
@@ -77,6 +96,11 @@ class LPCodec(Codec):
             subchunk_target_elems=self.subchunk_target_elems,
             subchunk_shape=self.subchunk_shape,
             dim_order=self.dim_order,
+            dither_mode=dith_mode,
+            dither_key=dith_key,
+            preserve_signed_zero=self.preserve_signed_zero,
+            preserve_zero_in_lossy=self.preserve_zero_in_lossy,
+            exact_special_bits=spec_bits,
         )
         return encoded
 
@@ -100,6 +124,16 @@ class LPCodec(Codec):
             cfg["subchunk_shape"] = list(self.subchunk_shape)
         if self.dim_order is not None:
             cfg["dim_order"] = list(self.dim_order)
+        if not self._dither.is_default():
+            cfg["dither"] = self._dither.to_dict()
+        if not self.preserve_signed_zero:
+            cfg["preserve_signed_zero"] = False
+        if not self.preserve_zero_in_lossy:
+            cfg["preserve_zero_in_lossy"] = False
+        if self.exact_value is not None:
+            cfg["exact_value"] = self.exact_value
+        if self.exact_special_bits is not None:
+            cfg["exact_special_bits"] = self.exact_special_bits
         return cfg
 
     @classmethod

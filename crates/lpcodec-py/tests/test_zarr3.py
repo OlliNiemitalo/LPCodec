@@ -309,6 +309,41 @@ def test_zarr_v3_tolerance_modes_and_config_validation() -> None:
         got = reopened[:]
         assert np.array_equal(np.isnan(got), np.isnan(data))
 
+    # Dither, preserve_signed_zero=False, exact_special_bits, and ±Inf round-trip through Zarr v3 metadata.
+    from lpcodec import Dither
+
+    special_bits = int(np.float32(-999.0).view(np.uint32))
+    codec_d = LpcodecCodec(
+        effort="default",
+        tolerance=Tolerance.absolute(0.02),
+        nodata_mode="nan_only",
+        dither=Dither.seeded([11, 22, 33, 44]),
+        preserve_signed_zero=False,
+        exact_special_bits=special_bits,
+    )
+    assert LpcodecCodec.from_dict(codec_d.to_dict()) == codec_d
+    s_d = MemoryStore()
+    arr_d = zarr.create_array(
+        store=s_d,
+        shape=(16, 16),
+        chunks=(16, 16),
+        dtype="float32",
+        fill_value=np.float32("nan"),
+        serializer=codec_d,
+        compressors=None,
+    )
+    src = (np.arange(256, dtype=np.float32).reshape(16, 16) * 0.01) - 1.0
+    src[0, 0] = -0.0
+    src[0, 1] = np.inf
+    src[0, 2] = -np.inf
+    src[0, 3] = np.nan
+    src[0, 4] = -999.0
+    arr_d[:] = src
+    got_z = zarr.open_array(store=s_d, mode="r")[:]
+    assert np.copysign(1.0, got_z[0, 0]) == 1.0
+    assert np.isposinf(got_z[0, 1]) and np.isneginf(got_z[0, 2]) and np.isnan(got_z[0, 3])
+    assert got_z[0, 4] == np.float32(-999.0)
+
 
 def test_zarr_v3_0d_scalar_and_multichunk_local_store(tmp_path: Any) -> None:
     # 0D scalar array round-trip.
