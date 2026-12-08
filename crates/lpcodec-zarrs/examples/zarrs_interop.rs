@@ -296,13 +296,15 @@ fn check_bytes(
         return;
     }
     assert_eq!(dtype, "float32", "{label}: tolerance check expects float32");
-    for (idx, (ea, ga)) in expected
-        .chunks_exact(4)
-        .zip(got.chunks_exact(4))
+    for (idx, (&ea, &ga)) in expected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(got.as_chunks::<4>().0.iter())
         .enumerate()
     {
-        let a = f32::from_le_bytes([ea[0], ea[1], ea[2], ea[3]]);
-        let b = f32::from_le_bytes([ga[0], ga[1], ga[2], ga[3]]);
+        let a = f32::from_le_bytes(ea);
+        let b = f32::from_le_bytes(ga);
         if a.is_nan() {
             assert!(b.is_nan(), "{label}[{idx}]: NaN not preserved");
         } else {

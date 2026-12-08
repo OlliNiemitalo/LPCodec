@@ -557,10 +557,8 @@ fn py_plan_partial_decode<'py>(
     let plan = py
         .detach(|| -> Result<PartialDecodePlan, String> {
             let mut coords = Vec::with_capacity(expected_coords);
-            for chunk in raw.chunks_exact(8) {
-                let v = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
+            for &chunk in raw.as_chunks::<8>().0 {
+                let v = u64::from_le_bytes(chunk);
                 let idx = usize::try_from(v).map_err(|_| format!("coordinate {v} exceeds usize"))?;
                 coords.push(idx);
             }
