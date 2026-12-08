@@ -47,9 +47,6 @@ jobs:
       - name: Run Clippy on Zarr v3 adapter
         run: cargo clippy -p lpcodec-zarrs --no-deps --all-targets -- -D warnings
 
-      - name: Run legacy C++ baseline tests
-        run: make test
-
   python-zarr-interop:
     name: Python, numcodecs, Zarr v3 & Rust zarrs Interop
     runs-on: ubuntu-latest

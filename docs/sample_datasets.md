@@ -14,6 +14,34 @@ All figures can be regenerated deterministically from `./tmp/sample_data/` with:
 uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
 ```
 
+## Downloading & Verifying the Development Corpus
+
+To support compression research, chunking studies (time-series vs. per-snapshot compression), and benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](../scripts/download_samples.py) incrementally downloads all 40 development arrays into `./tmp/sample_data/` (ignored by git) as little-endian C-contiguous NumPy `.npy` files plus a self-describing `manifest.json`.
+
+> **Final Held-Out Report Evaluation (Do Not Tune During Development):** At report-writing time, the final evaluation will compare frozen `LPCodec1` against **Zstd**, **Blosc Zstd** (with byte/bit shuffle), **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out example datasets drawn from publications and repositories for those codecs. Do not tune LPCodec against those held-out datasets during development; keep all development benchmarking on this curated corpus.
+
+```sh
+# Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
+python3 scripts/download_samples.py --list
+
+# Incrementally download and verify the full 1D-5D suite (26 groups, 40 arrays, ~228 MB uncompressed)
+python3 scripts/download_samples.py
+
+# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical/astrophysics), or dimensionality
+python3 scripts/download_samples.py --domain sits embeddings microscopy medical astrophysics
+python3 scripts/download_samples.py --only cloudnet tropomi_co aviris_cuprite jwst alma_msv4
+python3 scripts/download_samples.py --ndim 3 4 5
+
+# Verify downloaded arrays (or data obtained from alternate mirrors) against repo checksums
+python3 scripts/download_samples.py --verify
+```
+
+**Incremental & verifiable design:**
+- `manifest.json` is atomically committed after each completed group, so interrupted runs resume cleanly by re-running the same command.
+- Each group records a `recipe_hash`; newly added or amended groups are automatically downloaded on re-run without re-fetching unchanged groups.
+- Pinned upstream object keys and STAC item IDs live in [scripts/sample_sources.json](../scripts/sample_sources.json), and [scripts/sample_checksums.json](../scripts/sample_checksums.json) stores expected `shape`, `dtype`, `.npy` file SHA-256 (`npy_sha256`), and container-agnostic raw little-endian byte SHA-256 (`data_sha256`).
+- Dependencies: Python 3.9+ standard library, `numpy`, and `netCDF4`.
+
 ---
 
 ## Corpus Overview

@@ -1,0 +1,89 @@
+# Formal Verification & Trust Model
+
+The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally verified with [Verus](https://github.com/verus-lang/verus) (Z3 SMT) while compiling cleanly under stable `rustc` with zero runtime dependencies (build-time `vstd` proof annotations erase completely).
+
+Current verification baseline: **`1,963 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder `external_body`, and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
+
+---
+
+## 1. What Is Proved
+
+### 1.1 Sealed & 100% Verus-Covered Public Rust API
+- All internal modules of `crates/lpcodec` are `pub(crate)`.
+- `DimPlan`, `ChunkDirectory`, and `PartialDecodePlan` fields are private with validated read-only getters.
+- `decode_one_subchunk` validates `DimPlan` at runtime and derives `default_nodata_bits` internally.
+- Every `pub fn` and `pub const fn` across the entire crate — including parameter converters (`Tolerance::relative_max_error`, `Tolerance::relative_db`, `Tolerance::from_cf_physical_error`, `Tolerance::from_noise_sigma`, `NodataValue::from_int`, `NodataValue::from_f64`, `Dtype::from_numpy_name`, `DitherMode::*`, `EncodeConfig::with_effort`, `DimPlan::contiguous_flattenings`, and `DimPlan::label`) — lives inside `verus!` with empty `requires`, so arbitrary Rust callers cannot violate erased preconditions.
+
+### 1.2 Canonical Framing, Crash-Freedom, Termination, Soundness & Completeness
+- Pure, total, 100% FPU-free mathematical specifications (`spec_decode_one_subchunk_seq` and `spec_decode_array`) define the frozen `LPCodec1` bitstream 1-to-1 with [docs/lpcodec1_spec.md](./lpcodec1_spec.md):
+  - Zero alignment padding bits in chunk headers, directories, and all sub-chunk modes (`align_zero_padded_spec` / `finish_exact_spec`).
+  - Exact `0x02` mode byte for `SC_MODE_RAW` and exact `0xA6` outer tag for `SC_TAG_DITHERED`.
+  - Exact end-of-slice consumption for every sub-chunk and exact total chunk byte length with zero trailing bytes.
+  - Non-zero `sc_shape` for non-empty chunks.
+- `decode_array` is proved **strictly sound and complete** against `spec_decode_array`:
+  - `Ok(arr) ==> spec_decode_array == Some(...)`
+  - `Err(_) ==> spec_decode_array.is_none()`
+  - Zero error escape hatches, zero decoder `external_body`, and verified `decreases` termination measures on every loop.
+- All six public decoder entry points (`decode_array`, `parse_chunk_directory`, `parse_chunk_directory_prefix`, `decode_one_subchunk`, `plan_partial_decode`, `gather_partial_decode`) verify with `requires: true` (pinned by `audit_corrupt_input_decoder_no_panic`). Arbitrary or malicious `&[u8]` inputs cannot panic, overflow, divide by zero, shift out of range, index out of bounds, or loop infinitely.
+- **Allocation & layout guards:** Enforces caller-bounded output element count (`out.len() <= max_elements * bw`) and Rust's `isize::MAX` layout limit on output, per-subchunk, and partial-decode buffers (`total_bytes <= isize::MAX`, `n_tile <= isize::MAX / 8`, `num_reqs <= isize::MAX / 24`) before allocating. Heap `Vec` allocations follow `vstd`'s standard model rather than adding an unconditional `Err(AllocationFailed)` escape hatch that would weaken decoder completeness; process OOM aborts via Rust's global allocator, and transient per-tile cascade buffers are $O(n_{\text{tile}})$.
+
+### 1.3 Verified Partial-Decode Core & Prefix Agreement
+- `parse_chunk_directory_prefix` is proved sound and complete against `parse_chunk_header_prefix_spec` (precomputing sub-chunk byte prefix sums once).
+- `lemma_prefix_dir_agrees_with_full_chunk` proves that any parsed byte prefix of a valid chunk agrees with the full chunk's metadata, `data_offset`, and sub-chunk byte slices (`sc_lens == [0]` sentinel for single-subchunk chunks).
+- `plan_partial_decode` ($O(N \log N)$ verified merge-sort-and-group without quadratic tile fallback, proved both sound and complete for all in-bounds, layout-valid requests), `gather_partial_decode`, and `lemma_partial_decode_matches_full_decode` prove that planning, fetching, and decoding only the intersecting sub-chunk byte ranges succeeds unconditionally and produces strictly deduplicated sorted tile IDs plus elements bit-for-bit identical to indexing `spec_decode_array(encoded, max_elements)` at the requested coordinates (pinned end-to-end with `.unwrap()` on both planner and gatherer in `audit_e2e_partial_decode`).
+
+### 1.4 All-Mode Encoder Totality, Worst-Case Size Bound & Lossless Round-Trip
+- `encode_array` is proved **total across all five tolerance variants** (`Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, `Absolute`) on `valid_encode_input` (every well-shaped array with `data.len() < u32::MAX` — up to `u32::MAX - 1` bytes — on 64-bit across all 12 dtypes, 0D–15D shapes, all `Effort`/`OrderStrategy` settings, and auto/explicit `subchunk_shape`).
+- Proved worst-case compressed size bound:
+  $$\text{encoded.len()} \le 153 + 5 \cdot \text{num\_subchunks} + \text{data.len()}$$
+  ($\le 154 + \text{data.len()}$ for a single sub-chunk; $\le 153$ for an empty chunk, tight for an empty 15-D `U64` chunk with explicit 64-bit `nodata`).
+- Under `Tolerance::Lossless`, `lemma_encode_decode_lossless_roundtrip` composes unconditionally with `decode_array`, proving `dec_res.is_ok()` and exact bit-for-bit recovery across all integer and IEEE 754 float bit patterns (including `-0.0`, `±Inf`, and non-canonical `NaN` payloads).
+
+### 1.5 Verified Bounded-Error Modes, Subtractive Dithering & Parameter Converters
+- While the encoder invokes floating-point heuristics (`ols.rs`, axis/scale selection) to propose candidate parameters, all proposals are isolated as untrusted hints (`ensures: true`) and validated/reconstructed in verified integer arithmetic. **Accuracy bounds and bitstream validity never depend on trusting floating-point heuristics.**
+- **Relative error (`Tolerance::Relative` / `RelativeUnsignedZero`):** Proves exact scaled-integer relative bound $|\hat{x} - x| \cdot (2^{\text{keepbits}+1} + 1) \le |x|$ across `F16`, `BF16`, `F32`, and `F64` normals and subnormals up to `MAX_FINITE`.
+- **Absolute error (`Tolerance::Absolute`):** Proves exact real-number bounds tied directly to `max_error`'s IEEE 754 bits (`f64::to_bits`): $|\hat{x} - x| \le \text{max\_error}$ in $2^{-1074}$ dyadic units across `F16`/`BF16`/`F32`/`F64`, and $|\hat{v} - v| \le \lfloor \text{int\_step}/2 \rfloor \le \text{max\_error}$ with exact `0 -> 0` preservation across `I8`–`U64`.
+- **Subtractive dithering (`SC_TAG_DITHERED = 0xA6`):** Proves `Threefry-4x32-12`, key derivation, and all three FPU-free dither reconstruction paths (`IntAbs`, `FloatAbs`, `FloatRel`) total, sound, complete, and pointwise error-bound-preserving regardless of keystream value.
+- **FPU-free user parameter converters:**
+  - `Tolerance::relative_max_error`: proves $|\hat{x} - x| \le \text{max\_rel\_error} \cdot |x|$.
+  - `Tolerance::relative_db`: uses an exact 1-ULP IEEE 754 ceiling lookup table (`rel_db_ceil_f64_bits(0..=52)`) certified by pure-integer `U256`/`U512` alternating-Taylor brackets.
+  - `Tolerance::from_cf_physical_error` and `Tolerance::from_noise_sigma`: downward-rounded pure-integer arithmetic proving $|\hat{x} - x| \cdot |\text{scale\_factor}| \le \text{phys\_max\_error}$ and $2|\hat{x} - x| \le \sigma \cdot \text{step\_over\_sigma}$ without rounding overshoot.
+
+---
+
+## 2. Trusted Computing Base (TCB) & Regression Audits
+
+The verified core's TCB consists solely of:
+- Verus / Z3, `vstd`, and `rustc` / LLVM;
+- The two 1-expression bit-reinterpretation wrappers `f64_to_bits_exec` (`x.to_bits()`) and `f64_from_bits_exec` (`f64::from_bits(b)`) plus `ExTolerance` / `ExDitherMode` type specifications;
+- The pure specification `spec_decode_array` (audited 1-to-1 against [docs/lpcodec1_spec.md](./lpcodec1_spec.md)).
+
+Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates/lpcodec-py` zero-`unsafe` PyO3 bindings) sit outside Verus and delegate chunk encoding, directory parsing, tile planning, sub-chunk decoding, and partial-decode gathering to `crates/lpcodec`.
+
+CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) enforces three independent regression layers:
+
+1. **Independent Theorem Sentinels & SMT Report Gate**:
+   - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 10 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` across all 12 dtypes, prefix/partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 6 public decoder entry points).
+   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`1,963`), zero errors, and that all 10 sentinels plus all 21 public API entry points ran and succeeded in SMT.
+2. **Static TCB & Loophole Scanner (`verification_harness_audit.rs`)**:
+   - [crates/lpcodec/tests/verification_harness_audit.rs](../crates/lpcodec/tests/verification_harness_audit.rs) strips comments/strings/chars across `crates/lpcodec/src/` and asserts:
+     - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`, `external_trait_specification`, `external_derive`, `exec_allows_no_decreases_clause`, `inline_air_stmt`, `unsafe`, `uninterp`, `axiom`, `verus_keep_ghost`, `cfg!(...)`, or unauthorized `external` / `cfg` / `not(verus_only)` attributes.
+     - Exact `external_type_specification` (`ExTolerance`, `ExDitherMode`) and `external_body` allowlists (10 postcondition-free encoder heuristic hints + `f64_to_bits_exec` / `f64_from_bits_exec` with pinned signatures and bodies).
+     - Zero `pub mod` in `lib.rs`, **zero `pub fn` / `pub const fn` outside `verus!`**, and zero `requires` on any public API.
+     - Pure-integer `U256`/`U512` rational certificate checking all 53 `rel_db_ceil_f64_bits` constants, adversarial scanner self-tests, and runtime corrupt-input fuzzing.
+3. **Pinned `LPCodec1` Golden Wire Fixtures**:
+   - Relational round-trip proofs (`decode(encode(x))`) cannot detect simultaneous wire drift in `spec_decode` and `encode`. `lpcodec1_golden_wire_compatibility` pins exact byte streams and decoded outputs across `U8`/`U16`/`I16` `int_step`, multi-subchunk directory (`ALL_NODATA`/`CONSTANT`/`LP`), `F32`/`F64` `TotalOrderTzSqueeze`, `F64` `DecimalScale` + signed ULP residuals, `F32` `SignSplitCenteredMag`, `SC_MODE_RAW`, all three `0xA6` `SC_TAG_DITHERED` modes (`IntAbs`, `FloatAbs` with passthrough words, `FloatRel`), and rejection of pre-freeze `LPCodecD` magic.
+
+---
+
+## 3. Reproducing Locally
+
+```sh
+# 1. Run deductive Verus verification and SMT sentinel report check (requires cargo-verus in PATH)
+cargo verus verify --manifest-path crates/lpcodec/Cargo.toml \
+  -- --triggers-mode silent --time --output-json > /tmp/verus-report.json
+python3 scripts/verify_verus_report.py /tmp/verus-report.json
+
+# 2. Run static TCB loophole audit, U256 certificate, golden wire fixtures, and fuzz tests
+cargo test -p lpcodec --test verification_harness_audit
+```

@@ -54,7 +54,7 @@ Every sub-chunk MUST end cleanly on its final byte (`finish_exact_spec`): any un
 Each sub-chunk begins with a 2-bit `sc_mode` (low 2 bits of byte `0`):
 
 - **`0` (`SC_MODE_ALL_NODATA`)**: All $N$ elements are `nodata`.
-  - If `dtype` is float and `nodata == FloatNaN`: 1 bit `all_nans_canonical`; if `0`, $N$ raw $W$-bit `NaN` payloads in permuted raster order.
+  - If `dtype` is float and `nodata == FloatNaN`: 1 bit `all_nans_canonical`; if `1`, every element is the canonical quiet `NaN` (`0x7E00` for `F16`, `0x7FC0` for `BF16`, `0x7FC0_0000` for `F32`, `0x7FF8_0000_0000_0000` for `F64`); if `0`, $N$ raw $W$-bit payloads in permuted raster order.
 - **`1` (`SC_MODE_CONSTANT`)**: All valid elements share one raw $W$-bit value.
   - `has_nodata` (1 bit); if `1`, boolean validity mask (`decode_mask`, length $N$, shape `eff_shape`).
   - If float, `has_nodata`, and `nodata == FloatNaN`: `all_nans_canonical` (1 bit) + optional raw $W$-bit payloads for invalid positions (`!nodata_valid[i]`).
@@ -110,7 +110,7 @@ Each sub-chunk begins with a 2-bit `sc_mode` (low 2 bits of byte `0`):
      - `predict_ar2(d1, d2, (c1, c2), W_eff) = sat_signed((c1 * d1 + c2 * d2 + 8) >> 4, W_eff)`
      - `predict_gain(prev, d0, W_eff) = sat_signed((d0 * prev + 8) >> 4, W_eff)`
    - Invert Anchor + Delta + Q4 AR(2) (`DeltaAr2State`, `ZeroReset`) or pure Q4 AR(2) (`Ar2State`, `ZeroReset`) and cross-channel gains `d0[c]` using wrapping $W_{\text{eff}}$-bit signed addition (`wrap_add`).
-   - Map integers back to raw LE bits via `int_quant_inverse` / `int_signed_to_raw`, or floats via pure-integer `float_inverse` (`totalOrder` + `offset_s` + `<< tz`, `soft_ieee_mul_i64(q, scale_bits) + ulp_err` in `totalOrder` space, or `(float_signs[i] << (W - 1)) | (((q + mag_ref) & ((1 << W_eff) - 1)) << tz)` for `SignSplitCenteredMag`), filling `!valid && nodata_valid` with `bg_raw` and `!nodata_valid` with `nodata_bits` / `nan_payloads`.
+   - Map integers back to raw LE bits via `int_quant_inverse` / `int_signed_to_raw`, or floats via pure-integer `float_inverse` (`totalOrder` + `offset_s = (e_min > 0) ? ((e_min << (M - tz)) - 1) : 0` + `<< tz`, `soft_ieee_mul_i64(q, scale_bits) + ulp_err` in `totalOrder` space, or `(float_signs[i] << (W - 1)) | (((q + mag_ref) & ((1 << W_eff) - 1)) << tz)` for `SignSplitCenteredMag`), filling `!valid && nodata_valid` with `bg_raw` and `!nodata_valid` with `nodata_bits` (or canonical quiet `NaN` / `nan_payloads` when `nodata == FloatNaN`).
 
 ## 5. Mask Coding (`decode_mask`)
 
