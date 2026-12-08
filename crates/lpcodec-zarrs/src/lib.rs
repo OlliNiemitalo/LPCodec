@@ -1,8 +1,8 @@
-//! Zarr v3 (`zarrs`) `ArrayToBytes` codec adapter for `LPCodecD` (draft).
+//! Zarr v3 (`zarrs`) `ArrayToBytes` codec adapter for `LPCodec1`.
 //!
 //! Features:
-//! - Automatic `zarrs` plugin registration under V3 name `"lpcodec.draft"` (and experimental URI
-//!   `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft"`), so `Array::open` automatically
+//! - Automatic `zarrs` plugin registration under V3 name `"lpcodec"` (and URI alias
+//!   `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1"`), so `Array::open` automatically
 //!   instantiates `LpcodecCodec` from Zarr v3 metadata.
 //! - Supports all 12 scalar LPCodec dtypes (`int8..uint64`, `float16`, `bfloat16`, `float32`,
 //!   `float64`) plus `complex64` and `complex128` via a zero-copy trailing `(..., 2)` component axis.
@@ -38,10 +38,10 @@ use zarrs_codec::{
     PartialEncoderCapability, RecommendedConcurrency,
 };
 
-/// Zarr v3 codec identifier for the draft `LPCodecD` bitstream (pre-freeze).
-pub const LPCODEC_V3_NAME: &str = "lpcodec.draft";
-/// Experimental URI alias for `LPCodecD` in Zarr v3 metadata.
-pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft";
+/// Zarr v3 codec identifier for the frozen `LPCodec1` bitstream.
+pub const LPCODEC_V3_NAME: &str = "lpcodec";
+/// URI alias for `LPCodec1` in Zarr v3 metadata.
+pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1";
 
 /// Encoder effort level in Zarr v3 JSON metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -236,7 +236,7 @@ impl Default for LpcodecCodecConfiguration {
     }
 }
 
-/// Zarr v3 `ArrayToBytes` codec wrapping the formally verified `LPCodecD` (draft) engine.
+/// Zarr v3 `ArrayToBytes` codec wrapping the formally verified `LPCodec1` engine.
 #[derive(Debug, Clone)]
 pub struct LpcodecCodec {
     config: LpcodecCodecConfiguration,
@@ -632,7 +632,7 @@ fn is_prefix_past_eof_error(err: &CodecError) -> bool {
     }
 }
 
-/// Fetch and parse only the `LPCodecD` header + sub-chunk byte-length directory using bounded prefix reads.
+/// Fetch and parse only the `LPCodec1` header + sub-chunk byte-length directory using bounded prefix reads.
 ///
 /// If a chunk is smaller than the speculative prefix window on a strict `ByteRange` store (such as
 /// `FilesystemStore` or `MemoryStore`), falls back cleanly to a single full-chunk read and returns
@@ -703,7 +703,7 @@ fn fetch_chunk_directory(
     Ok(Some(FetchedDirectory { dir, cached_full }))
 }
 
-/// True sub-chunk partial decoder for `LPCodecD` chunks in `zarrs`.
+/// True sub-chunk partial decoder for `LPCodec1` chunks in `zarrs`.
 ///
 /// After the initial header-window prefix read in `fetch_chunk_directory`, delegates tile
 /// planning, intersecting sub-chunk decoding, and element gathering to `lpcodec`'s Verus-verified

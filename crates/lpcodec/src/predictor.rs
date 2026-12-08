@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Fixed-point shift for LP coefficients in draft `LPCodecD`: Q4 (`COEF_DIVISOR = 16`).
+/// Fixed-point shift for LP coefficients in `LPCodec1`: Q4 (`COEF_DIVISOR = 16`).
 pub const COEF_SHIFT: u32 = 4;
 pub const COEF_DIVISOR: i32 = 16;
 pub const COEF_HALF: i128 = 8;

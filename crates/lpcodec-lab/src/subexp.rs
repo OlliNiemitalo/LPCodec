@@ -215,7 +215,7 @@ pub fn k_header_bits(width: u32, k_min: u32) -> u32 {
     }
 }
 
-/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD` parity).
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodec1` parity).
 pub const RICE_ESCAPE_CAP: u32 = 16;
 
 /// Bijective signed -> unsigned zig-zag map on `W`-bit sign-extended `i64`.

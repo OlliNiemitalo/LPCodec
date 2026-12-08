@@ -1,14 +1,14 @@
 //! Verified FPU-free integer (`int_step`) and floating-point (`bitround_raw`, dyadic `Absolute`)
-//! accuracy bounds and quantizers for `LPCodecD`.
+//! accuracy bounds and quantizers for `LPCodec1`.
 
 use crate::dtype::{Dtype, NodataValue, read_raw_element, write_raw_element};
 use crate::error::LpcodecError;
 use vstd::prelude::*;
 
-/// Accuracy / bounded-error tolerance for `LPCodecD` encoding.
+/// Accuracy / bounded-error tolerance for `LPCodec1` encoding.
 ///
 /// `Tolerance::Lossless` (the default) guarantees exact bit-for-bit identity (`decode(encode(x)) == x`).
-/// `Absolute` and `Relative` enable noise-floor-calibrated bounded-error compression using `LPCodecD`'s
+/// `Absolute` and `Relative` enable noise-floor-calibrated bounded-error compression using `LPCodec1`'s
 /// native FPU-free integer `int_step`, `DecimalScale`, and trailing-zero (`tz`) wire paths while
 /// preserving `nodata`, `NaN` (including non-canonical payloads), and `±Inf` bit-exact.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -218,7 +218,7 @@ pub const fn rel_db_ceil_f64_bits(p: u32) -> (res: u64)
 /// `1 <= int_step <= dtype.width_mask_spec()`, and on unsigned integer dtypes with `int_step >= 2`,
 /// `max_qu = floor((max_u + floor(int_step / 2)) / int_step)` is NOT a Mersenne number `2^b - 1`
 /// (ensuring `qu - floor(max_qu / 2)` fits strictly inside `eff_width = ubd(max_qu)` signed bits
-/// while preserving `LPCodecD`'s `floor(max_qu / 2)` wire centering).
+/// while preserving `LPCodec1`'s `floor(max_qu / 2)` wire centering).
 #[verifier::opaque]
 pub open spec fn int_step_valid_for_dtype_spec(dtype: Dtype, int_step: u64) -> bool {
     !dtype.is_float_spec()
@@ -363,7 +363,7 @@ fn sanitize_unsigned_int_step(dtype: Dtype, step0: u64) -> (res: u64)
 
 /// Pure-integer specification computing the largest valid odd quantization step `q_step >= 1`
 /// (capped at `dtype.width_mask_spec()`, and stepping past Mersenne `max_qu == 2^b - 1` on unsigned
-/// dtypes so `LPCodecD`'s `floor(max_qu / 2)` wire centering never overflows `eff_width`) such that
+/// dtypes so `LPCodec1`'s `floor(max_qu / 2)` wire centering never overflows `eff_width`) such that
 /// `floor(q_step / 2) <= floor(val(clean_bits))` for a finite non-negative `f64` `clean_bits`.
 #[verifier::opaque]
 pub open spec fn int_step_from_f64_bits_spec(clean_bits: u64, dtype: Dtype) -> u64 {
@@ -1126,7 +1126,7 @@ proof fn lemma_int_signed_roundtrip_in_range(dtype: Dtype, v: i64)
 /// For ALL 8 integer dtypes (`I8..U64`), ALL width-masked raw elements `raw`, and ALL valid steps
 /// satisfying `int_step_valid_for_dtype_spec(dtype, int_step)`:
 /// 1. `int_quant_forward(dtype, raw, int_step)` fits strictly in `in_signed_width(_, int_quant_eff_width(dtype, int_step))`
-///    under `LPCodecD`'s `mid = floor(max_qu / 2)` wire centering (zero two's-complement wrap-around).
+///    under `LPCodec1`'s `mid = floor(max_qu / 2)` wire centering (zero two's-complement wrap-around).
 /// 2. `|val(int_quant_inverse(dtype, forward(raw), int_step)) - val(raw)| <= int_step / 2`.
 /// 3. Exact preservation of `0 -> 0`.
 pub proof fn lemma_int_quant_props(dtype: Dtype, raw: u64, int_step: u64)

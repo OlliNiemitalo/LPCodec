@@ -107,6 +107,8 @@ ZARR_V3_NATIVE_DTYPES = [
 def test_zarr_v3_all_native_dtypes_roundtrip_and_reopen(
     tmp_path: Any, dtype_name: str, fill_value: Any
 ) -> None:
+    assert LPCODEC_V3_NAME == "lpcodec"
+    assert LPCODEC_V3_URI == "https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1"
     store = LocalStore(tmp_path / f"store_{dtype_name}")
     codec = LpcodecCodec(effort="fast")
     arr = zarr.create_array(

@@ -1,4 +1,4 @@
-//! Bit-exact, FPU-free floating-point mapping for `LPCodecD` (draft).
+//! Bit-exact, FPU-free floating-point mapping for `LPCodec1`.
 //!
 //! Decoder (`float_inverse`) uses **zero hardware floating-point instructions**, relying solely
 //! on pure integer `totalOrder` bijections, trailing-zero shifts, exponent squeezing, and
@@ -634,7 +634,7 @@ pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> (res: u64)
     out
 }
 
-/// Bit-exact `LPCodecD` sub-chunk float metadata:
+/// Bit-exact `LPCodec1` sub-chunk float metadata:
 /// prefix-coded kind (`0` = `TotalOrderTzSqueeze`, `10` = `DecimalScale`, `11` = `SignSplitCenteredMag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatTransformMeta {
@@ -2411,7 +2411,7 @@ fn detect_decimal_scale(
     Some((scale_bits, qvals, ulp_errs, q_width, all_ulp_zero))
 }
 
-/// Bit-exact or tolerance-bounded forward float -> signed integer mapping for an `LPCodecD` sub-chunk.
+/// Bit-exact or tolerance-bounded forward float -> signed integer mapping for an `LPCodec1` sub-chunk.
 pub(crate) fn float_forward(
     raw_vals: &[u64],
     valid: &[bool],

@@ -55,6 +55,7 @@ def _sample_array_for_dtype(dtype_name: str, shape: tuple[int, ...] = (12, 16)) 
 
 @pytest.mark.parametrize("dtype_name", lpcodec.SUPPORTED_DTYPES)
 def test_all_12_dtypes_bit_exact_roundtrip(dtype_name: str) -> None:
+    assert MAGIC == b"LPCodec1"
     arr, nodata = _sample_array_for_dtype(dtype_name)
     encoded, stats = encode_with_stats(arr, nodata=nodata)
     assert encoded.startswith(MAGIC)

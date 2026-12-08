@@ -1,6 +1,6 @@
 //! Formally verified `Threefry-4x32-12` Counter-Based RNG (Salmon et al., SC 2011),
 //! hierarchical 128-bit key/counter splitting, and FPU-free subtractive dithering sub-chunk
-//! codec (`SC_TAG_DITHERED = 0x06`) for `LPCodecD`.
+//! codec (`SC_TAG_DITHERED = 0xA6`) for `LPCodec1`.
 //!
 //! Key properties proved in Verus:
 //! 1. **100% FPU-free, panic-free, overflow-free, total decoder**: `decode_dithered_subchunk_verified`
@@ -1185,7 +1185,7 @@ pub open spec fn reconstruct_q_dither_loop_spec(
     }
 }
 
-/// Complete, pure, total, FPU-free mathematical specification of `SC_TAG_DITHERED` (`0x06`) sub-chunks!
+/// Complete, pure, total, FPU-free mathematical specification of `SC_TAG_DITHERED` (`0xA6`) sub-chunks!
 #[verifier::opaque]
 pub open spec fn spec_decode_dithered_subchunk_seq(
     sc_bytes: Seq<u8>,
@@ -2253,7 +2253,7 @@ pub(crate) fn try_assemble_q_dither_subchunk(
     Some(out)
 }
 
-/// Assemble and verify a `0x06` `FloatRel` dithered sub-chunk buffer if it fits within `raw_byte_len`.
+/// Assemble and verify a `0xA6` `FloatRel` dithered sub-chunk buffer if it fits within `raw_byte_len`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_assemble_float_rel_dither_subchunk(
     drop_dith: u32,

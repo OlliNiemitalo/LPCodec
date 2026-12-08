@@ -1,4 +1,4 @@
-"""`numcodecs` Codec adapter for `LPCodecD` (draft), compatible with Zarr v2 and direct buffers."""
+"""`numcodecs` Codec adapter for `LPCodec1`, compatible with Zarr v2 and direct buffers."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from ._types import (
 
 
 class LPCodec(Codec):
-    """`numcodecs` codec wrapping the Verus-verified `LPCodecD` (draft) engine.
+    """`numcodecs` codec wrapping the Verus-verified `LPCodec1` engine.
 
     Preserves the ND shape and dtype of any NumPy array passed to `encode(buf)` (including Zarr v2
     chunks). Raw byte-buffer inputs (`bytes`, `bytearray`, `memoryview`) are encoded as 1D `uint8`.

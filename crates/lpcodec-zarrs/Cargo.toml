@@ -3,7 +3,7 @@ name = "lpcodec-zarrs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zarr v3 (zarrs) ArrayToBytes codec adapter for LPCodecD (draft)"
+description = "Zarr v3 (zarrs) ArrayToBytes codec adapter for LPCodec1"
 
 [dependencies]
 inventory = "0.3"

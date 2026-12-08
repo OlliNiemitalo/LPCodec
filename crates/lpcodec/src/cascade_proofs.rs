@@ -1,4 +1,4 @@
-//! Pure functional specifications and exact round-trip proofs for LPCodecD's ND cascade passes:
+//! Pure functional specifications and exact round-trip proofs for LPCodec1's ND cascade passes:
 //! 1. Q4 AR(2) coefficient coding (`write_ar2_coefs` <-> `read_ar2_coefs`).
 //! 2. 1D AR(2) fiber forward/inverse pass (`ar2_fiber_forward_spec` <-> `ar2_fiber_inverse_spec`).
 //! 3. 1D cross-channel gain forward/inverse pass (`channel_fiber_forward_spec` <-> `channel_fiber_inverse_spec`).

@@ -771,8 +771,8 @@ fn select_scale(dtype: Dtype, max_abs_x: f64, max_error: f64) -> Option<(u64, u3
 fn run_controlled_boundary_demos() {
     println!("\n=== 2. CONTROLLED CHUNK & SUB-CHUNK BOUNDARY PATHOLOGY DEMONSTRATIONS ===");
 
-    // Demo A0: Bright-Star / Outlier Sub-Chunk Halo in Current `LPCodecD` (`float_map.rs`) vs
-    // Data-Independent `(dtype, max_error)` Scale + Threefry SD2!
+    // Demo A0: Bright-Star / Outlier Sub-Chunk Halo Check (`LPCodec1` `DitherMode::None` vs
+    // Data-Independent `(dtype, max_error)` Scale + Threefry SD2)
     // Smooth faint sky `0.05 MJy/sr` across `256 x 256` (`sc_shape = [128, 128]`), EXCEPT 1 bright
     // star pixel `1200.0` at `(y=64, x=250)` inside the top-right sub-chunk (`max_error = 1e-4`):
     //   - Left sub-chunk (`x < 128`, sky only): `max_abs_x = 0.05` -> `scale = 2.00e-4`, sky RMSE = `5.77e-5`
@@ -873,7 +873,7 @@ fn run_controlled_boundary_demos() {
             "\n[Demo A0] Bright-Star Sub-Chunk Sky-Noise Halo (`0.05` sky + 1 `1200.0` star in Right tile, max_err = 1e-4):"
         );
         println!(
-            "  Current LPCodecD (per-tile ulp) : Sky Left RMSE = {:.2e} vs Sky Right RMSE = {:.2e} ({:.2}x halo!), Seam BGER = {:.3}",
+            "  Undithered LPCodec1 (DitherMode::None) : Sky Left RMSE = {:.2e} vs Sky Right RMSE = {:.2e} ({:.2}x), Seam BGER = {:.3}",
             l_rmse_u,
             r_rmse_u,
             l_rmse_u / r_rmse_u.max(1e-30),
@@ -888,7 +888,7 @@ fn run_controlled_boundary_demos() {
         );
     }
 
-    // Demo A1: Sub-chunk Plateau / Lossless-Fallback Seam in Current Undithered `LPCodecD`!
+    // Demo A1: Sub-chunk Plateau / Lossless-Fallback Seam in Undithered `LPCodec1`!
     {
         let h = 256usize;
         let w = 256usize;
@@ -977,7 +977,7 @@ fn run_controlled_boundary_demos() {
         }
         println!("\n[Demo A] Lossless-Fallback / SC_MODE_CONSTANT Sub-Chunk Seam (`x = 127 | 128`, max_err = 0.005):");
         println!(
-            "  Current LPCodecD Undithered : seam jump bias = {:+.5} ({:.0}x true slope!), Left RMSE = {:.5} vs Right RMSE = {:.5} (variance cliff!)",
+            "  Undithered LPCodec1         : seam jump bias = {:+.5} ({:.0}x true slope!), Left RMSE = {:.5} vs Right RMSE = {:.5} (variance cliff!)",
             seam_jump_u / (h as f64),
             (seam_jump_u / (h as f64)).abs() / 0.00004,
             (var_left_u / ((h * 128) as f64)).sqrt(),
@@ -1483,7 +1483,7 @@ pub fn run_dither_rng_and_boundary_study(datasets: &[LoadedDataset]) {
     run_cbrng_evaluation();
     run_controlled_boundary_demos();
 
-    println!("\n=== 3. CORPUS-WIDE SUB-CHUNK & ZARR-CHUNK BOUNDARY AUDIT AT 1.0σ (LPCodecD vs Chunk-Uniform Threefry SD2) ===");
+    println!("\n=== 3. CORPUS-WIDE SUB-CHUNK & ZARR-CHUNK BOUNDARY AUDIT AT 1.0σ (Undithered LPCodec1 vs Chunk-Uniform Threefry SD2) ===");
     println!(
         "  Scales = distinct per-subchunk `ulp(max_abs_x)` octaves in float Abs (>1 means per-tile scale_bits drift!)"
     );

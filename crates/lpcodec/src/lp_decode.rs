@@ -1,4 +1,4 @@
-//! Complete, modular pure specification and verified `exec` implementation of `LPCodecD`
+//! Complete, modular pure specification and verified `exec` implementation of `LPCodec1`
 //! sub-chunk decompression (`SC_MODE_ALL_NODATA`, `SC_MODE_CONSTANT`, `SC_MODE_RAW`, `SC_MODE_LP`).
 //!
 //! Every `exec` decoder function in this module is proved **both sound and complete** against
@@ -3000,7 +3000,7 @@ pub open spec fn spec_decode_core_subchunk_seq(
 }
 
 /// Complete pure specification of `decode_one_subchunk` parameterized by pure `(perm, groups)` sequences
-/// (dispatching `SC_TAG_DITHERED = 0x06` to `dither::spec_decode_dithered_subchunk_seq` and all core
+/// (dispatching `SC_TAG_DITHERED = 0xA6` to `dither::spec_decode_dithered_subchunk_seq` and all core
 /// modes to `spec_decode_core_subchunk_seq`).
 #[verifier::opaque]
 pub open spec fn spec_decode_one_subchunk_seq(

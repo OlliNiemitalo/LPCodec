@@ -296,7 +296,7 @@ fn theorem_audit_sentinels_execute_at_runtime() {
 
     let plan = DimPlan::identity(2);
     let (r_arr, r_dir, r_pre, r_sc, r_plan) = audit_corrupt_input_decoder_no_panic(
-        b"LPCodecD\xff\x00\xab\xcd",
+        b"LPCodec1\xff\x00\xab\xcd",
         64,
         &[2, 0],
         &plan,

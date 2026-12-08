@@ -1,8 +1,7 @@
-//! Draft `LPCodecD` candidate multi-dimensional array chunk encoder and decoder (not yet frozen).
+//! Frozen `LPCodec1` multi-dimensional array chunk encoder and decoder.
 //!
-//! Current `LPCodecD` draft constants (subject to adjustment during formal verification and
-//! `numcodecs`/Zarr v3 integration before freezing as `LPCodec1`):
-//! - Magic: `b"LPCodecD"` (8 bytes)
+//! Frozen `LPCodec1` wire format constants (see `docs/lpcodec1_spec.md`):
+//! - Magic: `b"LPCodec1"` (8 bytes)
 //! - LP coefficient precision: Q4 (`COEF_SHIFT = 4`, `COEF_DIVISOR = 16`)
 //! - Minimum subexponential parameter: `k_min = 0`
 //! - Gap propagation: `ZeroReset` (zero divisions in predictor inner loops)
@@ -50,7 +49,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Encoder effort preset (all presets emit valid `LPCodecD` decoded by the exact same decoder).
+/// Encoder effort preset (all presets emit valid `LPCodec1` decoded by the exact same decoder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     /// Fast O(n) correlation-based axis ordering (`GreedyCorr`).
@@ -61,7 +60,7 @@ pub enum Effort {
     Best,
 }
 
-/// Production encoder configuration for `LPCodecD` (draft, 100% bit-exact lossless).
+/// Production encoder configuration for `LPCodec1` (defaults to 100% bit-exact lossless).
 #[derive(Debug, Clone)]
 pub struct EncodeConfig {
     pub nodata: NodataValue,
@@ -98,7 +97,7 @@ pub struct EncodeConfig {
     pub exact_special_bits: Option<u64>,
 }
 
-/// Summary metadata returned alongside encoded `LPCodecD` bytes.
+/// Summary metadata returned alongside encoded `LPCodec1` bytes.
 #[derive(Debug, Clone)]
 pub struct EncodeStats {
     pub chosen_plan: DimPlan,
@@ -1768,7 +1767,7 @@ pub open spec fn valid_lossless_encode_input(
         && valid_encode_input_shape_spec(data, dtype, shape, config)
 }
 
-/// Encode an arbitrary ND C-contiguous little-endian array into a self-describing `LPCodecD` (draft) chunk.
+/// Encode an arbitrary ND C-contiguous little-endian array into a self-describing `LPCodec1` chunk.
 ///
 /// Formally verified across ALL THREE tolerance modes (totality, worst-case compressed size bound,
 /// and exact bit-exact or bounded-error reconstruction):

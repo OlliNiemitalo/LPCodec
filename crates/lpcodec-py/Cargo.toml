@@ -3,7 +3,7 @@ name = "lpcodec-py"
 version = "0.1.0"
 edition = "2024"
 license = "CC0-1.0"
-description = "Python, numcodecs, and Zarr v3 bindings for LPCodec (draft LPCodecD)"
+description = "Python, numcodecs, and Zarr v3 bindings for LPCodec1"
 publish = false
 
 [workspace]

@@ -145,7 +145,8 @@ fn zarrs_v3_all_12_dtypes_roundtrip_and_auto_open() {
             .expect("build Zarr v3 array");
         array.store_metadata().expect("store zarr.json");
 
-        // Verify metadata JSON contains `"lpcodec.draft"`.
+        // Verify metadata JSON contains `"lpcodec"`.
+        assert_eq!(LPCODEC_V3_NAME, "lpcodec");
         let meta_json = serde_json::to_string(array.metadata()).unwrap();
         assert!(
             meta_json.contains(LPCODEC_V3_NAME),

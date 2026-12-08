@@ -1,4 +1,4 @@
-//! Formally verified, 100% FPU-free `LPCodecD` (draft) core decoder and ND cascade passes.
+//! Formally verified, 100% FPU-free `LPCodec1` core decoder and ND cascade passes.
 //!
 //! Every function in this module lives inside `verus! { ... }` and is statically proved
 //! panic-free, overflow-free, and bounds-safe on arbitrary untrusted `&[u8]` inputs, with
@@ -38,7 +38,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub const MAGIC: [u8; 8] = *b"LPCodecD";
+pub const MAGIC: [u8; 8] = *b"LPCodec1";
 pub const MAX_CHANNEL_SLICES: usize = 16;
 pub const MAX_PER_SLICE_K: usize = 256;
 
@@ -55,7 +55,7 @@ pub struct DecodedArray {
     pub data: Vec<u8>,
 }
 
-/// Parsed `LPCodecD` chunk header and validated byte-aligned sub-chunk directory.
+/// Parsed `LPCodec1` chunk header and validated byte-aligned sub-chunk directory.
 /// Fields are crate-private (exposed via read-only getters) so external callers cannot
 /// mutate parsed header/directory invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -821,7 +821,7 @@ pub(crate) fn reverse_layers(mut src: Vec<Layer>) -> (dst: Vec<Layer>)
     dst
 }
 
-/// Decode one isolated, byte-aligned `LPCodecD` sub-chunk slice into original-order raw element bits.
+/// Decode one isolated, byte-aligned `LPCodec1` sub-chunk slice into original-order raw element bits.
 ///
 /// Formally verified (with empty `requires` — safe for arbitrary untrusted Rust callers):
 /// 1. Validates `plan.validate(clipped.len())` at runtime and derives `default_nodata_bits`
@@ -955,7 +955,7 @@ pub open spec fn grid_tile_count_spec(shape: Seq<usize>, sc_shape: Seq<usize>, k
     }
 }
 
-/// Pure ghost representation of a parsed `LPCodecD` chunk header & directory.
+/// Pure ghost representation of a parsed `LPCodec1` chunk header & directory.
 #[cfg(verus_only)]
 pub struct ChunkHeaderSpec {
     pub dtype: Dtype,
@@ -1603,7 +1603,7 @@ proof fn lemma_parse_chunk_meta_prefix_agree(
 }
 
 /// **THEOREM (Prefix-Directory Agreement with Full Chunk Header)**:
-/// For ANY leading byte prefix `prefix` of a valid `LPCodecD` chunk `encoded`:
+/// For ANY leading byte prefix `prefix` of a valid `LPCodec1` chunk `encoded`:
 /// if `parse_chunk_header_prefix_spec(prefix, max_elements) == Some(pdir)` and
 /// `parse_chunk_header_spec(encoded, max_elements) == Some(fdir)`, then:
 /// 1. Every metadata field (`dtype`, `shape`, `sc_shape`, `nodata`, `perm`, `groups`, `num_elems`,
@@ -1880,7 +1880,7 @@ proof fn lemma_shape_prod_nonzero_all_pos(shape: Seq<usize>, k: int)
     }
 }
 
-/// Parse and validate an `LPCodecD` chunk header and byte-aligned sub-chunk length directory
+/// Parse and validate an `LPCodec1` chunk header and byte-aligned sub-chunk length directory
 /// without allocating element output buffers.
 ///
 /// Formally verified 100% panic-free, overflow-free, sound, AND complete against `parse_chunk_header_spec`!
@@ -1904,7 +1904,7 @@ pub fn parse_chunk_directory(
     parse_chunk_directory_inner(encoded, max_elements, true)
 }
 
-/// Parse an `LPCodecD` chunk header and sub-chunk directory from a leading prefix slice
+/// Parse an `LPCodec1` chunk header and sub-chunk directory from a leading prefix slice
 /// (without requiring the sub-chunk payload bytes to be present in `prefix`).
 ///
 /// Formally verified 100% panic-free, overflow-free, sound, AND complete against
@@ -2917,7 +2917,7 @@ pub proof fn lemma_spec_decode_array_max_elems_monotone(
     reveal(parse_chunk_meta_spec);
 }
 
-/// Decode an `LPCodecD` (draft) chunk buffer, enforcing `max_elements` and Rust's `isize::MAX`
+/// Decode an `LPCodec1` chunk buffer, enforcing `max_elements` and Rust's `isize::MAX`
 /// allocation layout bound before allocating output memory.
 ///
 /// Formally verified 100% FPU-free, overflow-free, bounds-safe, **sound, AND complete**
@@ -5291,7 +5291,7 @@ proof fn lemma_decode_all_subchunks_prefix_preserve(
 }
 
 /// **PUBLIC END-TO-END PARTIAL-DECODE EQUIVALENCE THEOREM**:
-/// For ANY valid `LPCodecD` chunk `encoded` decoding via `spec_decode_array(encoded, max_elements)`
+/// For ANY valid `LPCodec1` chunk `encoded` decoding via `spec_decode_array(encoded, max_elements)`
 /// to `(dtype, shape, full_bytes)`, ANY leading prefix `prefix` parsed via
 /// `parse_chunk_directory_prefix` into `dir`, ANY planned subset `plan` from
 /// `plan_partial_decode(&dir, num_reqs, coords_flat)`, and `fetched_tiles` containing ONLY the

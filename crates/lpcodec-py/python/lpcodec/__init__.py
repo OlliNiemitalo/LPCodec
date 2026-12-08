@@ -1,4 +1,4 @@
-"""Python, `numcodecs`, and Zarr v3 bindings for LPCodec (draft `LPCodecD`)."""
+"""Python, `numcodecs`, and Zarr v3 bindings for `LPCodec1`."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def encode_with_stats(
     exact_value: Any = None,
     exact_special_bits: int | None = None,
 ) -> tuple[bytes, EncodeStats]:
-    """Encode an ND NumPy array into a self-describing `LPCodecD` chunk plus `EncodeStats`."""
+    """Encode an ND NumPy array into a self-describing `LPCodec1` chunk plus `EncodeStats`."""
     arr = np.asarray(array)
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
     eff = validate_effort(effort)
@@ -118,7 +118,7 @@ def encode(
     exact_value: Any = None,
     exact_special_bits: int | None = None,
 ) -> bytes:
-    """Encode an ND NumPy array into a self-describing `LPCodecD` chunk."""
+    """Encode an ND NumPy array into a self-describing `LPCodec1` chunk."""
     encoded, _stats = encode_with_stats(
         array,
         effort=effort,
@@ -141,7 +141,7 @@ def decode(
     *,
     max_elements: int | None = None,
 ) -> np.ndarray[Any, Any]:
-    """Decode an `LPCodecD` chunk buffer into a NumPy ndarray."""
+    """Decode an `LPCodec1` chunk buffer into a NumPy ndarray."""
     if max_elements is None:
         lp_dtype, shape, raw_le = decode_bytes(encoded)
     else:
@@ -154,7 +154,7 @@ def parse_chunk_directory(
     *,
     max_elements: int | None = None,
 ) -> ChunkDirectory:
-    """Parse and validate a full `LPCodecD` chunk header and sub-chunk directory."""
+    """Parse and validate a full `LPCodec1` chunk header and sub-chunk directory."""
     if max_elements is None:
         return py_parse_chunk_directory(encoded)
     return py_parse_chunk_directory(encoded, max_elements)
@@ -165,7 +165,7 @@ def parse_chunk_directory_prefix(
     *,
     max_elements: int | None = None,
 ) -> ChunkDirectory:
-    """Parse an `LPCodecD` chunk header and sub-chunk directory from a byte prefix."""
+    """Parse an `LPCodec1` chunk header and sub-chunk directory from a byte prefix."""
     if max_elements is None:
         return py_parse_chunk_directory_prefix(prefix)
     return py_parse_chunk_directory_prefix(prefix, max_elements)

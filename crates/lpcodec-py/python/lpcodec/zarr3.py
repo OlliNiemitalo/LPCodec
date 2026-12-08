@@ -1,7 +1,7 @@
-"""Zarr v3 `ArrayBytesCodec` + partial-decode adapter for `LPCodecD` (draft).
+"""Zarr v3 `ArrayBytesCodec` + partial-decode adapter for `LPCodec1`.
 
 Matches `crates/lpcodec-zarrs` metadata and semantics 1-to-1:
-- Codec name: `"lpcodec.draft"` (URI alias `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft"`).
+- Codec name: `"lpcodec"` (URI alias `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1"`).
 - Configuration keys: `effort`, `tolerance`, `nodata_mode`, `subchunk_target_elems`,
   optional `subchunk_shape` and `dim_order`.
 - Implements `ArrayBytesCodecPartialDecodeMixin` so subset reads fetch and decode only the
@@ -203,7 +203,7 @@ def _selection_to_coords_and_shape(
 
 @dataclass(frozen=True)
 class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
-    """Zarr v3 `ArrayBytesCodec` wrapping the Verus-verified `LPCodecD` (draft) engine."""
+    """Zarr v3 `ArrayBytesCodec` wrapping the Verus-verified `LPCodec1` engine."""
 
     is_fixed_size: bool = False
 
@@ -410,7 +410,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         expected_dtype: str,
         expected_shape: tuple[int, ...],
     ) -> tuple[ChunkDirectory, bytes, int] | None:
-        """Fetch and parse only the LPCodecD header + sub-chunk directory via bounded prefix reads."""
+        """Fetch and parse only the LPCodec1 header + sub-chunk directory via bounded prefix reads."""
         prefix_len = _INITIAL_PREFIX_BYTES
         while True:
             buf = await byte_getter.get(

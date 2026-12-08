@@ -3,7 +3,7 @@
 //!
 //! All decoder reconstructions in this harness (`soft_ieee_mul_i64`, odd-step integer dequant,
 //! and linear-significand mantissa dither) execute **zero hardware floating-point instructions**,
-//! matching `LPCodecD`'s FPU-free decoder invariant while verifying exact pointwise error bounds
+//! matching `LPCodec1`'s FPU-free decoder invariant while verifying exact pointwise error bounds
 //! and exact `nodata` / `NaN` / `±Inf` preservation on every element.
 
 use crate::{LoadedDataset, physical_noise_tolerances, to_prod_dtype, to_prod_nodata};
@@ -190,9 +190,9 @@ fn select_float_scale_bits(
     None
 }
 
-/// Encode an integer lattice array `q` (with optional `valid` mask) via `LPCodecD` lossless core,
+/// Encode an integer lattice array `q` (with optional `valid` mask) via `LPCodec1` lossless core,
 /// packing into the narrowest container (`I8`, `I16`, `I32`, `I64`) matching `eff_width`.
-fn encode_and_time_q_lpcodecd(
+fn encode_and_time_q_lpcodec1(
     q: &[i64],
     valid: &[bool],
     shape: &[usize],
@@ -256,11 +256,11 @@ fn encode_and_time_q_lpcodecd(
     (enc.len(), enc_s, dec_s)
 }
 
-/// Pass-0 Dither-Aware Causal EMA Transform feeding `LPCodecD` (with exact integer inverse verification!).
+/// Pass-0 Dither-Aware Causal EMA Transform feeding `LPCodec1` (with exact integer inverse verification!).
 ///
 /// Picks the smoothest axis `ax` (`shape[ax] >= 4`), predicts `q_hat` along each 1D fiber from the
 /// causal EMA state `S` of the dither-subtracted trajectory `x_tilde = q * u_scale - u`, and
-/// compresses the `(d-1)`-D anchor slice + `d`-D residual body via `LPCodecD`, taking the minimum
+/// compresses the `(d-1)`-D anchor slice + `d`-D residual body via `LPCodec1`, taking the minimum
 /// over `ema_shift in {0 (Outer), 2, 3, 4}` (2 header bits + 8B seed).
 fn encode_q_pass0_ema_adaptive(
     q: &[i64],
@@ -374,7 +374,7 @@ fn encode_q_pass0_ema_adaptive(
                                 state += (xt - state) >> ema_shift;
                             }
                         } else {
-                            // ZeroReset across nodata gaps (matching LPCodecD)
+                            // ZeroReset across nodata gaps (matching LPCodec1)
                             have_state = false;
                         }
                     }
@@ -423,8 +423,8 @@ fn encode_q_pass0_ema_adaptive(
             }
         }
 
-        let (b_anch, _, _) = encode_and_time_q_lpcodecd(&anch_q, &anch_v, &anchor_shape);
-        let (b_body, _, _) = encode_and_time_q_lpcodecd(&body_r, &body_v, &body_shape);
+        let (b_anch, _, _) = encode_and_time_q_lpcodec1(&anch_q, &anch_v, &anchor_shape);
+        let (b_body, _, _) = encode_and_time_q_lpcodec1(&body_r, &body_v, &body_shape);
         // Subtract duplicate 20B second-chunk header overhead, add 8B seed + 1B mode
         let cand_bytes = b_anch + b_body.saturating_sub(16) + 9;
         if cand_bytes < best_total {
@@ -565,7 +565,7 @@ fn error_autocorr_and_terracing(
     (ac1_fast, ac1_outer, zero_grad_pct)
 }
 
-/// Evaluate Undithered `LPCodecD` vs Zero/Bg-Preserving Subtractive Dither (`SubDith-2` + `Pass0EMA`)
+/// Evaluate Undithered `LPCodec1` vs Zero/Bg-Preserving Subtractive Dither (`SubDith-2` + `Pass0EMA`)
 /// on any dataset & `Tolerance`, exhaustively verifying every element's bound & nodata identity!
 fn evaluate_dataset_pair(
     ds: &LoadedDataset,
@@ -601,7 +601,7 @@ fn evaluate_dataset_pair(
         }
     }
 
-    // 1. Undithered native LPCodecD
+    // 1. Undithered native LPCodec1
     let cfg_u = EncodeConfig {
         nodata: nd,
         tolerance: tol,
@@ -735,7 +735,7 @@ fn evaluate_dataset_pair(
             } else {
                 0
             };
-            let (q_bytes, q_enc_s, q_dec_s) = encode_and_time_q_lpcodecd(&q_vec, &active, shape);
+            let (q_bytes, q_enc_s, q_dec_s) = encode_and_time_q_lpcodec1(&q_vec, &active, shape);
             let outer_bytes = q_bytes + mask_overhead_bytes + 8; // +8B dither_seed
 
             // FPU-free integer decoder post-pass + strict bound check
@@ -843,7 +843,7 @@ fn evaluate_dataset_pair(
             } else {
                 0
             };
-            let (q_bytes, q_enc_s, q_dec_s) = encode_and_time_q_lpcodecd(&q_vec, &active, shape);
+            let (q_bytes, q_enc_s, q_dec_s) = encode_and_time_q_lpcodec1(&q_vec, &active, shape);
             let outer_bytes = q_bytes + mask_overhead_bytes + 8;
 
             // 100% FPU-free decoder reconstruction via `soft_ieee_mul_i64_exec` + bound check!
@@ -1165,7 +1165,7 @@ fn run_synthetic_table() {
             );
         };
 
-        // 1. Undithered LPCodecD
+        // 1. Undithered LPCodec1
         {
             let cfg = EncodeConfig {
                 tolerance: Tolerance::Absolute { max_error },
@@ -1179,7 +1179,7 @@ fn run_synthetic_table() {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
                 .collect();
-            print_row("Undithered (LPCodecD)", enc.len(), &rec);
+            print_row("Undithered (LPCodec1)", enc.len(), &rec);
         }
 
         // 2. Non-subtractive TPDF at same Δ (violates max_error by 3x and inflates RMSE by √3!)
@@ -1196,7 +1196,7 @@ fn run_synthetic_table() {
                 q[i] = qi;
                 rec[i] = (qi as f64 * scale) as f32 as f64;
             }
-            let (b_len, _, _) = encode_and_time_q_lpcodecd(&q, &valid, &shape);
+            let (b_len, _, _) = encode_and_time_q_lpcodec1(&q, &valid, &shape);
             print_row("NonSub-TPDF (step=Δ)", b_len, &rec);
         }
 
@@ -1215,7 +1215,7 @@ fn run_synthetic_table() {
                 q[i] = qi;
                 rec[i] = (qi as f64 * sc3) as f32 as f64;
             }
-            let (b_len, _, _) = encode_and_time_q_lpcodecd(&q, &valid, &shape);
+            let (b_len, _, _) = encode_and_time_q_lpcodec1(&q, &valid, &shape);
             print_row("NonSub-TPDF (step=Δ/3)", b_len, &rec);
         }
 
@@ -1233,7 +1233,7 @@ fn run_synthetic_table() {
                     soft_ieee_mul_i64_exec((qi << (b_bits + 1)) - u_odd, scale_sub_bits, Dtype::F32);
                 rec[i] = raw_float_to_f64(Dtype::F32, hbits);
             }
-            let (b_len, _, _) = encode_and_time_q_lpcodecd(&q, &valid, &shape);
+            let (b_len, _, _) = encode_and_time_q_lpcodec1(&q, &valid, &shape);
             print_row("SubDith-TileShift", b_len + 8, &rec);
         }
 
@@ -1263,7 +1263,7 @@ fn run_synthetic_table() {
                     soft_ieee_mul_i64_exec((qi << (b_bits + 1)) - u_odd, scale_sub_bits, Dtype::F32);
                 rec[i] = raw_float_to_f64(Dtype::F32, hbits);
             }
-            let (b_outer0, _, _) = encode_and_time_q_lpcodecd(&q, &valid, &shape);
+            let (b_outer0, _, _) = encode_and_time_q_lpcodec1(&q, &valid, &shape);
             let b_outer = b_outer0 + 8;
             let b_ema =
                 encode_q_pass0_ema_adaptive(&q, &u_vec, denom as i128, &valid, &shape, b_outer);
@@ -1721,7 +1721,7 @@ mod tests {
             }
         }
 
-        // Undithered LPCodecD exhibits strong error autocorrelation + terracing on smooth ramp
+        // Undithered LPCodec1 exhibits strong error autocorrelation + terracing on smooth ramp
         let cfg = EncodeConfig {
             tolerance: Tolerance::Absolute { max_error },
             dither: lpcodec::DitherMode::None,
@@ -1764,7 +1764,7 @@ mod tests {
         for k in 100..120 {
             gapped_valid[k] = false;
         }
-        let (b_outer, _, _) = encode_and_time_q_lpcodecd(&q, &gapped_valid, &shape);
+        let (b_outer, _, _) = encode_and_time_q_lpcodec1(&q, &gapped_valid, &shape);
         let b_ema = encode_q_pass0_ema_adaptive(
             &q,
             &u_vec,

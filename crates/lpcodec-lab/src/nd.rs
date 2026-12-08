@@ -124,7 +124,7 @@ pub struct EncodeConfig {
     pub sparse_zero: bool,
     /// Enable dominant-background sub-chunk pre-masking inside LP mode (eliminates background LP ringing).
     pub dominant_bg: bool,
-    /// Enable 1-bit per-layer `Subexp(k)` / `Rice(k)+Esc16` hybrid (`LPCodecD` parity).
+    /// Enable 1-bit per-layer `Subexp(k)` / `Rice(k)+Esc16` hybrid (`LPCodec1` parity).
     pub enable_rice: bool,
     /// Enable log-magnitude correlation fallback during `CorrelationAware` sub-chunk sizing on zero-crossing floats.
     pub mag_corr_probe: bool,

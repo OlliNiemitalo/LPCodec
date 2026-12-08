@@ -809,23 +809,23 @@ fn run_prod_verified(
     let mut cfg = lpcodec::EncodeConfig::with_effort(effort);
     cfg.nodata = to_prod_nodata(nodata);
     let t0 = Instant::now();
-    let (enc, stats) = lpcodec::encode_array(data, pd, shape, &cfg).expect("LPCodecD encode failed");
+    let (enc, stats) = lpcodec::encode_array(data, pd, shape, &cfg).expect("LPCodec1 encode failed");
     let enc_s = t0.elapsed().as_secs_f64();
 
     let n_elems: usize = shape.iter().product();
     let t1 = Instant::now();
-    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodecD decode failed");
+    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodec1 decode failed");
     let dec_s = t1.elapsed().as_secs_f64();
 
     assert_eq!(dec.dtype, pd);
     assert_eq!(dec.shape, shape);
-    assert_eq!(dec.data, data, "LPCodecD BIT-EXACT ROUNDTRIP FAILURE!");
+    assert_eq!(dec.data, data, "LPCodec1 BIT-EXACT ROUNDTRIP FAILURE!");
     (enc.len(), enc_s, dec_s, stats)
 }
 
 fn run_prod(datasets: &[LoadedDataset]) {
     println!(
-        "\n=== PRODUCTION LPCodecD (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
         "Dataset",
         "Dtype",
         "Raw KB",
@@ -833,7 +833,7 @@ fn run_prod(datasets: &[LoadedDataset]) {
         "BShf+Z",
         "Pco8",
         "LPCodec0",
-        "LPCodecD",
+        "LPCodec1",
         "b/el",
         "EncMBs",
         "DecMBs",
@@ -1271,13 +1271,13 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
         }
     }
 
-    // Part 2: All 30 real datasets (exact residual groups from LPCodec0/LPCodecD).
+    // Part 2: All 30 real datasets (exact residual groups from LPCodec0/LPCodec1).
     println!("\n=== PART 2: PAIR-CODING & 1D/2D ENTROPY DECOMPOSITION ON REAL CORPUS ===");
     println!(
         "{:26} {:7} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} | {:>5} {:>5} | {:>6} {:>6}",
         "Dataset",
         "Dtype",
-        "LPCodecD",
+        "LPCodec1",
         "+PHlf",
         "+PSum",
         "+PMrt",
@@ -1306,7 +1306,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
 
         let r_of = |res_bits: f64| -> f64 { (raw_bits as f64) / ((other_bits as f64) + res_bits) };
         let lpcodec1_tot = (other_bits + pt.lpcodec1_hybrid_bits) as f64;
-        // Pure marginal discretization gain (Q2D_IndepHuff vs LPCodecD) and pure pairwise dependence (Q2D_Joint_MM vs Q1D_H0).
+        // Pure marginal discretization gain (Q2D_IndepHuff vs LPCodec1) and pure pairwise dependence (Q2D_Joint_MM vs Q1D_H0).
         let disc_pct = (((other_bits as f64) + pt.q2d_indep_huff_bits as f64) / lpcodec1_tot - 1.0) * 100.0;
         let dep_pct = ((pt.q2d_joint_h0_mm_bits - pt.q1d_h0_bits) / lpcodec1_tot) * 100.0;
 
@@ -1354,7 +1354,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
     );
     println!(
         "{:26} {:7} | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% |",
-        "Bytes vs LPCodecD (Sub/Rice16)",
+        "Bytes vs LPCodec1 (Sub/Rice16)",
         "",
         0.0,
         pct_vs_lpcodec1(tot.hybrid_pair_half_bits as f64),
@@ -1371,7 +1371,7 @@ fn run_pair_ablation(datasets: &[LoadedDataset]) {
         tot.num_symbols, tot.num_groups
     );
     println!(
-        "  1. Table-free pair codes vs LPCodecD: PairHalfRice {:+.4} b/s, PairSumRice {:+.4} b/s, PairMorton {:+.4} b/s",
+        "  1. Table-free pair codes vs LPCodec1: PairHalfRice {:+.4} b/s, PairSumRice {:+.4} b/s, PairMorton {:+.4} b/s",
         (tot.hybrid_pair_half_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
         (tot.hybrid_pair_sum_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
         (tot.hybrid_pair_morton_bits as f64 - tot.lpcodec1_hybrid_bits as f64) / syms,
@@ -1402,7 +1402,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
         "{:26} {:7} | {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>6}",
         "Dataset",
         "Dtype",
-        "LPCodecD",
+        "LPCodec1",
         "B64",
         "B128",
         "B256",
@@ -1509,7 +1509,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
     );
     println!(
         "{:26} {:7} | {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}% {:>+5.2}% {:>+5.2}% {:>+5.2}% | {:>+5.2}%",
-        "Bytes vs LPCodecD",
+        "Bytes vs LPCodec1",
         "",
         0.0,
         pct(tot.fixed_block_bits[1]),
@@ -1523,7 +1523,7 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
         pct(tot.best_block_or_tile_bits),
     );
     println!(
-        "Fixed-B bytes vs LPCodecD: B32 {:+.2}%, B64 {:+.2}%, B128 {:+.2}%, B256 {:+.2}%, B512 {:+.2}%, B1024 {:+.2}% | TilePerCoder {:+.2}% | Best(Slc+B/Tile) {:.3}x (geo {:.3}x)",
+        "Fixed-B bytes vs LPCodec1: B32 {:+.2}%, B64 {:+.2}%, B128 {:+.2}%, B256 {:+.2}%, B512 {:+.2}%, B1024 {:+.2}% | TilePerCoder {:+.2}% | Best(Slc+B/Tile) {:.3}x (geo {:.3}x)",
         pct(tot.fixed_block_bits[0]),
         pct(tot.fixed_block_bits[1]),
         pct(tot.fixed_block_bits[2]),
@@ -1540,8 +1540,8 @@ fn run_partition_ablation(datasets: &[LoadedDataset]) {
     println!(
         "{:>10} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8}",
         "sc_target",
-        "LPCodecD Wgt",
-        "LPCodecD Geo",
+        "LPCodec1 Wgt",
+        "LPCodec1 Geo",
         "BAuto W",
         "BAuto G",
         "Slc+B W",
@@ -1663,7 +1663,7 @@ fn eval_pareto_lpcodec1(
         let t1 = Instant::now();
         let dec = lpcodec::decode_array(&enc, 100_000_000).expect("lpcodec1 dec");
         let ds_t = t1.elapsed().as_secs_f64();
-        assert_eq!(dec.data, ds.arr.data, "LPCodecD mismatch on {}", ds.meta.name);
+        assert_eq!(dec.data, ds.arr.data, "LPCodec1 mismatch on {}", ds.meta.name);
 
         let raw_len = ds.arr.data.len();
         let r = ratio(raw_len, enc.len());
@@ -1943,7 +1943,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         bench_pco(&ds.arr.data, ds.arr.dtype, 8)
     }));
 
-    // 2. Cumulative LPCodecD feature ladder (all emitting valid LPCodecD decoded by the same decoder!).
+    // 2. Cumulative LPCodec1 feature ladder (all emitting valid LPCodec1 decoded by the same decoder!).
     points.push(eval_pareto_lpcodec1(
         "ladder_0_min",
         "0. Minimal (C-ord, Subexp)",
@@ -2039,7 +2039,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     // 3. Effort presets.
     points.push(eval_pareto_lpcodec1(
         "effort_fast",
-        "LPCodecD Fast (GreedyCorr)",
+        "LPCodec1 Fast (GreedyCorr)",
         "effort",
         datasets,
         |c, _| {
@@ -2048,7 +2048,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     ));
     points.push(eval_pareto_lpcodec1(
         "effort_best",
-        "LPCodecD Best (Exhaustive)",
+        "LPCodec1 Best (Exhaustive)",
         "effort",
         datasets,
         |c, _| {
@@ -2056,7 +2056,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         },
     ));
 
-    // 4. Leave-one-out feature ablations from LPCodecD Default.
+    // 4. Leave-one-out feature ablations from LPCodec1 Default.
     points.push(eval_pareto_lpcodec1(
         "loo_no_order",
         "LOO: -AutoOrder (C-order)",
@@ -2104,7 +2104,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     for &sc in &[4096usize, 8192, 32768, 65536] {
         points.push(eval_pareto_lpcodec1(
             &format!("sc_{sc}"),
-            &format!("LPCodecD sc={sc}"),
+            &format!("LPCodec1 sc={sc}"),
             "subchunk",
             datasets,
             move |c, _| c.subchunk_target_elems = sc,
@@ -2446,7 +2446,7 @@ pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::T
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     println!(
-        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodecD, {} datasets, {:.1} MB) ===",
+        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodec1, {} datasets, {:.1} MB) ===",
         datasets.len(),
         raw_mb_hdr
     );
@@ -2630,7 +2630,7 @@ fn estimate_component_noise_sigma(plane: &[u8], dtype: Dtype, shape: &[usize]) -
     mad / (0.6744897501960817 * 6.0f64.sqrt())
 }
 
-fn run_prod_lpcodecd_verified(
+fn run_prod_lpcodec1_verified(
     data: &[u8],
     dtype: lpcodec::Dtype,
     shape: &[usize],
@@ -2638,25 +2638,25 @@ fn run_prod_lpcodecd_verified(
     check_exact: bool,
 ) -> (usize, f64, f64, lpcodec::EncodeStats, Vec<u8>) {
     let t0 = Instant::now();
-    let (enc, stats) = lpcodec::encode_array(data, dtype, shape, cfg).expect("LPCodecD encode failed");
+    let (enc, stats) = lpcodec::encode_array(data, dtype, shape, cfg).expect("LPCodec1 encode failed");
     let enc_s = t0.elapsed().as_secs_f64();
 
     let n_elems: usize = shape.iter().product();
     let t1 = Instant::now();
-    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodecD decode failed");
+    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodec1 decode failed");
     let dec_s = t1.elapsed().as_secs_f64();
 
     assert_eq!(dec.dtype, dtype);
     assert_eq!(dec.shape, shape);
     if check_exact {
-        assert_eq!(dec.data, data, "LPCodecD BIT-EXACT ROUNDTRIP FAILURE!");
+        assert_eq!(dec.data, data, "LPCodec1 BIT-EXACT ROUNDTRIP FAILURE!");
     }
     (enc.len(), enc_s, dec_s, stats, dec.data)
 }
 
 fn run_complex_benchmark(datasets: &[LoadedDataset]) {
     println!(
-        "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodecD vs External Baselines, bit-exact lossless) ==="
+        "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodec1 vs External Baselines, bit-exact lossless) ==="
     );
     println!(
         "{:32} {:10} {:>7} | {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>6} {:>6} {:16}",
@@ -2727,29 +2727,29 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
 
         let mut cfg_f = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Fast);
         cfg_f.nodata = prod_nodata;
-        let (b_lpc_f, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
+        let (b_lpc_f, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
 
         let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
         cfg_d.nodata = prod_nodata;
         let (b_lpc_d, enc_s, dec_s, stats_d, _) =
-            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
+            run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
 
         let mut cfg_b = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Best);
         cfg_b.nodata = prod_nodata;
-        let (b_lpc_b, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
+        let (b_lpc_b, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
 
         // Adapter 2: leading (2, ...) planar [re, im] axis
         let mut shape_planar = Vec::with_capacity(ds.arr.shape.len() + 1);
         shape_planar.push(2);
         shape_planar.extend_from_slice(&ds.arr.shape);
         let (b_lpc_pl, _, _, _, _) =
-            run_prod_lpcodecd_verified(&planar_buf, prod_dt, &shape_planar, &cfg_d, true);
+            run_prod_lpcodec1_verified(&planar_buf, prod_dt, &shape_planar, &cfg_d, true);
 
-        // Adapter 3: Split independent Re + Im LPCodecD chunks
+        // Adapter 3: Split independent Re + Im LPCodec1 chunks
         let (b_re, _, _, _, _) =
-            run_prod_lpcodecd_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
+            run_prod_lpcodec1_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
         let (b_im, _, _, _, _) =
-            run_prod_lpcodecd_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
+            run_prod_lpcodec1_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_d, true);
         let b_lpc_sp = b_re + b_im;
 
         // Adapter 4: trailing (..., 2) with forced spatial-first, component-last dim_order
@@ -2759,7 +2759,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         cfg_sf.order_strategy =
             lpcodec::OrderStrategy::Fixed(lpcodec::DimPlan::from_perm(forced_perm).unwrap());
         let (b_lpc_sf, _, _, _, _) =
-            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_sf, true);
+            run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_sf, true);
 
         let enc_mbs = (raw_len as f64 / 1e6) / enc_s.max(1e-9);
         let dec_mbs = (raw_len as f64 / 1e6) / dec_s.max(1e-9);
@@ -2827,7 +2827,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
 
     // Bounded-error Tolerance baselines on the (..., 2) adapter and Split Re+Im adapter
     println!(
-        "\n=== COMPLEX DATA BOUNDED-ERROR TOLERANCE BASELINES (LPCodecD (...,2) vs Split Re+Im) ==="
+        "\n=== COMPLEX DATA BOUNDED-ERROR TOLERANCE BASELINES (LPCodec1 (...,2) vs Split Re+Im) ==="
     );
     println!(
         "{:32} {:>10} | {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>8} {:>8}",
@@ -2864,7 +2864,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
             let mut cfg = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
             cfg.nodata = lpcodec::NodataValue::FloatNaN;
             cfg.tolerance = tol;
-            let (b, _, _, _, _) = run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg, false);
+            let (b, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg, false);
             ratio(raw_len, b)
         };
 
@@ -2880,9 +2880,9 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         cfg_sp.nodata = lpcodec::NodataValue::FloatNaN;
         cfg_sp.tolerance = lpcodec::Tolerance::from_noise_sigma(sigma, 1.0);
         let (b_re, _, _, _, _) =
-            run_prod_lpcodecd_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
+            run_prod_lpcodec1_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
         let (b_im, _, _, _, _) =
-            run_prod_lpcodecd_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
+            run_prod_lpcodec1_verified(&im_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
         let r_spl10 = ratio(raw_len, b_re + b_im);
 
         println!(
@@ -2953,7 +2953,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
         cfg_d.nodata = lpcodec::NodataValue::FloatNaN;
         let (b_lpcd, _, _, _, _) =
-            run_prod_lpcodecd_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
+            run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
 
         let lab_base = EncodeConfig {
             nodata: NodataValue::FloatNaN,

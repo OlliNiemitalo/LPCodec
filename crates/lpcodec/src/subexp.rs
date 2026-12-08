@@ -755,7 +755,7 @@ pub fn k_header_bits(width: u32, k_min: u32) -> (bits: u32)
     }
 }
 
-/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodecD`).
+/// Unary escape cap for bounded signed Golomb-Rice coding (`LPCodec1`).
 pub const RICE_ESCAPE_CAP: u32 = 16;
 
 pub open spec fn zigzag_encode_spec(x: i64) -> u64 {

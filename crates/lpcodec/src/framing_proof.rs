@@ -1,6 +1,6 @@
 //! Formally verified ND tile partitioning (`SubchunkGrid`), chunk framing/directory round-trip,
 //! and verified lossless sub-chunk encoders (`SC_MODE_ALL_NODATA`, `SC_MODE_CONSTANT`, `SC_MODE_RAW`)
-//! for `LPCodecD`.
+//! for `LPCodec1`.
 //!
 //! Together with `mask.rs`, `float_map.rs`, `order.rs`, `cascade_proofs.rs`, and `layer_entropy.rs`,
 //! this closes the chunk-level framing and ND tile extract/scatter round-trip proofs end-to-end.

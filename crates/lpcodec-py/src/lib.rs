@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! PyO3 bindings exposing the Verus-verified `lpcodec` core (`LPCodecD` draft) to Python.
+//! PyO3 bindings exposing the Verus-verified `lpcodec` core (`LPCodec1`) to Python.
 
 use std::borrow::Cow;
 
@@ -16,10 +16,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PySequence};
 
-/// Zarr v3 codec identifier for the draft `LPCodecD` bitstream (matches `crates/lpcodec-zarrs`).
-pub const LPCODEC_V3_NAME: &str = "lpcodec.draft";
-/// Experimental URI alias for `LPCodecD` in Zarr v3 metadata (matches `crates/lpcodec-zarrs`).
-pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft";
+/// Zarr v3 codec identifier for the frozen `LPCodec1` bitstream (matches `crates/lpcodec-zarrs`).
+pub const LPCODEC_V3_NAME: &str = "lpcodec";
+/// URI alias for `LPCodec1` in Zarr v3 metadata (matches `crates/lpcodec-zarrs`).
+pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1";
 
 create_exception!(_lpcodec, TruncatedInputError, PyValueError);
 

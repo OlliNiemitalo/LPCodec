@@ -1,4 +1,4 @@
-//! Isolated floating-point OLS parameter estimation oracle for `LPCodecD`.
+//! Isolated floating-point OLS parameter estimation oracle for `LPCodec1`.
 //!
 //! All functions in this module are pure encoder heuristics whose outputs pass through
 //! deterministic integer sanitizers (`sanitize_ar2` / clamping) before affecting the bitstream.
