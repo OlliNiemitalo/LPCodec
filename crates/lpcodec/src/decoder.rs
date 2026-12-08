@@ -5735,7 +5735,15 @@ proof fn lemma_reconstruct_lp_spec_len(
             match pre.bg_raw {
                 Some(bg) => {
                     let fg_vals = crate::lp_decode::collect_float_inverse_spec(
-                        rec_vals, pre.valid, dtype, NodataValue::None, fmeta, Seq::empty(), pre.ulp_errs, 0,
+                        rec_vals,
+                        pre.valid,
+                        dtype,
+                        NodataValue::None,
+                        fmeta,
+                        Seq::empty(),
+                        pre.ulp_errs,
+                        pre.float_signs,
+                        0,
                     ).unwrap();
                     let def_nd = crate::lp_encode::default_nodata_bits_spec(dtype, nodata);
                     let use_pay = matches!(nodata, NodataValue::FloatNaN) && !fmeta.all_nans_canonical;
@@ -5745,7 +5753,16 @@ proof fn lemma_reconstruct_lp_spec_len(
                 }
                 None => {
                     lemma_collect_float_inv_spec_len(
-                        rec_vals, pre.valid, dtype, nodata, fmeta, pre.nan_payloads, pre.ulp_errs, 0, out,
+                        rec_vals,
+                        pre.valid,
+                        dtype,
+                        nodata,
+                        fmeta,
+                        pre.nan_payloads,
+                        pre.ulp_errs,
+                        pre.float_signs,
+                        0,
+                        out,
                     );
                 }
             }
@@ -5754,6 +5771,7 @@ proof fn lemma_reconstruct_lp_spec_len(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 proof fn lemma_collect_float_inv_spec_len(
     vals: Seq<i64>,
     valid: Seq<bool>,
@@ -5762,19 +5780,26 @@ proof fn lemma_collect_float_inv_spec_len(
     meta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     i: int,
     res: Seq<u64>,
 )
     requires
         0 <= i <= vals.len(),
-        crate::lp_decode::collect_float_inverse_spec(vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i) == Some(res),
+        crate::lp_decode::collect_float_inverse_spec(
+            vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i,
+        ) == Some(res),
     ensures
         res.len() == vals.len() - i,
     decreases vals.len() - i,
 {
     if i < vals.len() {
-        let rest = crate::lp_decode::collect_float_inverse_spec(vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i + 1).unwrap();
-        lemma_collect_float_inv_spec_len(vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i + 1, rest);
+        let rest = crate::lp_decode::collect_float_inverse_spec(
+            vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i + 1,
+        ).unwrap();
+        lemma_collect_float_inv_spec_len(
+            vals, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i + 1, rest,
+        );
     }
 }
 

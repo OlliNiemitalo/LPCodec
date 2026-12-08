@@ -88,6 +88,7 @@ pub struct LpPreambleSpec {
     pub int_step: u64,
     pub nan_payloads: Seq<u64>,
     pub ulp_errs: Seq<i64>,
+    pub float_signs: Seq<bool>,
 }
 
 pub(crate) struct LpPreamble {
@@ -100,6 +101,7 @@ pub(crate) struct LpPreamble {
     pub int_step: u64,
     pub nan_payloads: Vec<u64>,
     pub ulp_errs: Vec<i64>,
+    pub float_signs: Vec<bool>,
 }
 
 impl Layer {
@@ -161,6 +163,7 @@ impl LpPreamble {
             int_step: self.int_step,
             nan_payloads: self.nan_payloads@,
             ulp_errs: self.ulp_errs@,
+            float_signs: self.float_signs@,
         }
     }
 
@@ -572,20 +575,31 @@ pub open spec fn decode_lp_preamble_spec(
                                                 };
                                                 match ulp_opt {
                                                     None => None,
-                                                    Some((ulp_errs, p5)) => Some((
-                                                        LpPreambleSpec {
-                                                            has_nodata,
-                                                            nodata_valid,
-                                                            bg_raw,
-                                                            valid,
-                                                            eff_width: fmeta.eff_width,
-                                                            float_meta: Some(fmeta),
-                                                            int_step: 1u64,
-                                                            nan_payloads,
-                                                            ulp_errs,
-                                                        },
-                                                        p5,
-                                                    )),
+                                                    Some((ulp_errs, p5)) => {
+                                                        let signs_opt: Option<(Seq<bool>, int)> = if fmeta.is_sign_mag {
+                                                            decode_mask_spec(bb, p5, n as nat, eff_shape)
+                                                        } else {
+                                                            Some((Seq::empty(), p5))
+                                                        };
+                                                        match signs_opt {
+                                                            None => None,
+                                                            Some((float_signs, p6)) => Some((
+                                                                LpPreambleSpec {
+                                                                    has_nodata,
+                                                                    nodata_valid,
+                                                                    bg_raw,
+                                                                    valid,
+                                                                    eff_width: fmeta.eff_width,
+                                                                    float_meta: Some(fmeta),
+                                                                    int_step: 1u64,
+                                                                    nan_payloads,
+                                                                    ulp_errs,
+                                                                    float_signs,
+                                                                },
+                                                                p6,
+                                                            )),
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -624,6 +638,7 @@ pub open spec fn decode_lp_preamble_spec(
                                                 int_step,
                                                 nan_payloads: Seq::empty(),
                                                 ulp_errs: Seq::empty(),
+                                                float_signs: Seq::empty(),
                                             },
                                             p3,
                                         )),
@@ -726,6 +741,11 @@ pub(crate) fn read_lp_preamble(
         } else {
             Vec::new()
         };
+        let fsigns = if fmeta.is_sign_mag {
+            decode_mask(reader, n, eff_shape)?
+        } else {
+            Vec::new()
+        };
         Ok(LpPreamble {
             has_nodata,
             nodata_valid,
@@ -736,6 +756,7 @@ pub(crate) fn read_lp_preamble(
             int_step: 1u64,
             nan_payloads: payloads,
             ulp_errs: uerrs,
+            float_signs: fsigns,
         })
     } else {
         let has_int_step = reader.read_bit()?;
@@ -761,6 +782,7 @@ pub(crate) fn read_lp_preamble(
             int_step,
             nan_payloads: Vec::new(),
             ulp_errs: Vec::new(),
+            float_signs: Vec::new(),
         })
     }
 }
@@ -2170,6 +2192,7 @@ pub open spec fn collect_float_inverse_spec(
     meta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     i: int,
 ) -> Option<Seq<u64>>
     decreases mapped.len() - i,
@@ -2177,9 +2200,11 @@ pub open spec fn collect_float_inverse_spec(
     if i < 0 || i >= mapped.len() {
         Some(Seq::empty())
     } else {
-        match float_inverse_at_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i) {
+        match float_inverse_at_spec(
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i,
+        ) {
             Some(v) => match collect_float_inverse_spec(
-                mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i + 1,
+                mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i + 1,
             ) {
                 Some(rest) => Some(seq![v] + rest),
                 None => None,
@@ -2189,6 +2214,7 @@ pub open spec fn collect_float_inverse_spec(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub proof fn lemma_collect_float_inverse_ok(
     mapped: Seq<i64>,
     valid: Seq<bool>,
@@ -2197,6 +2223,7 @@ pub proof fn lemma_collect_float_inverse_ok(
     meta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     out: Seq<u64>,
     i: int,
 )
@@ -2204,21 +2231,27 @@ pub proof fn lemma_collect_float_inverse_ok(
         out.len() == mapped.len(),
         0 <= i <= mapped.len(),
         forall|k: int| #![trigger out[k]] i <= k < mapped.len() ==>
-            float_inverse_at_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, k) == Some(out[k]),
+            float_inverse_at_spec(
+                mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, k,
+            ) == Some(out[k]),
     ensures
-        collect_float_inverse_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i)
-            == Some(out.subrange(i, mapped.len() as int)),
+        collect_float_inverse_spec(
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i,
+        ) == Some(out.subrange(i, mapped.len() as int)),
     decreases mapped.len() - i,
 {
     if i < mapped.len() {
-        assert(float_inverse_at_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i) == Some(out[i]));
+        assert(float_inverse_at_spec(
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i,
+        ) == Some(out[i]));
         lemma_collect_float_inverse_ok(
-            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, out, i + 1,
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, out, i + 1,
         );
         assert(seq![out[i]] + out.subrange(i + 1, mapped.len() as int) =~= out.subrange(i, mapped.len() as int));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub proof fn lemma_collect_float_inverse_err(
     mapped: Seq<i64>,
     valid: Seq<bool>,
@@ -2227,19 +2260,24 @@ pub proof fn lemma_collect_float_inverse_err(
     meta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     i: int,
     bad_i: int,
 )
     requires
         0 <= i <= bad_i < mapped.len(),
-        float_inverse_at_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, bad_i).is_none(),
+        float_inverse_at_spec(
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, bad_i,
+        ).is_none(),
     ensures
-        collect_float_inverse_spec(mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i).is_none(),
+        collect_float_inverse_spec(
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i,
+        ).is_none(),
     decreases bad_i - i,
 {
     if i < bad_i {
         lemma_collect_float_inverse_err(
-            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, i + 1, bad_i,
+            mapped, valid, dtype, nodata, meta, nan_payloads, ulp_errs, float_signs, i + 1, bad_i,
         );
     }
 }
@@ -2338,7 +2376,15 @@ pub open spec fn reconstruct_lp_elements_spec(
                 match pre.bg_raw {
                     Some(bg) => {
                         match collect_float_inverse_spec(
-                            rec_vals, pre.valid, dtype, NodataValue::None, fmeta, Seq::empty(), pre.ulp_errs, 0,
+                            rec_vals,
+                            pre.valid,
+                            dtype,
+                            NodataValue::None,
+                            fmeta,
+                            Seq::empty(),
+                            pre.ulp_errs,
+                            pre.float_signs,
+                            0,
                         ) {
                             None => None,
                             Some(fg_vals) => {
@@ -2365,7 +2411,15 @@ pub open spec fn reconstruct_lp_elements_spec(
                         }
                     }
                     None => collect_float_inverse_spec(
-                        rec_vals, pre.valid, dtype, nodata, fmeta, pre.nan_payloads, pre.ulp_errs, 0,
+                        rec_vals,
+                        pre.valid,
+                        dtype,
+                        nodata,
+                        fmeta,
+                        pre.nan_payloads,
+                        pre.ulp_errs,
+                        pre.float_signs,
+                        0,
                     ),
                 }
             }
@@ -2431,11 +2485,21 @@ pub(crate) fn reconstruct_lp_elements(
                 fmeta,
                 empty_u64.as_slice(),
                 pre.ulp_errs.as_slice(),
+                pre.float_signs.as_slice(),
             ) {
                 Ok(v) => {
                     proof {
                         lemma_collect_float_inverse_ok(
-                            rec_vals@, pre.valid@, dtype, NodataValue::None, fmeta, Seq::empty(), pre.ulp_errs@, v@, 0,
+                            rec_vals@,
+                            pre.valid@,
+                            dtype,
+                            NodataValue::None,
+                            fmeta,
+                            Seq::empty(),
+                            pre.ulp_errs@,
+                            pre.float_signs@,
+                            v@,
+                            0,
                         );
                         assert(v@.subrange(0, n as int) =~= v@);
                     }
@@ -2445,11 +2509,28 @@ pub(crate) fn reconstruct_lp_elements(
                     proof {
                         let bad_i = choose|k: int| 0 <= k < rec_vals@.len()
                             && float_inverse_at_spec(
-                                rec_vals@, pre.valid@, dtype, NodataValue::None, fmeta, empty_u64@, pre.ulp_errs@, k,
+                                rec_vals@,
+                                pre.valid@,
+                                dtype,
+                                NodataValue::None,
+                                fmeta,
+                                empty_u64@,
+                                pre.ulp_errs@,
+                                pre.float_signs@,
+                                k,
                             ).is_none();
                         assert(empty_u64@ == Seq::<u64>::empty());
                         lemma_collect_float_inverse_err(
-                            rec_vals@, pre.valid@, dtype, NodataValue::None, fmeta, Seq::empty(), pre.ulp_errs@, 0, bad_i,
+                            rec_vals@,
+                            pre.valid@,
+                            dtype,
+                            NodataValue::None,
+                            fmeta,
+                            Seq::empty(),
+                            pre.ulp_errs@,
+                            pre.float_signs@,
+                            0,
+                            bad_i,
                         );
                     }
                     return Err(e);
@@ -2527,11 +2608,21 @@ pub(crate) fn reconstruct_lp_elements(
                 fmeta,
                 pre.nan_payloads.as_slice(),
                 pre.ulp_errs.as_slice(),
+                pre.float_signs.as_slice(),
             ) {
                 Ok(v) => {
                     proof {
                         lemma_collect_float_inverse_ok(
-                            rec_vals@, pre.valid@, dtype, nodata, fmeta, pre.nan_payloads@, pre.ulp_errs@, v@, 0,
+                            rec_vals@,
+                            pre.valid@,
+                            dtype,
+                            nodata,
+                            fmeta,
+                            pre.nan_payloads@,
+                            pre.ulp_errs@,
+                            pre.float_signs@,
+                            v@,
+                            0,
                         );
                         assert(v@.subrange(0, n as int) =~= v@);
                     }
@@ -2541,10 +2632,27 @@ pub(crate) fn reconstruct_lp_elements(
                     proof {
                         let bad_i = choose|k: int| 0 <= k < rec_vals@.len()
                             && float_inverse_at_spec(
-                                rec_vals@, pre.valid@, dtype, nodata, fmeta, pre.nan_payloads@, pre.ulp_errs@, k,
+                                rec_vals@,
+                                pre.valid@,
+                                dtype,
+                                nodata,
+                                fmeta,
+                                pre.nan_payloads@,
+                                pre.ulp_errs@,
+                                pre.float_signs@,
+                                k,
                             ).is_none();
                         lemma_collect_float_inverse_err(
-                            rec_vals@, pre.valid@, dtype, nodata, fmeta, pre.nan_payloads@, pre.ulp_errs@, 0, bad_i,
+                            rec_vals@,
+                            pre.valid@,
+                            dtype,
+                            nodata,
+                            fmeta,
+                            pre.nan_payloads@,
+                            pre.ulp_errs@,
+                            pre.float_signs@,
+                            0,
+                            bad_i,
                         );
                     }
                     Err(e)

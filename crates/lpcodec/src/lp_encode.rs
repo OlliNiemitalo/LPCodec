@@ -36,7 +36,8 @@ use crate::float_map::{
 #[cfg(verus_only)]
 use crate::float_map::{
     canonical_nan_bits_spec, count_invalid_before, float_inverse_at_spec,
-    lemma_decimal_scale_elem_roundtrip, lemma_tz_squeeze_elem_roundtrip,
+    lemma_decimal_scale_elem_roundtrip, lemma_sign_mag_elem_roundtrip,
+    lemma_tz_squeeze_elem_roundtrip,
 };
 use crate::framing_proof::encode_subchunk_raw_verified;
 use crate::layer_entropy::{LayerEntropyChoice, write_layer_residuals};
@@ -89,6 +90,16 @@ pub(crate) enum FloatLosslessHint {
         qvals: Vec<i64>,
         q_width: u32,
     },
+    SignMag {
+        tz: u32,
+        mag_ref: u64,
+    },
+    TryBothTzAndSignMag {
+        tz: u32,
+        e_min: u32,
+        sm_tz: u32,
+        mag_ref: u64,
+    },
 }
 
 /// Untrusted ULP-residual `k` selector hint (clamped to `< w` inside `verus!`).
@@ -114,26 +125,64 @@ pub open spec fn default_nodata_bits_spec(dtype: Dtype, nodata: NodataValue) -> 
     }
 }
 
-/// Untrusted heuristic oracle wrapping `float_map::float_forward` (FPU stays strictly outside `verus!`).
+/// Untrusted heuristic oracle wrapping `float_map::float_forward` & `SignSplitCenteredMag` screening
+/// (FPU stays strictly outside `verus!`).
+/// `sign_mag_mode`: `0` = disabled, `1` = `AdaptiveSignMagFast`, `2` = `AdaptiveSignMag` (exhaustive).
 #[cfg_attr(verus_only, verifier::external_body)]
 fn float_lossless_hint(
     raw: &[u64],
     valid: &[bool],
     dtype: Dtype,
     enable_decimal: bool,
+    sign_mag_mode: u8,
 ) -> FloatLosslessHint {
     let (meta, vals, _nan_payloads, _ulp_errs) =
         crate::float_map::float_forward(raw, valid, dtype, NodataValue::None, enable_decimal);
     if meta.is_decimal_scale {
-        FloatLosslessHint::Decimal {
+        return FloatLosslessHint::Decimal {
             scale_bits: meta.scale_bits,
             qvals: vals,
             q_width: meta.eff_width,
-        }
-    } else {
-        FloatLosslessHint::TzSqueeze {
+        };
+    }
+    if sign_mag_mode == 0 {
+        return FloatLosslessHint::TzSqueeze {
             tz: meta.tz,
             e_min: meta.e_min,
+        };
+    }
+    if sign_mag_mode >= 2 {
+        let (sm_tz, mag_ref, _, _) =
+            crate::float_map::compute_sign_mag_hint_and_vals(raw, valid, dtype);
+        return FloatLosslessHint::TryBothTzAndSignMag {
+            tz: meta.tz,
+            e_min: meta.e_min,
+            sm_tz,
+            mag_ref,
+        };
+    }
+    match crate::float_map::screen_sign_mag_gate(raw, valid, dtype) {
+        crate::float_map::SignMagGate::OnlyTotalOrder => FloatLosslessHint::TzSqueeze {
+            tz: meta.tz,
+            e_min: meta.e_min,
+        },
+        crate::float_map::SignMagGate::OnlySignMag => {
+            let (sm_tz, mag_ref, _, _) =
+                crate::float_map::compute_sign_mag_hint_and_vals(raw, valid, dtype);
+            FloatLosslessHint::SignMag {
+                tz: sm_tz,
+                mag_ref,
+            }
+        }
+        crate::float_map::SignMagGate::TryBoth => {
+            let (sm_tz, mag_ref, _, _) =
+                crate::float_map::compute_sign_mag_hint_and_vals(raw, valid, dtype);
+            FloatLosslessHint::TryBothTzAndSignMag {
+                tz: meta.tz,
+                e_min: meta.e_min,
+                sm_tz,
+                mag_ref,
+            }
         }
     }
 }
@@ -1427,8 +1476,10 @@ pub open spec fn mapped_subchunk_ok(
                     )
                 ))
                 && (!(fm.is_decimal_scale && !fm.all_ulp_zero) ==> pre.ulp_errs.len() == 0)
+                && (fm.is_sign_mag ==> pre.float_signs.len() == n)
+                && (!fm.is_sign_mag ==> pre.float_signs.len() == 0)
             }
-            None => pre.nan_payloads.len() == 0 && pre.ulp_errs.len() == 0,
+            None => pre.nan_payloads.len() == 0 && pre.ulp_errs.len() == 0 && pre.float_signs.len() == 0,
         })
         && (forall|k: int| #![trigger vals[k]] 0 <= k < n && pre.valid[k] ==>
             in_signed_width(vals[k], pre.eff_width))
@@ -1594,6 +1645,7 @@ fn map_float_decimal_verified(
         eff_width,
         all_nans_canonical: canon_flag,
         is_decimal_scale: true,
+        is_sign_mag: false,
         scale_bits,
         all_ulp_zero,
     };
@@ -1607,6 +1659,7 @@ fn map_float_decimal_verified(
         int_step: 1u64,
         nan_payloads: payloads_vec,
         ulp_errs: final_ulps,
+        float_signs: Vec::new(),
     };
     proof {
         reveal(mapped_subchunk_ok);
@@ -1627,7 +1680,7 @@ fn map_float_decimal_verified(
                     });
                     assert forall|k: int| #![trigger fg_target[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, k,
                     ) == Some(fg_target[k]) by {
                         if ps.valid[k] {
                             let rvk = rec_vals[k];
@@ -1638,7 +1691,7 @@ fn map_float_decimal_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, fg_target, 0,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, fg_target, 0,
                     );
                     assert(fg_target.subrange(0, n as int) =~= fg_target);
                     let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -1652,7 +1705,7 @@ fn map_float_decimal_verified(
                     assert(ps.valid =~= ps.nodata_valid);
                     assert forall|k: int| #![trigger raw_perm@[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, k,
                     ) == Some(raw_perm@[k]) by {
                         if ps.valid[k] {
                             let rvk = rec_vals[k];
@@ -1666,7 +1719,7 @@ fn map_float_decimal_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, raw_perm@, 0,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, raw_perm@, 0,
                     );
                     assert(raw_perm@.subrange(0, n as int) =~= raw_perm@);
                 }
@@ -1835,6 +1888,7 @@ fn map_float_tz_squeeze_verified(
         eff_width,
         all_nans_canonical: canon_flag,
         is_decimal_scale: false,
+        is_sign_mag: false,
         scale_bits: 0,
         all_ulp_zero: true,
     };
@@ -1848,6 +1902,7 @@ fn map_float_tz_squeeze_verified(
         int_step: 1u64,
         nan_payloads: payloads_vec,
         ulp_errs: Vec::new(),
+        float_signs: Vec::new(),
     };
     proof {
         reveal(mapped_subchunk_ok);
@@ -1868,7 +1923,7 @@ fn map_float_tz_squeeze_verified(
                     });
                     assert forall|k: int| #![trigger fg_target[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, k,
                     ) == Some(fg_target[k]) by {
                         if ps.valid[k] {
                             let rvk = rec_vals[k];
@@ -1878,7 +1933,7 @@ fn map_float_tz_squeeze_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, fg_target, 0,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, fg_target, 0,
                     );
                     assert(fg_target.subrange(0, n as int) =~= fg_target);
                     let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -1892,7 +1947,7 @@ fn map_float_tz_squeeze_verified(
                     assert(ps.valid =~= ps.nodata_valid);
                     assert forall|k: int| #![trigger raw_perm@[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, k,
                     ) == Some(raw_perm@[k]) by {
                         if ps.valid[k] {
                             let rvk = rec_vals[k];
@@ -1905,7 +1960,263 @@ fn map_float_tz_squeeze_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, raw_perm@, 0,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, raw_perm@, 0,
+                    );
+                    assert(raw_perm@.subrange(0, n as int) =~= raw_perm@);
+                }
+            }
+        };
+    }
+    (pre, vals)
+}
+
+#[verifier::opaque]
+pub open spec fn sign_mag_inv_ok(
+    raw: u64,
+    v: i64,
+    sign_b: bool,
+    dtype: Dtype,
+    tz: u32,
+    mag_ref: u64,
+) -> bool {
+    let w = dtype.bit_width_spec();
+    let eff_w = (w - 1 - tz) as u32;
+    let dec_sign: u64 = if sign_b { 1u64 } else { 0u64 };
+    let mag_mask_s: u64 = ((1u64 << eff_w) - 1) as u64;
+    let dec_mag_s: u64 =
+        (crate::subexp::wrap_add_spec(v, mag_ref as i64, eff_w) as u64) & mag_mask_s;
+    in_signed_width(v, eff_w) && (((dec_sign << ((w - 1) as u32)) | (dec_mag_s << tz)) == raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_float_sign_mag_verified(
+    raw_perm: &[u64],
+    nd_vec: Vec<bool>,
+    valid: Vec<bool>,
+    payloads_vec: Vec<u64>,
+    has_nodata: bool,
+    bg_opt: Option<u64>,
+    canon_flag: bool,
+    dtype: Dtype,
+    nodata: NodataValue,
+    tz_try: u32,
+    mag_ref_try: u64,
+) -> (res: (LpPreamble, Vec<i64>))
+    requires
+        dtype.is_float_spec(),
+        nodata.wf_for_dtype_spec(dtype),
+        nd_vec@.len() == raw_perm@.len(),
+        valid@.len() == raw_perm@.len(),
+        !has_nodata ==> forall|i: int| #![trigger nd_vec@[i]] 0 <= i < nd_vec@.len() ==> nd_vec@[i],
+        check_fg_subset_spec(valid@, nd_vec@, 0),
+        match bg_opt {
+            Some(bg) => (
+                (bg & dtype.width_mask_spec()) == bg
+                && forall|j: int| #![trigger valid@[j]] 0 <= j < valid@.len() ==>
+                    valid@[j] == (nd_vec@[j] && raw_perm@[j] != bg)
+            ),
+            None => valid@ =~= nd_vec@,
+        },
+        forall|i: int| #![trigger raw_perm@[i]] #![trigger nd_vec@[i]] 0 <= i < raw_perm@.len() ==> (
+            (raw_perm@[i] & dtype.width_mask_spec()) == raw_perm@[i]
+            && (!nd_vec@[i] ==> nodata.is_nodata_raw_spec(dtype, raw_perm@[i]))
+        ),
+        !(has_nodata && matches!(nodata, NodataValue::FloatNaN)) ==> canon_flag,
+        (has_nodata && matches!(nodata, NodataValue::FloatNaN)) ==> (
+            (canon_flag ==> forall|i: int| #![trigger raw_perm@[i]] #![trigger nd_vec@[i]] 0 <= i < raw_perm@.len() && !nd_vec@[i] ==>
+                raw_perm@[i] == canonical_nan_bits_spec(dtype))
+            && (!canon_flag ==> (
+                payloads_vec@.len() == count_false_from_spec(nd_vec@, 0)
+                && (forall|i: int| #![trigger raw_perm@[i]] #![trigger nd_vec@[i]] 0 <= i < raw_perm@.len() && !nd_vec@[i] ==> (
+                    (count_invalid_before(nd_vec@, i) as int) < payloads_vec@.len()
+                    && payloads_vec@[count_invalid_before(nd_vec@, i) as int] == raw_perm@[i]
+                ))
+            ))
+        ),
+        !(has_nodata && matches!(nodata, NodataValue::FloatNaN) && !canon_flag) ==> payloads_vec@.len() == 0,
+        forall|k: int| #![trigger payloads_vec@[k]] 0 <= k < payloads_vec@.len() ==>
+            (payloads_vec@[k] & dtype.width_mask_spec()) == payloads_vec@[k],
+    ensures
+        mapped_subchunk_ok(
+            res.0.spec_view(),
+            res.1@,
+            raw_perm@,
+            nd_vec@,
+            has_nodata,
+            bg_opt,
+            dtype,
+            nodata,
+        ),
+{
+    let n = raw_perm.len();
+    let w = dtype.bit_width();
+    let ghost valid_seq = valid@;
+    let ghost nd_seq = nd_vec@;
+    let ghost pay_seq = payloads_vec@;
+    let tz: u32 = if validate_tz_squeeze(raw_perm, valid.as_slice(), dtype, tz_try, 0) {
+        tz_try
+    } else {
+        proof {
+            assert forall|j: int| #![trigger raw_perm@[j]] 0 <= j < raw_perm@.len() && valid@[j]
+            implies tz_squeeze_pre_ok(raw_perm@[j], dtype, 0u32, 0u32) by {
+                lemma_tz_squeeze_pre_zero(raw_perm@[j], dtype);
+            };
+        }
+        0u32
+    };
+    let eff_width: u32 = w - 1 - tz;
+    proof {
+        let m = crate::float_map::mantissa_bits_spec(dtype);
+        assert((1u64 << ((w - 1) as u32)) >= 1u64 && (1u64 << eff_width) >= 1u64) by (bit_vector)
+            requires
+                (w == 16 && m == 10) || (w == 16 && m == 7) || (w == 32 && m == 23) || (w == 64 && m == 52),
+                tz <= m,
+                eff_width == (w - 1 - tz) as u32;
+    }
+    let mag_mask: u64 = (1u64 << (w - 1)) - 1;
+    let ref_mask: u64 = (1u64 << eff_width) - 1;
+    let mag_ref: u64 = mag_ref_try & ref_mask;
+    proof {
+        assert(mag_ref < (1u64 << eff_width)) by (bit_vector)
+            requires eff_width < 64u32, ref_mask == sub(1u64 << eff_width, 1u64), mag_ref == (mag_ref_try & ref_mask);
+    }
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let ref_i64: i64 = mag_ref as i64;
+
+    let mut vals: Vec<i64> = Vec::with_capacity(n);
+    let mut signs: Vec<bool> = Vec::with_capacity(n);
+    let mut hold_sign = false;
+    let mut idx: usize = 0;
+    while idx < n
+        invariant
+            0 <= idx <= n,
+            n == raw_perm@.len(),
+            valid@.len() == n,
+            dtype.is_float_spec(),
+            w == dtype.bit_width_spec(),
+            tz <= crate::float_map::mantissa_bits_spec(dtype),
+            eff_width == (w - 1 - tz) as u32,
+            1 <= eff_width <= 63,
+            mag_mask == sub(1u64 << ((w - 1) as u32), 1u64),
+            mag_ref < (1u64 << eff_width),
+            ref_i64 == mag_ref as i64,
+            vals@.len() == idx,
+            signs@.len() == idx,
+            forall|j: int| #![trigger raw_perm@[j]] 0 <= j < n ==> (
+                (raw_perm@[j] & dtype.width_mask_spec()) == raw_perm@[j]
+                && (valid@[j] ==> tz_squeeze_pre_ok(raw_perm@[j], dtype, tz, 0u32))
+            ),
+            forall|k: int| #![trigger vals@[k]] #![trigger signs@[k]] #![trigger raw_perm@[k]]
+                0 <= k < idx && valid@[k] ==> (
+                    in_signed_width(vals@[k], eff_width)
+                    && sign_mag_inv_ok(raw_perm@[k], vals@[k], signs@[k], dtype, tz, mag_ref)
+                ),
+        decreases n - idx,
+    {
+        if valid[idx] {
+            let r = raw_perm[idx];
+            proof {
+                assert(tz_squeeze_pre_ok(r, dtype, tz, 0u32));
+                reveal(tz_squeeze_pre_ok);
+            }
+            let sign_b: bool = ((r >> (w - 1)) & 1) != 0;
+            hold_sign = sign_b;
+            let mag_s: u64 = (r & mag_mask) >> tz;
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let ms_i64: i64 = mag_s as i64;
+            let v: i64 = wrap_sub(ms_i64, ref_i64, eff_width);
+            proof {
+                reveal(sign_mag_inv_ok);
+                lemma_sign_mag_elem_roundtrip(r, dtype, tz, mag_ref);
+            }
+            vals.push(v);
+            signs.push(sign_b);
+        } else {
+            vals.push(0);
+            signs.push(hold_sign);
+        }
+        idx += 1;
+    }
+
+    let fmeta = FloatTransformMeta {
+        tz,
+        e_min: 0,
+        eff_width,
+        all_nans_canonical: canon_flag,
+        is_decimal_scale: false,
+        is_sign_mag: true,
+        scale_bits: mag_ref,
+        all_ulp_zero: true,
+    };
+    let pre = LpPreamble {
+        has_nodata,
+        nodata_valid: nd_vec,
+        bg_raw: bg_opt,
+        valid,
+        eff_width,
+        float_meta: Some(fmeta),
+        int_step: 1u64,
+        nan_payloads: payloads_vec,
+        ulp_errs: Vec::new(),
+        float_signs: signs,
+    };
+    proof {
+        reveal(mapped_subchunk_ok);
+        let ps = pre.spec_view();
+        assert(ps.valid == valid_seq && ps.nodata_valid == nd_seq && ps.nan_payloads == pay_seq);
+        assert forall|rec_vals: Seq<i64>|
+            #![trigger reconstruct_lp_elements_spec(ps, rec_vals, dtype, nodata)]
+            eq_on_valid(rec_vals, vals@, ps.valid)
+        implies reconstruct_lp_elements_spec(ps, rec_vals, dtype, nodata) == Some(raw_perm@)
+        by {
+            reveal(eq_on_valid);
+            reveal(reconstruct_lp_elements_spec);
+            assert(rec_vals.len() == n);
+            match ps.bg_raw {
+                Some(bg) => {
+                    let fg_target = Seq::new(n as nat, |k: int| {
+                        if ps.valid[k] { raw_perm@[k] } else { 0u64 }
+                    });
+                    assert forall|k: int| #![trigger fg_target[k]] 0 <= k < n
+                    implies float_inverse_at_spec(
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, k,
+                    ) == Some(fg_target[k]) by {
+                        if ps.valid[k] {
+                            let rvk = rec_vals[k];
+                            assert(rvk == vals@[k]);
+                            assert(sign_mag_inv_ok(raw_perm@[k], vals@[k], ps.float_signs[k], dtype, tz, mag_ref));
+                            reveal(sign_mag_inv_ok);
+                        }
+                    };
+                    lemma_collect_float_inverse_ok(
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, fg_target, 0,
+                    );
+                    assert(fg_target.subrange(0, n as int) =~= fg_target);
+                    let def_nd = default_nodata_bits_spec(dtype, nodata);
+                    let use_pay = matches!(nodata, NodataValue::FloatNaN) && !fmeta.all_nans_canonical;
+                    lemma_merge_float_bg_exact(
+                        Seq::empty(), raw_perm@, ps.nodata_valid, ps.valid, fg_target,
+                        ps.nan_payloads, use_pay, def_nd, bg, 0nat, 0int,
+                    );
+                }
+                None => {
+                    assert(ps.valid =~= ps.nodata_valid);
+                    assert forall|k: int| #![trigger raw_perm@[k]] 0 <= k < n
+                    implies float_inverse_at_spec(
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, k,
+                    ) == Some(raw_perm@[k]) by {
+                        if ps.valid[k] {
+                            let rvk = rec_vals[k];
+                            assert(rvk == vals@[k]);
+                            assert(sign_mag_inv_ok(raw_perm@[k], vals@[k], ps.float_signs[k], dtype, tz, mag_ref));
+                            reveal(sign_mag_inv_ok);
+                        } else {
+                            assert(has_nodata);
+                            assert(nodata.is_nodata_raw_spec(dtype, raw_perm@[k]));
+                        }
+                    };
+                    lemma_collect_float_inverse_ok(
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, raw_perm@, 0,
                     );
                     assert(raw_perm@.subrange(0, n as int) =~= raw_perm@);
                 }
@@ -1992,6 +2303,7 @@ fn map_int_lossless_verified(
         int_step: 1u64,
         nan_payloads: Vec::new(),
         ulp_errs: Vec::new(),
+        float_signs: Vec::new(),
     };
     proof {
         reveal(mapped_subchunk_ok);
@@ -2041,7 +2353,29 @@ fn map_int_lossless_verified(
     (pre, vals)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn clone_u64_slice_exec(src: &[u64]) -> (out: Vec<u64>)
+    ensures
+        out@ == src@,
+{
+    let n = src.len();
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == src@.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] out@[k] == src@[k],
+        decreases n - i,
+    {
+        out.push(src[i]);
+        i += 1;
+    }
+    proof { assert(out@ =~= src@); }
+    out
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn map_subchunk_lossless_verified(
     raw_perm: &[u64],
     nodata_valid: &[bool],
@@ -2052,7 +2386,8 @@ pub(crate) fn map_subchunk_lossless_verified(
     dtype: Dtype,
     nodata: NodataValue,
     enable_decimal: bool,
-) -> (res: (LpPreamble, Vec<i64>))
+    sign_mag_mode: u8,
+) -> (res: (LpPreamble, Vec<i64>, Option<(LpPreamble, Vec<i64>)>))
     requires
         raw_perm@.len() == nodata_valid@.len(),
         nodata.wf_for_dtype_spec(dtype),
@@ -2091,6 +2426,19 @@ pub(crate) fn map_subchunk_lossless_verified(
             dtype,
             nodata,
         ),
+        match res.2 {
+            Some(alt) => mapped_subchunk_ok(
+                alt.0.spec_view(),
+                alt.1@,
+                raw_perm@,
+                nodata_valid@,
+                has_nodata,
+                bg_opt,
+                dtype,
+                nodata,
+            ),
+            None => true,
+        },
 {
     let n = raw_perm.len();
     let nd_vec = clone_bool_slice(nodata_valid);
@@ -2121,47 +2469,97 @@ pub(crate) fn map_subchunk_lossless_verified(
     }
 
     if dtype.is_float() {
-        let mut payloads_vec: Vec<u64> = Vec::with_capacity(nan_payloads.len());
-        let mut pi: usize = 0;
-        while pi < nan_payloads.len()
-            invariant
-                0 <= pi <= nan_payloads@.len(),
-                payloads_vec@.len() == pi,
-                forall|k: int| #![trigger payloads_vec@[k]] 0 <= k < pi ==> payloads_vec@[k] == nan_payloads@[k],
-            decreases nan_payloads@.len() - pi,
-        {
-            payloads_vec.push(nan_payloads[pi]);
-            pi += 1;
-        }
-        proof { assert(payloads_vec@ =~= nan_payloads@); }
+        let payloads_vec = clone_u64_slice_exec(nan_payloads);
         let has_nan_nd = has_nodata && matches!(nodata, NodataValue::FloatNaN);
         let canon_flag = if has_nan_nd { all_nans_canonical } else { true };
-        let hint = float_lossless_hint(raw_perm, valid.as_slice(), dtype, enable_decimal);
+        let hint = float_lossless_hint(
+            raw_perm,
+            valid.as_slice(),
+            dtype,
+            enable_decimal,
+            sign_mag_mode,
+        );
         match hint {
             FloatLosslessHint::Decimal {
                 scale_bits: sb_hint,
                 qvals: q_hint,
                 q_width: qw_hint,
-            } if q_hint.len() == n => map_float_decimal_verified(
-                raw_perm,
-                nd_vec,
-                valid,
-                payloads_vec,
-                has_nodata,
-                bg_opt,
-                canon_flag,
-                dtype,
-                nodata,
-                sb_hint,
-                q_hint.as_slice(),
-                qw_hint,
-            ),
+            } if q_hint.len() == n => {
+                let (p, v) = map_float_decimal_verified(
+                    raw_perm,
+                    nd_vec,
+                    valid,
+                    payloads_vec,
+                    has_nodata,
+                    bg_opt,
+                    canon_flag,
+                    dtype,
+                    nodata,
+                    sb_hint,
+                    q_hint.as_slice(),
+                    qw_hint,
+                );
+                (p, v, None)
+            }
+            FloatLosslessHint::SignMag { tz, mag_ref } => {
+                let (p, v) = map_float_sign_mag_verified(
+                    raw_perm,
+                    nd_vec,
+                    valid,
+                    payloads_vec,
+                    has_nodata,
+                    bg_opt,
+                    canon_flag,
+                    dtype,
+                    nodata,
+                    tz,
+                    mag_ref,
+                );
+                (p, v, None)
+            }
+            FloatLosslessHint::TryBothTzAndSignMag {
+                tz,
+                e_min,
+                sm_tz,
+                mag_ref,
+            } => {
+                let nd_vec2 = clone_bool_slice(nd_vec.as_slice());
+                let valid2 = clone_bool_slice(valid.as_slice());
+                let payloads_vec2 = clone_u64_slice_exec(payloads_vec.as_slice());
+                let (p1, v1) = map_float_tz_squeeze_verified(
+                    raw_perm,
+                    nd_vec,
+                    valid,
+                    payloads_vec,
+                    has_nodata,
+                    bg_opt,
+                    canon_flag,
+                    dtype,
+                    nodata,
+                    tz,
+                    e_min,
+                );
+                let (p2, v2) = map_float_sign_mag_verified(
+                    raw_perm,
+                    nd_vec2,
+                    valid2,
+                    payloads_vec2,
+                    has_nodata,
+                    bg_opt,
+                    canon_flag,
+                    dtype,
+                    nodata,
+                    sm_tz,
+                    mag_ref,
+                );
+                (p1, v1, Some((p2, v2)))
+            }
             hint_other => {
                 let (tz_try, emin_try) = match hint_other {
                     FloatLosslessHint::TzSqueeze { tz, e_min } => (tz, e_min),
                     _ => (0u32, 0u32),
                 };
-                map_float_tz_squeeze_verified(
+                let (p, v) = map_float_tz_squeeze_verified(
                     raw_perm,
                     nd_vec,
                     valid,
@@ -2173,11 +2571,14 @@ pub(crate) fn map_subchunk_lossless_verified(
                     nodata,
                     tz_try,
                     emin_try,
-                )
+                );
+                (p, v, None)
             }
         }
     } else {
-        map_int_lossless_verified(raw_perm, nd_vec, valid, has_nodata, bg_opt, dtype, nodata)
+        let (p, v) =
+            map_int_lossless_verified(raw_perm, nd_vec, valid, has_nodata, bg_opt, dtype, nodata);
+        (p, v, None)
     }
 }
 
@@ -2567,10 +2968,11 @@ pub open spec fn decode_lp_preamble_float_tail_spec(
     p2: int,
     n_inv: nat,
     valid: Seq<bool>,
+    eff_shape: Seq<usize>,
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
-) -> Option<(FloatTransformMeta, Seq<u64>, Seq<i64>, int)> {
+) -> Option<(FloatTransformMeta, Seq<u64>, Seq<i64>, Seq<bool>, int)> {
     let w = dtype.bit_width_spec();
     match FloatTransformMeta::decode_spec(bb, p2, dtype, has_nan_nodata) {
         None => None,
@@ -2608,7 +3010,19 @@ pub open spec fn decode_lp_preamble_float_tail_spec(
                     };
                     match ulp_opt {
                         None => None,
-                        Some((ulp_errs, p5)) => Some((fmeta, nan_payloads, ulp_errs, p5)),
+                        Some((ulp_errs, p5)) => {
+                            let signs_opt: Option<(Seq<bool>, int)> = if fmeta.is_sign_mag {
+                                crate::mask::decode_mask_spec(bb, p5, n as nat, eff_shape)
+                            } else {
+                                Some((Seq::empty(), p5))
+                            };
+                            match signs_opt {
+                                None => None,
+                                Some((float_signs, p6)) => {
+                                    Some((fmeta, nan_payloads, ulp_errs, float_signs, p6))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2616,23 +3030,26 @@ pub open spec fn decode_lp_preamble_float_tail_spec(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[verifier::opaque]
 pub open spec fn preamble_float_tail_cw_ok(
     cw: Seq<nat>,
     fmeta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     n_inv: nat,
     valid: Seq<bool>,
+    eff_shape: Seq<usize>,
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
 ) -> bool {
     forall|bb: Seq<nat>, p2: int|
-        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)]
+        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)]
         is_bits_opaque(bb) && 0 <= p2 && p2 + cw.len() <= bb.len() && bb.subrange(p2, p2 + cw.len() as int) =~= cw
-        ==> decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)
-            == Some((fmeta, nan_payloads, ulp_errs, p2 + cw.len() as int))
+        ==> decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)
+            == Some((fmeta, nan_payloads, ulp_errs, float_signs, p2 + cw.len() as int))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2644,8 +3061,10 @@ proof fn lemma_float_tail_with_ulp_ok(
     fmeta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     n_inv: nat,
     valid: Seq<bool>,
+    eff_shape: Seq<usize>,
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
@@ -2660,6 +3079,8 @@ proof fn lemma_float_tail_with_ulp_ok(
         dtype.is_float_spec(),
         valid.len() == n,
         fmeta.is_decimal_scale && !fmeta.all_ulp_zero,
+        !fmeta.is_sign_mag,
+        float_signs.len() == 0,
         0 <= o1 <= o2 <= o3 <= o4,
         cw_t.len() == o4,
         cw_fm.len() == o1,
@@ -2683,17 +3104,19 @@ proof fn lemma_float_tail_with_ulp_ok(
         ulp_errs.len() == n,
         ulp_prefix_cw_ok(cw_ulp, ulp_errs, valid, k_ulp_val, dtype.bit_width_spec(), n as int),
     ensures
-        preamble_float_tail_cw_ok(cw_t, fmeta, nan_payloads, ulp_errs, n_inv, valid, n, dtype, has_nan_nodata),
+        preamble_float_tail_cw_ok(
+            cw_t, fmeta, nan_payloads, ulp_errs, float_signs, n_inv, valid, eff_shape, n, dtype, has_nan_nodata,
+        ),
 {
     let w = dtype.bit_width_spec();
     lemma_bits_of(k_ulp_val as nat, khb_val as nat);
     reveal(preamble_float_tail_cw_ok);
     assert forall|bb: Seq<nat>, p2: int|
-        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)]
+        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)]
         is_bits_opaque(bb) && 0 <= p2 && p2 + cw_t.len() <= bb.len()
         && bb.subrange(p2, p2 + cw_t.len() as int) =~= cw_t
-    implies decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)
-        == Some((fmeta, nan_payloads, ulp_errs, p2 + cw_t.len() as int))
+    implies decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)
+        == Some((fmeta, nan_payloads, ulp_errs, float_signs, p2 + cw_t.len() as int))
     by {
         let p3 = p2 + o1;
         assert(bb.subrange(p2, p2 + o4).subrange(0, o1) =~= bb.subrange(p2, p3));
@@ -2718,6 +3141,7 @@ proof fn lemma_float_tail_with_ulp_ok(
         assert(wbits(bb, p4, khb_val as nat) == k_ulp_val as nat);
         assert(bb.subrange(p2, p2 + o4).subrange(o3, o4) =~= bb.subrange(p_ulp, p5));
         assert(bb.subrange(p_ulp, p5) =~= cw_ulp);
+        assert(float_signs =~= Seq::empty());
         reveal(is_bits_opaque);
         fmeta.lemma_cw_decode(bb, p2, cw_fm, dtype, has_nan_nodata);
         reveal(ulp_prefix_cw_ok);
@@ -2729,6 +3153,81 @@ proof fn lemma_float_tail_with_ulp_ok(
 }
 
 #[allow(clippy::too_many_arguments)]
+proof fn lemma_float_tail_with_signs_ok(
+    cw_t: Seq<nat>,
+    cw_fm: Seq<nat>,
+    cw_pay: Seq<nat>,
+    cw_signs: Seq<nat>,
+    fmeta: FloatTransformMeta,
+    nan_payloads: Seq<u64>,
+    ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
+    n_inv: nat,
+    valid: Seq<bool>,
+    eff_shape: Seq<usize>,
+    n: usize,
+    dtype: Dtype,
+    has_nan_nodata: bool,
+    o1: int,
+    o2: int,
+    o3: int,
+)
+    requires
+        dtype.is_float_spec(),
+        fmeta.is_sign_mag,
+        !fmeta.is_decimal_scale,
+        ulp_errs.len() == 0,
+        float_signs.len() == n,
+        0 <= o1 <= o2 <= o3,
+        cw_t.len() == o3,
+        cw_fm.len() == o1,
+        cw_t.subrange(0, o1) =~= cw_fm,
+        fmeta.cw_ok(cw_fm, dtype, has_nan_nodata),
+        (has_nan_nodata && !fmeta.all_nans_canonical) ==> (
+            cw_pay.len() == o2 - o1
+            && cw_t.subrange(o1, o2) =~= cw_pay
+            && nan_payloads.len() == n_inv
+            && words_prefix_cw_ok(cw_pay, nan_payloads, dtype.bit_width_spec())
+        ),
+        !(has_nan_nodata && !fmeta.all_nans_canonical) ==> (o2 == o1 && nan_payloads.len() == 0),
+        cw_signs.len() == o3 - o2,
+        cw_t.subrange(o2, o3) =~= cw_signs,
+        crate::mask::mask_cw_ok(cw_signs, float_signs, eff_shape),
+    ensures
+        preamble_float_tail_cw_ok(
+            cw_t, fmeta, nan_payloads, ulp_errs, float_signs, n_inv, valid, eff_shape, n, dtype, has_nan_nodata,
+        ),
+{
+    let w = dtype.bit_width_spec();
+    reveal(preamble_float_tail_cw_ok);
+    assert forall|bb: Seq<nat>, p2: int|
+        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)]
+        is_bits_opaque(bb) && 0 <= p2 && p2 + cw_t.len() <= bb.len()
+        && bb.subrange(p2, p2 + cw_t.len() as int) =~= cw_t
+    implies decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)
+        == Some((fmeta, nan_payloads, ulp_errs, float_signs, p2 + cw_t.len() as int))
+    by {
+        let p3 = p2 + o1;
+        assert(bb.subrange(p2, p2 + o3).subrange(0, o1) =~= bb.subrange(p2, p3));
+        assert(bb.subrange(p2, p3) =~= cw_fm);
+        let p4 = p2 + o2;
+        if has_nan_nodata && !fmeta.all_nans_canonical {
+            assert(bb.subrange(p2, p2 + o3).subrange(o1, o2) =~= bb.subrange(p3, p4));
+            assert(bb.subrange(p3, p4) =~= cw_pay);
+            lemma_words_prefix_finish(bb, p3, cw_pay, nan_payloads, w);
+        } else {
+            assert(nan_payloads =~= Seq::empty());
+        }
+        assert(ulp_errs =~= Seq::empty());
+        assert(bb.subrange(p2, p2 + o3).subrange(o2, o3) =~= bb.subrange(p4, p2 + o3));
+        assert(bb.subrange(p4, p2 + o3) =~= cw_signs);
+        reveal(is_bits_opaque);
+        fmeta.lemma_cw_decode(bb, p2, cw_fm, dtype, has_nan_nodata);
+        lemma_mask_cw_decode(bb, p4, cw_signs, float_signs, eff_shape);
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
 proof fn lemma_float_tail_no_ulp_ok(
     cw_t: Seq<nat>,
     cw_fm: Seq<nat>,
@@ -2736,8 +3235,10 @@ proof fn lemma_float_tail_no_ulp_ok(
     fmeta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     n_inv: nat,
     valid: Seq<bool>,
+    eff_shape: Seq<usize>,
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
@@ -2747,7 +3248,9 @@ proof fn lemma_float_tail_no_ulp_ok(
     requires
         dtype.is_float_spec(),
         !(fmeta.is_decimal_scale && !fmeta.all_ulp_zero),
+        !fmeta.is_sign_mag,
         ulp_errs.len() == 0,
+        float_signs.len() == 0,
         0 <= o1 <= o2,
         cw_t.len() == o2,
         cw_fm.len() == o1,
@@ -2761,16 +3264,18 @@ proof fn lemma_float_tail_no_ulp_ok(
         ),
         !(has_nan_nodata && !fmeta.all_nans_canonical) ==> (o2 == o1 && nan_payloads.len() == 0),
     ensures
-        preamble_float_tail_cw_ok(cw_t, fmeta, nan_payloads, ulp_errs, n_inv, valid, n, dtype, has_nan_nodata),
+        preamble_float_tail_cw_ok(
+            cw_t, fmeta, nan_payloads, ulp_errs, float_signs, n_inv, valid, eff_shape, n, dtype, has_nan_nodata,
+        ),
 {
     let w = dtype.bit_width_spec();
     reveal(preamble_float_tail_cw_ok);
     assert forall|bb: Seq<nat>, p2: int|
-        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)]
+        #![trigger decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)]
         is_bits_opaque(bb) && 0 <= p2 && p2 + cw_t.len() <= bb.len()
         && bb.subrange(p2, p2 + cw_t.len() as int) =~= cw_t
-    implies decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, n, dtype, has_nan_nodata)
-        == Some((fmeta, nan_payloads, ulp_errs, p2 + cw_t.len() as int))
+    implies decode_lp_preamble_float_tail_spec(bb, p2, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)
+        == Some((fmeta, nan_payloads, ulp_errs, float_signs, p2 + cw_t.len() as int))
     by {
         let p3 = p2 + o1;
         assert(bb.subrange(p2, p2 + o2).subrange(0, o1) =~= bb.subrange(p2, p3));
@@ -2784,6 +3289,7 @@ proof fn lemma_float_tail_no_ulp_ok(
             assert(nan_payloads =~= Seq::empty());
         }
         assert(ulp_errs =~= Seq::empty());
+        assert(float_signs =~= Seq::empty());
         reveal(is_bits_opaque);
         fmeta.lemma_cw_decode(bb, p2, cw_fm, dtype, has_nan_nodata);
     };
@@ -2793,6 +3299,7 @@ fn write_lp_preamble_float_tail(
     writer: &mut BitWriter,
     pre: &LpPreamble,
     fmeta: FloatTransformMeta,
+    eff_shape: &[usize],
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
@@ -2816,6 +3323,8 @@ fn write_lp_preamble_float_tail(
             )
         ),
         !(fmeta.is_decimal_scale && !fmeta.all_ulp_zero) ==> pre.ulp_errs@.len() == 0,
+        fmeta.is_sign_mag ==> pre.float_signs@.len() == n,
+        !fmeta.is_sign_mag ==> pre.float_signs@.len() == 0,
     ensures
         final(writer).wf(),
         old(writer).bits().len() <= final(writer).bits().len(),
@@ -2825,8 +3334,10 @@ fn write_lp_preamble_float_tail(
             fmeta,
             pre.nan_payloads@,
             pre.ulp_errs@,
+            pre.float_signs@,
             count_false_from_spec(pre.nodata_valid@, 0),
             pre.valid@,
+            eff_shape@,
             n,
             dtype,
             has_nan_nodata,
@@ -2900,9 +3411,43 @@ fn write_lp_preamble_float_tail(
                 assert(w4.subrange(q0, q4).subrange(q3 - q0, q4 - q0) =~= w4.subrange(q3, q4));
             };
             lemma_float_tail_with_ulp_ok(
-                cw_t, cw_fm, cw_pay, cw_ulp, fmeta, pre.nan_payloads@, pre.ulp_errs@,
-                n_inv, pre.valid@, n, dtype, has_nan_nodata, k_ulp_val, khb_val,
+                cw_t, cw_fm, cw_pay, cw_ulp, fmeta, pre.nan_payloads@, pre.ulp_errs@, pre.float_signs@,
+                n_inv, pre.valid@, eff_shape@, n, dtype, has_nan_nodata, k_ulp_val, khb_val,
                 q1 - q0, q2 - q0, q3 - q0, q4 - q0,
+            );
+        }
+    } else if fmeta.is_sign_mag {
+        encode_mask(writer, pre.float_signs.as_slice(), eff_shape);
+        let ghost w3 = writer.bits();
+        let ghost q3 = w3.len() as int;
+        let ghost cw_t = w3.subrange(q0, q3);
+        let ghost cw_fm = w1.subrange(q0, q1);
+        let ghost cw_pay = w2.subrange(q1, q2);
+        let ghost cw_signs = w3.subrange(q2, q3);
+        proof {
+            assert(q2 <= q3 && w3.subrange(0, q2) =~= w2);
+            assert(w3.subrange(0, q1) =~= w1) by { assert(w3.subrange(0, q2).subrange(0, q1) =~= w3.subrange(0, q1)); };
+            assert(w3.subrange(0, q0) =~= w0) by { assert(w3.subrange(0, q1).subrange(0, q0) =~= w3.subrange(0, q0)); };
+            assert(cw_t.subrange(0, q1 - q0) =~= cw_fm) by {
+                assert(w3.subrange(q0, q1) =~= w1.subrange(q0, q1)) by {
+                    assert(w3.subrange(0, q1).subrange(q0, q1) =~= w3.subrange(q0, q1));
+                };
+                assert(w3.subrange(q0, q3).subrange(0, q1 - q0) =~= w3.subrange(q0, q1));
+            };
+            if has_nan_nodata && !fmeta.all_nans_canonical {
+                assert(cw_t.subrange(q1 - q0, q2 - q0) =~= cw_pay) by {
+                    assert(w3.subrange(q1, q2) =~= w2.subrange(q1, q2)) by {
+                        assert(w3.subrange(0, q2).subrange(q1, q2) =~= w3.subrange(q1, q2));
+                    };
+                    assert(w3.subrange(q0, q3).subrange(q1 - q0, q2 - q0) =~= w3.subrange(q1, q2));
+                };
+            }
+            assert(cw_t.subrange(q2 - q0, q3 - q0) =~= cw_signs) by {
+                assert(w3.subrange(q0, q3).subrange(q2 - q0, q3 - q0) =~= w3.subrange(q2, q3));
+            };
+            lemma_float_tail_with_signs_ok(
+                cw_t, cw_fm, cw_pay, cw_signs, fmeta, pre.nan_payloads@, pre.ulp_errs@, pre.float_signs@,
+                n_inv, pre.valid@, eff_shape@, n, dtype, has_nan_nodata, q1 - q0, q2 - q0, q3 - q0,
             );
         }
     } else {
@@ -2922,8 +3467,8 @@ fn write_lp_preamble_float_tail(
                 };
             }
             lemma_float_tail_no_ulp_ok(
-                cw_t, cw_fm, cw_pay, fmeta, pre.nan_payloads@, pre.ulp_errs@,
-                n_inv, pre.valid@, n, dtype, has_nan_nodata, q1 - q0, q2 - q0,
+                cw_t, cw_fm, cw_pay, fmeta, pre.nan_payloads@, pre.ulp_errs@, pre.float_signs@,
+                n_inv, pre.valid@, eff_shape@, n, dtype, has_nan_nodata, q1 - q0, q2 - q0,
             );
         }
     }
@@ -3005,8 +3550,10 @@ pub(crate) fn write_lp_preamble_verified(
                     )
                 ))
                 && (!(fm.is_decimal_scale && !fm.all_ulp_zero) ==> pre.ulp_errs@.len() == 0)
+                && (fm.is_sign_mag ==> pre.float_signs@.len() == n)
+                && (!fm.is_sign_mag ==> pre.float_signs@.len() == 0)
             }
-            None => pre.nan_payloads@.len() == 0 && pre.ulp_errs@.len() == 0,
+            None => pre.nan_payloads@.len() == 0 && pre.ulp_errs@.len() == 0 && pre.float_signs@.len() == 0,
         },
     ensures
         final(writer).wf(),
@@ -3030,7 +3577,7 @@ pub(crate) fn write_lp_preamble_verified(
 
     if let Some(fmeta) = pre.float_meta {
         let has_nan_nodata = pre.has_nodata && matches!(nodata, NodataValue::FloatNaN);
-        write_lp_preamble_float_tail(writer, pre, fmeta, n, dtype, has_nan_nodata);
+        write_lp_preamble_float_tail(writer, pre, fmeta, eff_shape, n, dtype, has_nan_nodata);
         let ghost w_end = writer.bits();
         let ghost qe = w_end.len() as int;
         let ghost cw_all = w_end.subrange(q0, qe);
@@ -3161,8 +3708,10 @@ proof fn lemma_unpack_preamble_float_tail_cw(
     fmeta: FloatTransformMeta,
     nan_payloads: Seq<u64>,
     ulp_errs: Seq<i64>,
+    float_signs: Seq<bool>,
     n_inv: nat,
     valid: Seq<bool>,
+    eff_shape: Seq<usize>,
     n: usize,
     dtype: Dtype,
     has_nan_nodata: bool,
@@ -3172,10 +3721,12 @@ proof fn lemma_unpack_preamble_float_tail_cw(
         0 <= p,
         p + cw_t.len() <= bb.len(),
         bb.subrange(p, p + cw_t.len() as int) =~= cw_t,
-        preamble_float_tail_cw_ok(cw_t, fmeta, nan_payloads, ulp_errs, n_inv, valid, n, dtype, has_nan_nodata),
+        preamble_float_tail_cw_ok(
+            cw_t, fmeta, nan_payloads, ulp_errs, float_signs, n_inv, valid, eff_shape, n, dtype, has_nan_nodata,
+        ),
     ensures
-        decode_lp_preamble_float_tail_spec(bb, p, n_inv, valid, n, dtype, has_nan_nodata)
-            == Some((fmeta, nan_payloads, ulp_errs, p + cw_t.len() as int)),
+        decode_lp_preamble_float_tail_spec(bb, p, n_inv, valid, eff_shape, n, dtype, has_nan_nodata)
+            == Some((fmeta, nan_payloads, ulp_errs, float_signs, p + cw_t.len() as int)),
 {
     reveal(preamble_float_tail_cw_ok);
 }
@@ -3209,8 +3760,8 @@ proof fn lemma_combine_preamble_float(
         cw_all.subrange(m_len, tot_len) =~= cw_t,
         preamble_masks_cw_ok(cw_m, ps.has_nodata, ps.nodata_valid, ps.bg_raw, ps.valid, eff_shape, n, dtype),
         preamble_float_tail_cw_ok(
-            cw_t, fmeta, ps.nan_payloads, ps.ulp_errs,
-            count_false_from_spec(ps.nodata_valid, 0), ps.valid, n, dtype, has_nan_nodata,
+            cw_t, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs,
+            count_false_from_spec(ps.nodata_valid, 0), ps.valid, eff_shape, n, dtype, has_nan_nodata,
         ),
     ensures
         preamble_cw_ok(cw_all, ps, eff_shape, n, dtype, nodata),
@@ -3232,7 +3783,7 @@ proof fn lemma_combine_preamble_float(
         );
         assert(bb.subrange(p, p + tot_len).subrange(m_len, tot_len) =~= bb.subrange(p2, p + tot_len));
         lemma_unpack_preamble_float_tail_cw(
-            bb, p2, cw_t, fmeta, ps.nan_payloads, ps.ulp_errs, n_inv, ps.valid, n, dtype, has_nan_nodata,
+            bb, p2, cw_t, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, n_inv, ps.valid, eff_shape, n, dtype, has_nan_nodata,
         );
         reveal(decode_lp_preamble_spec);
     };
@@ -3255,6 +3806,7 @@ proof fn lemma_combine_preamble_int(
         ps.eff_width == dtype.bit_width_spec(),
         ps.nan_payloads.len() == 0,
         ps.ulp_errs.len() == 0,
+        ps.float_signs.len() == 0,
         0 <= m_len,
         cw_all.len() == m_len + 1,
         cw_m.len() == m_len,
@@ -3283,6 +3835,7 @@ proof fn lemma_combine_preamble_int(
         assert(bb[p2] == cw_all[m_len]);
         assert(ps.nan_payloads =~= Seq::empty());
         assert(ps.ulp_errs =~= Seq::empty());
+        assert(ps.float_signs =~= Seq::empty());
         assert(crate::quant::int_quant_eff_width_spec(dtype, 1u64) == ps.eff_width);
     };
 }
@@ -3308,6 +3861,7 @@ proof fn lemma_combine_preamble_int_step(
         ps.eff_width == crate::quant::int_quant_eff_width_spec(dtype, ps.int_step),
         ps.nan_payloads.len() == 0,
         ps.ulp_errs.len() == 0,
+        ps.float_signs.len() == 0,
         k_step == (if dtype.bit_width_spec() - 1 < 2 { (dtype.bit_width_spec() - 1) as u32 } else { 2u32 }),
         0 <= m_len,
         m_len + 1 <= tot_len,
@@ -3359,6 +3913,7 @@ proof fn lemma_combine_preamble_int_step(
         crate::subexp::lemma_unsigned_subexp_prefix_roundtrip(bb, p2 + 1, m2, k_step, w);
         assert(ps.nan_payloads =~= Seq::empty());
         assert(ps.ulp_errs =~= Seq::empty());
+        assert(ps.float_signs =~= Seq::empty());
     };
 }
 
@@ -6483,6 +7038,7 @@ fn encode_subchunk_lp_candidate(
     dtype: Dtype,
     nodata: NodataValue,
     enable_decimal: bool,
+    sign_mag_mode: u8,
     enable_rice: bool,
     enable_slice_k: bool,
     enable_sparse_bg: bool,
@@ -6543,7 +7099,7 @@ fn encode_subchunk_lp_candidate(
             None => true,
         },
 {
-    let (pre, vals) = map_subchunk_lossless_verified(
+    let (pre, vals, alt_opt) = map_subchunk_lossless_verified(
         raw_perm,
         nodata_valid,
         has_nodata,
@@ -6553,8 +7109,9 @@ fn encode_subchunk_lp_candidate(
         dtype,
         nodata,
         enable_decimal,
+        sign_mag_mode,
     );
-    encode_mapped_subchunk_lp_verified(
+    let mut best = encode_mapped_subchunk_lp_verified(
         pre,
         vals,
         raw_orig,
@@ -6571,7 +7128,37 @@ fn encode_subchunk_lp_candidate(
         enable_slice_k,
         enable_sparse_bg,
         raw_byte_len,
-    )
+    );
+    if let Some((pre2, vals2)) = alt_opt {
+        let cand2 = encode_mapped_subchunk_lp_verified(
+            pre2,
+            vals2,
+            raw_orig,
+            raw_perm,
+            nodata_valid,
+            has_nodata,
+            bg_opt,
+            eff_shape,
+            sc_shape,
+            plan,
+            dtype,
+            nodata,
+            enable_rice,
+            enable_slice_k,
+            enable_sparse_bg,
+            raw_byte_len,
+        );
+        match (&best, cand2) {
+            (None, Some(c2)) => best = Some(c2),
+            (Some((_, b1)), Some((bytes2, b2))) => {
+                if b2 < *b1 {
+                    best = Some((bytes2, b2));
+                }
+            }
+            _ => {}
+        }
+    }
+    best
 }
 
 proof fn lemma_collect_nan_payloads_step(
@@ -6618,6 +7205,7 @@ pub(crate) fn encode_one_subchunk_lossless(
     dtype: Dtype,
     nodata: NodataValue,
     enable_decimal: bool,
+    sign_mag_mode: u8,
     enable_rice: bool,
     enable_slice_k: bool,
     enable_sparse_bg: bool,
@@ -6830,6 +7418,7 @@ pub(crate) fn encode_one_subchunk_lossless(
         dtype,
         nodata,
         enable_decimal,
+        sign_mag_mode,
         enable_rice,
         enable_slice_k,
         enable_sparse_bg,
@@ -6857,6 +7446,7 @@ pub(crate) fn encode_one_subchunk_lossless(
                 dtype,
                 nodata,
                 enable_decimal,
+                sign_mag_mode,
                 enable_rice,
                 enable_slice_k,
                 enable_sparse_bg,
@@ -7479,6 +8069,13 @@ fn encode_nonempty_subchunks_lossless(
     let mut cnt_constant: usize = 0;
     let mut cnt_raw: usize = 0;
     let mut cnt_lp: usize = 0;
+    let sm_mode: u8 = if !config.enable_sign_mag_float {
+        0
+    } else if matches!(config.order_strategy, crate::order::OrderStrategy::Exhaustive) {
+        2
+    } else {
+        1
+    };
 
     while grid.next_tile(&mut origin, &mut clipped)
         invariant
@@ -7578,6 +8175,7 @@ fn encode_nonempty_subchunks_lossless(
             dtype,
             nodata,
             config.enable_decimal_float,
+            sm_mode,
             config.enable_rice,
             config.enable_slice_k,
             config.enable_sparse_bg,
@@ -8011,6 +8609,7 @@ fn map_int_step_verified(
         int_step,
         nan_payloads: Vec::new(),
         ulp_errs: Vec::new(),
+        float_signs: Vec::new(),
     };
     proof {
         reveal(mapped_subchunk_ok);
@@ -8229,7 +8828,7 @@ pub(crate) fn encode_one_subchunk_int_step_verified(
 {
     if int_step <= 1 {
         let (m, b) = encode_one_subchunk_lossless(
-            raw_orig, sc_shape, plan, dtype, nodata, false, enable_rice, enable_slice_k, enable_sparse_bg,
+            raw_orig, sc_shape, plan, dtype, nodata, false, 0, enable_rice, enable_slice_k, enable_sparse_bg,
         );
         return (m, b, Ghost(raw_orig@));
     }
@@ -8595,6 +9194,7 @@ fn map_float_abs_decimal_verified(
         eff_width,
         all_nans_canonical: canon_flag,
         is_decimal_scale: true,
+        is_sign_mag: false,
         scale_bits,
         all_ulp_zero: true,
     };
@@ -8608,6 +9208,7 @@ fn map_float_abs_decimal_verified(
         int_step: 1u64,
         nan_payloads: payloads_vec,
         ulp_errs: Vec::new(),
+        float_signs: Vec::new(),
     };
     proof {
         reveal(mapped_subchunk_ok);
@@ -8628,7 +9229,7 @@ fn map_float_abs_decimal_verified(
                     });
                     assert forall|k: int| #![trigger fg_target[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, k,
                     ) == Some(fg_target[k]) by {
                         if ps.valid[k] {
                             assert(ps.nodata_valid[k]);
@@ -8636,7 +9237,7 @@ fn map_float_abs_decimal_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, fg_target, 0,
+                        rec_vals, ps.valid, dtype, NodataValue::None, fmeta, Seq::empty(), ps.ulp_errs, ps.float_signs, fg_target, 0,
                     );
                     assert(fg_target.subrange(0, n as int) =~= fg_target);
                     let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -8650,7 +9251,7 @@ fn map_float_abs_decimal_verified(
                     assert(ps.valid =~= ps.nodata_valid);
                     assert forall|k: int| #![trigger eff_raw_perm@[k]] 0 <= k < n
                     implies float_inverse_at_spec(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, k,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, k,
                     ) == Some(eff_raw_perm@[k]) by {
                         if ps.valid[k] {
                             assert(rec_vals[k] == vals@[k]);
@@ -8660,7 +9261,7 @@ fn map_float_abs_decimal_verified(
                         }
                     };
                     lemma_collect_float_inverse_ok(
-                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, eff_raw_perm@, 0,
+                        rec_vals, ps.valid, dtype, nodata, fmeta, ps.nan_payloads, ps.ulp_errs, ps.float_signs, eff_raw_perm@, 0,
                     );
                     assert(eff_raw_perm@.subrange(0, n as int) =~= eff_raw_perm@);
                 }
@@ -9114,6 +9715,7 @@ pub(crate) fn encode_one_subchunk_float_abs_verified(
     nodata: NodataValue,
     max_err_f64_bits: u64,
     enable_decimal: bool,
+    sign_mag_mode: u8,
     enable_rice: bool,
     enable_slice_k: bool,
     enable_sparse_bg: bool,
@@ -9304,6 +9906,7 @@ pub(crate) fn encode_one_subchunk_float_abs_verified(
                         dtype,
                         nodata,
                         enable_decimal,
+                        sign_mag_mode,
                         enable_rice,
                         enable_slice_k,
                         enable_sparse_bg,
@@ -9329,6 +9932,7 @@ pub(crate) fn encode_one_subchunk_float_abs_verified(
         dtype,
         nodata,
         enable_decimal,
+        sign_mag_mode,
         enable_rice,
         enable_slice_k,
         enable_sparse_bg,
@@ -9690,6 +10294,7 @@ fn clone_config_lossless(config: &crate::nd::EncodeConfig) -> (res: crate::nd::E
         order_sample_subchunks: config.order_sample_subchunks,
         tolerance: crate::quant::Tolerance::Lossless,
         enable_decimal_float: config.enable_decimal_float,
+        enable_sign_mag_float: config.enable_sign_mag_float,
         enable_corr_aware_subchunk: config.enable_corr_aware_subchunk,
         enable_rice: config.enable_rice,
         enable_slice_k: config.enable_slice_k,
@@ -10091,6 +10696,13 @@ fn encode_nonempty_subchunks_float_abs(
     let mut cnt_constant: usize = 0;
     let mut cnt_raw: usize = 0;
     let mut cnt_lp: usize = 0;
+    let sm_mode: u8 = if !config.enable_sign_mag_float {
+        0
+    } else if matches!(config.order_strategy, crate::order::OrderStrategy::Exhaustive) {
+        2
+    } else {
+        1
+    };
 
     while grid.next_tile(&mut origin, &mut clipped)
         invariant
@@ -10188,6 +10800,7 @@ fn encode_nonempty_subchunks_float_abs(
             nodata,
             max_err_f64_bits,
             config.enable_decimal_float,
+            sm_mode,
             config.enable_rice,
             config.enable_slice_k,
             config.enable_sparse_bg,
@@ -10593,6 +11206,13 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
     config: &crate::nd::EncodeConfig,
 ) -> usize {
     let nodata = config.nodata.normalize_for_dtype(dtype);
+    let sm_mode: u8 = if !config.enable_sign_mag_float {
+        0
+    } else if matches!(config.order_strategy, crate::order::OrderStrategy::Exhaustive) {
+        2
+    } else {
+        1
+    };
     match config.tolerance {
         crate::quant::Tolerance::Lossless => encode_one_subchunk_lossless(
             raw_orig,
@@ -10601,6 +11221,7 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
             dtype,
             nodata,
             config.enable_decimal_float,
+            sm_mode,
             config.enable_rice,
             config.enable_slice_k,
             config.enable_sparse_bg,
@@ -10625,6 +11246,7 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
                 dtype,
                 nodata,
                 config.enable_decimal_float,
+                sm_mode,
                 config.enable_rice,
                 config.enable_slice_k,
                 config.enable_sparse_bg,
@@ -10655,8 +11277,9 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
                 plan,
                 dtype,
                 nodata,
-                max_error.to_bits(),
+                max_err_f64_bits_safe(max_error),
                 config.enable_decimal_float,
+                sm_mode,
                 config.enable_rice,
                 config.enable_slice_k,
                 config.enable_sparse_bg,
@@ -10671,6 +11294,7 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
             dtype,
             nodata,
             config.enable_decimal_float,
+            sm_mode,
             config.enable_rice,
             config.enable_slice_k,
             config.enable_sparse_bg,
@@ -10678,4 +11302,9 @@ pub(crate) fn encode_one_subchunk_for_order_trial(
         .1
         .len(),
     }
+}
+
+#[inline]
+fn max_err_f64_bits_safe(max_error: f64) -> u64 {
+    max_error.abs().to_bits()
 }

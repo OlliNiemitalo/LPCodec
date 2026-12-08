@@ -35,14 +35,14 @@ All `LPCodecD` variants are **100% bit-exact round-trip verified** (`decode(enco
 
 | Dataset | Dtype | Raw MiB | `Zstd3` | `BShfC` | `BShfE` | `BitSC` | `PcoInt` | `PcoSpl` | `LPC-F` | `LPC-D` | `LPC-B` | `Planar` | `Split` | `SpFrst` | `LPC-D` Enc/Dec (MB/s) | `LPC-D` Plan |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `umbra_sar_slc_2d` | `c64` | 4.00 | 1.07x | 1.16x | 1.17x | 1.14x | **1.18x** | **1.18x** | 1.10x | 1.10x | 1.10x | 1.10x | 1.10x | 1.10x | 37.9 / 161.8 | `[1, 0, 2]` |
-| `mri_kspace_complex_3d` | `c128` | 10.00 | 1.04x | 1.13x | 1.13x | 1.13x | **1.14x** | **1.14x** | 1.10x | 1.10x | 1.10x | 1.10x | 1.10x | 1.10x | 69.8 / 300.7 | `[2, 1, 3, 0]` |
-| `openneuro_mri_t2star_complex_3d` | `c64` | 14.00 | 1.21x | 1.27x | 1.27x | 1.23x | 1.24x | **1.30x** | 1.28x | 1.28x | 1.28x | 1.28x | 1.28x | 1.25x | 34.5 / 124.9 | `[1, 2, 3, 0]` |
-| **Weighted Total** | | **28.00** | **1.13x** | **1.20x** | **1.20x** | **1.18x** | **1.20x** | **1.22x** | **1.18x** | **1.18x** | **1.18x** | **1.18x** | **1.18x** | **1.17x** | **42.8 / 164.6** | |
+| `umbra_sar_slc_2d` | `c64` | 4.00 | 1.07x | 1.16x | 1.17x | 1.14x | 1.18x | 1.18x | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | 29.4 / 155.3 | `[1, 0, 2]` |
+| `mri_kspace_complex_3d` | `c128` | 10.00 | 1.04x | 1.13x | 1.13x | 1.13x | 1.14x | 1.14x | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | 51.6 / 279.0 | `[1, 2, 3, 0]` |
+| `openneuro_mri_t2star_complex_3d` | `c64` | 14.00 | 1.21x | 1.27x | 1.27x | 1.23x | 1.24x | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | 1.28x | 25.0 / 125.3 | `[1, 2, 3, 0]` |
+| **Weighted Total** | | **28.00** | **1.13x** | **1.20x** | **1.20x** | **1.18x** | **1.20x** | **1.22x** | **1.23x** | **1.23x** | **1.22x** | **1.23x** | **1.22x** | **1.22x** | **31.5 / 161.5** | |
 
-### Key lossless observations & root-cause dissection (`Pcodec` vs. `LPCodecD`)
+### Key lossless observations & root-cause dissection (`Pcodec` vs. `TotalOrderTzSqueeze`)
 
-1. **Adapter layout barely affects bit-exact ratio:** Trailing `(..., 2)`, planar `(2, ...)`, and `Split Re+Im` all achieve **`1.18x` weighted** (`1.10x` / `1.10x` / `1.28x`). The zero-copy `(..., 2)` adapter needs no transpose buffer, fits inside a single chunk, and supports Zarr v3 sub-chunk partial decoding directly.
+1. **Adapter layout barely affects bit-exact ratio:** Trailing `(..., 2)`, planar `(2, ...)`, and `Split Re+Im` all achieve **`1.22–1.23x` weighted** (`1.19x` / `1.15x` / `1.30x` with `SignSplitCenteredMag`; `1.10x` / `1.10x` / `1.28x` = `1.18x` prior to `SignSplitCenteredMag`). The zero-copy `(..., 2)` adapter needs no transpose buffer, fits inside a single chunk, and supports Zarr v3 sub-chunk partial decoding directly.
 
 2. **Why `PcoInt` and `PcoSpl` tie each other on SAR & k-space (`DeltaEncoding::NoOp`):**
    Inspecting the compressed `ChunkMeta` emitted by `Pcodec-8` reveals that `pco` disables delta/prediction completely on speckled and frequency-domain complex data:
@@ -79,9 +79,9 @@ Noise floor $\hat{\sigma}$ is estimated per dataset as the mean of Re/Im 2nd-dif
 
 | Dataset | Est. $\hat{\sigma}$ (comp.) | Lossless | `Keep11` | `Keep7` | `0.1 dB` | `0.5 dB` | `Abs 0.5σ` | `Abs 1.0σ` | `Split 1.0σ` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `umbra_sar_slc_2d` (`c64`) | `1.295e-2` | 1.10x | 1.86x | 2.42x | 2.86x | 3.48x | **8.38x** | **11.01x** | 10.85x |
-| `mri_kspace_complex_3d` (`c128`) | `6.146e-6` | 1.10x | 3.74x | 4.88x | 5.76x | 7.01x | **18.15x** | **24.56x** | 24.30x |
-| `openneuro_mri_t2star_complex_3d` (`c64`) | `3.372e+1` | 1.28x | 2.39x | 3.37x | 4.22x | 5.51x | **8.38x** | **10.49x** | 10.43x |
+| `umbra_sar_slc_2d` (`c64`) | `1.295e-2` | **1.19x** | **2.16x** | **2.95x** | **3.62x** | **4.67x** | **8.38x** | **11.01x** | 10.84x |
+| `mri_kspace_complex_3d` (`c128`) | `6.146e-6` | **1.15x** | **4.33x** | **5.93x** | **7.28x** | **9.43x** | **18.16x** | **24.57x** | 24.32x |
+| `openneuro_mri_t2star_complex_3d` (`c64`) | `3.372e+1` | **1.30x** | **2.46x** | **3.49x** | **4.41x** | **5.86x** | **8.38x** | **10.49x** | 10.34x |
 
 - At `Abs 0.5σ` / `1.0σ` (where `DecimalScale` quantizes into uniform linear integer space, eliminating the float zero-crossing exponent chasm), the zero-copy `(..., 2)` adapter achieves **`8.4x–24.6x`** and slightly **beats** `Split Re+Im` (`11.01x vs 10.85x`, `24.56x vs 24.25x`).
 - Note on tolerance semantics for complex Zarr arrays: component-wise `|Re(ẑ) - Re(z)| <= ε, |Im(ẑ) - Im(z)| <= ε` implies complex-modulus bound `|ẑ - z| <= √2 · ε` (so guaranteeing `|ẑ - z| <= max_error` in modulus simply passes `max_error / √2` to the real-component encoder).
@@ -157,4 +157,4 @@ Running `cargo run --release -p lpcodec-bench -- --mode signmag` across all 30 n
 | `AdpExct` (`AdaptiveSignMag` + `Rice16`) | **`2.244x`** | **`2.829x`** | **`1.282x`** | **`1.368x`** | **`7.816x`** | **`11.183x`** | `18.0 / 100.2` |
 
 - **Zero regressions across all 30/30 datasets**, while lifting zero-crossing real float datasets (`wb2_ifs_ens_5d` `+2.5%` ratio / `-2.4%` bytes; `cris_fs_swir_4d` `+0.8%` ratio) and slightly **increasing** aggregate decode throughput (`99.6 -> 100.6 MB/s`) at `< 6%` encode overhead (`22.2 -> 21.0 MB/s`).
-- **Recommendation before freezing `LPCodec1`:** Promote `SignSplitCenteredMag` (`AdaptiveSignMagFast` at `Fast`/`Default`, `AdaptiveSignMag` at `Best`) from `lpcodec-lab` into `crates/lpcodec/src/float_map.rs` (~25 lines of `by (bit_vector)` Verus round-trip proof, zero FPU, zero lookup tables), while keeping the zero-copy `(..., 2)` adapter for `complex64`/`complex128` in `lpcodec-zarrs` and `lpcodec-py`.
+- **Status — promoted & Verus-verified in `crates/lpcodec` (`1,646 verified, 0 errors`):** `SignSplitCenteredMag` (prefix `11` in `FloatTransformMeta`, `lemma_sign_mag_elem_roundtrip` across `F16`/`BF16`/`F32`/`F64`, zero FPU, zero lookup tables) is now active in the verified `LPCodecD` codec (`crates/lpcodec`), lifting both lossless complex compression (`1.185x -> 1.227x` weighted) and relative-tolerance complex compression (`Keep11`: `1.86x -> 2.16x` on SAR, `3.74x -> 4.33x` on k-space) while keeping the zero-copy `(..., 2)` adapter for `complex64`/`complex128` in `lpcodec-zarrs` and `lpcodec-py`.

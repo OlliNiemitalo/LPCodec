@@ -67,11 +67,13 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
    - `has_bg` (1 bit); if `1`, `bg_raw` ($W$ bits) followed by foreground mask `valid = decode_mask(N, eff_shape)` (must satisfy `valid[i] => nodata_valid[i]`). Otherwise `valid = nodata_valid`.
 2. **Value transform metadata**:
    - **When `dtype` is float (`F16`, `BF16`, `F32`, `F64`)**:
-     - `is_decimal_scale` (1 bit):
+     - Prefix-coded float mapping mode (`is_ext` 1 bit, followed by `ext_kind` 1 bit when `is_ext == 1`):
        - `0` (`TotalOrderTzSqueeze`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, $\le M$), `e_min` (`5` bits for `F16`, `8` bits for `BF16`/`F32`, `11` bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$. Used both for lossless floats and `Tolerance::Relative { keepbits }`.
-       - `1` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit). Used both for bit-exact decimal-scaled floats and `Tolerance::Absolute { max_error }`.
+       - `10` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit). Used both for bit-exact decimal-scaled floats and `Tolerance::Absolute { max_error }`.
+       - `11` (`SignSplitCenteredMag`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, $\le M$), effective width $W_{\text{eff}} = W - 1 - \text{tz} \in \{5, \dots, 63\}$, `mag_ref` ($W_{\text{eff}}$ bits). Separates the IEEE 754 sign bit from the shifted unsigned magnitude `mag_s = (raw & ((1 << (W - 1)) - 1)) >> tz` and centers `mag_s` modulo $2^{W_{\text{eff}}}$ around `mag_ref`. Used both for lossless zero-crossing floats (e.g., complex SAR/MRI) and `Tolerance::Relative { keepbits }`.
      - If `has_nodata && nodata == FloatNaN`: `all_nans_canonical` (1 bit); if `0`, raw $W$-bit payloads for each `!nodata_valid[i]`.
-     - If `is_decimal_scale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.
+     - If `DecimalScale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.
+     - If `SignSplitCenteredMag`: `float_signs = decode_mask(N, eff_shape)` ($N$-element boolean sign mask over `eff_shape`; positions with `!valid[i]` are ignored during value reconstruction).
    - **When `dtype` is integer (`I8`..`U64`)**:
      - `has_int_step` (1 bit):
        - `0`: lossless (`int_step = 1`, $W_{\text{eff}} = W$).
@@ -98,7 +100,7 @@ Each sub-chunk begins with a 2-bit `sc_mode`:
        - `LastAxis` / `FirstAxis`: per non-empty slice, first active slice reads `k` in $\lceil \log_2 W_{\text{eff}} \rceil$ bits, subsequent active slices read delta `dk = k - prev_k` via signed subexp (`k = 1`, width `max(2, k_hdr_bits + 1)`), followed by that slice's coded valid residuals.
 6. **Inverse cascade (`p = m - 1` down to `0`)** & **FPU-free value reconstruction**:
    - Invert Anchor + Delta + Q4 AR(2) (`DeltaAr2State`, `ZeroReset`) or pure Q4 AR(2) (`Ar2State`, `ZeroReset`) and cross-channel gains `d0[c]`.
-   - Map integers back to raw LE bits via `int_signed_to_raw`, or floats via pure-integer `float_inverse` (`totalOrder` + `offset_s` + `<< tz`, or `soft_ieee_mul_i64(q, scale_bits) + ulp_err` in `totalOrder` space), filling `!valid && nodata_valid` with `bg_raw` and `!nodata_valid` with `nodata_bits` / `nan_payloads`.
+   - Map integers back to raw LE bits via `int_signed_to_raw`, or floats via pure-integer `float_inverse` (`totalOrder` + `offset_s` + `<< tz`, `soft_ieee_mul_i64(q, scale_bits) + ulp_err` in `totalOrder` space, or `(float_signs[i] << (W - 1)) | (((q + mag_ref) & ((1 << W_eff) - 1)) << tz)` for `SignSplitCenteredMag`), filling `!valid && nodata_valid` with `bg_raw` and `!nodata_valid` with `nodata_bits` / `nan_payloads`.
 
 ## 5. Mask Coding (`decode_mask`)
 

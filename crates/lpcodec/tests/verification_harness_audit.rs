@@ -2,14 +2,15 @@
 //!
 //! When held fixed alongside `crates/lpcodec/src/theorem_audit.rs` and `scripts/verify_verus_report.py`,
 //! this test suite checks three specific regression classes:
-//! 1. **Wire-format drift against commit `32f6837` (`lpcodecd_v32f6837_golden_wire_compatibility`)**:
+//! 1. **Wire-format drift against pinned `LPCodecD` fixtures (`lpcodecd_golden_wire_compatibility`)**:
 //!    Relational round-trip proofs (`decode(encode(x))`) cannot detect simultaneous changes to
-//!    `spec_decode` and `encode`. Pinned `32f6837` byte streams verify exact backward decoding across
+//!    `spec_decode` and `encode`. Pinned byte streams verify exact backward decoding across
 //!    unsigned `U8` `int_step = 3` (`[0, 3, 6, 9, 12, 15, 18, 21]`), `U16` `int_step` with `nodata`
 //!    and dominant background, signed `I16` `int_step`, multi-subchunk `ALL_NODATA`/`CONSTANT`/`LP`
-//!    directory framing, `F32` `TzSqueeze` + non-canonical `NaN` payload, `F64` `TzSqueeze`,
-//!    `F64` `DecimalScale` (`is_decimal_scale = 1`, `scale_bits = 1e-4`, `all_ulp_zero = 0`) with
-//!    signed ULP residuals, and `SC_MODE_RAW`.
+//!    directory framing, `F32` `TzSqueeze` + non-canonical `NaN` payload, and `F64` `TzSqueeze`
+//!    (`0` prefix, all unchanged since `32f6837`), plus prefix-coded `F64` `DecimalScale`
+//!    (`10` prefix, `scale_bits = 1e-4`, `all_ulp_zero = 0`) with signed ULP residuals, `F32`
+//!    `SignSplitCenteredMag` (`11` prefix, `tz = 4`, `mag_ref`, `float_signs` mask), and `SC_MODE_RAW`.
 //! 2. **Static TCB and contract checks on `crates/lpcodec/src/` (`tcb_and_verification_loophole_audit`)**:
 //!    Scans comment/string-stripped Rust source in `crates/lpcodec/src/` to check:
 //!    - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`,
@@ -196,7 +197,7 @@ fn read_lsb_bits(bytes: &[u8], bit_offset: usize, num_bits: usize) -> u64 {
 }
 
 #[test]
-fn lpcodecd_v32f6837_golden_wire_compatibility() {
+fn lpcodecd_golden_wire_compatibility() {
     // 1. Exact regression fixture from commit `32f6837`:
     //    U8 `[0, 3, 6, 9, 12, 15, 18, 21]` encoded with `Tolerance::Absolute { max_error: 1.0 }`
     //    (`int_step = 3`, `max_qu = 85`, `mid = 42`). Previously regressed to `[3, 6, ..., 24]`.
@@ -294,7 +295,7 @@ fn lpcodecd_v32f6837_golden_wire_compatibility() {
     assert_eq!(dec_f32.shape, &[2, 4]);
     assert_eq!(dec_f32.data, expected_f32);
 
-    // 6a. F64 `TotalOrderTzSqueeze` (`is_decimal_scale = 0`) across zero-crossing values & `-0.0`.
+    // 6a. F64 `TotalOrderTzSqueeze` (`0` prefix, unchanged since `32f6837`) across zero-crossing values & `-0.0`.
     const GOLDEN_F64_TZSQUEEZE: &[u8] = &[
         76, 80, 67, 111, 100, 101, 99, 68, 41, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0,
         64, 72, 4, 3, 136, 159, 203, 69, 233, 82, 95, 151, 33, 142, 117, 113, 27, 189, 149, 246,
@@ -316,19 +317,19 @@ fn lpcodecd_v32f6837_golden_wire_compatibility() {
     ];
     let dir_f64_tz = parse_chunk_directory(GOLDEN_F64_TZSQUEEZE, 16).unwrap();
     let sc_f64_tz = &GOLDEN_F64_TZSQUEEZE[dir_f64_tz.data_offset()..];
-    assert_eq!(sc_f64_tz[0] & 0x1F, 0x03, "expected LP, !nodata, !bg, is_decimal_scale=0");
+    assert_eq!(sc_f64_tz[0] & 0x1F, 0x03, "expected LP, !nodata, !bg, is_ext=0 (TzSqueeze)");
     let dec_f64_tz = decode_array(GOLDEN_F64_TZSQUEEZE, 16).expect("golden F64 TzSqueeze decode failed");
     assert_eq!(dec_f64_tz.dtype, Dtype::F64);
     assert_eq!(dec_f64_tz.shape, &[4, 4]);
     assert_eq!(dec_f64_tz.data, GOLDEN_F64_TZSQUEEZE_IN);
 
-    // 6b. Genuine commit `32f6837` F64 `DecimalScale` (`scale = 1e-4`) + signed ULP residuals:
+    // 6b. F64 `DecimalScale` (`10` prefix, `scale = 1e-4`) + signed ULP residuals:
     //     32 elements (`[4, 8]`): 30 exact `((i * 3 - 45) as f64 * 1e-4)` values, `-0.0f64` at
-    //     index 3 (`-1` ULP vs `+0.0f64`), and `+1` ULP at index 19 (`is_decimal_scale = 1`, `all_ulp_zero = 0`).
+    //     index 3 (`-1` ULP vs `+0.0f64`), and `+1` ULP at index 19 (`is_ext = 1`, `ext_kind = 0`, `all_ulp_zero = 0`).
     const GOLDEN_F64_DECIMAL_ULP: &[u8] = &[
         76, 80, 67, 111, 100, 101, 99, 68, 41, 16, 0, 0, 0, 32, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0,
-        4, 72, 4, 179, 101, 136, 99, 93, 220, 70, 227, 199, 0, 0, 64, 22, 0, 192, 135, 176, 131, 7,
-        77, 3, 6, 34, 2, 192, 4, 194, 241, 125, 68, 195, 225, 48,
+        4, 72, 4, 83, 203, 16, 199, 186, 184, 141, 198, 143, 1, 0, 128, 44, 0, 128, 15, 97, 7, 15,
+        154, 6, 12, 68, 4, 128, 9, 132, 227, 251, 136, 134, 195, 97,
     ];
     let mut expected_f64_dec_raw = Vec::with_capacity(32 * 8);
     let mut expected_f64_dec_u64 = Vec::with_capacity(32);
@@ -347,15 +348,16 @@ fn lpcodecd_v32f6837_golden_wire_compatibility() {
     assert_eq!(read_lsb_bits(sc_f64_dec, 0, 2), 3, "expected SC_MODE_LP");
     assert_eq!(read_lsb_bits(sc_f64_dec, 2, 1), 0, "expected has_nodata = 0");
     assert_eq!(read_lsb_bits(sc_f64_dec, 3, 1), 0, "expected has_bg = 0");
-    assert_eq!(read_lsb_bits(sc_f64_dec, 4, 1), 1, "expected is_decimal_scale = 1");
+    assert_eq!(read_lsb_bits(sc_f64_dec, 4, 1), 1, "expected is_ext = 1");
+    assert_eq!(read_lsb_bits(sc_f64_dec, 5, 1), 0, "expected ext_kind = 0 (DecimalScale)");
     assert_eq!(
-        read_lsb_bits(sc_f64_dec, 5, 64),
+        read_lsb_bits(sc_f64_dec, 6, 64),
         (1e-4f64).to_bits(),
         "expected scale_bits == (1e-4f64).to_bits()"
     );
-    assert_eq!(read_lsb_bits(sc_f64_dec, 69, 6) + 1, 7, "expected eff_width == 7");
+    assert_eq!(read_lsb_bits(sc_f64_dec, 70, 6) + 1, 7, "expected eff_width == 7");
     assert_eq!(
-        read_lsb_bits(sc_f64_dec, 75, 1),
+        read_lsb_bits(sc_f64_dec, 76, 1),
         0,
         "expected all_ulp_zero = 0 so decoder must decode k_ulp + ULP residuals"
     );
@@ -373,6 +375,41 @@ fn lpcodecd_v32f6837_golden_wire_compatibility() {
     )
     .unwrap();
     assert_eq!(sc_f64_elems, expected_f64_dec_u64);
+
+    // 6c. F32 `SignSplitCenteredMag` (`11` prefix, `tz = 4`, `eff_width = 27`) + `float_signs` mask:
+    const GOLDEN_F32_SIGNMAG_IN: &[u8] = &[
+        0, 0, 32, 64, 48, 51, 51, 192, 96, 102, 70, 64, 144, 153, 89, 192, 192, 204, 108, 64, 0, 0,
+        128, 192, 144, 153, 137, 64, 48, 51, 147, 192, 144, 153, 57, 192, 192, 204, 76, 64, 0, 0,
+        96, 192, 48, 51, 115, 64, 48, 51, 131, 192, 192, 204, 140, 64, 96, 102, 150, 192, 0, 0,
+        160, 64, 48, 51, 83, 64, 96, 102, 102, 192, 144, 153, 121, 64, 96, 102, 134, 192, 0, 0,
+        144, 64, 144, 153, 153, 192, 48, 51, 163, 64, 192, 204, 172, 192, 192, 204, 108, 192, 0, 0,
+        128, 64, 144, 153, 137, 192, 48, 51, 147, 64, 192, 204, 156, 192, 96, 102, 166, 64, 0, 0,
+        176, 192, 144, 153, 185, 64,
+    ];
+    const GOLDEN_F32_SIGNMAG: &[u8] = &[
+        76, 80, 67, 111, 100, 101, 99, 68, 40, 16, 0, 0, 0, 32, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0,
+        64, 72, 4, 51, 49, 51, 67, 160, 0, 0, 31, 190, 247, 15, 238, 247, 243, 225, 193, 131, 15,
+        65, 51, 51, 255, 246, 126, 50, 51, 54, 51, 100, 230, 23, 236, 57, 155, 25, 204, 240, 150,
+        89, 208, 204, 119, 153, 228, 204, 0, 0, 88, 0, 48, 152, 213, 96, 230, 131, 230, 4, 224,
+        155, 5, 205, 112, 102, 102, 15, 0, 236, 253, 106, 102, 47, 6,
+    ];
+    let dir_f32_sm = parse_chunk_directory(GOLDEN_F32_SIGNMAG, 32).unwrap();
+    let sc_f32_sm = &GOLDEN_F32_SIGNMAG[dir_f32_sm.data_offset()..];
+    assert_eq!(read_lsb_bits(sc_f32_sm, 0, 2), 3, "expected SC_MODE_LP");
+    assert_eq!(read_lsb_bits(sc_f32_sm, 2, 1), 0, "expected has_nodata = 0");
+    assert_eq!(read_lsb_bits(sc_f32_sm, 3, 1), 0, "expected has_bg = 0");
+    assert_eq!(read_lsb_bits(sc_f32_sm, 4, 1), 1, "expected is_ext = 1");
+    assert_eq!(
+        read_lsb_bits(sc_f32_sm, 5, 1),
+        1,
+        "expected ext_kind = 1 (SignSplitCenteredMag)"
+    );
+    assert_eq!(read_lsb_bits(sc_f32_sm, 6, 5), 4, "expected tz == 4");
+    let dec_f32_sm =
+        decode_array(GOLDEN_F32_SIGNMAG, 32).expect("golden F32 SignSplitCenteredMag decode failed");
+    assert_eq!(dec_f32_sm.dtype, Dtype::F32);
+    assert_eq!(dec_f32_sm.shape, &[4, 8]);
+    assert_eq!(dec_f32_sm.data, GOLDEN_F32_SIGNMAG_IN);
 
     // 7. Raw sub-chunk mode (`0x02` + LE payload) via `decode_one_subchunk`.
     let raw_sc = [2u8, 0x34, 0x12, 0x78, 0x56];

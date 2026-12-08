@@ -1140,5 +1140,115 @@ fn transpose_invariant_subchunk_shaping_avoids_power_of_two_aliasing() {
     assert_eq!(enc_inter.len(), enc_planar.len());
 }
 
+#[test]
+fn sign_split_centered_mag_all_float_dtypes_and_specials() {
+    // 1. Complex speckle `(64, 64, 2)` in F32 and F64: verify bit-exact round-trip across
+    //    `Fast` / `Default` / `Best` + `Tolerance::Relative`, and verify compression gain over
+    //    `enable_sign_mag_float: false`.
+    let (ny, nx) = (64usize, 64usize);
+    let mut f32_bytes = Vec::with_capacity(ny * nx * 2 * 4);
+    let mut f64_bytes = Vec::with_capacity(ny * nx * 2 * 8);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng
+    };
+    for y in 0..ny {
+        for x in 0..nx {
+            let idx = y * nx + x;
+            let (re, im): (f64, f64) = match idx {
+                0 => (-0.0, 0.0),
+                1 => (f64::INFINITY, f64::NEG_INFINITY),
+                2 => (f64::from_bits(0x7FF8_0000_0000_0042), f64::NAN),
+                3 => (f64::from_bits(1), f64::from_bits(0x8000_0000_0000_0001)),
+                _ => {
+                    let env = (3.5 + 0.03 * (y as f64) + 0.02 * (x as f64)).exp();
+                    let ph = (next_u64() >> 11) as f64 * (std::f64::consts::TAU / (1u64 << 53) as f64);
+                    (env * ph.cos(), env * ph.sin())
+                }
+            };
+            let re32: f32 = if idx == 2 {
+                f32::from_bits(0x7FC0_0042)
+            } else if idx == 3 {
+                f32::from_bits(1)
+            } else {
+                re as f32
+            };
+            let im32: f32 = if idx == 3 {
+                f32::from_bits(0x8000_0001)
+            } else {
+                im as f32
+            };
+            f32_bytes.extend_from_slice(&re32.to_le_bytes());
+            f32_bytes.extend_from_slice(&im32.to_le_bytes());
+            f64_bytes.extend_from_slice(&re.to_le_bytes());
+            f64_bytes.extend_from_slice(&im.to_le_bytes());
+        }
+    }
+
+    for &(dtype, data) in &[(Dtype::F32, &f32_bytes[..]), (Dtype::F64, &f64_bytes[..])] {
+        let cfg_off = EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            enable_sign_mag_float: false,
+            ..EncodeConfig::with_effort(Effort::Default)
+        };
+        let (enc_off, _) = encode_array(data, dtype, &[ny, nx, 2], &cfg_off).unwrap();
+        let dec_off = decode_array(&enc_off, ny * nx * 2).unwrap();
+        assert_eq!(dec_off.data, data);
+
+        for effort in [Effort::Fast, Effort::Default, Effort::Best] {
+            let cfg_on = EncodeConfig {
+                nodata: NodataValue::FloatNaN,
+                ..EncodeConfig::with_effort(effort)
+            };
+            let (enc_on, stats_on) = encode_array(data, dtype, &[ny, nx, 2], &cfg_on).unwrap();
+            let dec_on = decode_array(&enc_on, ny * nx * 2).unwrap();
+            assert_eq!(dec_on.data, data, "bit-exact mismatch for {dtype:?} {effort:?}");
+            assert!(stats_on.mode_lp >= 1);
+            assert!(
+                enc_on.len() + 200 < enc_off.len(),
+                "{dtype:?} {effort:?}: SignSplitCenteredMag ({}) should beat TotalOrderTzSqueeze ({})",
+                enc_on.len(),
+                enc_off.len()
+            );
+        }
+
+        // Relative-tolerance mode also exercises `SignSplitCenteredMag` with `tz > 0`.
+        let cfg_rel = EncodeConfig {
+            nodata: NodataValue::FloatNaN,
+            tolerance: lpcodec::Tolerance::Relative { keepbits: 10 },
+            ..EncodeConfig::with_effort(Effort::Default)
+        };
+        let (enc_rel, _) = encode_array(data, dtype, &[ny, nx, 2], &cfg_rel).unwrap();
+        let dec_rel = decode_array(&enc_rel, ny * nx * 2).unwrap();
+        assert_eq!(dec_rel.data.len(), data.len());
+    }
+
+    // 2. Also exercise F16, BF16, and >50% dominant background (`has_bg = 1`) with SignSplitCenteredMag.
+    for dtype in [Dtype::F16, Dtype::BF16] {
+        let n = 512usize;
+        let mut half_bytes = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let bits: u16 = if i < 300 {
+                0x0000 // >50% zero background triggers `dominant_bg` alongside `SignSplitCenteredMag`
+            } else {
+                let sign: u16 = if i % 2 == 0 { 0 } else { 0x8000 };
+                let mag: u16 = match dtype {
+                    Dtype::F16 => 0x3C00 + (((i - 300) as u16) * 4),
+                    Dtype::BF16 => 0x3F80 + ((i - 300) as u16),
+                    _ => unreachable!(),
+                };
+                sign | mag
+            };
+            half_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let cfg = EncodeConfig::with_effort(Effort::Best);
+        let (enc, _) = encode_array(&half_bytes, dtype, &[32, 16], &cfg).unwrap();
+        let dec = decode_array(&enc, n).unwrap();
+        assert_eq!(dec.data, half_bytes, "bit-exact mismatch on {dtype:?}");
+    }
+}
+
+
 
 

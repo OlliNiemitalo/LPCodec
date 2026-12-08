@@ -75,6 +75,8 @@ pub struct EncodeConfig {
     pub tolerance: Tolerance,
     /// Enable bit-exact FPU-free decimal-scale detection on `f32`/`f64` sub-chunks.
     pub enable_decimal_float: bool,
+    /// Enable bit-exact FPU-free `SignSplitCenteredMag` float mode on zero-crossing float sub-chunks.
+    pub enable_sign_mag_float: bool,
     /// Enable correlation-aware ND sub-chunk shaping when `subchunk_shape` is `None`.
     pub enable_corr_aware_subchunk: bool,
     /// Enable per-layer `Rice(k)+Esc16` alongside `Subexp(k)` (encoder-only choice).
@@ -123,6 +125,7 @@ impl Default for EncodeConfig {
             order_sample_subchunks: 8,
             tolerance: Tolerance::Lossless,
             enable_decimal_float: true,
+            enable_sign_mag_float: true,
             enable_corr_aware_subchunk: true,
             enable_rice: true,
             enable_slice_k: true,
@@ -1046,6 +1049,7 @@ fn map_subchunk_values(
     dtype: Dtype,
     nodata: NodataValue,
     enable_decimal: bool,
+    enable_sign_mag: bool,
     tolerance: Tolerance,
 ) -> (
     Vec<i64>,
@@ -1071,6 +1075,26 @@ fn map_subchunk_values(
             enable_decimal,
             tolerance,
         );
+        if enable_sign_mag
+            && !meta.is_decimal_scale
+            && matches!(tolerance, Tolerance::Lossless | Tolerance::Relative { .. })
+            && crate::float_map::screen_sign_mag_gate(raw, &valid, dtype)
+                != crate::float_map::SignMagGate::OnlyTotalOrder
+        {
+            let (sm_tz, mag_ref, sm_vals, sm_ew) =
+                crate::float_map::compute_sign_mag_hint_and_vals(raw, &valid, dtype);
+            let sm_meta = FloatTransformMeta {
+                is_decimal_scale: false,
+                is_sign_mag: true,
+                tz: sm_tz,
+                e_min: 0,
+                eff_width: sm_ew,
+                all_nans_canonical: meta.all_nans_canonical,
+                scale_bits: mag_ref,
+                all_ulp_zero: true,
+            };
+            return (sm_vals, valid, sm_ew, Some(sm_meta), 1, nan_payloads, Vec::new());
+        }
         let eff_width = meta.eff_width;
         (vals, valid, eff_width, Some(meta), 1, nan_payloads, ulp_errs)
     } else {
@@ -1355,6 +1379,7 @@ fn select_order_exhaustive(
                     dtype,
                     config.nodata,
                     config.enable_decimal_float,
+                    config.enable_sign_mag_float,
                     config.tolerance,
                 );
                 (v, m, s.clone(), w)
@@ -1463,6 +1488,7 @@ pub(crate) fn choose_order_plan_outside(
                     dtype,
                     cfg.nodata,
                     cfg.enable_decimal_float,
+                    cfg.enable_sign_mag_float,
                     Tolerance::Lossless,
                 );
                 if valid.iter().any(|&v| v) {
@@ -1486,6 +1512,7 @@ pub(crate) fn choose_order_plan_outside(
                     dtype,
                     cfg.nodata,
                     cfg.enable_decimal_float,
+                    cfg.enable_sign_mag_float,
                     Tolerance::Lossless,
                 );
                 if valid.iter().any(|&v| v) {

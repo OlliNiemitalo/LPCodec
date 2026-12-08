@@ -4,7 +4,8 @@
 //! - Automatic `zarrs` plugin registration under V3 name `"lpcodec.draft"` (and experimental URI
 //!   `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-draft"`), so `Array::open` automatically
 //!   instantiates `LpcodecCodec` from Zarr v3 metadata.
-//! - Supports all 12 LPCodec dtypes (`int8..uint64`, `float16`, `bfloat16`, `float32`, `float64`).
+//! - Supports all 12 scalar LPCodec dtypes (`int8..uint64`, `float16`, `bfloat16`, `float32`,
+//!   `float64`) plus `complex64` and `complex128` via a zero-copy trailing `(..., 2)` component axis.
 //! - Automatically maps Zarr v3 `fill_value` (`NaN` -> `NodataValue::FloatNaN`, scalar ->
 //!   `NodataValue::Bits`) according to `nodata_mode` (`"fill_value"`, `"nan_only"`, or `"none"`).
 //! - Exposes lossless and noise-floor-calibrated bounded-error `Tolerance` settings in JSON metadata.
