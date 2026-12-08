@@ -1,11 +1,11 @@
-# Complex SAR & MRI Adapter-Based Compression Baselines
+# Complex SAR, MRI & Radio Interferometry Adapter-Based Compression Baselines
 
-This report records empirical compression ratio, throughput, and prediction-model diagnostics on the three complex-valued datasets added to LPCodec's evaluation corpus (`28.00 MiB` / `29.36 MB` uncompressed across `complex64` and `complex128`, 2D–3D, SAR SLC + MRI raw k-space + spatial 7T MRI), to guide how `LPCodec1` and its Zarr v3 adapters should handle complex data types (`complex64`, `complex128`).
+This report records empirical compression ratio, throughput, and prediction-model diagnostics on the four complex-valued datasets in LPCodec's evaluation corpus (`36.82 MiB` / `38.61 MB` uncompressed across `complex64` and `complex128`, 2D–4D, SAR SLC + MRI raw k-space + spatial 7T MRI + ALMA `XRADIO` MSv4 visibilities), guiding how `LPCodec1` and its Zarr v3 adapters handle complex data types (`complex64`, `complex128`).
 
 All LPCodecD, `lpcodec-lab` prototype, and external baseline numbers are reproducible via:
 
 ```sh
-python3 scripts/download_samples.py --only umbra_sar_slc complex_mri
+python3 scripts/download_samples.py --only umbra_sar_slc complex_mri alma_msv4
 cargo run --release -p lpcodec-bench -- --mode complex
 cargo run --release -p lpcodec-bench -- --mode signmag
 ```
@@ -14,13 +14,14 @@ cargo run --release -p lpcodec-bench -- --mode signmag
 
 ## 1. Complex Dataset Physics & Correlation Summary
 
-The three arrays span three distinct complex-valued physical regimes (see visual panels in [../sample_datasets.md](../sample_datasets.md)):
+The four arrays span four distinct complex-valued physical regimes (see visual panels in [../sample_datasets.md](../sample_datasets.md)):
 
-| Dataset | Domain | Shape & Axes | Dtype | Raw Size | Zero-Cross Rate | Exponent `p[0,1,50,99,100]` | Per-axis `ρ(Re)` vs. `|ρ_C| (angle)` vs. `ρ(|z|)` |
-| :--- | :---: | :--- | :---: | ---: | ---: | :--- | :--- |
-| `umbra_sar_slc_2d` | EO SAR | `512 × 1024` `[azimuth, range]` | `complex64` | 4.00 MiB | 47.6% | `[101, 114, 120, 124, 131]` | `az: Re=0.25, |ρ_C|=0.24 (-8°), |z|=0.60`; `rg: Re=0.19, |ρ_C|=0.32 (-14°), |z|=0.75` |
-| `mri_kspace_complex_3d` | Medical MRI (k-space) | `8 × 320 × 256` `[coil, kx, ky_line]` | `complex128` | 10.00 MiB | 48.2% | `[985, 999, 1005, 1009, 1015]` | `coil: |ρ_C|=0.18 (+55°)`; `kx: Re=-0.17, |ρ_C|=0.53 (+107°), |z|=0.94`; `ky: Re=0.32, |ρ_C|=0.51 (+50°), |z|=0.94` |
-| `openneuro_mri_t2star_complex_3d` | Medical MRI (spatial 7T) | `28 × 256 × 256` `[z, y, x]` | `complex64` | 14.00 MiB | 10.8% | `[113, 127, 135, 138, 138]` | `z: |ρ_C|=0.82 (+4°)`; `y: |ρ_C|=0.98 (-1°)`; `x: |ρ_C|=0.98 (-0°)` (`6.0%` exact `0+0j`) |
+| Dataset | Domain | Shape & Axes | Dtype | Raw Size | Zero-Cross / `NaN` | Exponent `p[0,1,50,99,100]` | Per-axis `ρ(Re)` vs. `|ρ_C| (angle)` vs. `ρ(|z|)` |
+| :--- | :---: | :--- | :---: | ---: | :---: | :--- | :--- |
+| `umbra_sar_slc_2d` | EO SAR | `512 × 1024` `[azimuth, range]` | `complex64` | 4.00 MiB | 47.6% ZC, `0% NaN` | `[101, 114, 120, 124, 131]` | `az: Re=0.25, |ρ_C|=0.24 (-8°), |z|=0.60`; `rg: Re=0.19, |ρ_C|=0.32 (-14°), |z|=0.75` |
+| `mri_kspace_complex_3d` | Medical MRI (k-space) | `8 × 320 × 256` `[coil, kx, ky_line]` | `complex128` | 10.00 MiB | 48.2% ZC, `0% NaN` | `[985, 999, 1005, 1009, 1015]` | `coil: |ρ_C|=0.18 (+55°)`; `kx: Re=-0.17, |ρ_C|=0.53 (+107°), |z|=0.94`; `ky: Re=0.32, |ρ_C|=0.51 (+50°), |z|=0.94` |
+| `openneuro_mri_t2star_complex_3d` | Medical MRI (spatial 7T) | `28 × 256 × 256` `[z, y, x]` | `complex64` | 14.00 MiB | 10.8% ZC, `0% NaN` | `[113, 127, 135, 138, 138]` | `z: |ρ_C|=0.82 (+4°)`; `y: |ρ_C|=0.98 (-1°)`; `x: |ρ_C|=0.98 (-0°)` (`6.0%` exact `0+0j`) |
+| `alma_antennae_vis_4d` | Astrophysics (`XRADIO` MSv4) | `70 × 86 × 96 × 2` `[time, baseline, freq, pol]` | `complex64` | 8.82 MiB | **`34.9% NaN`** | `[116, 123, 126, 129, 130]` | `time: |ρ_C|=0.54, |z|=0.80`; `bl: |ρ_C|=0.55, |z|=0.82`; `freq: |ρ_C|=0.41`; `pol: |ρ_C|=0.54` |
 
 ---
 
@@ -35,10 +36,11 @@ All `LPCodecD` variants are **100% bit-exact round-trip verified** (`decode(enco
 
 | Dataset | Dtype | Raw MiB | `Zstd3` | `BShfC` | `BShfE` | `BitSC` | `PcoInt` | `PcoSpl` | `LPC-F` | `LPC-D` | `LPC-B` | `Planar` | `Split` | `SpFrst` | `LPC-D` Enc/Dec (MB/s) | `LPC-D` Plan |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `umbra_sar_slc_2d` | `c64` | 4.00 | 1.07x | 1.16x | 1.17x | 1.14x | 1.18x | 1.18x | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | 29.4 / 155.3 | `[1, 0, 2]` |
-| `mri_kspace_complex_3d` | `c128` | 10.00 | 1.04x | 1.13x | 1.13x | 1.13x | 1.14x | 1.14x | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | 51.6 / 279.0 | `[1, 2, 3, 0]` |
-| `openneuro_mri_t2star_complex_3d` | `c64` | 14.00 | 1.21x | 1.27x | 1.27x | 1.23x | 1.24x | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | 1.28x | 25.0 / 125.3 | `[1, 2, 3, 0]` |
-| **Weighted Total** | | **28.00** | **1.13x** | **1.20x** | **1.20x** | **1.18x** | **1.20x** | **1.22x** | **1.23x** | **1.23x** | **1.22x** | **1.23x** | **1.22x** | **1.22x** | **31.5 / 161.5** | |
+| `umbra_sar_slc_2d` | `c64` | 4.00 | 1.07x | 1.16x | 1.17x | 1.14x | 1.18x | 1.18x | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | **1.19x** | 29.2 / 157.4 | `[1, 0, 2]` |
+| `mri_kspace_complex_3d` | `c128` | 10.00 | 1.04x | 1.13x | 1.13x | 1.13x | 1.14x | 1.14x | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | **1.15x** | 52.2 / 261.0 | `[1, 2, 3, 0]` |
+| `openneuro_mri_t2star_complex_3d` | `c64` | 14.00 | 1.21x | 1.27x | 1.27x | 1.23x | 1.24x | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | **1.30x** | 1.28x | 24.8 / 120.6 | `[1, 2, 3, 0]` |
+| `alma_antennae_vis_4d` | `c64` | 8.82 | 1.65x | 1.79x | 1.79x | 1.75x | 1.75x | 1.75x | **1.83x** | **1.83x** | **1.84x** | **1.83x** | **1.83x** | **1.83x** | 34.0 / 165.2 | `[2, 1, 0, 3, 4]` |
+| **Weighted Total** | | **36.82** | **1.22x** | **1.31x** | **1.31x** | **1.28x** | **1.29x** | **1.32x** | **1.33x** | **1.33x** | **1.33x** | **1.33x** | **1.33x** | **1.32x** | **32.0 / 157.9** | |
 
 ### Key lossless observations & root-cause dissection (`Pcodec` vs. `TotalOrderTzSqueeze`)
 
@@ -82,6 +84,7 @@ Noise floor $\hat{\sigma}$ is estimated per dataset as the mean of Re/Im 2nd-dif
 | `umbra_sar_slc_2d` (`c64`) | `1.295e-2` | **1.19x** | **2.16x** | **2.95x** | **3.62x** | **4.67x** | **8.38x** | **11.01x** | 10.84x |
 | `mri_kspace_complex_3d` (`c128`) | `6.146e-6` | **1.15x** | **4.33x** | **5.93x** | **7.28x** | **9.43x** | **18.16x** | **24.57x** | 24.32x |
 | `openneuro_mri_t2star_complex_3d` (`c64`) | `3.372e+1` | **1.30x** | **2.46x** | **3.49x** | **4.41x** | **5.86x** | **8.38x** | **10.49x** | 10.34x |
+| `alma_antennae_vis_4d` (`c64`) | `2.658e-1` | **1.83x** | **3.30x** | **4.52x** | **5.54x** | **7.14x** | **12.36x** | **16.07x** | **16.81x** |
 
 - At `Abs 0.5σ` / `1.0σ` (where `DecimalScale` quantizes into uniform linear integer space, eliminating the float zero-crossing exponent chasm), the zero-copy `(..., 2)` adapter achieves **`8.4x–24.6x`** and slightly **beats** `Split Re+Im` (`11.01x vs 10.85x`, `24.56x vs 24.25x`).
 - Note on tolerance semantics for complex Zarr arrays: component-wise `|Re(ẑ) - Re(z)| <= ε, |Im(ẑ) - Im(z)| <= ε` implies complex-modulus bound `|ẑ - z| <= √2 · ε` (so guaranteeing `|ẑ - z| <= max_error` in modulus simply passes `max_error / √2` to the real-component encoder).
@@ -133,16 +136,17 @@ To solve the zero-crossing float ULP crater without introducing tANS/Huffman tab
    - High-zero-crossing sub-chunks (`min(n_neg, n_pos) >= 12.5%` and `> 20%` adjacent sign flips, e.g. SAR & k-space) run **only** `SignSplitCenteredMag` (1 pass).
    - Mixed zero-crossing sub-chunks (`<= 20%` sign flips, e.g. 7T spatial MRI & atmospheric wind fields) evaluate both and emit the smaller bitstream (`FloatMode::AdaptiveSignMag` evaluates both on every non-decimal float sub-chunk as an exact upper bound).
 
-### 5.1 Complex Corpus Results (`28.00 MiB`, `(..., 2)` Zero-Copy Adapter, 100% Bit-Exact Verified)
+### 5.1 Complex Corpus Results (`36.82 MiB`, `(..., 2)` Zero-Copy Adapter, 100% Bit-Exact Verified)
 
-| Dataset | `BShfE` | `PcoInt` | `PcoSpl` | `LPC-D` (before) | `SignMag` (1-pass) | **`AdpFast`** | **`AdpExct`** | `AdpF+MP` | `AdpFast` Enc/Dec (MB/s) |
+| Dataset | `BShfE` | `PcoInt` | `PcoSpl` | `LabBase` (no SignMag) | `SignMag` (1-pass) | **`LPC-D` (Verus)** | **`AdpExct`** | `AdpF+MP` | `LPC-D` Enc/Dec (MB/s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `umbra_sar_slc_2d` (`c64`) | `1.17x` | `1.185x` | `1.184x` | `1.096x` | **`1.192x`** | **`1.192x`** | **`1.192x`** | `1.192x` | `30 / 164` |
-| `mri_kspace_complex_3d` (`c128`) | `1.13x` | `1.143x` | `1.142x` | `1.101x` | **`1.147x`** | **`1.147x`** | **`1.147x`** | `1.147x` | `49 / 324` |
-| `openneuro_mri_t2star_complex_3d` (`c64`) | `1.27x` | `1.241x` | `1.296x` | `1.285x` | `1.300x` | **`1.302x`** | **`1.306x`** | `1.301x` | `22 / 120` |
-| **Weighted Total (`28.00 MiB`)** | **`1.20x`** | **`1.196x`** | **`1.221x`** | **`1.185x`** | **`1.226x`** | **`1.227x`** | **`1.229x`** | **`1.226x`** | **`29 / 163`** |
+| `umbra_sar_slc_2d` (`c64`) | `1.17x` | `1.185x` | `1.184x` | `1.096x` | **`1.192x`** | **`1.192x`** | **`1.192x`** | `1.192x` | `29 / 157` |
+| `mri_kspace_complex_3d` (`c128`) | `1.13x` | `1.143x` | `1.142x` | `1.101x` | **`1.147x`** | **`1.147x`** | **`1.147x`** | `1.147x` | `52 / 261` |
+| `openneuro_mri_t2star_complex_3d` (`c64`) | `1.27x` | `1.241x` | `1.296x` | `1.284x` | `1.300x` | **`1.303x`** | **`1.306x`** | `1.301x` | `25 / 121` |
+| `alma_antennae_vis_4d` (`c64`, `34.9% NaN`) | `1.79x` | `1.752x` | `1.751x` | `1.703x` | **`1.837x`** | **`1.828x`** | **`1.837x`** | `1.837x` | `34 / 165` |
+| **Weighted Total (`36.82 MiB`)** | **`1.31x`** | **`1.295x`** | **`1.316x`** | **`1.278x`** | **`1.332x`** | **`1.332x`** | **`1.334x`** | **`1.332x`** | **`32 / 158`** |
 
-- **Beats both `PcoInt` and `PcoSpl` on all 3/3 complex datasets individually and in aggregate** (`1.192x vs 1.185x`, `1.147x vs 1.143x`, `1.302–1.306x vs 1.296x`), using the zero-copy `(..., 2)` single-chunk adapter at `~163 MB/s` single-threaded decode.
+- **Beats both `PcoInt` and `PcoSpl` on all 4/4 complex datasets individually and in aggregate** (`1.192x vs 1.185x`, `1.147x vs 1.143x`, `1.303x vs 1.296x`, and **`1.828x vs 1.752x` (`+4.4%`)** on 4D `NaN`-masked ALMA `XRADIO` MSv4 visibilities), using the zero-copy `(..., 2)` single-chunk adapter at `~158 MB/s` single-threaded decode.
 - Even on `umbra_sar_slc_2d` (`26.84 b/c` vs `26.96 b/c` i.i.d. bound) and `mri_kspace_complex_3d` (`55.79 b/c` vs `56.01 b/c` i.i.d. bound), `SignSplitCenteredMag` compresses **below** the zero-prediction i.i.d. Shannon bound because LPCodec's ND AR(2) cascade predicts the spatially smooth log-magnitude envelope `mag_s` across phase rotations.
 - `mag_corr_probe` (`+MP`) is unnecessary: keeping standard signed correlation sub-chunking (`sc_shape = [14, 32, 32, 1]` on `openneuro_mri_t2star_complex_3d`) allows `TotalOrderTzSqueeze` to win single-sign interior sub-chunks while `SignSplitCenteredMag` wins noisy/zero-crossing sub-chunks (`1.302–1.306x` vs `1.301x`).
 

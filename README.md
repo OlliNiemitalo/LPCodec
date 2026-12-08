@@ -9,15 +9,15 @@ The repository contains:
 - **[crates/lpcodec-zarrs](crates/lpcodec-zarrs)** — Zarr v3 (`zarrs 0.23`) `ArrayToBytes` codec adapter (`"lpcodec.draft"`) with automatic plugin registration (`Array::open`), all 12 scalar dtypes plus `complex64`/`complex128` via a zero-copy trailing `(..., 2)` component mapping, `fill_value` $\leftrightarrow$ `NodataValue` mapping, JSON tolerance configuration, and sub-chunk `ArrayPartialDecoderTraits` (`partial_decode` probes the header/directory with a 16 KiB initial prefix read — falling back cleanly to a cached full-chunk read on strict `ByteRange` stores when a chunk is `< 16 KiB` — and then delegates tile planning, intersecting sub-chunk decoding, and gathering to `lpcodec`'s Verus-verified `plan_partial_decode` and `gather_partial_decode`);
 - **[crates/lpcodec-py](crates/lpcodec-py)** — zero-`unsafe` PyO3 (`abi3-py311`) Python, `numcodecs` (`LPCodec`), and Zarr-Python v3 (`LpcodecCodec`, `ArrayBytesCodec` + `ArrayBytesCodecPartialDecodeMixin`) bindings with entry-point auto-discovery (`zarr.codecs` & `numcodecs.codecs`), GIL-released encode/decode/partial-decode, all 12 scalar dtypes (`bfloat16` via `ml_dtypes`) plus `complex64`/`complex128`, and bidirectional Rust `zarrs` $\leftrightarrow$ Python `zarr` v3 interoperability tests;
 - **[crates/lpcodec-lab](crates/lpcodec-lab)** — `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine (preserved outside `lpcodec`'s TCB for reproducible ablations and further experiments);
-- **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 30-dataset 1D–5D scalar development suite and 3-dataset complex SAR/MRI suite (`--mode prod` for `LPCodecD` vs. `LPCodec0` & external baselines, plus `--mode efforts|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|tolerance|complex|signmag`);
+- **[crates/lpcodec-bench](crates/lpcodec-bench)** — benchmark and ablation CLI over the 36-dataset 1D–5D scalar development suite (`200.6 MB`) and 4-dataset complex SAR/MRI/ALMA suite (`36.8 MiB`) across 6 domains including `astrophysics` (`--mode prod` for `LPCodecD` vs. `LPCodec0` & external baselines, plus `--mode efforts|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|tolerance|complex|signmag`);
 - **[src/](src)** — frozen 2D `int16` C++/C prototype baseline.
 
 ## Roadmap
 
 - ✅ Lossless variable-size 2D `int16` C++ prototype with stabilized 2nd-order LP and cross-column prediction (frozen baseline)
-- ✅ Curated 1D–5D development evaluation corpus and SHA-256 checksum suite covering integer/float dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
-- ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcodec](crates/lpcodec)), ablation crate ([crates/lpcodec-lab](crates/lpcodec-lab)), and benchmark/ablation CLI ([crates/lpcodec-bench](crates/lpcodec-bench)) comparing compression ratio and throughput across all 30 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
-- ✅ **Algorithmic research, ND generalization & draft format (`LPCodecD`)**: Prototyped, ablated, and tuned format-level design choices across all 30 development datasets (`2.25x` weighted / `2.84x` geomean lossless on the 30-dataset corpus, plus `1.23x` weighted lossless on the 3-dataset complex SAR/MRI corpus beating `Pcodec-8`; `4.54x` / `6.34x` at `0.5σ` and `5.74x` / `7.70x` at `1.0σ` calibrated noise-floor tolerances; archived in [docs/experiments/lpcodec0_pre_freeze.md](docs/experiments/lpcodec0_pre_freeze.md), [docs/experiments/lpcodecd_tolerance.md](docs/experiments/lpcodecd_tolerance.md), [docs/experiments/complex_adapter_baselines.md](docs/experiments/complex_adapter_baselines.md), and [docs/images/pareto/](docs/images/pareto)):
+- ✅ Curated 1D–5D development evaluation corpus and SHA-256 checksum suite (40 arrays across EO, SITS, embeddings, microscopy, medical imaging, and astrophysics) covering integer, float, and complex dtypes and diverse `nodata`/`NaN` regimes ([scripts/download_samples.py](scripts/download_samples.py))
+- ✅ **Rust workspace & benchmark harness**: Zero-dependency, Verus-friendly core crate ([crates/lpcodec](crates/lpcodec)), ablation crate ([crates/lpcodec-lab](crates/lpcodec-lab)), and benchmark/ablation CLI ([crates/lpcodec-bench](crates/lpcodec-bench)) comparing compression ratio and throughput across all 40 datasets against Zstd, ByteShuffle+Zstd, BitShuffle+Zstd, and Pcodec
+- ✅ **Algorithmic research, ND generalization & draft format (`LPCodecD`)**: Prototyped, ablated, and tuned format-level design choices across the development corpus (`2.09x` weighted / `2.59x` geomean lossless across all 36 scalar datasets vs. `1.84x` / `2.20x` for `Pcodec-8` — `2.25x` / `2.84x` on the initial 30-dataset non-astrophysics subset and `1.61x` / `1.63x` vs. `Pcodec-8`'s `1.57x` / `1.59x` out-of-the-box on the 6 astrophysics datasets; **`1.33x` weighted lossless** across all 4 complex SAR/MRI/ALMA datasets beating `PcoInt` `1.29x` and `PcoSpl` `1.32x`; and **`5.10x` / `6.99x` at `0.5σ`** and **`6.44x` / `8.55x` at `1.0σ`** calibrated noise-floor tolerances across all 36 scalar datasets — `10.08x` / `11.50x` at `0.5σ` on astrophysics; archived in [docs/experiments/lpcodec0_pre_freeze.md](docs/experiments/lpcodec0_pre_freeze.md), [docs/experiments/lpcodecd_tolerance.md](docs/experiments/lpcodecd_tolerance.md), [docs/experiments/complex_adapter_baselines.md](docs/experiments/complex_adapter_baselines.md), and [docs/images/pareto/](docs/images/pareto)):
   - Correlation-aware ND sub-chunking with byte-aligned sub-chunks and compact sub-chunk byte-length directory, recursive anchor-peeling cascade, greedy (`GreedyCorr`/`GreedyForward`) & exhaustive dimension-order selection, flattened-dimension ablations, cross-channel gains, and delta-coded `FirstAxis`/`LastAxis` per-slice $k$
   - Arbitrary-width integers (`i8`–`u64`) and bit-exact FPU-free floating-point (`f16`/`bf16`/`f32`/`f64`: `totalOrder` + `tz` + $E_{\min}$ squeeze, `soft_ieee_mul_i64` decimal scale, and `SignSplitCenteredMag` sign-plane + median-centered magnitude coding for zero-crossing / complex data), plus outer `BitRound` / uniform $\Delta$ helpers
   - `NaN`/`nodata` mask coding (`Raw`/`RLC`/`XOR-RLC`), `ZeroReset` vs. Kalman gap/ARMA(2,$q$) ablations, and table-free sparse-zero & dominant-background modes
@@ -201,18 +201,18 @@ To support compression research, chunking studies (time-series vs. per-snapshot 
 
 > **Final Held-Out Report Evaluation (Do Not Tune During Development):** At report-writing time (after `LPCodec1` is frozen), we will conduct a final held-out evaluation comparing `LPCodec` against **Zstd**, **Blosc Zstd** (with byte/bit shuffle), **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, using example datasets drawn from publications and repositories for those codecs. **Do not optimize or tune LPCodec for those held-out datasets during research and development** — keep them strictly unseen until final evaluation.
 
-Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 33 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation) and [docs/experiments/complex_adapter_baselines.md](docs/experiments/complex_adapter_baselines.md) for adapter-based complex SAR/MRI compression baselines and complex-pole diagnostics.
+Every product that is naturally a time series is fetched with a `time` (or `year`) axis so benchmarks can compare ND temporal chunking against independent per-timestep snapshots. See [docs/sample_datasets.md](docs/sample_datasets.md) for visual plots of all 40 datasets (slices, profiles, value distributions, sparsity, and per-axis lag-1 autocorrelation) and [docs/experiments/complex_adapter_baselines.md](docs/experiments/complex_adapter_baselines.md) for adapter-based complex SAR/MRI/ALMA compression baselines and complex-pole diagnostics.
 
 ```sh
 # Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
 python3 scripts/download_samples.py --list
 
-# Incrementally download and verify the full 1D-5D suite (20 groups, 33 arrays, ~183 MB uncompressed)
+# Incrementally download and verify the full 1D-5D suite (26 groups, 40 arrays, ~228 MB uncompressed)
 python3 scripts/download_samples.py
 
-# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical), or dimensionality
-python3 scripts/download_samples.py --domain sits embeddings microscopy medical
-python3 scripts/download_samples.py --only cloudnet tropomi_co aviris_cuprite hls_s30_sits
+# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical/astrophysics), or dimensionality
+python3 scripts/download_samples.py --domain sits embeddings microscopy medical astrophysics
+python3 scripts/download_samples.py --only cloudnet tropomi_co aviris_cuprite jwst alma_msv4
 python3 scripts/download_samples.py --ndim 3 4 5
 
 # Verify downloaded arrays (or data obtained from alternate mirrors) against repo checksums
@@ -253,6 +253,13 @@ Dependencies: Python 3.9+ standard library, `numpy`, and `netCDF4`.
 | **Medical** | 3D | `mri_kspace_complex_3d` | `complex128` | Raw multi-coil breast MRI k-space (6-decade DC peak, $+107^\circ$ `kx` phase ramp) | Zenodo `19086853` (Isaieva et al., MRM 2023, CC BY 4.0) |
 | **Medical** | 3D | `openneuro_mri_t2star_complex_3d` | `complex64` | 7T spatial-domain complex brain MRI (smooth anatomy, $2\pi$ phase wraps, `6%` air `0+0j`) | OpenNeuro `ds003990` (AWS Open Data, CC0) |
 | **Medical** | 4D | `openneuro_fmri_bold_4d` | `int16` | 4D `T=121` BOLD fMRI series ($\rho_t=1.000$) | OpenNeuro (AWS Open Data) |
+| **Astrophysics** | 1D | `ligo_gw150914_strain_1d` | `float64` | 32 s `16,384 Hz` gravitational-wave strain (`GW150914`, colored $f^{-4}$ seismic + violin lines) | LIGO/Virgo GWOSC (`GWTC-1 v3`, CC BY 4.0) |
+| **Astrophysics** | 1D | `wmap_cmb_healpix_1d` | `float32` | 9-yr W-band CMB sky map in **1D `NESTED` HEALPix** (`Nside=512` Z-order spherical indexing) | NASA GSFC LAMBDA (`WMAP DR5`, Public Domain) |
+| **Astrophysics** | 2D | `chime_frb_waterfall_2d` | `float64` | `55.4% NaN` horizontal RFI-excised bands + zero-mean radiometer noise + FRB pulse | CHIME/FRB Catalog 1 (CANFAR DOI `10.11570/21.0007`) |
+| **Astrophysics** | 3D | `jwst_smacs0723_nircam_3d` | `float32` | JWST First Deep Field (`F277W/F356W/F444W`, $>1.7\times 10^5 \sigma_{\text{sky}}$ 6-point PSF spikes) | STScI MAST JWST ERO (AWS Open Data, Public Domain) |
+| **Astrophysics** | 3D | `jwst_stephans_quintet_ifu_3d` | `float32` | 1,050-ch MIRI MRS IFU cube (`44.8% NaN` rotated footprint + AGN emission lines) | STScI MAST JWST ERO (AWS Open Data, Public Domain) |
+| **Astrophysics** | 4D | `sdo_hmi_bvec_4d` | `float32` | Solar vector magnetogram Zarr (`15×12-min` `[Bx,By,Bz]`, `±2367 G` sunspots + `14.3%` limb `0.0`) | NASA HelioCloud `SDOML v2` (AWS Open Data, CC BY 4.0) |
+| **Astrophysics** | 4D | `alma_antennae_vis_4d` | `complex64` | `XRADIO` MSv4 interferometric visibilities (`[time, baseline, freq, pol]`, `34.9% NaN` flags) | NRAO `XRADIO` Public Archive (ALMA Band 7 Zarr) |
 
 ## License
 

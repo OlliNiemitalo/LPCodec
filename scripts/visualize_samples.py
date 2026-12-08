@@ -345,12 +345,78 @@ def add_header(fig: plt.Figure, stats: Dict[str, Any]) -> None:
 
 
 def plot_1d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_path: Path) -> None:
+    name = meta["name"]
     valid = get_valid_mask(arr, meta["nodata"])
     y = mask_to_float(arr, meta["nodata"])
     x = np.arange(arr.shape[0])
 
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
     fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.84, wspace=0.28)
+
+    if name == "ligo_gw150914_strain_1d":
+        fs = 16384.0
+        t_sec = x / fs
+        axes[0].plot(t_sec[::16], y[::16], linewidth=0.65, color="#1f77b4")
+        axes[0].set_title("32 s Hanford H1 strain around GW150914")
+        axes[0].set_xlabel("time (s, 16,384 Hz)")
+        axes[0].set_ylabel("strain h(t)")
+        axes[0].ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
+
+        # Log-log amplitude spectral density via windowed Welch segments
+        nperseg = 16384
+        win = np.hanning(nperseg)
+        w_norm = float(np.sum(win * win)) * fs
+        n_seg = arr.shape[0] // nperseg
+        psd = np.zeros(nperseg // 2 + 1, dtype=np.float64)
+        for s_i in range(n_seg):
+            seg = arr[s_i * nperseg : (s_i + 1) * nperseg].astype(np.float64)
+            ft = np.fft.rfft((seg - seg.mean()) * win)
+            psd += (np.abs(ft) ** 2) * (2.0 / w_norm)
+        psd /= max(n_seg, 1)
+        freqs = np.fft.rfftfreq(nperseg, d=1.0 / fs)
+        axes[1].loglog(freqs[10:], np.sqrt(psd[10:]), linewidth=0.75, color="#d62728")
+        axes[1].set_xlim(10, fs / 2)
+        axes[1].set_title("Amplitude spectral density √S_h(f)")
+        axes[1].set_xlabel("frequency (Hz)")
+        axes[1].set_ylabel("strain / √Hz")
+
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
+    if name == "wmap_cmb_healpix_1d":
+        # Decode first base HEALPix NESTED face (Nside=512 -> 262,144 pixels) via Morton Z-order bit-deinterleaving
+        nside = 512
+        npix_face = nside * nside
+        idx = np.arange(npix_face, dtype=np.uint32)
+        ix = np.zeros_like(idx)
+        iy = np.zeros_like(idx)
+        for bit in range(9):
+            ix |= ((idx >> (2 * bit)) & 1) << bit
+            iy |= ((idx >> (2 * bit + 1)) & 1) << bit
+        face = np.empty((nside, nside), dtype=np.float32)
+        face[iy, ix] = arr[:npix_face]
+        vmin, vmax = robust_vmin_vmax(face, symmetric_zero=True)
+        im = axes[0].imshow(face, origin="lower", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=axes[0], fraction=0.046, pad=0.03)
+        axes[0].set_title("HEALPix NESTED base tile 0 (mK, Morton unpacked)")
+        axes[0].set_xlabel("x_face (0–511)")
+        axes[0].set_ylabel("y_face (0–511)")
+
+        s0 = 131072
+        axes[1].plot(np.arange(s0, s0 + 512), y[s0 : s0 + 512], linewidth=0.85, color="#1f77b4")
+        axes[1].axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        axes[1].set_title("Zoomed 1D NESTED Z-order trace [131072:131584]")
+        axes[1].set_xlabel("healpix_nested index")
+        axes[1].set_ylabel("ΔT (mK)")
+
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
 
     # Panel 1: full series (nodata breaks the line naturally)
     ax = axes[0]
@@ -463,6 +529,32 @@ def plot_2d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4))
         ax1.legend(frameon=False, loc="upper right")
         plot_dist_and_rho(ax2, arr, valid, stats, log_x=True)
+
+    elif name == "chime_frb_waterfall_2d":
+        # Coarsen frequency 16x ONLY for clean visual rendering of the 8192-channel waterfall (preserving NaN bands)
+        blk = f.reshape(arr.shape[0] // 16, 16, arr.shape[1])
+        cnt = np.sum(np.isfinite(blk), axis=1)
+        img = np.where(cnt > 0, np.nansum(blk, axis=1) / np.maximum(cnt, 1), np.nan)
+        vmin, vmax = robust_vmin_vmax(img, p_low=5.0, p_high=95.0, symmetric_zero=True)
+        im = ax0.imshow(img, origin="lower", aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Dynamic spectrum (Jy·ms, RFI NaN = white)")
+        ax0.set_xlabel("time bin (0–95)")
+        ax0.set_ylabel("coarse freq group (500–700 MHz)")
+
+        # Inverse-variance weighted band average (standard radiometer S/N profile, suppressing RFI-edge channels)
+        ch_ok = np.any(np.isfinite(f), axis=1)
+        f_ok = f[ch_ok]
+        ch_sig = 1.4826 * np.nanmedian(np.abs(f_ok - np.nanmedian(f_ok, axis=1, keepdims=True)), axis=1)
+        w = np.where(ch_sig > 0, 1.0 / (ch_sig ** 2), 0.0)[:, None]
+        w_valid = np.where(np.isfinite(f_ok), w, 0.0)
+        ts_prof = np.sum(np.nan_to_num(f_ok) * w_valid, axis=0) / np.maximum(np.sum(w_valid, axis=0), 1e-12)
+        ax1.plot(np.arange(arr.shape[1]), ts_prof, linewidth=1.1, color="#d62728")
+        ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title("Inverse-variance band-averaged FRB20180911A pulse")
+        ax1.set_xlabel("time bin")
+        ax1.set_ylabel("weighted flux (Jy·ms)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
 
     else:  # tropomi_co_2d, tropomi_co_qa_2d
         vmin, vmax = robust_vmin_vmax(f)
@@ -628,6 +720,56 @@ def plot_3d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.set_xlabel("year")
         ax1.set_ylabel("scale (float32)")
         ax1.legend(frameon=False, loc="best", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "jwst_smacs0723_nircam_3d":
+        # (filter=[F277W, F356W, F444W], y=512, x=512) -> asinh color composite (R=F444W, G=F356W, B=F277W)
+        chans = []
+        for b_i in [2, 1, 0]:
+            band = np.nan_to_num(arr[b_i].astype(np.float64), nan=0.0)
+            sky = float(np.median(band))
+            sig = float(1.4826 * np.median(np.abs(band - sky)))
+            scaled = np.arcsinh(np.maximum(band - sky + 0.5 * sig, 0.0) / max(3.0 * sig, 1e-6))
+            hi = float(np.percentile(scaled, 99.85))
+            chans.append(np.clip(scaled / max(hi, 1e-6), 0.0, 1.0))
+        rgb = np.stack(chans, axis=-1)
+        ax0.imshow(rgb, origin="lower")
+        ax0.set_title("SMACS 0723 asinh RGB (F444W / F356W / F277W)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        # 1D cut across brightest star row showing >10^5:1 dynamic range over sky background
+        peak_y, _peak_x = np.unravel_index(int(np.nanargmax(arr[0])), arr[0].shape)
+        for b_i, lbl in enumerate(["F277W", "F356W", "F444W"]):
+            ax1.semilogy(np.arange(arr.shape[2]), np.maximum(arr[b_i, peak_y, :], 1e-3), linewidth=0.9, label=lbl)
+        ax1.set_title(f"Row y={peak_y} flux cut (sky floor + PSF spike)")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("MJy/sr (log)")
+        ax1.legend(frameon=False, loc="upper right")
+        plot_dist_and_rho(ax2, arr, valid, stats, log_x=True)
+
+    elif name == "jwst_stephans_quintet_ifu_3d":
+        # (wavelength=1050, y=43, x=47)
+        any_valid = np.any(valid, axis=0)
+        med_map = np.full(arr.shape[1:], np.nan, dtype=np.float64)
+        med_map[any_valid] = np.nanpercentile(np.where(valid[:, any_valid], arr[:, any_valid], np.nan), 95, axis=0)
+        vmin, vmax = robust_vmin_vmax(med_map, p_low=2.0, p_high=99.0)
+        im = ax0.imshow(med_map, origin="lower", cmap=make_cmap("inferno"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("95th-pct map (MJy/sr, NaN = white)")
+        ax0.set_xlabel("x spaxel")
+        ax0.set_ylabel("y spaxel")
+
+        wl = np.arange(arr.shape[0])
+        py, px = np.unravel_index(int(np.nanargmax(med_map)), med_map.shape)
+        for yy, xx, lbl in [(py, px, f"AGN ({py},{px})"), (21, 23, "core (21,23)"), (15, 18, "halo (15,18)")]:
+            if valid[:, yy, xx].mean() > 0.5:
+                ax1.plot(wl, arr[:, yy, xx], linewidth=0.8, alpha=0.85, label=lbl)
+        ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title("MIRI MRS spectra (1,050 channels)")
+        ax1.set_xlabel("wavelength channel")
+        ax1.set_ylabel("MJy/sr")
+        ax1.legend(frameon=False, loc="upper right")
         plot_dist_and_rho(ax2, arr, valid, stats)
 
     else:  # tropomi_co_ak_3d: (scanline, ground_pixel, layer)
@@ -805,6 +947,29 @@ def plot_4d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.legend(frameon=False, loc="best", ncol=2)
         plot_dist_and_rho(ax2, arr, valid, stats)
 
+    elif name == "sdo_hmi_bvec_4d":
+        # (time=15, component=3 [Bx, By, Bz], y=256, x=256)
+        t_mid = arr.shape[0] // 2
+        bz_sl = mask_to_float(arr[t_mid, 2], meta["nodata"])
+        lim = float(np.nanpercentile(np.abs(bz_sl), 99.2))
+        im = ax0.imshow(bz_sl, origin="lower", cmap=make_cmap("RdBu_r"), vmin=-lim, vmax=lim)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Solar Bz magnetogram (t={t_mid}, Gauss, limb=white)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        med_abs_bz = np.median(np.abs(arr[:, 2]), axis=0)
+        py, px = np.unravel_index(int(np.argmax(med_abs_bz)), med_abs_bz.shape)
+        t_min = np.arange(arr.shape[0]) * 12
+        for c_i, clbl in enumerate(["Bx", "By", "Bz"]):
+            ax1.plot(t_min, arr[:, c_i, py, px], marker="o", markersize=3, linewidth=1.0, label=clbl)
+        ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title(f"Vector B(t) in active sunspot ({py},{px})")
+        ax1.set_xlabel("elapsed time (minutes)")
+        ax1.set_ylabel("B (Gauss)")
+        ax1.legend(frameon=False, loc="best", ncol=3)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
     else:  # tessera_embeddings_4d: (year=9, y=64, x=128, channel=128)
         sl = arr[arr.shape[0] // 2, :, :, 0].astype(np.float64)
         vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
@@ -904,6 +1069,30 @@ def plot_complex(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], o
         cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
         cbar1.set_ticks([-np.pi, 0.0, np.pi])
         cbar1.set_ticklabels(["-π", "0", "+π"])
+    elif name == "alma_antennae_vis_4d":
+        # (time=70, baseline=86, freq=96, pol=2)
+        t_mid = arr.shape[0] // 2
+        sl_bf = arr[t_mid, :, :, 0]
+        mag_bf = np.where(np.isfinite(sl_bf.real), np.abs(sl_bf), np.nan)
+        vmin, vmax = robust_vmin_vmax(mag_bf, p_low=2.0, p_high=99.0)
+        im0 = ax0.imshow(mag_bf, origin="lower", cmap=make_cmap("viridis"), vmin=vmin, vmax=vmax, aspect="auto")
+        ax0.set_title(f"Baseline × freq |V| (Jy, t={t_mid}, pol=0, NaN=white)")
+        ax0.set_xlabel("frequency channel (CO 3–2)")
+        ax0.set_ylabel("baseline index (0–85)")
+        fig.colorbar(im0, ax=ax0, fraction=0.046, pad=0.03)
+
+        # Pick baseline with highest valid fraction and show time × freq phase fringes
+        bl_cov = np.isfinite(arr[:, :, :, 0].real).mean(axis=(0, 2))
+        bl_best = int(np.argmax(bl_cov))
+        tf_slice = arr[:, bl_best, :, 0]
+        phs_tf = np.where(np.isfinite(tf_slice.real), np.angle(tf_slice), np.nan)
+        im1 = ax1.imshow(phs_tf, origin="lower", cmap=make_cmap("twilight"), vmin=-np.pi, vmax=np.pi, aspect="auto")
+        ax1.set_title(f"Time × freq phase arg(V) (baseline={bl_best})")
+        ax1.set_xlabel("frequency channel")
+        ax1.set_ylabel("time integration (0–69)")
+        cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
+        cbar1.set_ticks([-np.pi, 0.0, np.pi])
+        cbar1.set_ticklabels(["-π", "0", "+π"])
     else:
         # Spatial complex 3D MRI (openneuro_mri_t2star_complex_3d): mid-z magnitude & phase
         z_mid = arr.shape[0] // 2
@@ -981,7 +1170,7 @@ def plot_complex(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], o
 def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     """Create a corpus-wide overview figure: sparsity (nodata + exact 0) and axis autocorrelation range."""
     # Sort by domain order matching README, then ndim, then name
-    domain_order = {"eo": 0, "sits": 1, "embeddings": 2, "microscopy": 3, "medical": 4}
+    domain_order = {"eo": 0, "sits": 1, "embeddings": 2, "microscopy": 3, "medical": 4, "astrophysics": 5}
     ordered = sorted(all_stats, key=lambda s: (domain_order.get(s["domain"], 9), s["ndim"], s["name"]))
 
     names = [f"{s['name']} ({s['ndim']}D {s['dtype']})" for s in ordered]
@@ -990,7 +1179,7 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     valid_nz = np.maximum(0.0, 100.0 - nd_pcts - z0_pcts)
 
     y = np.arange(len(ordered))
-    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.4, 8.8), sharey=True)
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.4, max(8.8, 0.25 * len(ordered) + 0.6)), sharey=True)
     fig.subplots_adjust(left=0.29, right=0.985, bottom=0.08, top=0.92, wspace=0.08)
 
     # Left: stacked composition bar (valid non-zero / exact zero / nodata)

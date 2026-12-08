@@ -24,15 +24,18 @@ import argparse
 import ast
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -476,6 +479,59 @@ def blosc_lz4_decompress(buf: bytes) -> bytes:
             raise RuntimeError(f"Blosc block {b} size mismatch: {len(blk)} != {bsize}")
         if shuffled and typesize > 1:
             blk = np.frombuffer(blk, dtype=np.uint8).reshape(typesize, bsize // typesize).T.tobytes()
+        out[b * blocksize : b * blocksize + bsize] = blk
+    return bytes(out)
+
+
+def zstd_decompress(raw: bytes) -> bytes:
+    """Decompress a Zstandard frame via stdlib (Python 3.14+), zstandard, or zstd CLI."""
+    try:
+        from compression import zstd as _py_zstd  # type: ignore[attr-defined]
+
+        return _py_zstd.decompress(raw)
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        return zstandard.ZstdDecompressor().decompress(raw, max_output_size=128 * 1024 * 1024)
+    except ImportError:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        res = subprocess.run([zstd_bin, "-d", "-q", "-c"], input=raw, capture_output=True, check=True)
+        return res.stdout
+    raise RuntimeError("Zstd decompression requires Python 3.14+, `pip install zstandard`, or `zstd` in PATH")
+
+
+def blosc_zstd_decompress(buf: bytes) -> bytes:
+    """Pure-Python Blosc1 + Zstd (+ byte-shuffle or bit-shuffle) decoder."""
+    _version, _versionlz, flags, typesize, nbytes, blocksize, _cbytes = struct.unpack_from("<BBBBIII", buf, 0)
+    if flags & 0x02:  # BLOSC_MEMCPYED
+        return buf[16 : 16 + nbytes]
+    byte_shuffled = bool(flags & 0x01)
+    bit_shuffled = bool(flags & 0x04)
+    nblocks = (nbytes + blocksize - 1) // blocksize
+    offsets = struct.unpack_from(f"<{nblocks}i", buf, 16)
+    out = bytearray(nbytes)
+    for b in range(nblocks):
+        bsize = min(blocksize, nbytes - b * blocksize)
+        pos = offsets[b]
+        (csize0,) = struct.unpack_from("<i", buf, pos)
+        blk = buf[pos + 4 : pos + 4 + csize0] if csize0 == bsize else zstd_decompress(buf[pos + 4 : pos + 4 + csize0])
+        if len(blk) != bsize:
+            raise RuntimeError(f"Blosc/Zstd block {b} size mismatch: {len(blk)} != {bsize}")
+        if byte_shuffled and typesize > 1:
+            blk = np.frombuffer(blk, dtype=np.uint8).reshape(typesize, bsize // typesize).T.tobytes()
+        elif bit_shuffled:
+            ne = bsize // typesize
+            full8 = ne & ~7
+            nbits = typesize * 8
+            pb = full8 // 8
+            planes = np.frombuffer(blk, dtype=np.uint8, count=nbits * pb).reshape(nbits, pb)
+            bits = np.unpackbits(planes, axis=1, bitorder="little")
+            packed = np.packbits(bits.T, axis=1, bitorder="little").tobytes()
+            blk = packed + blk[nbits * pb :]
         out[b * blocksize : b * blocksize + bsize] = blk
     return bytes(out)
 
@@ -1591,6 +1647,246 @@ def build_complex_mri(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
         maybe_cleanup_raw(ctx, [raw_kspace, raw_mag, raw_phase])
 
 
+ASTRO_SRC = PINNED_SOURCES["astrophysics"]
+
+
+def build_ligo_gwosc(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = ASTRO_SRC["ligo_gw150914_h1_url"]
+    raw_h5 = ctx.raw_dir / "H-H1_GWOSC_16KHZ_R1-1126259447-32.hdf5"
+    download_to_file(url, raw_h5, timeout=max(ctx.timeout, 90.0))
+    try:
+        with netCDF4.Dataset(raw_h5, "r") as ds:
+            strain = np.ma.filled(ds.groups["strain"].variables["Strain"][:], np.nan).astype("<f8", copy=False)
+        return [
+            save_sample_array(
+                ctx,
+                name="ligo_gw150914_strain_1d",
+                arr=strain,
+                axes=["time"],
+                nodata=None,
+                source_name="LIGO/Virgo GWOSC GW150914 Hanford H1 16 kHz Strain (GWTC-1 v3)",
+                source_url=url,
+                license_or_origin="CC BY 4.0 (Gravitational Wave Open Science Center)",
+                description=(
+                    f"1D 32-second 16,384 Hz LIGO Hanford gravitational-wave strain ({strain.shape[0]} float64 samples) "
+                    "around binary black hole merger GW150914: steep colored seismic noise wall, 60 Hz power harmonics, "
+                    "and suspension violin-mode spectral lines."
+                ),
+                regime_tags=["1d", "float64", "astrophysics", "gravitational_waves", "zero_crossing", "time_series"],
+            )
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, [raw_h5])
+
+
+def build_wmap_healpix(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = ASTRO_SRC["wmap_9yr_w_url"]
+    off = int(ASTRO_SRC["wmap_table_offset"])
+    npix = int(ASTRO_SRC["wmap_full_pixels"] if full else ASTRO_SRC["wmap_default_pixels"])
+    raw = http_request(
+        url,
+        headers={"Range": f"bytes={off}-{off + npix * 8 - 1}"},
+        timeout=max(ctx.timeout, 120.0),
+    )
+    tbl = np.frombuffer(raw, dtype=[("T", ">f4"), ("N_OBS", ">f4")])
+    temp_mk = np.ascontiguousarray(tbl["T"], dtype="<f4")
+    return [
+        save_sample_array(
+            ctx,
+            name="wmap_cmb_healpix_1d",
+            arr=temp_mk,
+            axes=["healpix_nested"],
+            nodata="NaN",
+            source_name="NASA LAMBDA WMAP DR5 9-Year W-Band (94 GHz) Sky Map (HEALPix r9 Nside=512 NESTED)",
+            source_url=url,
+            license_or_origin="Public Domain (NASA GSFC LAMBDA)",
+            description=(
+                f"1D HEALPix NESTED (Morton Z-order quadtree) spherical sky map ({npix} float32 pixels in mK, Nside=512): "
+                "zero-crossing Cosmic Microwave Background fluctuations plus Galactic synchrotron/dust and point sources "
+                "folded from 2D sphere neighborhoods into multiscale 1D jumps."
+            ),
+            regime_tags=["1d", "float32", "astrophysics", "cmb", "healpix_nested", "zero_crossing"],
+        )
+    ]
+
+
+def build_chime_frb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = ASTRO_SRC["chime_frb_url"]
+    raw_h5 = ctx.raw_dir / "FRB20180911A_waterfall.h5"
+    download_to_file(url, raw_h5, timeout=max(ctx.timeout, 120.0))
+    try:
+        with netCDF4.Dataset(raw_h5, "r") as ds:
+            wfall = np.ma.filled(ds.groups["frb"].variables["calibrated_wfall"][:], np.nan).astype("<f8", copy=False)
+        if not full:
+            f0, f1 = [int(v) for v in ASTRO_SRC["chime_freq_slice"]]
+            wfall = wfall[f0:f1, :]
+        return [
+            save_sample_array(
+                ctx,
+                name="chime_frb_waterfall_2d",
+                arr=wfall,
+                axes=["frequency", "time"],
+                nodata="NaN",
+                source_name="CHIME/FRB Catalog 1 FRB20180911A Calibrated Dynamic Spectrum (CANFAR DOI 10.11570/21.0007)",
+                source_url=url,
+                license_or_origin="CHIME/FRB Public Data Release (CANFAR Data Citation DOI 10.11570/21.0007)",
+                description=(
+                    f"2D radio astronomy time-frequency dynamic spectrum ({wfall.shape[0]}x{wfall.shape[1]}, float64 Jy-ms): "
+                    "~60% horizontal NaN-masked terrestrial RFI bands across 400-800 MHz, zero-mean radiometer noise, "
+                    "and a de-dispersed extragalactic Fast Radio Burst pulse."
+                ),
+                regime_tags=["2d", "float64", "astrophysics", "radio_transient", "rfi_masked", "zero_crossing"],
+            )
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, [raw_h5])
+
+
+def build_jwst(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    base = ASTRO_SRC["jwst_smacs0723_base"]
+    filters = ASTRO_SRC["jwst_smacs0723_filters"]
+    r0, r1, c0, c1 = [int(v) for v in (ASTRO_SRC["jwst_smacs0723_full_crop"] if full else ASTRO_SRC["jwst_smacs0723_crop"])]
+    nr = r1 - r0
+
+    def fetch_nircam_band(fspec: Dict[str, Any]) -> np.ndarray:
+        url = f"{base}/{fspec['file']}"
+        nx = int(fspec["naxis1"])
+        sci_off = int(fspec["sci_offset"])
+        b_start = sci_off + r0 * nx * 4
+        b_end = sci_off + r1 * nx * 4 - 1
+        raw = http_request(url, headers={"Range": f"bytes={b_start}-{b_end}"}, timeout=max(ctx.timeout, 120.0))
+        slab = np.frombuffer(raw, dtype=">f4").reshape(nr, nx)
+        return np.ascontiguousarray(slab[:, c0:c1], dtype="<f4")
+
+    ifu_url = ASTRO_SRC["jwst_ifu_url"]
+    ifu_off = int(ASTRO_SRC["jwst_ifu_sci_offset"])
+    ifu_shape = tuple(int(v) for v in ASTRO_SRC["jwst_ifu_shape"])
+    ifu_nbytes = int(np.prod(ifu_shape)) * 4
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        band_futs = [pool.submit(fetch_nircam_band, f) for f in filters]
+        ifu_fut = pool.submit(
+            http_request,
+            ifu_url,
+            headers={"Range": f"bytes={ifu_off}-{ifu_off + ifu_nbytes - 1}"},
+            timeout=max(ctx.timeout, 120.0),
+        )
+        nircam_cube = np.stack([fut.result() for fut in band_futs], axis=0)
+        ifu_cube = np.ascontiguousarray(np.frombuffer(ifu_fut.result(), dtype=">f4").reshape(ifu_shape), dtype="<f4")
+
+    return [
+        save_sample_array(
+            ctx,
+            name="jwst_smacs0723_nircam_3d",
+            arr=nircam_cube,
+            axes=["filter", "y", "x"],
+            nodata="NaN",
+            source_name="STScI MAST JWST ERO jw02736 SMACS J0723.3-7327 NIRCam L3 (F277W/F356W/F444W, AWS Open Data)",
+            source_url=f"{base}/{filters[0]['file']}",
+            license_or_origin="Public Domain (NASA / ESA / CSA / STScI MAST)",
+            description=(
+                f"3D JWST First Deep Field multi-filter NIRCam cutout ({nircam_cube.shape[0]}x{nircam_cube.shape[1]}x"
+                f"{nircam_cube.shape[2]}, float32 MJy/sr): background-limited sky noise floor punctuated by >10^5:1 "
+                "6-point diffraction-spiked stars, galaxy cluster members, and gravitationally lensed arcs."
+            ),
+            regime_tags=["3d", "float32", "astrophysics", "space_telescope", "heavy_tailed_psf"],
+        ),
+        save_sample_array(
+            ctx,
+            name="jwst_stephans_quintet_ifu_3d",
+            arr=ifu_cube,
+            axes=["wavelength", "y", "x"],
+            nodata="NaN",
+            source_name="STScI MAST JWST ERO jw02732 Stephan's Quintet MIRI MRS CH1-short IFU Cube (AWS Open Data)",
+            source_url=ifu_url,
+            license_or_origin="Public Domain (NASA / ESA / CSA / STScI MAST)",
+            description=(
+                f"3D 1,050-channel JWST MIRI Integral-Field-Unit spectral cube ({ifu_cube.shape[0]}x{ifu_cube.shape[1]}x"
+                f"{ifu_cube.shape[2]}, float32 MJy/sr): ~45% rotated IFU field-of-view NaN borders, zero-crossing sky "
+                "readout noise, and Doppler-broadened AGN emission lines in NGC 7319."
+            ),
+            regime_tags=["3d", "float32", "astrophysics", "ifu_spectral_cube", "zero_crossing"],
+        ),
+    ]
+
+
+def build_sdo_hmi(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    base = ASTRO_SRC["sdo_hmi_base"]
+    chunk_id = ASTRO_SRC["sdo_hmi_chunk"]
+    comps = ASTRO_SRC["sdo_hmi_components"]
+    cshape = tuple(int(v) for v in ASTRO_SRC["sdo_hmi_chunk_shape"])
+
+    def fetch_comp(comp: str) -> np.ndarray:
+        raw = http_request(f"{base}/{comp}/{chunk_id}", timeout=max(ctx.timeout, 90.0))
+        arr = np.frombuffer(blosc_zstd_decompress(raw), dtype="<f4").reshape(cshape)
+        if not full:
+            y0, y1, x0, x1 = [int(v) for v in ASTRO_SRC["sdo_hmi_crop"]]
+            arr = arr[:, y0:y1, x0:x1]
+        return np.ascontiguousarray(arr)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        planes = list(pool.map(fetch_comp, comps))
+    bvec = np.stack(planes, axis=1)  # (time=15, component=3, y, x)
+
+    return [
+        save_sample_array(
+            ctx,
+            name="sdo_hmi_bvec_4d",
+            arr=bvec,
+            axes=["time", "component", "y", "x"],
+            nodata=0.0,
+            source_name="NASA HelioCloud SDOML v2 SDO/HMI Photospheric Vector Magnetogram (2014 Solar Max, AWS Open Data)",
+            source_url=f"{base}/Bz/{chunk_id}",
+            license_or_origin="CC BY 4.0 / NASA SDO & FDL SDOML v2",
+            description=(
+                f"4D solar vector magnetic field time series ({bvec.shape[0]}x{bvec.shape[1]}x{bvec.shape[2]}x"
+                f"{bvec.shape[3]}, [time, Bx/By/Bz, y, x], float32 Gauss): bipolar +-2367 G active sunspot regions "
+                "on a zero-crossing quiet-Sun photosphere with circular off-limb 0.0 space."
+            ),
+            regime_tags=["4d", "float32", "astrophysics", "heliophysics", "magnetogram", "zero_crossing", "time_series"],
+        )
+    ]
+
+
+def build_alma_msv4(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = ASTRO_SRC["alma_antennae_url"]
+    prefix = ASTRO_SRC["alma_antennae_prefix"]
+    vshape = tuple(int(v) for v in ASTRO_SRC["alma_antennae_shape"])
+    raw_zip_bytes = http_request(
+        url,
+        headers={"User-Agent": "Wget/1.16 (linux-gnu)"},
+        timeout=max(ctx.timeout, 120.0),
+    )
+    with zipfile.ZipFile(io.BytesIO(raw_zip_bytes)) as zf:
+        vis_raw = zstd_decompress(zf.read(f"{prefix}/VISIBILITY/0.0.0.0"))
+        flg_raw = zstd_decompress(zf.read(f"{prefix}/FLAG/0.0.0.0"))
+    vis = np.frombuffer(vis_raw, dtype="<c8").reshape(vshape).copy()
+    flg = np.frombuffer(flg_raw, dtype=bool).reshape(vshape)
+    vis[flg] = np.complex64(np.nan + 1j * np.nan)
+    if not full:
+        f0, f1 = [int(v) for v in ASTRO_SRC["alma_antennae_freq_slice"]]
+        vis = vis[:, :, f0:f1, :]
+
+    return [
+        save_sample_array(
+            ctx,
+            name="alma_antennae_vis_4d",
+            arr=vis,
+            axes=["time", "baseline", "frequency", "polarization"],
+            nodata="NaN",
+            source_name="NRAO XRADIO MeasurementSet v4 ALMA Band 7 Antennae Galaxies CO(3-2) Visibilities (ps.zarr)",
+            source_url=url,
+            license_or_origin="ALMA / NRAO Public Test Archive (XRADIO MSv4)",
+            description=(
+                f"4D radio interferometry complex visibilities ({vis.shape[0]}x{vis.shape[1]}x{vis.shape[2]}x"
+                f"{vis.shape[3]}, [time, baseline, freq, pol], complex64): ~41% NaN-flagged antennas/RFI, "
+                "unstructured baseline pair index, dual polarization, and bright CO(3-2) line emission."
+            ),
+            regime_tags=["4d", "complex64", "astrophysics", "radio_interferometry", "msv4_zarr", "complex_valued"],
+        )
+    ]
+
+
 DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="jason3",
@@ -1865,6 +2161,105 @@ DATASET_SPECS: List[DatasetSpec] = [
         ],
         builder=build_complex_mri,
     ),
+    DatasetSpec(
+        group="ligo_gwosc",
+        domain="astrophysics",
+        description="1D 32s 16 kHz LIGO Hanford gravitational-wave strain around GW150914 (float64 colored noise + lines)",
+        source_name="LIGO/Virgo GWOSC",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=4.1,
+        recipe_inputs={"url": ASTRO_SRC["ligo_gw150914_h1_url"]},
+        outputs=[
+            {"name": "ligo_gw150914_strain_1d", "ndim": 1, "dtype": "float64"},
+        ],
+        builder=build_ligo_gwosc,
+    ),
+    DatasetSpec(
+        group="wmap_healpix",
+        domain="astrophysics",
+        description="1D WMAP 9-yr W-band CMB temperature map in NESTED HEALPix Morton Z-order (Nside=512, float32)",
+        source_name="NASA GSFC LAMBDA (WMAP DR5)",
+        license_or_origin="Public Domain",
+        approx_download_mb=8.4,
+        recipe_inputs={
+            "url": ASTRO_SRC["wmap_9yr_w_url"],
+            "offset": ASTRO_SRC["wmap_table_offset"],
+            "npix": ASTRO_SRC["wmap_default_pixels"],
+        },
+        outputs=[
+            {"name": "wmap_cmb_healpix_1d", "ndim": 1, "dtype": "float32"},
+        ],
+        builder=build_wmap_healpix,
+    ),
+    DatasetSpec(
+        group="chime_frb",
+        domain="astrophysics",
+        description="2D CHIME/FRB Catalog 1 FRB20180911A dynamic spectrum (~60% NaN RFI bands + burst pulse, float64)",
+        source_name="CHIME/FRB Open Data (CANFAR DOI 10.11570/21.0007)",
+        license_or_origin="Public Data",
+        approx_download_mb=17.1,
+        recipe_inputs={"url": ASTRO_SRC["chime_frb_url"], "freq_slice": ASTRO_SRC["chime_freq_slice"]},
+        outputs=[
+            {"name": "chime_frb_waterfall_2d", "ndim": 2, "dtype": "float64"},
+        ],
+        builder=build_chime_frb,
+    ),
+    DatasetSpec(
+        group="jwst",
+        domain="astrophysics",
+        description="3D JWST SMACS 0723 Deep Field NIRCam (3 bands, >10^5:1 PSF spikes) + 3D Stephan's Quintet MIRI IFU cube",
+        source_name="STScI MAST JWST ERO (AWS Open Data stpubdata)",
+        license_or_origin="Public Domain",
+        approx_download_mb=39.5,
+        recipe_inputs={
+            "nircam_base": ASTRO_SRC["jwst_smacs0723_base"],
+            "filters": ASTRO_SRC["jwst_smacs0723_filters"],
+            "crop": ASTRO_SRC["jwst_smacs0723_crop"],
+            "ifu_url": ASTRO_SRC["jwst_ifu_url"],
+            "ifu_offset": ASTRO_SRC["jwst_ifu_sci_offset"],
+            "ifu_shape": ASTRO_SRC["jwst_ifu_shape"],
+        },
+        outputs=[
+            {"name": "jwst_smacs0723_nircam_3d", "ndim": 3, "dtype": "float32"},
+            {"name": "jwst_stephans_quintet_ifu_3d", "ndim": 3, "dtype": "float32"},
+        ],
+        builder=build_jwst,
+    ),
+    DatasetSpec(
+        group="sdo_hmi",
+        domain="astrophysics",
+        description="4D SDO/HMI solar photospheric vector magnetogram Zarr (15x12min x Bx/By/Bz, +-2367 G + limb 0.0, float32)",
+        source_name="NASA HelioCloud SDOML v2 (AWS Open Data)",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=21.5,
+        recipe_inputs={
+            "base": ASTRO_SRC["sdo_hmi_base"],
+            "chunk": ASTRO_SRC["sdo_hmi_chunk"],
+            "components": ASTRO_SRC["sdo_hmi_components"],
+            "crop": ASTRO_SRC["sdo_hmi_crop"],
+        },
+        outputs=[
+            {"name": "sdo_hmi_bvec_4d", "ndim": 4, "dtype": "float32"},
+        ],
+        builder=build_sdo_hmi,
+    ),
+    DatasetSpec(
+        group="alma_msv4",
+        domain="astrophysics",
+        description="4D NRAO XRADIO MSv4 ALMA Band 7 Antennae CO(3-2) visibilities ([time, baseline, freq, pol], complex64)",
+        source_name="NRAO XRADIO Public Archive (ALMA MSv4 Zarr)",
+        license_or_origin="Public Data",
+        approx_download_mb=9.4,
+        recipe_inputs={
+            "url": ASTRO_SRC["alma_antennae_url"],
+            "prefix": ASTRO_SRC["alma_antennae_prefix"],
+            "freq_slice": ASTRO_SRC["alma_antennae_freq_slice"],
+        },
+        outputs=[
+            {"name": "alma_antennae_vis_4d", "ndim": 4, "dtype": "complex64"},
+        ],
+        builder=build_alma_msv4,
+    ),
 ]
 
 
@@ -1998,7 +2393,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--domain",
         nargs="+",
-        choices=["eo", "sits", "embeddings", "microscopy", "medical"],
+        choices=["eo", "sits", "embeddings", "microscopy", "medical", "astrophysics"],
         help="Select only dataset groups in the specified domain(s).",
     )
     parser.add_argument(

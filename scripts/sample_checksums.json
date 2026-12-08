@@ -2,6 +2,18 @@
   "schema_version": 1,
   "description": "Expected SHA-256 checksums for default-mode sample arrays produced by scripts/download_samples.py. `data_sha256` hashes raw little-endian C-contiguous array bytes (source- and container-agnostic); `npy_sha256` hashes the saved .npy file.",
   "arrays": {
+    "alma_antennae_vis_4d": {
+      "group": "alma_msv4",
+      "shape": [
+        70,
+        86,
+        96,
+        2
+      ],
+      "dtype": "complex64",
+      "data_sha256": "67300cdb2344c8e322a2cbba78db8a52d1825881bb21ceec523fe4932c43dde5",
+      "npy_sha256": "788754a2b382cf82c0cc57bcbdbb4340f312b5715ad33afae6beae34eb496a21"
+    },
     "aviris_cuprite_3d": {
       "group": "aviris_cuprite",
       "shape": [
@@ -24,6 +36,16 @@
       "dtype": "uint16",
       "data_sha256": "27ba90d611f7b5d310aae612fd83fe40ba89cd53834356b0b9f98a790aa7eccc",
       "npy_sha256": "0a2da8111e842d125d163ad227e421bc85a73dfdefe9945b62ce1b4452b30833"
+    },
+    "chime_frb_waterfall_2d": {
+      "group": "chime_frb",
+      "shape": [
+        8192,
+        96
+      ],
+      "dtype": "float64",
+      "data_sha256": "08d9c72283576864520d89adede5b97ef31557eaa26ded104724d6856e0c2ffe",
+      "npy_sha256": "0d80f2f53678dc2899915785531a13a1fca4b364e86d1520138b171a3936bf9d"
     },
     "cloudnet_lidar_beta_2d": {
       "group": "cloudnet",
@@ -213,6 +235,37 @@
       "data_sha256": "1f2f49bac27b907aaf5cbe2dc12f432695223b0b062a9c88143ebd69d55cfd9d",
       "npy_sha256": "883354dce50f51d3654afbc11c461686396b8e6fb92ffad266fbfaaf89ff1f7c"
     },
+    "jwst_smacs0723_nircam_3d": {
+      "group": "jwst",
+      "shape": [
+        3,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "data_sha256": "dfbb559121bbffb7e8dbf298345f7ceb464d06b8912524228a8010248ba50ae4",
+      "npy_sha256": "36f43ba671fbcba16d55913928899868d0c1101ba52b1e83431b671f2aa5ce2e"
+    },
+    "jwst_stephans_quintet_ifu_3d": {
+      "group": "jwst",
+      "shape": [
+        1050,
+        43,
+        47
+      ],
+      "dtype": "float32",
+      "data_sha256": "0cebb4c724ccca95ffd5a5e6b06554b38339b20b1e6246e3993106585555d59f",
+      "npy_sha256": "8d3dec5c1c14ed2a85b5a7eecf9c280147b6a26a6af277ca57d436cb44de2b00"
+    },
+    "ligo_gw150914_strain_1d": {
+      "group": "ligo_gwosc",
+      "shape": [
+        524288
+      ],
+      "dtype": "float64",
+      "data_sha256": "358a495bf397359b033af3d3702cdd7672ce8e4812d6ae7577b96571ee92aeb7",
+      "npy_sha256": "dcf48a83eec2115c92da063c22828a633407bdf2410724826adb176e7c5b982f"
+    },
     "mri_kspace_complex_3d": {
       "group": "complex_mri",
       "shape": [
@@ -268,6 +321,18 @@
       "dtype": "complex64",
       "data_sha256": "ea2c44ddb2775f690dec253ddba508fbfb6e7c2141787f17bf147252ba544362",
       "npy_sha256": "fe47418658237343c3644abb6bc4f27dcda8af289d0aa7500564e0d50882a98e"
+    },
+    "sdo_hmi_bvec_4d": {
+      "group": "sdo_hmi",
+      "shape": [
+        15,
+        3,
+        256,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "36c5935b9c57be5630aec00ce14fc8c4df709262be8c58c442d2a36eef6e983e",
+      "npy_sha256": "6f4e6d157bffc281e92cf47d096d086242934b4b8ea9478b457c21a8a7884bfd"
     },
     "sentinel1_rtc_4d": {
       "group": "sentinel1_rtc",
@@ -369,6 +434,15 @@
       "dtype": "float32",
       "data_sha256": "2835ab8aaab3406c63dc40a55a620e13a095d2d4e35bbb53a409ec73a1ab4169",
       "npy_sha256": "170768befc2a955cf66c2aeafad51f24fdde4f985f49067a8c4261c5f8c32b4d"
+    },
+    "wmap_cmb_healpix_1d": {
+      "group": "wmap_healpix",
+      "shape": [
+        1048576
+      ],
+      "dtype": "float32",
+      "data_sha256": "7ae44da75f82291c9b2dea3226d9c9d4c55a1ae67da6ecb192de06b03bc05cef",
+      "npy_sha256": "62ebb739ea713bd2aca60b1d348466a209e0dd22bb0cfd58a8eeac2d2de5c816"
     }
   }
 }

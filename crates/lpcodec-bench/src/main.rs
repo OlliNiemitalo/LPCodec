@@ -76,6 +76,7 @@ struct LoadedDataset {
 fn load_datasets(
     data_dir: &Path,
     only: &[String],
+    domains: &[String],
     ndims: &[usize],
     want_complex: bool,
 ) -> Result<Vec<LoadedDataset>, String> {
@@ -88,6 +89,9 @@ fn load_datasets(
     let mut out = Vec::new();
     for entry in manifest.datasets {
         if !only.is_empty() && !only.iter().any(|f| entry.name.contains(f)) {
+            continue;
+        }
+        if !domains.is_empty() && !domains.iter().any(|d| entry.domain.eq_ignore_ascii_case(d)) {
             continue;
         }
         if !ndims.is_empty() && !ndims.contains(&entry.ndim) {
@@ -2385,6 +2389,37 @@ fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::Tolerance, l
             Tolerance::from_noise_sigma(0.1, 0.5),
             Tolerance::from_noise_sigma(0.1, 1.0),
         ),
+        // Astrophysics observatories (in-file ERR / radiometer / Zeeman / shot noise)
+        "ligo_gw150914_strain_1d" => (
+            "Add(1.4e-22)",
+            Tolerance::from_noise_sigma(1.4e-22, 0.5),
+            Tolerance::from_noise_sigma(1.4e-22, 1.0),
+        ),
+        "wmap_cmb_healpix_1d" => (
+            "Add(.061mK)",
+            Tolerance::from_noise_sigma(0.061, 0.5),
+            Tolerance::from_noise_sigma(0.061, 1.0),
+        ),
+        "chime_frb_waterfall_2d" => (
+            "Add(10.4Jyms)",
+            Tolerance::from_noise_sigma(10.4, 0.5),
+            Tolerance::from_noise_sigma(10.4, 1.0),
+        ),
+        "jwst_smacs0723_nircam_3d" => (
+            "Add(.002MJy)",
+            Tolerance::from_noise_sigma(0.0020, 0.5),
+            Tolerance::from_noise_sigma(0.0020, 1.0),
+        ),
+        "jwst_stephans_quintet_ifu_3d" => (
+            "Add(12.2MJy)",
+            Tolerance::from_noise_sigma(12.2, 0.5),
+            Tolerance::from_noise_sigma(12.2, 1.0),
+        ),
+        "sdo_hmi_bvec_4d" => (
+            "Add(10.0G)",
+            Tolerance::from_noise_sigma(10.0, 0.5),
+            Tolerance::from_noise_sigma(10.0, 1.0),
+        ),
         // Multiplicative / constant-dB floats (lidar backscatter, SAR speckle, positive scales)
         "cloudnet_lidar_beta_2d" => (
             "Rel(0.5dB)",
@@ -2406,8 +2441,11 @@ fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::Tolerance, l
 }
 
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
+    let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     println!(
-        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodecD, 30 datasets, 162.5 MB) ==="
+        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodecD, {} datasets, {:.1} MB) ===",
+        datasets.len(),
+        raw_mb_hdr
     );
     println!(
         "Every element verified: exact nodata/NaN/Inf + strict |x_hat - x| <= bound\n"
@@ -2547,31 +2585,35 @@ fn split_complex_planes(raw: &[u8], comp_bw: usize) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn estimate_component_noise_sigma(plane: &[u8], dtype: Dtype, shape: &[usize]) -> f64 {
-    // Estimate high-frequency noise floor via MAD of 2nd-order finite differences along last axis
+    // Estimate high-frequency noise floor via MAD of 2nd-order finite differences along the
+    // trailing axis of length >= 3 (e.g., `frequency` when a trailing `polarization` axis has len 2),
     // divided by sqrt(6) * 0.67448975 (standard Donoho-Johnstone / 2nd-diff noise estimator).
     let bw = dtype.byte_width();
-    let n_last = *shape.last().unwrap_or(&0);
-    if n_last < 3 {
+    let Some(ax) = shape.iter().rposition(|&d| d >= 3) else {
         return 0.0;
-    }
-    let n_total = plane.len() / bw;
-    let n_fibers = n_total / n_last;
+    };
+    let n_ax = shape[ax];
+    let inner: usize = shape[ax + 1..].iter().product::<usize>().max(1);
+    let outer: usize = shape[..ax].iter().product::<usize>().max(1);
+    let n_fibers = outer * inner;
     let mut d2_abs: Vec<f64> = Vec::new();
     let stride_f = (n_fibers / 2048).max(1);
+    let read_f = |idx: usize| -> f64 {
+        let off = idx * bw;
+        match dtype {
+            Dtype::F32 => f32::from_le_bytes(plane[off..off + 4].try_into().unwrap()) as f64,
+            Dtype::F64 => f64::from_le_bytes(plane[off..off + 8].try_into().unwrap()),
+            _ => 0.0,
+        }
+    };
     for f in (0..n_fibers).step_by(stride_f) {
-        let base = f * n_last;
-        for j in 0..(n_last - 2) {
-            let read_f = |idx: usize| -> f64 {
-                let off = idx * bw;
-                match dtype {
-                    Dtype::F32 => f32::from_le_bytes(plane[off..off + 4].try_into().unwrap()) as f64,
-                    Dtype::F64 => f64::from_le_bytes(plane[off..off + 8].try_into().unwrap()),
-                    _ => 0.0,
-                }
-            };
-            let a = read_f(base + j);
-            let b = read_f(base + j + 1);
-            let c = read_f(base + j + 2);
+        let o = f / inner;
+        let r = f % inner;
+        let base = o * (n_ax * inner) + r;
+        for j in 0..(n_ax - 2) {
+            let a = read_f(base + j * inner);
+            let b = read_f(base + (j + 1) * inner);
+            let c = read_f(base + (j + 2) * inner);
             if a.is_finite() && b.is_finite() && c.is_finite() && (a != 0.0 || b != 0.0 || c != 0.0) {
                 d2_abs.push((c - 2.0 * b + a).abs());
             }
@@ -2977,9 +3019,10 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         pr_afmp_ds += ds_afmp;
     }
     println!("{}", "-".repeat(164));
+    let tot_mib_lbl = format!("WEIGHTED TOTAL ({:.2} MiB)", pr_raw as f64 / (1024.0 * 1024.0));
     println!(
         "{:30} | {:>6.3}x {:>6.3}x {:>6.3}x | {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x {:>6.3}x | {:>8} {:>5.1}/{:<6.1}",
-        "WEIGHTED TOTAL (28.00 MiB)",
+        tot_mib_lbl,
         ratio(pr_raw, pr_pco_i),
         ratio(pr_raw, pr_pco_s),
         ratio(pr_raw, pr_lpcd),
@@ -2995,8 +3038,11 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
 }
 
 fn run_signmag_corpus_ablation(datasets: &[LoadedDataset]) {
+    let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     println!(
-        "\n=== 30-DATASET CORPUS SIGN-MAG PROTOTYPE ABLATION (162.5 MB, bit-exact verified) ==="
+        "\n=== {}-DATASET CORPUS SIGN-MAG PROTOTYPE ABLATION ({:.1} MB, bit-exact verified) ===",
+        datasets.len(),
+        raw_mb_hdr
     );
     println!(
         "{:32} {:7} {:>7} | {:>8} {:>8} {:>8} {:>8} | {:>9}",
@@ -3130,6 +3176,7 @@ fn main() {
     let mut data_dir = PathBuf::from("tmp/sample_data");
     let mut mode = String::from("all");
     let mut only: Vec<String> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
     let mut ndims: Vec<usize> = Vec::new();
 
     let mut i = 0;
@@ -3147,6 +3194,10 @@ fn main() {
                 i += 1;
                 only.extend(args[i].split(',').map(|s| s.to_string()));
             }
+            "--domain" => {
+                i += 1;
+                domains.extend(args[i].split(',').map(|s| s.to_string()));
+            }
             "--ndim" => {
                 i += 1;
                 for s in args[i].split(',') {
@@ -3157,7 +3208,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcodec-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers] [--only substr,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcodec-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|complex|signmag] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -3170,7 +3221,7 @@ fn main() {
     }
 
     let want_complex = mode == "complex";
-    let datasets = load_datasets(&data_dir, &only, &ndims, want_complex).unwrap_or_else(|e| {
+    let datasets = load_datasets(&data_dir, &only, &domains, &ndims, want_complex).unwrap_or_else(|e| {
         eprintln!("Error loading datasets: {e}");
         std::process::exit(1);
     });

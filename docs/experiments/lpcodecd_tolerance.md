@@ -87,3 +87,26 @@ Every single element of all 30 decoded arrays is verified in `--mode tolerance` 
    - Accounting for `ulp(max_abs_x)` when selecting `scale_bits` (`scale + ulp(max_abs_x) <= 2 * max_error`) eliminated `6,098` midpoint misses on `noaa_ssh_sla_3d` (`10.00x -> 18.45x` at `0.5σ`, `14.84x -> 23.64x` at `1.0σ`) and `82` misses across five `float32` datasets.
 4. **Empirical RMSE matches uniform quantization theory ($\Delta / \sqrt{12} \approx 0.144\sigma$ at `0.5σ`):**
    - E.g. `jason3_range_ocean_1d` (`550 / 3829 = 0.144`), `cris_fs_swir_4d` (`1.21e-3 / 0.0084 = 0.144`), `noaa_ssh_sla_3d` (`1.16e-3 / 0.008 = 0.145`), `wb2_ifs_ens_5d` (`0.0144 / 0.1 = 0.144`), confirming minimal ~`1%` RMS noise inflation at `2.03×` total size reduction.
+
+---
+
+## 5. Addendum: Astrophysics Modality Expansion (`--domain astrophysics` & Full 36-Dataset Corpus, `200.6 MB`)
+
+Expanding the scalar corpus with 6 native observatory datasets (`38.1 MB`) across gravitational waves (`LIGO`), spherical `NESTED` HEALPix CMB (`WMAP`), RFI-masked radio dynamic spectra (`CHIME/FRB`), multi-filter space-telescope sky+PSF imaging and IFU spectroscopy (`JWST`), and solar photospheric vector magnetograms (`SDO/HMI` Zarr):
+
+### 5.1 Lossless & `fpack`-Style Physical Noise-Floor Tolerance on Astrophysics (`38.1 MB`)
+
+| Dataset | Dtype | Primary-Source Noise $\sigma$ | `Zstd3` | `BShf+Z` | `Pco8` | **`LPCodecD` Lossless** | **`0.5σ` (`q=2`)** | **`1.0σ` (`q=1`)** | `BR(7)` | `0.5σ` RMSE |
+| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ligo_gw150914_strain_1d` | `float64` | `1.4e-22` (30–300 Hz bucket ASD) | 1.04x | 1.18x | **1.21x** | **1.21x** | **6.35x** | **7.05x** | 8.34x | `2.02e-23` |
+| `wmap_cmb_healpix_1d` | `float32` | `0.061 mK` ($\sigma_0 / \sqrt{N_{\text{obs}}}$) | 1.08x | 1.18x | **1.21x** | **1.21x** | **9.05x** | **12.25x** | 3.07x | `8.81e-3` |
+| `chime_frb_waterfall_2d` | `float64` | `10.4 Jy·ms` (off-pulse radiometer) | 2.42x | **2.64x** | 2.61x | 2.61x | **42.92x** | **59.97x** | 13.04x | `1.49e0` |
+| `jwst_smacs0723_nircam_3d` | `float32` | `0.0020 MJy/sr` (in-file `ERR`) | 1.17x | 1.43x | 1.58x | **1.59x** | **7.20x** | **8.91x** | 7.75x | `2.88e-4` |
+| `jwst_stephans_quintet_ifu_3d` | `float32` | `12.2 MJy/sr` (in-file `ERR`) | 1.90x | 1.95x | 2.03x | **2.19x** | **17.50x** | **22.55x** | 5.51x | `1.76e0` |
+| `sdo_hmi_bvec_4d` | `float32` | `10.0 G` (HMI Zeeman photon floor) | 1.25x | 1.33x | 1.34x | **1.39x** | **7.43x** | **9.11x** | 3.41x | `1.44e0` |
+| **Astrophysics Total (`38.1 MB`)** | | **Weighted / Geomean** | 1.41x / 1.40x | 1.53x / 1.55x | 1.57x / 1.59x | **`1.61x` / `1.63x`** | **`10.08x` / `11.50x`** | **`12.43x` / `14.55x`** | — | — |
+| **All 36 Scalar Datasets (`200.6 MB`)** | | **Weighted / Geomean** | 1.49x / 1.77x | 1.71x / 1.99x | 1.84x / 2.20x | **`2.09x` / `2.59x`** | **`5.10x` / `6.99x`** | **`6.44x` / `8.55x`** | — | — |
+
+- **Zero-tuning generalization:** Without changing a single parameter or heuristic of `LPCodecD`, `SignSplitCenteredMag` automatically lifted zero-crossing astrophysics arrays over `TotalOrderTzSqueeze` (`wmap_cmb_healpix_1d` `1.12x -> 1.21x`, `sdo_hmi_bvec_4d` `1.28x -> 1.39x`, `chime_frb_waterfall_2d` `2.50x -> 2.61x`), beating `Pcodec-8` (`1.61x vs 1.57x` weighted) at `193.2 MB/s` single-threaded decode.
+- **Connection to astronomical `fpack` quantization (Pence et al., PASP 2009/2010):** On zero-crossing sky-background / magnetogram / IFU / CMB arrays (`wmap`, `chime_frb`, `jwst_stephans_quintet_ifu_3d`, `sdo_hmi_bvec_4d`), `Tolerance::Absolute` at `0.5σ` (`q = 2` in `fpack` notation, adding only `+1%` to sky RMS noise while preserving $>10^5:1$ star cores) compresses **`2.2×` to `3.3×` smaller than `BitRound(7)`** (`10.08x` weighted = `6.27×` smaller than lossless!).
+

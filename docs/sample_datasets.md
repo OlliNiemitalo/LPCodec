@@ -1,6 +1,6 @@
-# LPCodec Evaluation Corpus: Visual Tour of the 33 Sample Datasets
+# LPCodec Evaluation Corpus: Visual Tour of the 40 Sample Datasets
 
-This document provides a visual reference for every array in LPCodec's 1D–5D evaluation corpus (33 arrays — 30 real-valued and 3 complex-valued SAR/MRI arrays — ~183 MB uncompressed, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
+This document provides a visual reference for every array in LPCodec's 1D–5D evaluation corpus (40 arrays — 36 real-valued and 4 complex-valued SAR/MRI/ALMA arrays — ~228 MB uncompressed across 6 scientific domains, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
 
 Each figure is designed so readers can directly inspect the underlying data geometry — spatial/spectral/temporal structure, `nodata`/`NaN` masks, exact-zero sparsity, trends, cycles, outliers, and directional correlation — without artificial highlighting:
 
@@ -55,6 +55,13 @@ uv run --with matplotlib --with numpy python3 scripts/visualize_samples.py
 | **Medical** | 3D | [`openneuro_mri_t1w_3d`](#openneuro_mri_t1w_3d) | `128 × 160 × 160` | `int16` | 6.25 MB | 12.2% | 0.0% | `z=0.94, y=0.94, x=0.96` |
 | **Medical** | 3D | [`openneuro_mri_t2star_complex_3d`](#openneuro_mri_t2star_complex_3d) | `28 × 256 × 256` | `complex64` | 14.00 MB | 0.0% | 6.0% | `z: |ρ_C|=0.82 (+4°); y: |ρ_C|=0.98 (-1°); x: |ρ_C|=0.98 (-0°)` |
 | **Medical** | 4D | [`openneuro_fmri_bold_4d`](#openneuro_fmri_bold_4d) | `121 × 32 × 48 × 40` | `int16` | 14.18 MB | 2.5% | 0.0% | `time=1.00, z=0.96, y=0.97, x=0.96` |
+| **Astrophysics** | 1D | [`ligo_gw150914_strain_1d`](#ligo_gw150914_strain_1d) | `524288` | `float64` | 4.00 MB | 0.0% | 0.0% | `time=1.00` |
+| **Astrophysics** | 1D | [`wmap_cmb_healpix_1d`](#wmap_cmb_healpix_1d) | `1048576` | `float32` | 4.00 MB | 0.0% | 0.0% | `healpix_nested=0.69` |
+| **Astrophysics** | 2D | [`chime_frb_waterfall_2d`](#chime_frb_waterfall_2d) | `8192 × 96` | `float64` | 6.00 MB | 55.4% | 0.1% | `frequency=-0.00, time=0.00` |
+| **Astrophysics** | 3D | [`jwst_smacs0723_nircam_3d`](#jwst_smacs0723_nircam_3d) | `3 × 512 × 512` | `float32` | 3.00 MB | 0.0% | 0.0% | `filter=0.90, y=0.90, x=0.92` |
+| **Astrophysics** | 3D | [`jwst_stephans_quintet_ifu_3d`](#jwst_stephans_quintet_ifu_3d) | `1050 × 43 × 47` | `float32` | 8.09 MB | 44.8% | 0.0% | `wavelength=1.00, y=0.80, x=0.74` |
+| **Astrophysics** | 4D | [`alma_antennae_vis_4d`](#alma_antennae_vis_4d) | `70 × 86 × 96 × 2` | `complex64` | 8.82 MB | 34.9% | 0.0% | `time: |ρ_C|=0.54, |z|=0.80; baseline: |ρ_C|=0.55; freq: |ρ_C|=0.41; pol: |ρ_C|=0.54` |
+| **Astrophysics** | 4D | [`sdo_hmi_bvec_4d`](#sdo_hmi_bvec_4d) | `15 × 3 × 256 × 256` | `float32` | 11.25 MB | 14.3% | 0.0% | `time=0.33, component=-0.10, y=0.22, x=0.22` |
 
 ---
 
@@ -357,4 +364,65 @@ Raw multi-coil scanner k-space in native `complex128` centered on the $k=0$ DC p
 ![openneuro_mri_t2star_complex_3d](images/samples/openneuro_mri_t2star_complex_3d.png)
 
 Spatial-domain 7-Tesla high-resolution complex brain MRI combining native magnitude and phase images. Unlike raw k-space or SAR SLC, both real and imaginary components are smooth across cortical and vascular anatomy ($\rho_{y,x} \approx 0.98$, $\rho_z \approx 0.82$, negligible inter-voxel phase offset $\theta \in [-1^\circ, +4^\circ]$), punctuated by smooth $2\pi$ magnetic-susceptibility phase wraps and `6.0%` exact `0+0j` air background outside the skull.
+
+---
+
+## 6. Astrophysics & Radio / Solar Astronomy (1D–4D)
+
+#### `ligo_gw150914_strain_1d`
+- **Array**: `1D (524288)` `[time]`, `float64` (4.00 MB), no `nodata`.
+- **Source**: LIGO/Virgo GWOSC `GW150914` Hanford `H1` 16,384 Hz Strain (`GWTC-1 v3`, CC BY 4.0).
+
+![ligo_gw150914_strain_1d](images/samples/ligo_gw150914_strain_1d.png)
+
+32-second 16,384 Hz gravitational-wave strain time series centered on the first binary black hole detection `GW150914`. Although sample-to-sample correlation is $\rho = 0.996$ (dominated by the steep $f^{-4}$ low-frequency seismic wall below 20 Hz), the amplitude spectral density spans $>4$ orders of magnitude with narrow 60 Hz power harmonics, ~500 Hz suspension violin-mode spectral lines, and high-frequency quantum shot noise around zero (`±7.9e-19`).
+
+#### `wmap_cmb_healpix_1d`
+- **Array**: `1D (1048576)` `[healpix_nested]`, `float32` (4.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: NASA GSFC LAMBDA WMAP DR5 9-Year W-Band (`94 GHz`) Sky Map (`Nside=512`, `NESTED`, Public Domain).
+
+![wmap_cmb_healpix_1d](images/samples/wmap_cmb_healpix_1d.png)
+
+Spherical Cosmic Microwave Background thermodynamic temperature map (`mK`) stored in **1D `NESTED` HEALPix** (Morton Z-order quadtree indexing, the native pixel ordering of `HATS` and `healpy` Zarr catalogs). Folding the 2D sphere along a Z-order curve yields multiscale 1D jumps ($\rho = 0.69$) across zero-crossing CMB anisotropies (`-0.22..+0.28 mK`, 41% negative) plus bright Galactic foreground radio point sources (`+11.3 mK`).
+
+#### `chime_frb_waterfall_2d`
+- **Array**: `2D (8192 × 96)` `[frequency, time]`, `float64` (6.00 MB), `nodata=NaN` (55.4% missing).
+- **Source**: CHIME/FRB Catalog 1 `FRB20180911A` Calibrated Dynamic Spectrum (CANFAR DOI `10.11570/21.0007`).
+
+![chime_frb_waterfall_2d](images/samples/chime_frb_waterfall_2d.png)
+
+De-dispersed radio time-frequency waterfall across the central 500–700 MHz band (`8,192` narrow channels × `96` 0.983 ms bins). Terrestrial TV/LTE Radio Frequency Interference (RFI) excises `55.4%` of the array in contiguous horizontal `NaN` channel stripes, while unflagged channels carry zero-mean radiometer noise ($\rho \approx 0.00$, 50% zero-crossings) punctuated by a sharp single-bin extragalactic Fast Radio Burst at `t=42`.
+
+#### `jwst_smacs0723_nircam_3d`
+- **Array**: `3D (3 × 512 × 512)` `[filter, y, x]`, `float32` (3.00 MB), `nodata=NaN` (0.0% missing).
+- **Source**: STScI MAST JWST Early Release Observations `jw02736` SMACS J0723.3-7327 NIRCam (`F277W`, `F356W`, `F444W`, AWS Open Data, Public Domain).
+
+![jwst_smacs0723_nircam_3d](images/samples/jwst_smacs0723_nircam_3d.png)
+
+Co-registered 3-filter long-wavelength NIRCam cutout of the **JWST First Deep Field** galaxy cluster SMACS 0723 (`MJy/sr`). Over 85% of pixels sit on a low-variance zodiacal sky-background noise floor (`~0.12–0.25 MJy/sr`, $\sigma_{\text{sky}} \approx 0.002\text{ MJy/sr}$), punctuated by gravitationally lensed galaxy arcs and $>1.7\times 10^5 \sigma_{\text{sky}}$ foreground stars (`373.7 MJy/sr`) with 6-point diffraction spikes — the canonical astronomical regime for both heavy-tailed lossless coding and `fpack`-style sky-$\sigma$ quantization.
+
+#### `jwst_stephans_quintet_ifu_3d`
+- **Array**: `3D (1050 × 43 × 47)` `[wavelength, y, x]`, `float32` (8.09 MB), `nodata=NaN` (44.8% missing).
+- **Source**: STScI MAST JWST ERO `jw02732` Stephan's Quintet MIRI MRS CH1-short IFU Spectral Cube (AWS Open Data, Public Domain).
+
+![jwst_stephans_quintet_ifu_3d](images/samples/jwst_stephans_quintet_ifu_3d.png)
+
+1,050-channel Mid-Infrared Instrument Integral-Field-Unit (IFU) spectral cube centered on the Seyfert 2 active galactic nucleus of NGC 7319 in Stephan's Quintet. The rotated rectangular IFU sky footprint leaves `44.8%` `NaN` border voxels, while valid spaxels combine strong spectral continuity ($\rho_\lambda = 1.00$), Doppler-broadened emission lines peaking at `5,399 MJy/sr` in the AGN core, and zero-crossing background noise (`p5 = -28.5 MJy/sr`, `median_err = 12.2 MJy/sr`) in outer halo spaxels.
+
+#### `sdo_hmi_bvec_4d`
+- **Array**: `4D (15 × 3 × 256 × 256)` `[time, component, y, x]`, `float32` (11.25 MB), `nodata=0.0` (14.3% off-limb space).
+- **Source**: NASA HelioCloud `SDOML v2` SDO/HMI Photospheric Vector Magnetogram (`2014` Solar Cycle 24 Maximum, AWS Open Data, CC BY 4.0).
+
+![sdo_hmi_bvec_4d](images/samples/sdo_hmi_bvec_4d.png)
+
+3-hour (`15 × 12-min` cadence) 3-component solar photospheric magnetic field cube (`[Bx, By, Bz]` in Gauss) spanning an active bipolar sunspot group (`-2,367` to `+1,743 G`) and the eastern solar limb (`14.3%` circular `0.0` off-disk space). Quiet-Sun granulation crosses `0.0 G` every few pixels ($\rho_{y,x} \approx 0.22$, $\rho_t = 0.33$), while the three vector components are weakly negatively correlated ($\rho_{\text{comp}} = -0.10$).
+
+#### `alma_antennae_vis_4d`
+- **Array**: `4D (70 × 86 × 96 × 2)` `[time, baseline, frequency, polarization]`, `complex64` (8.82 MB), `nodata=NaN` (34.9% missing).
+- **Source**: NRAO `XRADIO` MeasurementSet v4 (`ps.zarr`) ALMA Band 7 CO(3–2) Visibilities of the Antennae Galaxies (`NGC 4038/4039`).
+
+![alma_antennae_vis_4d](images/samples/alma_antennae_vis_4d.png)
+
+Four-dimensional radio interferometry visibility tensor from NRAO's `XRADIO` Zarr v2/v3 MeasurementSet v4 test archive, combining `70` time integrations, `86` antenna-pair baselines, `96` spectral channels across the bright CO(3–2) emission line (peaking at channel 47), and dual linear polarizations (`[XX, YY]`), with `34.9%` `NaN`-flagged shadowed/offline baselines. Magnitude correlation is strong across `time`, `baseline`, and `polarization` ($\rho_{|z|} \approx 0.81$), making this our first **4D and `NaN`-masked complex dataset**.
+
 

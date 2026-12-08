@@ -472,5 +472,34 @@
     "openneuro_t2star_mag_url": "https://s3.amazonaws.com/openneuro.org/ds003990/sub-01/ses-01/anat/sub-01_ses-01_part-mag_T2starw.nii.gz",
     "openneuro_t2star_phase_url": "https://s3.amazonaws.com/openneuro.org/ds003990/sub-01/ses-01/anat/sub-01_ses-01_part-phase_T2starw.nii.gz",
     "t2star_crop": [80, 336, 128, 384]
+  },
+  "astrophysics": {
+    "ligo_gw150914_h1_url": "https://gwosc.org/eventapi/json/GWTC-1-confident/GW150914/v3/H-H1_GWOSC_16KHZ_R1-1126259447-32.hdf5",
+    "wmap_9yr_w_url": "https://lambda.gsfc.nasa.gov/data/map/dr5/skymaps/9yr/raw/wmap_band_imap_r9_9yr_W_v5.fits",
+    "wmap_table_offset": 5760,
+    "wmap_default_pixels": 1048576,
+    "wmap_full_pixels": 3145728,
+    "chime_frb_url": "https://www.canfar.net/storage/vault/file/AstroDataCitationDOI/CISTI.CANFAR/21.0007/data/waterfalls/data/FRB20180911A_waterfall.h5",
+    "chime_freq_slice": [4096, 12288],
+    "jwst_smacs0723_base": "https://stpubdata.s3.amazonaws.com/jwst/public/jw02736/L3/t/o001",
+    "jwst_smacs0723_filters": [
+      {"name": "f277w", "file": "jw02736-o001_t001_nircam_clear-f277w_i2d.fits", "sci_offset": 31680, "naxis1": 5062, "naxis2": 2301},
+      {"name": "f356w", "file": "jw02736-o001_t001_nircam_clear-f356w_i2d.fits", "sci_offset": 31680, "naxis1": 5062, "naxis2": 2301},
+      {"name": "f444w", "file": "jw02736-o001_t001_nircam_clear-f444w_i2d.fits", "sci_offset": 31680, "naxis1": 5061, "naxis2": 2301}
+    ],
+    "jwst_smacs0723_crop": [900, 1412, 3584, 4096],
+    "jwst_smacs0723_full_crop": [644, 1668, 3328, 4352],
+    "jwst_ifu_url": "https://stpubdata.s3.amazonaws.com/jwst/public/jw02732/L3/t/c1001/jw02732-c1001_t004_miri_ch1-short_s3d.fits",
+    "jwst_ifu_sci_offset": 34560,
+    "jwst_ifu_shape": [1050, 43, 47],
+    "sdo_hmi_base": "https://gov-nasa-hdrl-data1.s3.amazonaws.com/contrib/fdl-sdoml/fdl-sdoml-v2/sdomlv2_hmi.zarr/2014",
+    "sdo_hmi_chunk": "150.0.0",
+    "sdo_hmi_components": ["Bx", "By", "Bz"],
+    "sdo_hmi_chunk_shape": [15, 512, 512],
+    "sdo_hmi_crop": [96, 352, 224, 480],
+    "alma_antennae_url": "https://downloadnrao.org/radps/measurement_set/Antennae_fld1_casa_lsrk.ps.zarr.zip",
+    "alma_antennae_prefix": "Antennae_fld1_casa_lsrk.ps.zarr/Antennae_fld1_casa_lsrk_0",
+    "alma_antennae_shape": [70, 86, 166, 2],
+    "alma_antennae_freq_slice": [35, 131]
   }
 }
