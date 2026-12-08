@@ -110,27 +110,26 @@ pub struct EncodeStats {
     pub mode_lp: usize,
 }
 
-} // verus!
-
 impl EncodeConfig {
-    pub fn with_effort(effort: Effort) -> Self {
+    pub fn with_effort(effort: Effort) -> (res: Self)
+        ensures
+            res.nodata == NodataValue::None,
+            res.subchunk_shape.is_none(),
+            res.tolerance == Tolerance::Lossless,
+            res.order_strategy == (match effort {
+                Effort::Fast => OrderStrategy::GreedyCorr,
+                Effort::Default => OrderStrategy::GreedyForward,
+                Effort::Best => OrderStrategy::Exhaustive,
+            }),
+    {
         let order_strategy = match effort {
             Effort::Fast => OrderStrategy::GreedyCorr,
             Effort::Default => OrderStrategy::GreedyForward,
             Effort::Best => OrderStrategy::Exhaustive,
         };
         Self {
-            order_strategy,
-            ..Self::default()
-        }
-    }
-}
-
-impl Default for EncodeConfig {
-    fn default() -> Self {
-        Self {
             nodata: NodataValue::None,
-            order_strategy: OrderStrategy::GreedyForward,
+            order_strategy,
             subchunk_shape: None,
             subchunk_target_elems: 16384,
             order_sample_subchunks: 8,
@@ -146,6 +145,14 @@ impl Default for EncodeConfig {
             preserve_zero_in_lossy: true,
             exact_special_bits: None,
         }
+    }
+}
+
+} // verus!
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self::with_effort(Effort::Default)
     }
 }
 

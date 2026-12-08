@@ -94,7 +94,7 @@ pub enum LpcodecToleranceConfig {
     RelativeMaxError { max_rel_error: f64 },
     /// Multiplicative relative bound specified in decibels `max_error_db` (float dtypes only).
     RelativeDb { max_error_db: f64 },
-    /// Noise-floor calibrated absolute tolerance `max_error = factor * noise_sigma`.
+    /// Noise-floor calibrated absolute tolerance `max_error = 0.5 * factor * noise_sigma` (`Δ = factor * noise_sigma`).
     NoiseSigma { noise_sigma: f64, factor: f64 },
 }
 

@@ -783,27 +783,454 @@ proof fn lemma_shape_prod_monotone(shape: Seq<usize>, a: int, b: int)
     }
 }
 
-} // verus!
+#[inline]
+fn bytes_eq_exec(a: &[u8], b: &[u8]) -> (eq: bool)
+    ensures
+        eq == (a@ =~= b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == a@.len(),
+            n == b@.len(),
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases n - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 impl Dtype {
-    pub fn from_numpy_name(name: &str) -> Option<Self> {
-        match name {
-            "int8" | "i1" | "|i1" => Some(Self::I8),
-            "uint8" | "u1" | "|u1" => Some(Self::U8),
-            "int16" | "i2" | "<i2" => Some(Self::I16),
-            "uint16" | "u2" | "<u2" => Some(Self::U16),
-            "int32" | "i4" | "<i4" => Some(Self::I32),
-            "uint32" | "u4" | "<u4" => Some(Self::U32),
-            "int64" | "i8" | "<i8" => Some(Self::I64),
-            "uint64" | "u8" | "<u8" => Some(Self::U64),
-            "float16" | "f2" | "<f2" => Some(Self::F16),
-            "bfloat16" | "bf16" => Some(Self::BF16),
-            "float32" | "f4" | "<f4" => Some(Self::F32),
-            "float64" | "f8" | "<f8" => Some(Self::F64),
-            _ => None,
+    pub fn from_numpy_name(name: &str) -> (res: Option<Self>) {
+        let b = name.as_bytes();
+        if bytes_eq_exec(b, b"int8") || bytes_eq_exec(b, b"i1") || bytes_eq_exec(b, b"|i1") {
+            Some(Self::I8)
+        } else if bytes_eq_exec(b, b"uint8") || bytes_eq_exec(b, b"u1") || bytes_eq_exec(b, b"|u1") {
+            Some(Self::U8)
+        } else if bytes_eq_exec(b, b"int16") || bytes_eq_exec(b, b"i2") || bytes_eq_exec(b, b"<i2") {
+            Some(Self::I16)
+        } else if bytes_eq_exec(b, b"uint16") || bytes_eq_exec(b, b"u2") || bytes_eq_exec(b, b"<u2") {
+            Some(Self::U16)
+        } else if bytes_eq_exec(b, b"int32") || bytes_eq_exec(b, b"i4") || bytes_eq_exec(b, b"<i4") {
+            Some(Self::I32)
+        } else if bytes_eq_exec(b, b"uint32") || bytes_eq_exec(b, b"u4") || bytes_eq_exec(b, b"<u4") {
+            Some(Self::U32)
+        } else if bytes_eq_exec(b, b"int64") || bytes_eq_exec(b, b"i8") || bytes_eq_exec(b, b"<i8") {
+            Some(Self::I64)
+        } else if bytes_eq_exec(b, b"uint64") || bytes_eq_exec(b, b"u8") || bytes_eq_exec(b, b"<u8") {
+            Some(Self::U64)
+        } else if bytes_eq_exec(b, b"float16") || bytes_eq_exec(b, b"f2") || bytes_eq_exec(b, b"<f2") {
+            Some(Self::F16)
+        } else if bytes_eq_exec(b, b"bfloat16") || bytes_eq_exec(b, b"bf16") {
+            Some(Self::BF16)
+        } else if bytes_eq_exec(b, b"float32") || bytes_eq_exec(b, b"f4") || bytes_eq_exec(b, b"<f4") {
+            Some(Self::F32)
+        } else if bytes_eq_exec(b, b"float64") || bytes_eq_exec(b, b"f8") || bytes_eq_exec(b, b"<f8") {
+            Some(Self::F64)
+        } else {
+            None
         }
     }
 }
+
+/// Pure-integer single-step IEEE-754 round-to-nearest-even conversion from `f64` raw bits to
+/// `F16`, `BF16`, `F32`, or `F64` raw bits (zero FPU instructions, zero double-rounding).
+#[inline]
+pub(crate) fn f64_bits_to_target_float_rne(bits: u64, dtype: Dtype) -> (res: u64)
+    requires
+        dtype.is_float_spec(),
+    ensures
+        (res & dtype.width_mask_spec()) == res,
+        dtype == Dtype::F64 ==> res == bits,
+{
+    if matches!(dtype, Dtype::F64) {
+        proof {
+            assert((bits & 0xFFFF_FFFF_FFFF_FFFFu64) == bits) by (bit_vector);
+        }
+        return bits;
+    }
+    let (w, emax_raw, mbits, bias): (u32, u64, u32, i32) = match dtype {
+        Dtype::F16 => (16, 0x1F, 10, 15),
+        Dtype::BF16 => (16, 0xFF, 7, 127),
+        _ => (32, 0xFF, 23, 127),
+    };
+    let wm = dtype.width_mask();
+    let sign_bit: u64 = (bits >> 63) & 1;
+    let exp64_u: u64 = (bits >> 52) & 0x7FF;
+    proof {
+        assert(((bits >> 52u32) & 0x7FFu64) <= 0x7FFu64) by (bit_vector);
+    }
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let exp64: i32 = exp64_u as i32;
+    let mant64: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    let sign_sh: u32 = w - 1;
+    let sign_out: u64 = sign_bit << sign_sh;
+
+    let raw_unmasked: u64 = if exp64 == 0x7FF {
+        if mant64 == 0 {
+            sign_out | (emax_raw << mbits)
+        } else {
+            sign_out | (emax_raw << mbits) | (1u64 << (mbits - 1))
+        }
+    } else if exp64 == 0 {
+        // Every `f64` subnormal has magnitude `< 2^-1022 << 0.5 * ULP_subnormal` of F32/BF16/F16.
+        sign_out
+    } else {
+        proof {
+            assert(1 <= exp64 && exp64 < 0x7FF) by (nonlinear_arith)
+                requires exp64_u <= 0x7FFu64, exp64 == exp64_u as i32, exp64 != 0, exp64 != 0x7FF;
+        }
+        let unbiased: i32 = exp64 - 1023;
+        let full_m: u64 = 0x0010_0000_0000_0000u64 | mant64;
+        let emax_unb: i32 = bias;
+        let emin_norm: i32 = 1 - bias;
+        let emin_sub_half: i32 = emin_norm - (mbits as i32) - 1;
+        if unbiased > emax_unb {
+            sign_out | (emax_raw << mbits)
+        } else if unbiased >= emin_norm {
+            let e_out: u64 = (unbiased + bias) as u64;
+            let shift: u32 = 52 - mbits;
+            proof {
+                assert((mbits == 7u32 || mbits == 10u32 || mbits == 23u32)
+                    && shift == sub(52u32, mbits)
+                    ==> 29u32 <= shift && shift <= 45u32 && (1u64 << shift) >= 1u64)
+                    by (bit_vector);
+            }
+            let shifted: u64 = mant64 >> shift;
+            let rem: u64 = mant64 & ((1u64 << shift) - 1);
+            let half: u64 = 1u64 << (shift - 1);
+            let round_up: u64 = if rem > half || (rem == half && (shifted & 1) == 1) {
+                1
+            } else {
+                0
+            };
+            proof {
+                assert(shifted <= 0xFFFF_FFFF_FFFFu64) by (bit_vector)
+                    requires 29u32 <= shift && shift <= 45u32, shifted == (mant64 >> shift);
+                assert(e_out < emax_raw && emax_raw <= 0xFFu64) by (nonlinear_arith)
+                    requires (bias == 15 && emax_raw == 0x1Fu64 && -14 <= unbiased && unbiased <= 15 && e_out == (unbiased + bias) as u64)
+                          || (bias == 127 && emax_raw == 0xFFu64 && -126 <= unbiased && unbiased <= 127 && e_out == (unbiased + bias) as u64);
+            }
+            let m_out: u64 = shifted + round_up;
+            if m_out >= (1u64 << mbits) {
+                let e_next: u64 = e_out + 1;
+                if e_next >= emax_raw {
+                    sign_out | (emax_raw << mbits)
+                } else {
+                    sign_out | (e_next << mbits)
+                }
+            } else {
+                sign_out | (e_out << mbits) | m_out
+            }
+        } else if unbiased < emin_sub_half {
+            sign_out
+        } else {
+            let sh_i32: i32 = emin_norm - unbiased + (52 - (mbits as i32));
+            proof {
+                assert(30 <= sh_i32 && sh_i32 <= 53) by (nonlinear_arith)
+                    requires (bias == 15 && mbits == 10u32 && emin_norm == -14 && emin_sub_half == -25 && emin_sub_half <= unbiased && unbiased < emin_norm && sh_i32 == emin_norm - unbiased + (52 - (mbits as i32)))
+                          || (bias == 127 && mbits == 7u32 && emin_norm == -126 && emin_sub_half == -134 && emin_sub_half <= unbiased && unbiased < emin_norm && sh_i32 == emin_norm - unbiased + (52 - (mbits as i32)))
+                          || (bias == 127 && mbits == 23u32 && emin_norm == -126 && emin_sub_half == -150 && emin_sub_half <= unbiased && unbiased < emin_norm && sh_i32 == emin_norm - unbiased + (52 - (mbits as i32)));
+            }
+            let shift: u32 = sh_i32 as u32;
+            proof {
+                assert(30u32 <= shift && shift <= 53u32 ==> (1u64 << shift) >= 1u64) by (bit_vector);
+            }
+            let shifted: u64 = full_m >> shift;
+            let rem: u64 = full_m & ((1u64 << shift) - 1);
+            let half: u64 = 1u64 << (shift - 1);
+            let round_up: u64 = if rem > half || (rem == half && (shifted & 1) == 1) {
+                1
+            } else {
+                0
+            };
+            proof {
+                assert(shifted <= 0xFFFF_FFFF_FFFFu64) by (bit_vector)
+                    requires 30u32 <= shift && shift <= 53u32, shifted == (full_m >> shift);
+            }
+            let m_out: u64 = shifted + round_up;
+            sign_out | m_out
+        }
+    };
+    let res: u64 = raw_unmasked & wm;
+    proof {
+        assert(((raw_unmasked & wm) & wm) == (raw_unmasked & wm)) by (bit_vector);
+    }
+    res
+}
+
+/// Convert `f64` to IEEE 754 binary16 bits (single-step round-to-nearest-even; zero FPU).
+#[inline]
+pub(crate) fn f64_to_f16_bits(v: f64) -> (res: u16) {
+    let bits = crate::quant::f64_to_bits_exec(v);
+    let r = f64_bits_to_target_float_rne(bits, Dtype::F16);
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let out: u16 = r as u16;
+    out
+}
+
+/// Convert `f64` to bfloat16 bits (single-step round-to-nearest-even; zero FPU, zero double-rounding).
+#[inline]
+pub(crate) fn f64_to_bf16_bits(v: f64) -> (res: u16) {
+    let bits = crate::quant::f64_to_bits_exec(v);
+    let r = f64_bits_to_target_float_rne(bits, Dtype::BF16);
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let out: u16 = r as u16;
+    out
+}
+
+/// Pure-integer single-step IEEE-754 round-to-nearest-even conversion from `i64` to float raw bits.
+#[inline]
+fn i64_to_target_float_rne(val: i64, dtype: Dtype) -> (res: u64)
+    requires
+        dtype.is_float_spec(),
+    ensures
+        (res & dtype.width_mask_spec()) == res,
+{
+    if val == 0 {
+        proof {
+            let wm = dtype.width_mask_spec();
+            assert((0u64 & wm) == 0u64) by (bit_vector);
+        }
+        return 0;
+    }
+    let sign_bit: u64 = if val < 0 { 1 } else { 0 };
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let val_u: u64 = val as u64;
+    let mag: u64 = if val < 0 {
+        (0u64).wrapping_sub(val_u)
+    } else {
+        val_u
+    };
+    proof {
+        assert(val != 0i64
+            && val_u == (val as u64)
+            && mag == (if val < 0i64 { sub(0u64, val_u) } else { val_u })
+            ==> 1u64 <= mag && mag <= 0x8000_0000_0000_0000u64)
+            by (bit_vector);
+    }
+    let lz: u32 = mag.leading_zeros();
+    proof {
+        vstd::std_specs::bits::axiom_u64_leading_zeros(mag);
+        assert(1u64 <= mag ==> lz <= 63u32) by (bit_vector)
+            requires lz == 64u32 ==> mag == 0u64, lz <= 64u32;
+    }
+    let b: u32 = 63 - lz;
+    let (w, emax_raw, mbits, bias): (u32, u64, u32, u32) = match dtype {
+        Dtype::F16 => (16, 0x1F, 10, 15),
+        Dtype::BF16 => (16, 0xFF, 7, 127),
+        Dtype::F32 => (32, 0xFF, 23, 127),
+        _ => (64, 0x7FF, 52, 1023),
+    };
+    let wm = dtype.width_mask();
+    let sign_out: u64 = sign_bit << (w - 1);
+    if b > bias {
+        let inf = (sign_out | (emax_raw << mbits)) & wm;
+        proof {
+            assert((inf & wm) == inf) by (bit_vector)
+                requires inf == ((sign_out | (emax_raw << mbits)) & wm);
+        }
+        return inf;
+    }
+    let exp_out: u64 = (bias + b) as u64;
+    proof {
+        assert((mbits == 7u32 || mbits == 10u32 || mbits == 23u32 || mbits == 52u32)
+            ==> (1u64 << mbits) >= 1u64 && (1u64 << add(mbits, 1u32)) >= 1u64)
+            by (bit_vector);
+    }
+    let mbits_mask: u64 = (1u64 << mbits) - 1;
+    let raw_unmasked: u64 = if b <= mbits {
+        let lsh: u32 = mbits - b;
+        let shifted: u64 = mag << lsh;
+        let mant: u64 = shifted & mbits_mask;
+        sign_out | (exp_out << mbits) | mant
+    } else {
+        let rsh: u32 = b - mbits;
+        proof {
+            assert(1u32 <= rsh && rsh <= 56u32 ==> (1u64 << rsh) >= 1u64) by (bit_vector);
+        }
+        let shifted: u64 = mag >> rsh;
+        let rem: u64 = mag & ((1u64 << rsh) - 1);
+        let half: u64 = 1u64 << (rsh - 1);
+        let round_up: u64 = if rem > half || (rem == half && (shifted & 1) == 1) {
+            1
+        } else {
+            0
+        };
+        proof {
+            assert(1u32 <= rsh && rsh <= 56u32
+                && shifted == (mag >> rsh)
+                && round_up <= 1u64
+                ==> shifted <= 0x7FFF_FFFF_FFFF_FFFFu64)
+                by (bit_vector);
+        }
+        let m_full: u64 = shifted + round_up;
+        if m_full >= (1u64 << (mbits + 1)) {
+            let e_next: u64 = exp_out + 1;
+            if e_next >= emax_raw {
+                sign_out | (emax_raw << mbits)
+            } else {
+                sign_out | (e_next << mbits)
+            }
+        } else {
+            let mant: u64 = m_full & mbits_mask;
+            sign_out | (exp_out << mbits) | mant
+        }
+    };
+    let res: u64 = raw_unmasked & wm;
+    proof {
+        assert(((raw_unmasked & wm) & wm) == (raw_unmasked & wm)) by (bit_vector);
+    }
+    res
+}
+
+/// Pure-integer saturating float-to-integer conversion from `f64` raw bits (supporting full `U64` up to `2^64 - 1`).
+#[inline]
+fn f64_bits_to_int_raw(bits: u64, dtype: Dtype) -> (res: u64)
+    requires
+        !dtype.is_float_spec(),
+    ensures
+        (res & dtype.width_mask_spec()) == res,
+{
+    let wm = dtype.width_mask();
+    let w = dtype.bit_width();
+    let neg: bool = (bits >> 63) != 0;
+    let exp_u: u64 = (bits >> 52) & 0x7FF;
+    proof {
+        assert(((bits >> 52u32) & 0x7FFu64) <= 0x7FFu64) by (bit_vector);
+        assert((w == 8u32 || w == 16u32 || w == 32u32 || w == 64u32)
+            ==> (1u64 << sub(w, 1u32)) >= 128u64)
+            by (bit_vector);
+    }
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let exp: u32 = exp_u as u32;
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+
+    let raw_unmasked: u64 = if exp == 0x7FF {
+        if mant != 0 {
+            0
+        } else if dtype.is_unsigned_int() {
+            if neg { 0 } else { wm }
+        } else {
+            let half: u64 = 1u64 << (w - 1);
+            if neg { half } else { half - 1 }
+        }
+    } else if exp < 1023 {
+        0
+    } else {
+        let e: u32 = exp - 1023;
+        let sig: u64 = 0x0010_0000_0000_0000u64 | mant;
+        if dtype.is_unsigned_int() {
+            if neg {
+                0
+            } else if e >= 64 {
+                wm
+            } else if e <= 52 {
+                let mag: u64 = sig >> (52 - e);
+                if mag > wm { wm } else { mag }
+            } else {
+                let lsh: u32 = e - 52;
+                let m128: u128 = (sig as u128) << lsh;
+                if m128 > (wm as u128) {
+                    wm
+                } else {
+                    #[cfg_attr(verus_only, verifier::truncate)]
+                    let m64: u64 = m128 as u64;
+                    m64
+                }
+            }
+        } else {
+            let half: u64 = 1u64 << (w - 1);
+            let m0: u64 = if e >= 64 {
+                half
+            } else if e <= 52 {
+                let mag: u64 = sig >> (52 - e);
+                if mag > half { half } else { mag }
+            } else {
+                let lsh: u32 = e - 52;
+                let m128: u128 = (sig as u128) << lsh;
+                if m128 > (half as u128) {
+                    half
+                } else {
+                    #[cfg_attr(verus_only, verifier::truncate)]
+                    let m64: u64 = m128 as u64;
+                    m64
+                }
+            };
+            if neg {
+                (0u64).wrapping_sub(m0)
+            } else {
+                let max_pos: u64 = half - 1;
+                if m0 > max_pos { max_pos } else { m0 }
+            }
+        }
+    };
+    let res: u64 = raw_unmasked & wm;
+    proof {
+        assert(((raw_unmasked & wm) & wm) == (raw_unmasked & wm)) by (bit_vector);
+    }
+    res
+}
+
+impl NodataValue {
+    pub fn from_int(dtype: Dtype, val: i64) -> (res: Self)
+        ensures
+            res.wf_for_dtype_spec(dtype),
+            !dtype.is_float_spec() ==> res == NodataValue::Bits((val as u64) & dtype.width_mask_spec()),
+    {
+        if !dtype.is_float() {
+            let wm = dtype.width_mask();
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let val_u: u64 = val as u64;
+            let b: u64 = val_u & wm;
+            proof {
+                assert(((val_u & wm) & wm) == (val_u & wm)) by (bit_vector);
+            }
+            Self::Bits(b)
+        } else {
+            Self::Bits(i64_to_target_float_rne(val, dtype))
+        }
+    }
+
+    pub fn from_f64(dtype: Dtype, val: f64) -> (res: Self)
+        ensures
+            res.wf_for_dtype_spec(dtype),
+            (vstd::float::FloatBitsProperties::is_nan_spec(&val) && dtype.is_float_spec())
+                ==> res == NodataValue::FloatNaN,
+            (!vstd::float::FloatBitsProperties::is_nan_spec(&val) && dtype == Dtype::F64)
+                ==> res == NodataValue::Bits(vstd::float::FloatBitsProperties::to_bits_spec(&val)),
+    {
+        let bits = crate::quant::f64_to_bits_exec(val);
+        let abs_b = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+        proof {
+            assert((bits & 0x7FFF_FFFF_FFFF_FFFFu64)
+                == (if bits >= 0x8000_0000_0000_0000u64 {
+                    sub(bits, 0x8000_0000_0000_0000u64)
+                } else {
+                    bits
+                }))
+                by (bit_vector);
+        }
+        if abs_b > 0x7FF0_0000_0000_0000u64 && dtype.is_float() {
+            Self::FloatNaN
+        } else if dtype.is_float() {
+            Self::Bits(f64_bits_to_target_float_rne(bits, dtype))
+        } else {
+            Self::Bits(f64_bits_to_int_raw(bits, dtype))
+        }
+    }
+}
+
+} // verus!
 
 /// Convert IEEE 754 binary16 bits to `f64` (encoder/quantizer helper; never called by core decoder).
 #[inline]
@@ -828,102 +1255,8 @@ pub(crate) fn f16_bits_to_f64(raw: u16) -> f64 {
     f64::from_bits((sign << 63) | f64_exp | (mant << 42))
 }
 
-/// Convert `f64` to IEEE 754 binary16 bits (round-to-nearest-even; encoder/quantizer helper).
-#[inline]
-pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 63) as u16) << 15;
-    let exp = ((bits >> 52) & 0x7FF) as i32;
-    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
-    if exp == 0x7FF {
-        return if mant == 0 {
-            sign | 0x7C00
-        } else {
-            sign | 0x7E00
-        };
-    }
-    let unbiased = exp - 1023;
-    if unbiased > 15 {
-        return sign | 0x7C00; // Inf
-    }
-    if unbiased >= -14 {
-        let e16 = (unbiased + 15) as u16;
-        let shifted = mant >> 42;
-        let rem = mant & ((1u64 << 42) - 1);
-        let half = 1u64 << 41;
-        let round_up = rem > half || (rem == half && (shifted & 1) == 1);
-        let m16 = shifted + (round_up as u64);
-        if m16 >= 0x400 {
-            let e_next = e16 + 1;
-            return if e_next >= 0x1F {
-                sign | 0x7C00
-            } else {
-                sign | (e_next << 10)
-            };
-        }
-        return sign | (e16 << 10) | (m16 as u16);
-    }
-    if unbiased < -25 {
-        return sign; // Underflow to signed zero
-    }
-    let full_m = (1u64 << 52) | mant;
-    let shift = (-14 - unbiased + 42) as u32;
-    let shifted = full_m >> shift;
-    let rem = full_m & ((1u64 << shift) - 1);
-    let half = 1u64 << (shift - 1);
-    let round_up = rem > half || (rem == half && (shifted & 1) == 1);
-    let m16 = shifted + (round_up as u64);
-    sign | (m16 as u16)
-}
-
 /// Convert bfloat16 bits to `f64` (encoder/quantizer helper; never called by core decoder).
 #[inline]
 pub(crate) fn bf16_bits_to_f64(raw: u16) -> f64 {
     f32::from_bits((raw as u32) << 16) as f64
-}
-
-/// Convert `f64` to bfloat16 bits (round-to-nearest-even; encoder/quantizer helper).
-#[inline]
-pub(crate) fn f64_to_bf16_bits(v: f64) -> u16 {
-    let f = v as f32;
-    let b = f.to_bits();
-    if (b & 0x7F80_0000) == 0x7F80_0000 && (b & 0x007F_FFFF) != 0 {
-        return ((b >> 16) as u16) | 0x0040;
-    }
-    let lsb = (b >> 16) & 1;
-    let rounded = b.wrapping_add(0x7FFF + lsb);
-    (rounded >> 16) as u16
-}
-
-impl NodataValue {
-    pub fn from_int(dtype: Dtype, val: i64) -> Self {
-        match dtype {
-            Dtype::I8 => Self::Bits((val as i8) as u8 as u64),
-            Dtype::U8 => Self::Bits((val as u8) as u64),
-            Dtype::I16 => Self::Bits((val as i16) as u16 as u64),
-            Dtype::U16 => Self::Bits((val as u16) as u64),
-            Dtype::I32 => Self::Bits((val as i32) as u32 as u64),
-            Dtype::U32 => Self::Bits((val as u32) as u64),
-            Dtype::I64 => Self::Bits(val as u64),
-            Dtype::U64 => Self::Bits(val as u64),
-            Dtype::F16 => Self::Bits(f64_to_f16_bits(val as f64) as u64),
-            Dtype::BF16 => Self::Bits(f64_to_bf16_bits(val as f64) as u64),
-            Dtype::F32 => Self::Bits((val as f32).to_bits() as u64),
-            Dtype::F64 => Self::Bits((val as f64).to_bits()),
-        }
-    }
-
-    pub fn from_f64(dtype: Dtype, val: f64) -> Self {
-        if val.is_nan() && dtype.is_float() {
-            Self::FloatNaN
-        } else {
-            match dtype {
-                Dtype::F16 => Self::Bits(f64_to_f16_bits(val) as u64),
-                Dtype::BF16 => Self::Bits(f64_to_bf16_bits(val) as u64),
-                Dtype::F32 => Self::Bits((val as f32).to_bits() as u64),
-                Dtype::F64 => Self::Bits(val.to_bits()),
-                _ => Self::from_int(dtype, val as i64),
-            }
-        }
-    }
 }

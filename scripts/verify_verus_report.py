@@ -2,11 +2,14 @@
 """Verify Verus `--time --output-json` report for `crates/lpcodec`.
 
 Checks that:
-1. Verus verified the entire `lpcodec` crate (`is-verifying-entire-crate == true`) with 0 errors.
-2. Module `theorem_audit` actually ran in Verus SMT verification (not skipped by `cfg` or attributes),
-   and all 6 public-API sentinels (`audit_e2e_lossless`, `audit_e2e_relative`,
-   `audit_e2e_int_absolute`, `audit_e2e_float_absolute`, `audit_corrupt_input_decoder_no_panic`,
-   `audit_e2e_partial_decode`) succeeded (`success == true`).
+1. Verus verified the entire `lpcodec` crate (`is-verifying-entire-crate == true`) with 0 errors
+   and the exact pinned item count `EXPECTED_VERIFIED_COUNT` (so any silently dropped or unverified
+   item immediately fails CI).
+2. Every function recorded across all modules in `smt-run-module-times` succeeded (`success == true`).
+3. Module `theorem_audit` ran in Verus SMT verification with all 10 independent public-API sentinels
+   succeeded (`success == true`).
+4. All 21 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
+   appear in `smt-run-module-times` with `success == true`.
 """
 
 from __future__ import annotations
@@ -15,13 +18,43 @@ import json
 import sys
 from pathlib import Path
 
+EXPECTED_VERIFIED_COUNT = 1963
+
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
+    "lpcodec::theorem_audit::audit_e2e_lossless_unsigned_zero",
     "lpcodec::theorem_audit::audit_e2e_relative",
+    "lpcodec::theorem_audit::audit_e2e_relative_unsigned_zero",
     "lpcodec::theorem_audit::audit_e2e_int_absolute",
     "lpcodec::theorem_audit::audit_e2e_float_absolute",
+    "lpcodec::theorem_audit::audit_e2e_relative_max_error_and_db",
+    "lpcodec::theorem_audit::audit_e2e_cf_physical_and_noise_sigma",
     "lpcodec::theorem_audit::audit_corrupt_input_decoder_no_panic",
     "lpcodec::theorem_audit::audit_e2e_partial_decode",
+)
+
+REQUIRED_PUBLIC_ENTRYPOINTS = (
+    "lpcodec::nd::encode_array",
+    "lpcodec::nd::encode_then_decode_lossless_verified",
+    "lpcodec::nd::EncodeConfig::with_effort",
+    "lpcodec::decoder::decode_array",
+    "lpcodec::decoder::parse_chunk_directory",
+    "lpcodec::decoder::parse_chunk_directory_prefix",
+    "lpcodec::decoder::decode_one_subchunk",
+    "lpcodec::decoder::plan_partial_decode",
+    "lpcodec::decoder::gather_partial_decode",
+    "lpcodec::quant::Tolerance::relative_max_error",
+    "lpcodec::quant::Tolerance::relative_db",
+    "lpcodec::quant::Tolerance::from_cf_physical_error",
+    "lpcodec::quant::Tolerance::from_noise_sigma",
+    "lpcodec::dtype::NodataValue::from_int",
+    "lpcodec::dtype::NodataValue::from_f64",
+    "lpcodec::dtype::Dtype::from_numpy_name",
+    "lpcodec::order::DimPlan::contiguous_flattenings",
+    "lpcodec::order::DimPlan::label",
+    "lpcodec::dither::threefry4x32_12",
+    "lpcodec::dither::derive_chunk_key",
+    "lpcodec::dither::derive_subchunk_key",
 )
 
 
@@ -72,8 +105,12 @@ def main() -> int:
         )
         return 1
     verified_count = vr.get("verified", 0)
-    if not isinstance(verified_count, int) or verified_count < 1500:
-        print(f"ERROR: unexpected verified item count ({verified_count} < 1500): {vr}", file=sys.stderr)
+    if verified_count != EXPECTED_VERIFIED_COUNT:
+        print(
+            f"ERROR: verified item count {verified_count!r} != EXPECTED_VERIFIED_COUNT "
+            f"({EXPECTED_VERIFIED_COUNT}): {vr}",
+            file=sys.stderr,
+        )
         return 1
 
     smt_modules = (
@@ -81,6 +118,23 @@ def main() -> int:
         .get("smt", {})
         .get("smt-run-module-times", [])
     )
+    all_fn_status: dict[str, object] = {}
+    failed_any: list[str] = []
+    for mod in smt_modules:
+        for entry in mod.get("function-breakdown", []):
+            fn_name = entry.get("function")
+            ok = entry.get("success")
+            if isinstance(fn_name, str):
+                all_fn_status[fn_name] = ok
+                if ok is not True:
+                    failed_any.append(fn_name)
+    if failed_any:
+        print(
+            f"ERROR: functions with non-true SMT status: {failed_any}",
+            file=sys.stderr,
+        )
+        return 1
+
     audit_mod = next((m for m in smt_modules if m.get("module") == "theorem_audit"), None)
     if audit_mod is None:
         print(
@@ -102,9 +156,18 @@ def main() -> int:
         )
         return 1
 
+    missing_pub = [p for p in REQUIRED_PUBLIC_ENTRYPOINTS if all_fn_status.get(p) is not True]
+    if missing_pub:
+        print(
+            f"ERROR: required public entrypoints missing or failed in Verus SMT breakdown: {missing_pub}",
+            file=sys.stderr,
+        )
+        return 1
+
     print(
-        f"Verus JSON audit OK: {verified_count} verified, 0 errors, full crate verified, "
-        f"all {len(REQUIRED_SENTINELS)} `theorem_audit` sentinels SMT-verified."
+        f"Verus JSON audit OK: {verified_count} verified (exact match), 0 errors, full crate verified, "
+        f"all {len(REQUIRED_SENTINELS)} `theorem_audit` sentinels and "
+        f"{len(REQUIRED_PUBLIC_ENTRYPOINTS)} public entrypoints SMT-verified."
     )
     return 0
 

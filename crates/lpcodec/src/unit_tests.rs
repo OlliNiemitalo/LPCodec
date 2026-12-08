@@ -249,8 +249,10 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     use crate::order::DimPlan;
     use crate::quant::Tolerance;
     use crate::theorem_audit::{
-        audit_corrupt_input_decoder_no_panic, audit_e2e_float_absolute, audit_e2e_int_absolute,
-        audit_e2e_lossless, audit_e2e_relative,
+        audit_corrupt_input_decoder_no_panic, audit_e2e_cf_physical_and_noise_sigma,
+        audit_e2e_float_absolute, audit_e2e_int_absolute, audit_e2e_lossless,
+        audit_e2e_lossless_unsigned_zero, audit_e2e_relative,
+        audit_e2e_relative_max_error_and_db, audit_e2e_relative_unsigned_zero,
     };
 
     let i16_bytes: Vec<u8> = [0i16, 10, 20, -9999, 30, 40]
@@ -319,6 +321,48 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     assert_eq!(plan_pd.num_reqs(), 2);
     assert_eq!(&out_pd[0..4], &full_pd.data[5 * 4..6 * 4]);
     assert_eq!(&out_pd[4..8], &full_pd.data[1 * 4..2 * 4]);
+
+    let cfg_ll_uz = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        tolerance: Tolerance::LosslessUnsignedZero,
+        ..EncodeConfig::default()
+    };
+    let (_, _, dec_ll_uz) =
+        audit_e2e_lossless_unsigned_zero(&f32_bytes, Dtype::F32, &[2, 3], &cfg_ll_uz, 6);
+    assert_eq!(&dec_ll_uz.data[4..8], &0.0f32.to_le_bytes());
+
+    let cfg_rel_uz = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        tolerance: Tolerance::RelativeUnsignedZero { keepbits: 6 },
+        ..EncodeConfig::default()
+    };
+    let (_, dec_rel_uz) =
+        audit_e2e_relative_unsigned_zero(&f32_bytes, Dtype::F32, &[2, 3], &cfg_rel_uz, 6, 6);
+    assert_eq!(&dec_rel_uz.data[4..8], &0.0f32.to_le_bytes());
+
+    let (dec_rm, dec_rdb) = audit_e2e_relative_max_error_and_db(
+        &f32_bytes,
+        Dtype::F32,
+        &[2, 3],
+        &cfg_rel,
+        1e-2,
+        0.5,
+        6,
+    );
+    assert_eq!(dec_rm.data.len(), f32_bytes.len());
+    assert_eq!(dec_rdb.data.len(), f32_bytes.len());
+
+    let (dec_cf_i, dec_ns_i) = audit_e2e_cf_physical_and_noise_sigma(
+        &i16_bytes, Dtype::I16, &[2, 3], &cfg_ll, 0.3, 0.1, 4.0, 0.5, 6,
+    );
+    assert_eq!(dec_cf_i.data.len(), i16_bytes.len());
+    assert_eq!(dec_ns_i.data.len(), i16_bytes.len());
+
+    let (dec_cf_f, dec_ns_f) = audit_e2e_cf_physical_and_noise_sigma(
+        &f32_bytes, Dtype::F32, &[2, 3], &cfg_fabs, 0.01, 0.3, 0.05, 0.5, 6,
+    );
+    assert_eq!(dec_cf_f.data.len(), f32_bytes.len());
+    assert_eq!(dec_ns_f.data.len(), f32_bytes.len());
 }
 
 #[test]

@@ -2479,6 +2479,211 @@ pub fn compute_strides_checked(shape: &[usize]) -> (res: Option<Vec<usize>>)
     Some(strides)
 }
 
+proof fn lemma_groups_sum_push(groups: Seq<usize>, v: usize, start: int)
+    requires
+        0 <= start <= groups.len(),
+    ensures
+        groups_sum(groups.push(v), start) == groups_sum(groups, start) + (v as nat),
+    decreases groups.len() - start,
+{
+    let gp = groups.push(v);
+    if start == groups.len() {
+        assert(groups_sum(groups, start) == 0nat);
+        assert(gp[start] == v);
+        assert(groups_sum(gp, start + 1) == 0nat);
+    } else {
+        assert(gp[start] == groups[start]);
+        lemma_groups_sum_push(groups, v, start + 1);
+    }
+}
+
+fn push_usize_decimal(s: &mut String, n: usize) {
+    if n == 0 {
+        s.push('0');
+        return;
+    }
+    let mut rev: Vec<u8> = Vec::new();
+    let mut v: usize = n;
+    while v > 0
+        invariant
+            forall|k: int| 0 <= k < rev@.len() ==> #[trigger] rev@[k] < 10u8,
+        decreases v,
+    {
+        let d: u8 = (v % 10) as u8;
+        rev.push(d);
+        v = v / 10;
+    }
+    let mut j: usize = rev.len();
+    while j > 0
+        invariant
+            0 <= j <= rev@.len(),
+            forall|k: int| 0 <= k < rev@.len() ==> #[trigger] rev@[k] < 10u8,
+        decreases j,
+    {
+        j -= 1;
+        let ch: char = match rev[j] {
+            0 => '0',
+            1 => '1',
+            2 => '2',
+            3 => '3',
+            4 => '4',
+            5 => '5',
+            6 => '6',
+            7 => '7',
+            8 => '8',
+            _ => '9',
+        };
+        s.push(ch);
+    }
+}
+
+impl DimPlan {
+    /// All `2^(ndim - 1)` contiguous axis flattenings (compositions of `ndim`, for `ndim <= 15`)
+    /// under identity order. Returns an empty `Vec` if `ndim > 15`.
+    pub fn contiguous_flattenings(ndim: usize) -> (res: Vec<Self>)
+        ensures
+            ndim > 15 ==> res@.len() == 0,
+            ndim <= 15 ==> (
+                res@.len() >= 1
+                && forall|i: int| 0 <= i < res@.len() ==> (#[trigger] res@[i]).wf(ndim as nat)
+            ),
+    {
+        if ndim == 0 {
+            let mut plans: Vec<Self> = Vec::with_capacity(1);
+            plans.push(Self::identity(0));
+            return plans;
+        }
+        if ndim > 15 {
+            return Vec::new();
+        }
+        let sh: u32 = (ndim - 1) as u32;
+        proof {
+            assert(sh <= 14u32 ==> (1usize << sh) >= 1usize && (1usize << sh) <= 16384usize)
+                by (bit_vector);
+        }
+        let num_splits: usize = 1usize << sh;
+        let mut plans: Vec<Self> = Vec::with_capacity(num_splits);
+        let mut mask: usize = 0;
+        while mask < num_splits
+            invariant
+                1 <= ndim <= 15,
+                num_splits >= 1,
+                0 <= mask <= num_splits,
+                plans@.len() == mask,
+                forall|i: int| 0 <= i < plans@.len() ==> (#[trigger] plans@[i]).wf(ndim as nat),
+            decreases num_splits - mask,
+        {
+            let mut groups: Vec<usize> = Vec::new();
+            let mut cur: usize = 1;
+            let nm1: usize = ndim - 1;
+            let mut bit: usize = 0;
+            while bit < nm1
+                invariant
+                    1 <= ndim <= 15,
+                    nm1 == ndim - 1,
+                    0 <= bit <= nm1,
+                    1 <= cur <= bit + 1,
+                    forall|k: int| 0 <= k < groups@.len() ==> #[trigger] groups@[k] >= 1usize,
+                    groups_sum(groups@, 0) + (cur as nat) == (bit + 1) as nat,
+                decreases nm1 - bit,
+            {
+                let b_sh: u32 = bit as u32;
+                proof {
+                    assert(b_sh < 15u32) by (nonlinear_arith)
+                        requires bit < nm1, nm1 <= 14, b_sh == bit as u32;
+                }
+                if (mask & (1usize << b_sh)) != 0 {
+                    let ghost g_pre = groups@;
+                    groups.push(cur);
+                    proof {
+                        lemma_groups_sum_push(g_pre, cur, 0);
+                    }
+                    cur = 1;
+                } else {
+                    cur += 1;
+                }
+                bit += 1;
+            }
+            let ghost g_pre = groups@;
+            groups.push(cur);
+            proof {
+                lemma_groups_sum_push(g_pre, cur, 0);
+                assert(groups_sum(groups@, 0) == ndim as nat);
+            }
+            let mut perm: Vec<usize> = Vec::with_capacity(ndim);
+            let mut a: usize = 0;
+            while a < ndim
+                invariant
+                    0 <= a <= ndim,
+                    perm@.len() == a,
+                    forall|k: int| 0 <= k < a ==> #[trigger] perm@[k] == k as usize,
+                decreases ndim - a,
+            {
+                perm.push(a);
+                a += 1;
+            }
+            let plan = Self { perm, groups };
+            proof {
+                assert(is_valid_perm(plan.perm_spec(), ndim as nat));
+                assert(plan.wf(ndim as nat));
+            }
+            plans.push(plan);
+            mask += 1;
+        }
+        plans
+    }
+
+    /// Human-readable label, e.g. "(0,1,2,3)" or "([0*1],2,3)".
+    pub fn label(&self) -> (res: String) {
+        let mut s = String::new();
+        s.push('(');
+        let ng = self.groups.len();
+        let np = self.perm.len();
+        let mut gi: usize = 0;
+        let mut idx: usize = 0;
+        while gi < ng
+            invariant
+                0 <= gi <= ng,
+                ng == self.groups@.len(),
+                np == self.perm@.len(),
+                0 <= idx <= np,
+            decreases ng - gi,
+        {
+            if gi > 0 {
+                s.push(',');
+            }
+            let g = self.groups[gi];
+            if g == 1 {
+                if idx < np {
+                    push_usize_decimal(&mut s, self.perm[idx]);
+                    idx += 1;
+                }
+            } else {
+                s.push('[');
+                let mut k: usize = 0;
+                while k < g && idx < np
+                    invariant
+                        0 <= k <= g,
+                        0 <= idx <= np,
+                        np == self.perm@.len(),
+                    decreases g - k,
+                {
+                    if k > 0 {
+                        s.push('*');
+                    }
+                    push_usize_decimal(&mut s, self.perm[idx]);
+                    idx += 1;
+                    k += 1;
+                }
+                s.push(']');
+            }
+            gi += 1;
+        }
+        s.push(')');
+        s
+    }
+}
+
 } // verus!
 
 impl DimPlan {
@@ -2497,37 +2702,6 @@ impl DimPlan {
         out
     }
 
-    /// All `2^(ndim - 1)` contiguous axis flattenings (compositions of `ndim`, for `ndim <= 15`)
-    /// under identity order. Returns an empty `Vec` if `ndim > 15`.
-    pub fn contiguous_flattenings(ndim: usize) -> Vec<Self> {
-        if ndim == 0 {
-            return vec![Self::identity(0)];
-        }
-        if ndim > 15 {
-            return Vec::new();
-        }
-        let num_splits = 1usize << (ndim - 1);
-        let mut plans = Vec::with_capacity(num_splits);
-        for mask in 0..num_splits {
-            let mut groups = Vec::new();
-            let mut cur = 1usize;
-            for bit in 0..(ndim - 1) {
-                if (mask & (1 << bit)) != 0 {
-                    groups.push(cur);
-                    cur = 1;
-                } else {
-                    cur += 1;
-                }
-            }
-            groups.push(cur);
-            plans.push(Self {
-                perm: (0..ndim).collect(),
-                groups,
-            });
-        }
-        plans
-    }
-
     /// All `ndim!` full-ND permutations (for `ndim <= 6`).
     pub(crate) fn all_permutations(ndim: usize) -> Vec<Self> {
         if ndim > 6 {
@@ -2544,26 +2718,6 @@ impl DimPlan {
             })
             .collect()
     }
-
-    /// Human-readable label, e.g. "(0,1,2,3)" or "([0*1],2,3)".
-    pub fn label(&self) -> String {
-        let mut parts = Vec::with_capacity(self.groups.len());
-        let mut idx = 0;
-        for &g in &self.groups {
-            if g == 1 {
-                parts.push(self.perm[idx].to_string());
-                idx += 1;
-            } else {
-                let joined: Vec<String> = self.perm[idx..idx + g]
-                    .iter()
-                    .map(|a| a.to_string())
-                    .collect();
-                parts.push(format!("[{}]", joined.join("*")));
-                idx += g;
-            }
-        }
-        format!("({})", parts.join(","))
-    }
 }
 
 fn generate_perms(arr: &mut [usize], start: usize, out: &mut Vec<Vec<usize>>) {
@@ -2579,7 +2733,7 @@ fn generate_perms(arr: &mut [usize], start: usize, out: &mut Vec<Vec<usize>>) {
 }
 
 /// Compute row-major strides for `shape`.
-pub fn compute_strides(shape: &[usize]) -> Vec<usize> {
+pub(crate) fn compute_strides(shape: &[usize]) -> Vec<usize> {
     let n = shape.len();
     let mut strides = vec![1usize; n];
     for i in (0..n.saturating_sub(1)).rev() {
@@ -2589,7 +2743,7 @@ pub fn compute_strides(shape: &[usize]) -> Vec<usize> {
 }
 
 /// Permute a C-contiguous buffer of `T` from `src_shape` into axis order `perm`.
-pub fn permute_slice<T: Copy + Default>(src: &[T], src_shape: &[usize], perm: &[usize]) -> Vec<T> {
+pub(crate) fn permute_slice<T: Copy + Default>(src: &[T], src_shape: &[usize], perm: &[usize]) -> Vec<T> {
     let ndim = src_shape.len();
     if ndim <= 1 || perm.iter().enumerate().all(|(i, &p)| i == p) {
         return src.to_vec();
@@ -2619,7 +2773,7 @@ pub fn permute_slice<T: Copy + Default>(src: &[T], src_shape: &[usize], perm: &[
 }
 
 /// Inverse of `permute_slice`: map a buffer in `perm` order back to `orig_shape`.
-pub fn unpermute_slice<T: Copy + Default>(
+pub(crate) fn unpermute_slice<T: Copy + Default>(
     src: &[T],
     orig_shape: &[usize],
     perm: &[usize],
@@ -2655,7 +2809,7 @@ pub fn unpermute_slice<T: Copy + Default>(
 ///
 /// Axes with lower `E[(x_t - x_{t-1})^2] / (Var(x) + eps)` (smoother / higher correlation) are
 /// placed earlier in the cascade; axes of length 1 are placed last.
-pub fn select_order_greedy_corr(
+pub(crate) fn select_order_greedy_corr(
     samples: &[(Vec<i64>, Vec<bool>, Vec<usize>)],
     ndim: usize,
 ) -> DimPlan {

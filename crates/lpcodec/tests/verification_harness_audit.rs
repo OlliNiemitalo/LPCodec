@@ -11,18 +11,24 @@
 //!    (`0` prefix, all unchanged since `32f6837`), plus prefix-coded `F64` `DecimalScale`
 //!    (`10` prefix, `scale_bits = 1e-4`, `all_ulp_zero = 0`) with signed ULP residuals, `F32`
 //!    `SignSplitCenteredMag` (`11` prefix, `tz = 4`, `mag_ref`, `float_signs` mask), and `SC_MODE_RAW`.
-//! 2. **Static TCB and contract checks on `crates/lpcodec/src/` (`tcb_and_verification_loophole_audit`)**:
-//!    Scans comment/string-stripped Rust source in `crates/lpcodec/src/` to check:
+//! 2. **Static TCB, attribute, and contract checks on `crates/lpcodec/src/` (`tcb_and_verification_loophole_audit`
+//!    & `loophole_scanner_catches_adversarial_bypasses`)**:
+//!    Scans comment/string/char-stripped Rust source in `crates/lpcodec/src/` to check:
 //!    - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`,
-//!      `verifier::external]`, `exec_allows_no_decreases_clause`, `inline_air_stmt`, `unsafe`,
-//!      `uninterp`, or `AllocationFailed`.
-//!    - `external_body` restricted to the 9 postcondition-free (`!ensures && !returns`) encoder
-//!      heuristic hints plus `f64_to_bits_exec` with its exact signature, `ensures` clause, and
-//!      `x.to_bits()` body pinned.
-//!    - Zero `pub mod` in `lib.rs`, unattributed `pub(crate) mod theorem_audit;`, zero `requires`
-//!      on any `pub fn` / `pub const fn`, and independent `audit_*` signatures (with zero shared
-//!      `valid_encode_input` / `*_elem_ok` predicates and zero `#[` item attributes) in `theorem_audit.rs`.
-//!      (Actual Verus SMT execution of `theorem_audit` is verified in CI by `scripts/verify_verus_report.py`.)
+//!      `external_trait_specification`, `external_derive`, `exec_allows_no_decreases_clause`,
+//!      `inline_air_stmt`, `unsafe`, `uninterp`, `axiom`, `verus_keep_ghost`, `cfg!(...)`, or
+//!      `AllocationFailed`, and zero `external` or unauthorized `cfg(...)` / `not(verus_only)`
+//!      attributes (including `#[cfg_attr(verus_only, verifier::external)]` and `#[verifier(external)]`).
+//!    - `external_type_specification` restricted strictly to `ExTolerance` and `ExDitherMode`, and
+//!      `external_body` restricted to the 10 postcondition-free (`!ensures && !returns`) encoder
+//!      heuristic hints plus `f64_to_bits_exec` and `f64_from_bits_exec` with their exact signatures,
+//!      contracts, and 1-expression bodies pinned.
+//!    - Zero `pub mod` in `lib.rs`, unattributed `pub(crate) mod theorem_audit;`, **100% of `pub fn`
+//!      and `pub const fn` items across all files in `src/` strictly inside `verus! { ... }`**, zero
+//!      `requires` on any public API function/method, and all 10 independent `audit_*` sentinels in
+//!      `theorem_audit.rs` verified free of shared crate spec predicates and outer `#[` attributes.
+//!    - Pure-integer `U256`/`U512` alternating-Taylor certificate (`rel_db_ceil_table_exact_rational_certificate`)
+//!      verifying all 53 entries of `rel_db_ceil_f64_bits(0..=52)` to exact 1-ULP IEEE-754 ceilings.
 //! 3. **Corrupt / arbitrary input runtime fuzzing (`corrupt_and_adversarial_inputs_never_panic`)**:
 //!    Complements the deductive zero-`requires` proof (`audit_corrupt_input_decoder_no_panic`) by
 //!    exercising `decode_array`, `parse_chunk_directory`, `parse_chunk_directory_prefix`, and
@@ -35,12 +41,13 @@ use std::path::Path;
 use lpcodec::{
     DimPlan, Dtype, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, decode_array, decode_one_subchunk,
     gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
-    plan_partial_decode,
+    plan_partial_decode, rel_db_ceil_f64_bits,
 };
 
-/// Strip `//` line comments, `/* ... */` block comments (including nested), and string/char
-/// literals (replacing their contents with spaces while preserving newlines) so token scanning
-/// never false-positives on prose comments and cannot be tricked by comments inside attributes.
+/// Strip `//` line comments, `/* ... */` block comments (including nested), raw/cooked string
+/// literals, and char literals (replacing their contents with spaces while preserving newlines)
+/// so token and delimiter scanning never false-positives on literals/comments and cannot be
+/// tricked by comments inside attributes or bracket chars in char literals.
 fn strip_comments_and_strings(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -69,6 +76,37 @@ fn strip_comments_and_strings(src: &str) -> String {
                     i += 1;
                 }
             }
+        } else if b == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
+            let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if !prev_word && j < bytes.len() && bytes[j] == b'"' {
+                out.push('"');
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"'
+                        && i + hashes < bytes.len()
+                        && bytes[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                    {
+                        out.push('"');
+                        i += 1 + hashes;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    i += 1;
+                }
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
         } else if b == b'"' {
             out.push('"');
             i += 1;
@@ -87,6 +125,26 @@ fn strip_comments_and_strings(src: &str) -> String {
                     }
                     i += 1;
                 }
+            }
+        } else if b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 1] != b'\'' && bytes[i + 2] == b'\'' {
+                out.push_str("' '");
+                i += 3;
+            } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\'' && j - i <= 12 {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    out.push_str("' '");
+                    i = j + 1;
+                } else {
+                    out.push(b as char);
+                    i += 1;
+                }
+            } else {
+                out.push(b as char);
+                i += 1;
             }
         } else {
             out.push(b as char);
@@ -446,11 +504,325 @@ fn lpcodecd_golden_wire_compatibility() {
     let _ = dith_in_bytes;
 }
 
+/// Extract every `#[...]` / `#![...]` attribute `(is_inner, inner_text)` from stripped Rust source.
+fn extract_all_attributes(code: &str) -> Vec<(bool, &str)> {
+    let bytes = code.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let (is_inner, br_open) = if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                (false, Some(i + 1))
+            } else if i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+                (true, Some(i + 2))
+            } else {
+                (false, None)
+            };
+            if let Some(open_idx) = br_open {
+                let mut depth = 1usize;
+                let mut j = open_idx + 1;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'[' {
+                        depth += 1;
+                    } else if bytes[j] == b']' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                assert_eq!(depth, 0, "unclosed attribute `[` in source");
+                attrs.push((is_inner, &code[open_idx + 1..j - 1]));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    attrs
+}
+
+/// Extract the `(start, end)` byte intervals inside every `verus! { ... }` macro invocation.
+fn extract_verus_block_spans(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut spans = Vec::new();
+    let mut search_pos = 0usize;
+    while let Some(rel) = code[search_pos..].find("verus!") {
+        let idx = search_pos + rel;
+        let prev_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if prev_ok {
+            let mut j = idx + "verus!".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let body_start = j + 1;
+                let mut depth = 1usize;
+                j += 1;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                assert_eq!(depth, 0, "unclosed `verus! {{` block");
+                spans.push((body_start, j - 1));
+                search_pos = j;
+                continue;
+            }
+        }
+        search_pos = idx + "verus!".len();
+    }
+    spans
+}
+
+fn audit_single_source_file(
+    file_name: &str,
+    raw: &str,
+    expected_external_body: &BTreeSet<(&'static str, &'static str)>,
+    expected_external_types: &BTreeSet<(&'static str, &'static str)>,
+    public_api_files: &BTreeSet<&'static str>,
+    found_external_body: &mut BTreeSet<(String, String)>,
+    found_external_types: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let code = strip_comments_and_strings(raw);
+
+    // 1. Zero forbidden bypass primitives or conditional-compilation ghost macros anywhere in `src/`.
+    for forbidden_ident in [
+        "assume",
+        "admit",
+        "assume_specification",
+        "external_fn_specification",
+        "external_trait_specification",
+        "external_derive",
+        "exec_allows_no_decreases_clause",
+        "inline_air_stmt",
+        "unsafe",
+        "uninterp",
+        "axiom",
+        "verus_keep_ghost",
+        "AllocationFailed",
+    ] {
+        if contains_ident(&code, forbidden_ident) {
+            return Err(format!(
+                "FORBIDDEN TCB BYPASS `{forbidden_ident}` found in {file_name}!"
+            ));
+        }
+    }
+    if code.contains("cfg!") {
+        return Err(format!("FORBIDDEN `cfg!(...)` macro found in {file_name}!"));
+    }
+
+    // 2. Audit every `#[...]` / `#![...]` attribute:
+    //    - Ban ALL syntactic forms of `external` (`#[verifier::external]`, `#[verifier(external)]`,
+    //      `#[cfg_attr(verus_only, verifier::external)]`, `#[cfg_attr(verus_only, verifier(external))]`).
+    //    - Ban ALL `cfg(...)` / `not(verus_only)` gating except `cfg(verus_only)` and the two
+    //      exact `lib.rs` lines (`allow(...)` lint suppression and `unit_tests` test module).
+    for (is_inner, attr) in extract_all_attributes(&code) {
+        let norm = normalize_ws(attr);
+        if contains_ident(&norm, "external") {
+            return Err(format!(
+                "FORBIDDEN `external` attribute `#[{norm}]` found in {file_name}!"
+            ));
+        }
+        let has_not_verus = contains_ident(&norm, "not") && contains_ident(&norm, "verus_only");
+        if has_not_verus {
+            let allowed_lib_lint = file_name == "lib.rs"
+                && is_inner
+                && norm == "cfg_attr(not(verus_only), allow(unused_variables, unused_imports, unused_assignments, dead_code))";
+            let allowed_lib_test =
+                file_name == "lib.rs" && !is_inner && norm == "cfg(all(test, not(verus_only)))";
+            if !allowed_lib_lint && !allowed_lib_test {
+                return Err(format!(
+                    "FORBIDDEN `not(verus_only)` attribute `#[{norm}]` found in {file_name}!"
+                ));
+            }
+        }
+        if contains_ident(&norm, "cfg") {
+            let allowed_verus_only = !is_inner && norm == "cfg(verus_only)";
+            let allowed_lib_test =
+                file_name == "lib.rs" && !is_inner && norm == "cfg(all(test, not(verus_only)))";
+            if !allowed_verus_only && !allowed_lib_test {
+                return Err(format!(
+                    "FORBIDDEN `#[cfg(...)]` gating `#[{norm}]` found in {file_name}!"
+                ));
+            }
+        }
+    }
+
+    // 3. Audit every `external_type_specification` against the strict allowlist (forbidding
+    //    `external_body` on external type specs so fields remain transparent).
+    let mut type_pos = 0usize;
+    while let Some(rel) = code[type_pos..].find("external_type_specification") {
+        let attr_idx = type_pos + rel;
+        let after = &code[attr_idx..];
+        let struct_rel = after.find("struct ").ok_or_else(|| {
+            format!("`external_type_specification` not followed by `struct` in {file_name}")
+        })?;
+        let between = &after[..struct_rel];
+        if contains_ident(between, "external_body") {
+            return Err(format!(
+                "`external_type_specification` in {file_name} must not combine with `external_body`!"
+            ));
+        }
+        let after_struct = &after[struct_rel + "struct ".len()..];
+        let struct_name: String = after_struct
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !expected_external_types.contains(&(file_name, struct_name.as_str())) {
+            return Err(format!(
+                "UNAPPROVED `external_type_specification` `{file_name}::{struct_name}`!"
+            ));
+        }
+        found_external_types.insert((file_name.to_string(), struct_name));
+        type_pos = attr_idx + "external_type_specification".len();
+    }
+
+    // 4. Audit every `external_body` occurrence against the strict allowlist, pinning
+    //    contract and body for `f64_to_bits_exec` / `f64_from_bits_exec` and forbidding
+    //    any postcondition (`ensures` or `returns`) on untrusted heuristic hints.
+    let mut search_pos = 0usize;
+    while let Some(rel) = code[search_pos..].find("external_body") {
+        let attr_idx = search_pos + rel;
+        let after = &code[attr_idx..];
+        let fn_rel = after
+            .find("fn ")
+            .ok_or_else(|| format!("external_body not followed by fn in {file_name}"))?;
+        let after_fn = &after[fn_rel + 3..];
+        let fn_name: String = after_fn
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let (sig_and_head, body) = split_fn_sig_and_body(after_fn);
+
+        if !expected_external_body.contains(&(file_name, fn_name.as_str())) {
+            return Err(format!(
+                "UNAPPROVED `external_body` function `{file_name}::{fn_name}`!"
+            ));
+        }
+
+        if fn_name == "f64_to_bits_exec" {
+            if normalize_ws(sig_and_head)
+                != "f64_to_bits_exec(x: f64) -> (bits: u64) ensures bits == vstd::float::FloatBitsProperties::to_bits_spec(&x),"
+            {
+                return Err("`f64_to_bits_exec` signature or trusted `ensures` contract changed!".into());
+            }
+            if normalize_ws(body) != "x.to_bits()" {
+                return Err("`f64_to_bits_exec` body must remain exact `x.to_bits()`".into());
+            }
+        } else if fn_name == "f64_from_bits_exec" {
+            if normalize_ws(sig_and_head)
+                != "f64_from_bits_exec(bits: u64) -> (x: f64) requires (bits & 0x7FFF_FFFF_FFFF_FFFFu64) <= 0x7FF0_0000_0000_0000u64 || bits == 0x7FF8_0000_0000_0000u64, ensures vstd::float::FloatBitsProperties::to_bits_spec(&x) == bits,"
+            {
+                return Err("`f64_from_bits_exec` signature or trusted `requires`/`ensures` contract changed!".into());
+            }
+            if normalize_ws(body) != "f64::from_bits(bits)" {
+                return Err("`f64_from_bits_exec` body must remain exact `f64::from_bits(bits)`".into());
+            }
+        } else if contains_ident(sig_and_head, "ensures") || contains_ident(sig_and_head, "returns")
+        {
+            return Err(format!(
+                "Untrusted hint `{file_name}::{fn_name}` MUST NOT carry an `ensures` or `returns` postcondition!"
+            ));
+        }
+
+        found_external_body.insert((file_name.to_string(), fn_name));
+        search_pos = attr_idx + "external_body".len();
+    }
+
+    // 5. In `lib.rs`, all internal modules MUST be `pub(crate) mod` (never `pub mod`),
+    //    `pub(crate) mod theorem_audit;` must have zero preceding `#[...]` attributes,
+    //    and every `pub use <mod>::...` must come from `public_api_files`.
+    if file_name == "lib.rs" {
+        let mut prev_nonempty = "";
+        let mut saw_unattributed_theorem_audit = false;
+        for line in code.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("pub mod ") {
+                return Err(format!("`lib.rs` must not expose `pub mod`: found `{trimmed}`"));
+            }
+            if let Some(rest_use) = trimmed.strip_prefix("pub use ") {
+                let mod_name: String = rest_use
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let mod_file = format!("{mod_name}.rs");
+                if !public_api_files.contains(mod_file.as_str()) {
+                    return Err(format!(
+                        "`lib.rs` re-exports from `{mod_file}`, which is not in `public_api_files`!"
+                    ));
+                }
+            }
+            if trimmed == "pub(crate) mod theorem_audit;" {
+                if prev_nonempty.starts_with("#[") {
+                    return Err(format!(
+                        "`pub(crate) mod theorem_audit;` in `lib.rs` must not carry attributes: preceded by `{prev_nonempty}`"
+                    ));
+                }
+                saw_unattributed_theorem_audit = true;
+            }
+            prev_nonempty = trimmed;
+        }
+        if !saw_unattributed_theorem_audit {
+            return Err("`lib.rs` must include unattributed `pub(crate) mod theorem_audit;`!".into());
+        }
+    }
+
+    // 6. EVERY `pub fn` and `pub const fn` across ALL files in `src/` MUST sit strictly inside
+    //    a `verus! { ... }` block (so Verus never silently skips an exported function), AND in
+    //    `public_api_files` MUST have ZERO erased `requires` preconditions!
+    let verus_spans = extract_verus_block_spans(&code);
+    let mut pos = 0usize;
+    while pos < code.len() {
+        let rem = &code[pos..];
+        let next_pub_fn = rem.find("pub fn ");
+        let next_pub_const = rem.find("pub const fn ");
+        let (off, kw_len) = match (next_pub_fn, next_pub_const) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, "pub fn ".len())
+                } else {
+                    (b, "pub const fn ".len())
+                }
+            }
+            (Some(a), None) => (a, "pub fn ".len()),
+            (None, Some(b)) => (b, "pub const fn ".len()),
+            (None, None) => break,
+        };
+        let idx = pos + off;
+        let line_ok =
+            idx == 0 || code.as_bytes()[idx - 1] == b'\n' || code.as_bytes()[idx - 1] == b' ';
+        if line_ok {
+            let after_fn = &code[idx + kw_len..];
+            let (sig, _body) = split_fn_sig_and_body(after_fn);
+            let inside_verus = verus_spans.iter().any(|&(s, e)| s <= idx && idx < e);
+            if !inside_verus {
+                return Err(format!(
+                    "`pub fn` in `{file_name}` sits OUTSIDE `verus! {{ ... }}` (silently unverified!):\n{sig}"
+                ));
+            }
+            if public_api_files.contains(file_name) && contains_ident(sig, "requires") {
+                return Err(format!(
+                    "Public function in `{file_name}` has an erased Verus `requires` precondition:\n{sig}"
+                ));
+            }
+        }
+        pos = idx + kw_len;
+    }
+
+    Ok(())
+}
+
 #[test]
 fn tcb_and_verification_loophole_audit() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let expected_external_body: BTreeSet<(&'static str, &'static str)> = [
         ("quant.rs", "f64_to_bits_exec"),
+        ("quant.rs", "f64_from_bits_exec"),
         ("mask.rs", "choose_mask_strategy_hint"),
         ("lp_encode.rs", "choose_ulp_k_hint"),
         ("lp_encode.rs", "float_lossless_hint"),
@@ -461,6 +833,13 @@ fn tcb_and_verification_loophole_audit() {
         ("lp_encode.rs", "choose_order_plan_hint"),
         ("lp_encode.rs", "float_abs_decimal_hint"),
         ("dither.rs", "auto_dither_key_hint"),
+    ]
+    .into_iter()
+    .collect();
+
+    let expected_external_types: BTreeSet<(&'static str, &'static str)> = [
+        ("quant.rs", "ExTolerance"),
+        ("dither.rs", "ExDitherMode"),
     ]
     .into_iter()
     .collect();
@@ -479,6 +858,7 @@ fn tcb_and_verification_loophole_audit() {
     .collect();
 
     let mut found_external_body: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut found_external_types: BTreeSet<(String, String)> = BTreeSet::new();
     let mut entries: Vec<_> = fs::read_dir(&src_dir)
         .expect("read src dir")
         .map(|e| e.unwrap().path())
@@ -490,136 +870,16 @@ fn tcb_and_verification_loophole_audit() {
     for path in entries {
         let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
         let raw = fs::read_to_string(&path).unwrap();
-        let code = strip_comments_and_strings(&raw);
-
-        // 1. Zero forbidden bypass primitives anywhere in `crates/lpcodec/src/`.
-        for forbidden_ident in [
-            "assume",
-            "admit",
-            "assume_specification",
-            "external_fn_specification",
-            "exec_allows_no_decreases_clause",
-            "inline_air_stmt",
-            "unsafe",
-            "uninterp",
-            "AllocationFailed",
-        ] {
-            assert!(
-                !contains_ident(&code, forbidden_ident),
-                "FORBIDDEN TCB BYPASS `{forbidden_ident}` found in {file_name}!"
-            );
-        }
-        assert!(
-            !code.contains("verifier::external]"),
-            "FORBIDDEN `#[verifier::external]` found in {file_name}!"
-        );
-
-        // 2. Audit every `external_body` occurrence against the strict allowlist, pinning
-        //    both contract (`sig_and_head`) and body for `f64_to_bits_exec` and forbidding
-        //    any postcondition (`ensures` or `returns`) on untrusted heuristic hints.
-        let mut search_pos = 0usize;
-        while let Some(rel) = code[search_pos..].find("external_body") {
-            let attr_idx = search_pos + rel;
-            let after = &code[attr_idx..];
-            let fn_rel = after
-                .find("fn ")
-                .unwrap_or_else(|| panic!("external_body not followed by fn in {file_name}"));
-            let after_fn = &after[fn_rel + 3..];
-            let fn_name: String = after_fn
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            let (sig_and_head, body) = split_fn_sig_and_body(after_fn);
-
-            assert!(
-                expected_external_body.contains(&(file_name.as_str(), fn_name.as_str())),
-                "UNAPPROVED `external_body` function `{file_name}::{fn_name}`!"
-            );
-
-            if fn_name == "f64_to_bits_exec" {
-                assert_eq!(
-                    normalize_ws(sig_and_head),
-                    "f64_to_bits_exec(x: f64) -> (bits: u64) ensures bits == vstd::float::FloatBitsProperties::to_bits_spec(&x),",
-                    "`f64_to_bits_exec` signature or trusted `ensures` contract changed!"
-                );
-                assert_eq!(
-                    normalize_ws(body),
-                    "x.to_bits()",
-                    "`f64_to_bits_exec` body must remain exact `x.to_bits()`"
-                );
-            } else {
-                assert!(
-                    !contains_ident(sig_and_head, "ensures")
-                        && !contains_ident(sig_and_head, "returns"),
-                    "Untrusted hint `{file_name}::{fn_name}` MUST NOT carry an `ensures` or `returns` postcondition!"
-                );
-            }
-
-            found_external_body.insert((file_name.clone(), fn_name));
-            search_pos = attr_idx + "external_body".len();
-        }
-
-        // 3. In `lib.rs`, all internal modules MUST be `pub(crate) mod` (never `pub mod`),
-        //    and `pub(crate) mod theorem_audit;` must have zero preceding `#[...]` attributes.
-        if file_name == "lib.rs" {
-            let mut prev_nonempty = "";
-            let mut saw_unattributed_theorem_audit = false;
-            for line in code.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                assert!(
-                    !trimmed.starts_with("pub mod "),
-                    "`lib.rs` must not expose `pub mod`: found `{trimmed}`"
-                );
-                if trimmed == "pub(crate) mod theorem_audit;" {
-                    assert!(
-                        !prev_nonempty.starts_with("#["),
-                        "`pub(crate) mod theorem_audit;` in `lib.rs` must not carry attributes: preceded by `{prev_nonempty}`"
-                    );
-                    saw_unattributed_theorem_audit = true;
-                }
-                prev_nonempty = trimmed;
-            }
-            assert!(
-                saw_unattributed_theorem_audit,
-                "`lib.rs` must include unattributed `pub(crate) mod theorem_audit;`!"
-            );
-        }
-
-        // 4. Every `pub fn` / `pub const fn` in modules with public APIs must have ZERO `requires`
-        //    across its full signature (checked via balanced brace/paren splitting).
-        if public_api_files.contains(file_name.as_str()) {
-            let mut pos = 0usize;
-            while pos < code.len() {
-                let rem = &code[pos..];
-                let next_pub_fn = rem.find("pub fn ");
-                let next_pub_const = rem.find("pub const fn ");
-                let (off, kw_len) = match (next_pub_fn, next_pub_const) {
-                    (Some(a), Some(b)) => {
-                        if a <= b {
-                            (a, "pub fn ".len())
-                        } else {
-                            (b, "pub const fn ".len())
-                        }
-                    }
-                    (Some(a), None) => (a, "pub fn ".len()),
-                    (None, Some(b)) => (b, "pub const fn ".len()),
-                    (None, None) => break,
-                };
-                let idx = pos + off;
-                let line_ok = idx == 0 || code.as_bytes()[idx - 1] == b'\n' || code.as_bytes()[idx - 1] == b' ';
-                if line_ok {
-                    let after_fn = &code[idx + kw_len..];
-                    let (sig, _body) = split_fn_sig_and_body(after_fn);
-                    assert!(
-                        !contains_ident(sig, "requires"),
-                        "Public function in `{file_name}` has an erased Verus `requires` precondition:\n{sig}"
-                    );
-                }
-                pos = idx + kw_len;
-            }
+        if let Err(msg) = audit_single_source_file(
+            &file_name,
+            &raw,
+            &expected_external_body,
+            &expected_external_types,
+            &public_api_files,
+            &mut found_external_body,
+            &mut found_external_types,
+        ) {
+            panic!("{msg}");
         }
     }
 
@@ -632,16 +892,18 @@ fn tcb_and_verification_loophole_audit() {
         "`external_body` set diverged from allowlist"
     );
 
-    // 5. Audit `theorem_audit.rs`:
+    let expected_types_owned: BTreeSet<(String, String)> = expected_external_types
+        .iter()
+        .map(|(f, n)| ((*f).to_string(), (*n).to_string()))
+        .collect();
+    assert_eq!(
+        found_external_types, expected_types_owned,
+        "`external_type_specification` set diverged from allowlist"
+    );
+
+    // 7. Audit `theorem_audit.rs`:
     //    - Zero outer `#[` attributes anywhere in the file (no `#[cfg(...)]`, `#[verifier::...]`).
-    //    - All 5 sentinels present (`audit_e2e_lossless`, `audit_e2e_relative`,
-    //      `audit_e2e_int_absolute`, `audit_e2e_float_absolute`, `audit_corrupt_input_decoder_no_panic`).
-    //    - Sentinel contracts use ONLY local `audit_*` predicates (zero shared `valid_encode_input`,
-    //      `valid_lossless_encode_input`, `float_rel_elem_ok`, `float_abs_elem_ok`, `int_abs_elem_ok`,
-    //      `bitround_rel_bound_ok`, `float_scaled_int_spec`, `int_raw_math_val_spec`,
-    //      `abs_tol_is_valid_f64_spec`, `shape_prod_spec`, or `le_bytes_to_u64_spec`).
-    //    - `audit_corrupt_input_decoder_no_panic` has ZERO `requires` clauses.
-    //    - All 4 `audit_e2e_*` sentinels unwrap both `encode_array` and `decode_array` with zero `Err`.
+    //    - All 10 sentinels present and verified free of shared crate spec predicates and `Err`/`Option`.
     let audit_src = strip_comments_and_strings(
         &fs::read_to_string(src_dir.join("theorem_audit.rs")).expect("read theorem_audit.rs"),
     );
@@ -661,15 +923,23 @@ fn tcb_and_verification_loophole_audit() {
         "float_scaled_int_spec",
         "int_raw_math_val_spec",
         "abs_tol_is_valid_f64_spec",
+        "pos_finite_f64_spec",
+        "cf_scale_is_valid_f64_spec",
+        "rel_db_ceil_f64_bits_spec",
+        "canonicalize_float_zero_raw_spec",
         "shape_prod_spec",
         "le_bytes_to_u64_spec",
     ];
 
     for sentinel in [
         "audit_e2e_lossless",
+        "audit_e2e_lossless_unsigned_zero",
         "audit_e2e_relative",
+        "audit_e2e_relative_unsigned_zero",
         "audit_e2e_int_absolute",
         "audit_e2e_float_absolute",
+        "audit_e2e_relative_max_error_and_db",
+        "audit_e2e_cf_physical_and_noise_sigma",
         "audit_corrupt_input_decoder_no_panic",
         "audit_e2e_partial_decode",
     ] {
@@ -710,12 +980,312 @@ fn tcb_and_verification_loophole_audit() {
                 !contains_ident(body, "Err") && !contains_ident(sig, "Option"),
                 "Sentinel `{sentinel}` must unwrap unconditionally without `Err` or `Option` escape hatches!"
             );
-            let min_unwraps = if sentinel == "audit_e2e_partial_decode" { 4 } else { 2 };
+            let min_unwraps = if matches!(
+                sentinel,
+                "audit_e2e_partial_decode"
+                    | "audit_e2e_relative_max_error_and_db"
+                    | "audit_e2e_cf_physical_and_noise_sigma"
+            ) {
+                4
+            } else {
+                2
+            };
             assert!(
                 body.matches(".unwrap()").count() >= min_unwraps,
                 "Sentinel `{sentinel}` must have >= {min_unwraps} `.unwrap()` calls!"
             );
         }
+    }
+}
+
+#[test]
+fn loophole_scanner_catches_adversarial_bypasses() {
+    let empty_eb: BTreeSet<(&'static str, &'static str)> = BTreeSet::new();
+    let empty_et: BTreeSet<(&'static str, &'static str)> = BTreeSet::new();
+    let pub_files: BTreeSet<&'static str> = ["decoder.rs"].into_iter().collect();
+
+    let adversarial_snippets: &[(&str, &str)] = &[
+        (
+            "cfg_attr verifier::external",
+            "verus! { #[cfg_attr(verus_only, verifier::external)] pub fn sneak(x: u8) -> u8 { x + 255 } }",
+        ),
+        (
+            "legacy verifier(external)",
+            "verus! { #[verifier(external)] pub fn sneak(x: u8) -> u8 { x + 255 } }",
+        ),
+        (
+            "direct verifier::external",
+            "verus! { #[verifier::external] pub fn sneak(x: u8) -> u8 { x + 255 } }",
+        ),
+        (
+            "cfg(not(verus_only))",
+            "#[cfg(not(verus_only))] fn hidden_from_verus() {}",
+        ),
+        (
+            "cfg_attr(not(verus_only))",
+            "#[cfg_attr(not(verus_only), inline)] fn diff_build() {}",
+        ),
+        (
+            "cfg(not(verus_keep_ghost))",
+            "#[cfg(not(verus_keep_ghost))] fn hidden_ghost() {}",
+        ),
+        (
+            "cfg! macro",
+            "verus! { fn branch() -> bool { cfg!(verus_only) } }",
+        ),
+        (
+            "unapproved external_type_specification",
+            "verus! { #[cfg_attr(verus_only, verifier::external_type_specification)] pub struct ExSneak(u8); }",
+        ),
+        (
+            "pub fn outside verus!",
+            "pub fn unverified_public_fn(x: u8) -> u8 { x }",
+        ),
+        (
+            "pub const fn outside verus!",
+            "pub const fn unverified_const_fn(x: u8) -> u8 { x }",
+        ),
+        (
+            "pub fn with erased requires",
+            "verus! { pub fn bad_pub(x: u8) requires x > 0 {} }",
+        ),
+        (
+            "broadcast axiom",
+            "verus! { pub broadcast axiom fn fake_axiom() ensures false; }",
+        ),
+    ];
+
+    for &(label, snippet) in adversarial_snippets {
+        let mut feb = BTreeSet::new();
+        let mut fet = BTreeSet::new();
+        let res = audit_single_source_file(
+            "decoder.rs",
+            snippet,
+            &empty_eb,
+            &empty_et,
+            &pub_files,
+            &mut feb,
+            &mut fet,
+        );
+        assert!(
+            res.is_err(),
+            "Loophole scanner FAILED to reject adversarial snippet ({label}):\n{snippet}"
+        );
+    }
+}
+
+/// Pure-integer (`U256` / `U512`, zero `f64`, zero `libm`) alternating-Taylor certificate
+/// proving that every single entry of `rel_db_ceil_f64_bits(0..=52)` is the **exact 1-ULP
+/// IEEE-754 ceiling** of `10 * ln(1 + 2^(-p - 1)) / ln(10)`:
+/// `val(bits[p] - 1) < 10 * ln(1 + 2^(-p - 1)) / ln(10) < val(bits[p])`.
+#[test]
+fn rel_db_ceil_table_exact_rational_certificate() {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct U256([u64; 4]); // big-endian limbs `[w3, w2, w1, w0]` for lexicographic `Ord`
+
+    impl U256 {
+        const ZERO: Self = Self([0, 0, 0, 0]);
+
+        fn one_q192() -> Self {
+            Self([1, 0, 0, 0]) // 2^192
+        }
+
+        fn add(self, rhs: Self) -> Self {
+            let mut out = [0u64; 4];
+            let mut carry = 0u128;
+            for idx in (0..4).rev() {
+                let s = (self.0[idx] as u128) + (rhs.0[idx] as u128) + carry;
+                out[idx] = s as u64;
+                carry = s >> 64;
+            }
+            assert_eq!(carry, 0, "U256::add overflow");
+            Self(out)
+        }
+
+        fn sub(self, rhs: Self) -> Self {
+            assert!(self >= rhs, "U256::sub underflow");
+            let mut out = [0u64; 4];
+            let mut borrow = 0i128;
+            for idx in (0..4).rev() {
+                let d = (self.0[idx] as i128) - (rhs.0[idx] as i128) - borrow;
+                if d < 0 {
+                    out[idx] = (d + (1i128 << 64)) as u64;
+                    borrow = 1;
+                } else {
+                    out[idx] = d as u64;
+                    borrow = 0;
+                }
+            }
+            Self(out)
+        }
+
+        fn mul_u64(self, m: u64) -> Self {
+            let mut out = [0u64; 4];
+            let mut carry = 0u128;
+            for idx in (0..4).rev() {
+                let p = (self.0[idx] as u128) * (m as u128) + carry;
+                out[idx] = p as u64;
+                carry = p >> 64;
+            }
+            assert_eq!(carry, 0, "U256::mul_u64 overflow");
+            Self(out)
+        }
+
+        fn div_floor_u64(self, d: u64) -> Self {
+            let mut out = [0u64; 4];
+            let mut rem = 0u128;
+            for idx in 0..4 {
+                let cur = (rem << 64) | (self.0[idx] as u128);
+                out[idx] = (cur / (d as u128)) as u64;
+                rem = cur % (d as u128);
+            }
+            Self(out)
+        }
+
+        fn div_ceil_u64(self, d: u64) -> Self {
+            let mut out = [0u64; 4];
+            let mut rem = 0u128;
+            for idx in 0..4 {
+                let cur = (rem << 64) | (self.0[idx] as u128);
+                out[idx] = (cur / (d as u128)) as u64;
+                rem = cur % (d as u128);
+            }
+            if rem != 0 {
+                Self(out).add(Self([0, 0, 0, 1]))
+            } else {
+                Self(out)
+            }
+        }
+
+        /// Exact `Q192` (`val * 2^192`) integer value of a normal `f64` with `exp in 883..=1085`.
+        fn from_f64_bits_exact_q192(bits: u64) -> Self {
+            assert_eq!(bits >> 63, 0);
+            let exp = ((bits >> 52) & 0x7FF) as u32;
+            let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+            assert!((883..=1085).contains(&exp));
+            let sig = (1u64 << 52) | mant;
+            let sh = exp - 883; // `val * 2^192 = sig * 2^(exp - 1075 + 192) = sig << (exp - 883)`
+            let mut limbs_le = [0u64; 4];
+            let word = (sh / 64) as usize;
+            let bit = sh % 64;
+            limbs_le[word] = sig << bit;
+            if bit > 0 && word + 1 < 4 {
+                limbs_le[word + 1] = sig >> (64 - bit);
+            }
+            Self([limbs_le[3], limbs_le[2], limbs_le[1], limbs_le[0]])
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct U512([u64; 8]); // big-endian limbs
+
+    fn mul_u256(a: U256, b: U256) -> U512 {
+        let al = [a.0[3], a.0[2], a.0[1], a.0[0]];
+        let bl = [b.0[3], b.0[2], b.0[1], b.0[0]];
+        let mut rl = [0u64; 8];
+        for i in 0..4 {
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let acc = (rl[i + j] as u128) + (al[i] as u128) * (bl[j] as u128) + carry;
+                rl[i + j] = acc as u64;
+                carry = acc >> 64;
+            }
+            rl[i + 4] += carry as u64;
+        }
+        U512([rl[7], rl[6], rl[5], rl[4], rl[3], rl[2], rl[1], rl[0]])
+    }
+
+    fn shl_192(x: U256) -> U512 {
+        U512([0, x.0[0], x.0[1], x.0[2], x.0[3], 0, 0, 0])
+    }
+
+    // Sound `[lo, hi]` Q192 enclosure of `ln(1 + 1/q)` for integer `q >= 2` using 200 alternating terms.
+    fn ln1p_inv_q192(q: u64) -> (U256, U256) {
+        assert!(q >= 2);
+        let mut pow_lo = U256::one_q192();
+        let mut pow_hi = U256::one_q192();
+        let mut sum_lo = U256::ZERO;
+        let mut sum_hi = U256::ZERO;
+        for k in 1u64..=200 {
+            pow_lo = pow_lo.div_floor_u64(q);
+            pow_hi = pow_hi.div_ceil_u64(q);
+            let term_lo = pow_lo.div_floor_u64(k);
+            let term_hi = pow_hi.div_ceil_u64(k);
+            if k % 2 == 1 {
+                sum_lo = sum_lo.add(term_lo);
+                sum_hi = sum_hi.add(term_hi);
+            } else {
+                sum_lo = sum_lo.sub(term_hi);
+                sum_hi = sum_hi.sub(term_lo);
+            }
+        }
+        // Alternating remainder after k = 200 (even) is strictly in `(0, u^201 / 201)`.
+        let rem_hi = pow_hi.div_ceil_u64(q).div_ceil_u64(201);
+        (sum_lo, sum_hi.add(rem_hi))
+    }
+
+    // Sound `[lo, hi]` Q192 enclosure of `ln(1 + 2^(-s))` for `s in 1..=53`.
+    fn ln1p_pow2_neg_q192(s: u32) -> (U256, U256) {
+        let mut pow_lo = U256::one_q192();
+        let mut pow_hi = U256::one_q192();
+        let mut sum_lo = U256::ZERO;
+        let mut sum_hi = U256::ZERO;
+        let step_div = if s <= 32 { 1u64 << s } else { 0 };
+        for k in 1u64..=200 {
+            if step_div != 0 {
+                pow_lo = pow_lo.div_floor_u64(step_div);
+                pow_hi = pow_hi.div_ceil_u64(step_div);
+            } else {
+                let d1 = 1u64 << 32;
+                let d2 = 1u64 << (s - 32);
+                pow_lo = pow_lo.div_floor_u64(d1).div_floor_u64(d2);
+                pow_hi = pow_hi.div_ceil_u64(d1).div_ceil_u64(d2);
+            }
+            let term_lo = pow_lo.div_floor_u64(k);
+            let term_hi = pow_hi.div_ceil_u64(k);
+            if k % 2 == 1 {
+                sum_lo = sum_lo.add(term_lo);
+                sum_hi = sum_hi.add(term_hi);
+            } else {
+                sum_lo = sum_lo.sub(term_hi);
+                sum_hi = sum_hi.sub(term_lo);
+            }
+        }
+        let rem_hi = pow_hi.div_ceil_u64(2).div_ceil_u64(201);
+        (sum_lo, sum_hi.add(rem_hi))
+    }
+
+    // Exact algebraic identity: `10 = (5/4) * (4/3)^3 * (3/2)^3`, so
+    // `ln(10) = ln(1 + 1/4) + 3 * ln(1 + 1/3) + 3 * ln(1 + 1/2)`.
+    let (l14_lo, l14_hi) = ln1p_inv_q192(4);
+    let (l13_lo, l13_hi) = ln1p_inv_q192(3);
+    let (l12_lo, l12_hi) = ln1p_inv_q192(2);
+    let ln10_lo = l14_lo.add(l13_lo.mul_u64(3)).add(l12_lo.mul_u64(3));
+    let ln10_hi = l14_hi.add(l13_hi.mul_u64(3)).add(l12_hi.mul_u64(3));
+    assert!(ln10_lo < ln10_hi);
+
+    for p in 0u32..=52 {
+        let b = rel_db_ceil_f64_bits(p);
+        let (u_lo, u_hi) = ln1p_pow2_neg_q192(p + 1);
+        let num_lo = shl_192(u_lo.mul_u64(10));
+        let num_hi = shl_192(u_hi.mul_u64(10));
+
+        let val_b = U256::from_f64_bits_exact_q192(b);
+        let val_bm1 = U256::from_f64_bits_exact_q192(b - 1);
+
+        // 1. Upper soundness: `10 * ln(1 + 2^(-p-1)) / ln(10) <= val(b)`
+        //    `<== 10 * u_hi * 2^192 <= val_q192(b) * ln10_lo`.
+        assert!(
+            num_hi <= mul_u256(val_b, ln10_lo),
+            "rel_db_ceil_f64_bits({p}) = {b:#018x} is NOT >= true 10*log10(1 + 2^-{})!",
+            p + 1
+        );
+        // 2. 1-ULP tightness: `val(b - 1) < 10 * ln(1 + 2^(-p-1)) / ln(10)`
+        //    `<== val_q192(b - 1) * ln10_hi < 10 * u_lo * 2^192`.
+        assert!(
+            mul_u256(val_bm1, ln10_hi) < num_lo,
+            "rel_db_ceil_f64_bits({p}) = {b:#018x} is loose by >= 1 ULP!"
+        );
     }
 }
 

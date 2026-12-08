@@ -49,49 +49,7 @@ pub enum DitherMode {
 impl Default for DitherMode {
     #[inline]
     fn default() -> Self {
-        Self::Auto
-    }
-}
-
-impl DitherMode {
-    #[inline]
-    pub const fn none() -> Self {
-        Self::None
-    }
-
-    #[inline]
-    pub const fn auto() -> Self {
-        Self::Auto
-    }
-
-    #[inline]
-    pub const fn seeded_u64(seed_lo: u64, seed_hi: u64) -> Self {
-        Self::Seeded([
-            seed_lo as u32,
-            (seed_lo >> 32) as u32,
-            seed_hi as u32,
-            (seed_hi >> 32) as u32,
-        ])
-    }
-
-    #[inline]
-    pub const fn seeded_u128(seed: u128) -> Self {
-        Self::Seeded([
-            seed as u32,
-            (seed >> 32) as u32,
-            (seed >> 64) as u32,
-            (seed >> 96) as u32,
-        ])
-    }
-
-    #[inline]
-    pub const fn seeded_with_relative_u128(seed: u128) -> Self {
-        Self::SeededWithRelative([
-            seed as u32,
-            (seed >> 32) as u32,
-            (seed >> 64) as u32,
-            (seed >> 96) as u32,
-        ])
+        Self::auto()
     }
 }
 
@@ -147,6 +105,90 @@ verus! {
 #[cfg_attr(verus_only, verifier::external_type_specification)]
 #[allow(dead_code)]
 pub struct ExDitherMode(DitherMode);
+
+impl DitherMode {
+    #[inline]
+    pub const fn none() -> (res: Self)
+        ensures
+            res == DitherMode::None,
+    {
+        Self::None
+    }
+
+    #[inline]
+    pub const fn auto() -> (res: Self)
+        ensures
+            res == DitherMode::Auto,
+    {
+        Self::Auto
+    }
+
+    #[inline]
+    pub const fn seeded_u64(seed_lo: u64, seed_hi: u64) -> (res: Self)
+        ensures
+            res == DitherMode::Seeded([
+                #[cfg_attr(verus_only, verifier::truncate)] (seed_lo as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed_lo >> 32u32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] (seed_hi as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed_hi >> 32u32) as u32),
+            ]),
+    {
+        Self::Seeded([
+            #[cfg_attr(verus_only, verifier::truncate)]
+            (seed_lo as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed_lo >> 32) as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            (seed_hi as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed_hi >> 32) as u32),
+        ])
+    }
+
+    #[inline]
+    pub const fn seeded_u128(seed: u128) -> (res: Self)
+        ensures
+            res == DitherMode::Seeded([
+                #[cfg_attr(verus_only, verifier::truncate)] (seed as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 32u32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 64u32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 96u32) as u32),
+            ]),
+    {
+        Self::Seeded([
+            #[cfg_attr(verus_only, verifier::truncate)]
+            (seed as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 32) as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 64) as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 96) as u32),
+        ])
+    }
+
+    #[inline]
+    pub const fn seeded_with_relative_u128(seed: u128) -> (res: Self)
+        ensures
+            res == DitherMode::SeededWithRelative([
+                #[cfg_attr(verus_only, verifier::truncate)] (seed as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 32u32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 64u32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 96u32) as u32),
+            ]),
+    {
+        Self::SeededWithRelative([
+            #[cfg_attr(verus_only, verifier::truncate)]
+            (seed as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 32) as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 64) as u32),
+            #[cfg_attr(verus_only, verifier::truncate)]
+            ((seed >> 96) as u32),
+        ])
+    }
+}
 
 /// Sub-chunk outer tag (`0xA6`, `(0x29 << 2) | SC_MODE_RAW`), strictly disjoint from `SC_MODE_ALL_NODATA` (`0`),
 /// `SC_MODE_CONSTANT` (`1`), `SC_MODE_RAW` (`0x02`), `SC_MODE_LP` (`3`), and invalid padding bytes like `0x06`.

@@ -2412,7 +2412,7 @@ fn detect_decimal_scale(
 }
 
 /// Bit-exact or tolerance-bounded forward float -> signed integer mapping for an `LPCodecD` sub-chunk.
-pub fn float_forward(
+pub(crate) fn float_forward(
     raw_vals: &[u64],
     valid: &[bool],
     dtype: Dtype,
@@ -2430,7 +2430,7 @@ pub fn float_forward(
 }
 
 /// Forward float -> signed integer mapping supporting `Tolerance::Lossless`, `Absolute`, and `Relative`.
-pub fn float_forward_with_tolerance(
+pub(crate) fn float_forward_with_tolerance(
     raw_vals: &[u64],
     valid: &[bool],
     dtype: Dtype,

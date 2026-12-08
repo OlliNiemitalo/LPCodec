@@ -1289,7 +1289,7 @@ pub proof fn lemma_rice_esc_prefix_roundtrip(
 /// `counts` must have length `>= (width + 1) as usize`, where `counts[d]` is the count of
 /// symbols with exact `signed_bit_depth(x).min(width) == d`.
 /// Returns `(best_k, best_total_bits)`.
-pub fn best_signed_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64) {
+pub(crate) fn best_signed_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64) {
     debug_assert!((1..=64).contains(&width));
     let k_min = k_min.min(width - 1);
     let mut total: u64 = 0;
@@ -1329,16 +1329,16 @@ pub fn best_signed_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64
 }
 
 /// Optimal parameter `k` for unsigned subexponential code (same convex recurrence).
-pub fn best_unsigned_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64) {
+pub(crate) fn best_unsigned_subexp_k(counts: &[u64], width: u32, k_min: u32) -> (u32, u64) {
     best_signed_subexp_k(counts, width, k_min)
 }
 
 /// Maximum bin count of the exact `(exponent, 3-bit mantissa)` histogram (`W <= 64`: `8 + 61*8 = 496`).
-pub const MANTISSA_HIST_MAX_BINS: usize = 496;
+pub(crate) const MANTISSA_HIST_MAX_BINS: usize = 496;
 
 /// Active bin count for effective word width `width` (`1..=64`).
 #[inline]
-pub const fn mantissa_hist_len(width: u32) -> usize {
+pub(crate) const fn mantissa_hist_len(width: u32) -> usize {
     if width <= 3 {
         1usize << width
     } else {
@@ -1350,7 +1350,7 @@ pub const fn mantissa_hist_len(width: u32) -> usize {
 /// - `z < 8` => `z`
 /// - `z >= 8` (`b = floor(log2(z)) >= 3`) => `((b - 2) << 3) | ((z >> (b - 3)) & 7)`.
 #[inline]
-pub const fn mantissa_bin(z: u64) -> usize {
+pub(crate) const fn mantissa_bin(z: u64) -> usize {
     if z < 8 {
         z as usize
     } else {
@@ -1363,7 +1363,7 @@ pub const fn mantissa_bin(z: u64) -> usize {
 /// Unified single-pass `(exponent, 3-bit mantissa)` histogram yielding **100% exact** optimal `k`
 /// and exact total bit counts for **both** `Subexp(k)` and `Rice(k)+Esc` (`cap = 16`) across all
 /// `k in 0..width`, with zero second pass over the residual array.
-pub struct DualEntropyHist {
+pub(crate) struct DualEntropyHist {
     bins: [u64; MANTISSA_HIST_MAX_BINS],
     active_len: usize,
     max_bin: usize,
@@ -1373,7 +1373,7 @@ pub struct DualEntropyHist {
 
 impl DualEntropyHist {
     #[inline]
-    pub fn new(width: u32) -> Self {
+    pub(crate) fn new(width: u32) -> Self {
         Self {
             bins: [0u64; MANTISSA_HIST_MAX_BINS],
             active_len: mantissa_hist_len(width),
@@ -1384,7 +1384,7 @@ impl DualEntropyHist {
     }
 
     #[inline]
-    pub fn reset(&mut self, width: u32) {
+    pub(crate) fn reset(&mut self, width: u32) {
         let mut i = 0;
         let end = self.max_bin;
         while i <= end {
@@ -1398,7 +1398,7 @@ impl DualEntropyHist {
     }
 
     #[inline]
-    pub fn push(&mut self, value: i64) {
+    pub(crate) fn push(&mut self, value: i64) {
         let z = zigzag_encode(value);
         let bin = mantissa_bin(z);
         debug_assert!(bin < self.active_len);
@@ -1410,13 +1410,13 @@ impl DualEntropyHist {
     }
 
     #[inline]
-    pub fn total(&self) -> u64 {
+    pub(crate) fn total(&self) -> u64 {
         self.total
     }
 
     /// Compute exact `((subexp_k, subexp_bits), (rice_k, rice_bits))` over all `k in 0..width`
     /// purely from the accumulated histogram (O(max_d) time, independent of sample count).
-    pub fn solve_both(&self) -> ((u32, u64), (u32, u64)) {
+    pub(crate) fn solve_both(&self) -> ((u32, u64), (u32, u64)) {
         let w = self.width;
         let m = self.total;
         if m == 0 || w == 0 {

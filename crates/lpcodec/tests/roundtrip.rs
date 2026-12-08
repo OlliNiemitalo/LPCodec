@@ -1684,6 +1684,84 @@ fn signed_zero_exact_special_bits_inf_isolation_and_robust_ols() {
             );
         }
     }
+
+    // 7. Verified user-parameter conversions (`from_cf_physical_error`, `from_noise_sigma`,
+    //    `NodataValue::from_f64` single-step BF16 RNE & full `U64`, and `*UnsignedZero` nodata `-0.0`):
+    //    (a) `0.1_f64 / 0.3_f64` rounds UP under hardware RNE (`0x3FD5555555555556`), which would
+    //        overshoot `phys_max_error = 0.1`; `from_cf_physical_error` floors to `0x3FD5555555555555`.
+    let tol_cf_01_03 = Tolerance::from_cf_physical_error(0.1, 0.3);
+    let Tolerance::Absolute { max_error: cf_m } = tol_cf_01_03 else {
+        panic!("expected Tolerance::Absolute");
+    };
+    assert_eq!(cf_m.to_bits(), (0.1_f64 / 0.3_f64).to_bits() - 1);
+    let tol_cf_neg_scale = Tolerance::from_cf_physical_error(0.1, -0.3);
+    assert_eq!(tol_cf_neg_scale, tol_cf_01_03);
+
+    // Invalid `from_cf_physical_error` and `from_noise_sigma` parameters must be rejected by `encode_array`
+    // (including negative*negative `from_noise_sigma(-1.0, -1.0)` which naive FPU multiplication accepted!).
+    for bad_tol in [
+        Tolerance::from_cf_physical_error(0.1, 0.0),
+        Tolerance::from_cf_physical_error(0.1, f64::NAN),
+        Tolerance::from_cf_physical_error(-0.1, 0.3),
+        Tolerance::from_cf_physical_error(f64::INFINITY, 0.3),
+        Tolerance::from_noise_sigma(-1.0, -1.0),
+        Tolerance::from_noise_sigma(-1.0, 0.5),
+        Tolerance::from_noise_sigma(1.0, -0.5),
+        Tolerance::from_noise_sigma(f64::INFINITY, 0.5),
+    ] {
+        let bad_cfg = EncodeConfig {
+            tolerance: bad_tol,
+            ..EncodeConfig::default()
+        };
+        assert!(
+            encode_array(&0.0f32.to_le_bytes(), Dtype::F32, &[1], &bad_cfg).is_err(),
+            "expected invalid tolerance {bad_tol:?} to fail encode_array"
+        );
+    }
+
+    //    (b) `NodataValue::from_f64` single-step BF16 RNE (no `f64 -> f32 -> bf16` double rounding)
+    //        and `U64 >= 2^63` preservation (`1e19_f64` must not saturate at `i64::MAX`):
+    let double_round_f64 = f64::from_bits(
+        (1023u64 << 52) | (1u64 << 45) | (((1u64 << 15) - 1) << 29) | (1u64 << 28),
+    );
+    assert_eq!(
+        NodataValue::from_f64(Dtype::BF16, double_round_f64),
+        NodataValue::Bits((127u64 << 7) | 1)
+    );
+    assert_eq!(
+        NodataValue::from_f64(Dtype::U64, 10_000_000_000_000_000_000.0),
+        NodataValue::Bits(10_000_000_000_000_000_000u64)
+    );
+
+    //    (c) `LosslessUnsignedZero` and `RelativeUnsignedZero` preserve `-0.0` when `-0.0` IS the
+    //        configured `nodata` sentinel, while canonicalizing non-nodata `-0.0` to `+0.0`:
+    let neg_zero_bits = (-0.0f32).to_bits();
+    let mut uz_bytes = Vec::new();
+    for v in [-0.0f32, 0.0f32, 1.5f32, -2.25f32] {
+        uz_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (nd, expect_first_bits) in [
+        (NodataValue::None, 0u32),
+        (NodataValue::Bits(neg_zero_bits as u64), neg_zero_bits),
+    ] {
+        for tol in [
+            Tolerance::LosslessUnsignedZero,
+            Tolerance::RelativeUnsignedZero { keepbits: 10 },
+        ] {
+            let cfg_uz = EncodeConfig {
+                nodata: nd,
+                tolerance: tol,
+                dither: DitherMode::None,
+                ..EncodeConfig::default()
+            };
+            let (enc_uz, _) = encode_array(&uz_bytes, Dtype::F32, &[4], &cfg_uz).unwrap();
+            let dec_uz = decode_array(&enc_uz, 4).unwrap();
+            let got0 = u32::from_le_bytes(dec_uz.data[0..4].try_into().unwrap());
+            let got1 = u32::from_le_bytes(dec_uz.data[4..8].try_into().unwrap());
+            assert_eq!(got0, expect_first_bits);
+            assert_eq!(got1, 0u32);
+        }
+    }
 }
 
 

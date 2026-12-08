@@ -106,7 +106,7 @@ Comparing **dither-blind coding** ($H(\mathbf{q})$ via unmodified `LPCodecD`) vs
 | **Calibrated `0.5σ`** | `5.10x` wgt / `6.99x` geo (`39.31 MB`) | **`5.08x` / `6.90x` (`39.50 MB`)** | **`5.08x` / `6.91x`** | **`+0.49%` / `+0.46%`** |
 | **Calibrated `1.0σ`** | `6.44x` wgt / `8.55x` geo (`31.13 MB`) | **`6.35x` / `8.40x` (`31.60 MB`)** | **`6.43x` / `8.47x`** | **`+1.52%` / `+0.23%`** |
 
-Every single element across all 36 datasets is verified for exact `nodata`/`NaN`/`±Inf` preservation and strict `|x_hat - x| <= max_error` (or `<= 2^(-keepbits - 1) |x|` for `Relative`). Strongest `1.0σ` error-autocorrelation reductions: `tropomi_co_qa_2d` (`+0.578 -> +0.003`), `jason3_waveforms_2d` (`+0.084 -> -0.001`), `cmip6_ocean_thetao_bitround_4d` (`+0.048 -> -0.001`), `goes18_abi_limb_3d` (`+0.039 -> +0.000`), `goes18_abi_rrqpe_3d` (`+0.039 -> +0.001`), and `cmip6_ocean_thetao_4d` (`+0.039` whole-cube / `+0.153` abyssal -> `+0.001`).
+Every single element across all 36 datasets is verified for exact `nodata`/`NaN`/`±Inf` preservation and strict `|x_hat - x| <= max_error` (or `<= |x| / (2^(keepbits + 1) + 1) < 2^(-keepbits - 1) |x|` for `Relative`). Strongest `1.0σ` error-autocorrelation reductions: `tropomi_co_qa_2d` (`+0.578 -> +0.003`), `jason3_waveforms_2d` (`+0.084 -> -0.001`), `cmip6_ocean_thetao_bitround_4d` (`+0.048 -> -0.001`), `goes18_abi_limb_3d` (`+0.039 -> +0.000`), `goes18_abi_rrqpe_3d` (`+0.039 -> +0.001`), and `cmip6_ocean_thetao_4d` (`+0.039` whole-cube / `+0.153` abyssal -> `+0.001`).
 
 ---
 

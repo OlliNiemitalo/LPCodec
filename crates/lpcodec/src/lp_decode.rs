@@ -653,7 +653,8 @@ pub open spec fn decode_lp_preamble_spec(
     }
 }
 
-#[verifier::rlimit(20)]
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[verifier::rlimit(30)]
 pub(crate) fn read_lp_preamble(
     reader: &mut BitReader<'_>,
     eff_shape: &[usize],

@@ -12,7 +12,7 @@ use crate::predictor::{Ar2Coefs, COEF_DIVISOR, sanitize_ar2};
 /// outer products (`rg*`, `rb*`, bounding per-triple leverage to `<= 1.0` so a single `10^8` cosmic ray
 /// or sharp step discontinuity cannot hijack `(c1, c2)` across the entire sub-chunk).
 #[derive(Debug, Clone, Default)]
-pub struct Ar2Gram {
+pub(crate) struct Ar2Gram {
     g11: f64,
     g12: f64,
     g22: f64,
@@ -27,13 +27,13 @@ pub struct Ar2Gram {
 }
 
 impl Ar2Gram {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Accumulate a single complete valid triple `(y_t2, y_t1, y_t)`.
     #[inline]
-    pub fn push(&mut self, y_t2: i64, y_t1: i64, y_t: i64) {
+    pub(crate) fn push(&mut self, y_t2: i64, y_t1: i64, y_t: i64) {
         let x1 = y_t1 as f64;
         let x2 = y_t2 as f64;
         let y = y_t as f64;
@@ -61,7 +61,7 @@ impl Ar2Gram {
     ///
     /// When `interp_1gap` is true and a single isolated invalid sample sits between two valid
     /// samples, uses their midpoint strictly for Gram accumulation (helps heavily peppered masks).
-    pub fn push_fiber(&mut self, vals: &[i64], valid: &[bool], interp_1gap: bool) {
+    pub(crate) fn push_fiber(&mut self, vals: &[i64], valid: &[bool], interp_1gap: bool) {
         let n = vals.len();
         if n < 3 {
             return;
@@ -92,7 +92,7 @@ impl Ar2Gram {
     }
 
     /// Accumulate first-order wrapping deltas along a fiber (for Anchor + Delta + AR(2) pass).
-    pub fn push_delta_fiber(
+    pub(crate) fn push_delta_fiber(
         &mut self,
         vals: &[i64],
         valid: &[bool],
@@ -140,17 +140,17 @@ impl Ar2Gram {
         }
     }
 
-    pub fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.count
     }
 
     /// Solve stabilized Q4 AR(2) coefficients and clamp inside the discrete stability triangle.
-    pub fn solve(&self) -> Ar2Coefs {
+    pub(crate) fn solve(&self) -> Ar2Coefs {
         solve_gram_2x2(self.g11, self.g12, self.g22, self.b1, self.b2, self.count)
     }
 
     /// Outlier-robust Cauchy/unit-sphere Q4 AR(2) coefficients (immune to extreme finite spikes).
-    pub fn solve_robust(&self) -> Ar2Coefs {
+    pub(crate) fn solve_robust(&self) -> Ar2Coefs {
         solve_gram_2x2(
             self.rg11,
             self.rg12,
@@ -206,7 +206,7 @@ fn solve_gram_2x2(
 }
 
 /// Stabilize 2nd-order recursive predictor by reciprocating poles outside the unit circle.
-pub fn stabilize_ar2_f64(c1: &mut f64, c2: &mut f64) {
+pub(crate) fn stabilize_ar2_f64(c1: &mut f64, c2: &mut f64) {
     if !c1.is_finite() || !c2.is_finite() {
         *c1 = 0.0;
         *c2 = 0.0;
@@ -255,7 +255,7 @@ fn quantize_i32(v: f64) -> i32 {
 }
 
 /// Fit 1-tap Q4 cross-slice gain `cur ≈ (d0 / 16) * prev` over jointly valid pairs.
-pub fn fit_cross_gain(
+pub(crate) fn fit_cross_gain(
     prev: &[i64],
     prev_valid: &[bool],
     cur: &[i64],
@@ -285,7 +285,7 @@ pub fn fit_cross_gain(
 }
 
 /// Outlier-robust Q4 cross-slice gain `cur ≈ (d0 / 16) * prev` using unit-sphere pair weights.
-pub fn fit_cross_gain_robust(
+pub(crate) fn fit_cross_gain_robust(
     prev: &[i64],
     prev_valid: &[bool],
     cur: &[i64],

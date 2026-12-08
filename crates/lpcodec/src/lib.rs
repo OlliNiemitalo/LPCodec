@@ -57,11 +57,12 @@ pub use nd::{
 pub use order::{DimPlan, OrderStrategy, compute_strides_checked};
 pub use quant::{
     Tolerance, bitround_buffer, bitround_raw, canonicalize_float_zero_raw,
-    canonicalize_float_zeros_buffer,
+    canonicalize_float_zeros_buffer, rel_db_ceil_f64_bits,
 };
 #[cfg(verus_only)]
 pub use quant::{
-    abs_tol_is_valid_f64_spec, bitround_raw_spec, bitround_rel_bound_ok, float_abs_elem_ok,
-    float_abs_error_ok, float_rel_elem_ok, float_scaled_int_spec, int_abs_elem_ok,
-    int_raw_math_val_spec, int_step_from_f64_bits_spec, int_step_valid_for_dtype_spec,
+    abs_tol_is_valid_f64_spec, bitround_raw_spec, bitround_rel_bound_ok,
+    cf_scale_is_valid_f64_spec, float_abs_elem_ok, float_abs_error_ok, float_rel_elem_ok,
+    float_scaled_int_spec, int_abs_elem_ok, int_raw_math_val_spec, int_step_from_f64_bits_spec,
+    int_step_valid_for_dtype_spec, pos_finite_f64_spec, rel_db_ceil_f64_bits_spec,
 };
