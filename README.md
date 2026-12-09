@@ -2,7 +2,7 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, and native Zarr v3 & Python/`numcodecs` integration.
 
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), and Verus-gated GitHub Releases in place. While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) ahead of the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
 
 ---
 
@@ -17,18 +17,47 @@
 
 ---
 
-## Benchmarks (Development Corpus Snapshot)
+## Benchmarks
 
-> **Note:** The results below are from our curated 40-array (1D–5D, 228 MiB) **development corpus** ([docs/sample_datasets.md](docs/sample_datasets.md)). The final held-out evaluation against Zstd, Blosc-Zstd, PCodec, FLAC, and CCSDS 123.0-B-2 on unseen publication datasets will replace this section once the report is complete.
+> **Metrics:** Compression ratio is **`∑ uncompressed bytes / ∑ compressed bytes`** (higher is better; e.g., `2.39x` = `41.8%` of original size), i.e., the exact reciprocal of total compressed size divided by total uncompressed size across each suite. Throughput (`MB/s`) is uncompressed decimal megabytes per second (`10⁶ bytes/s`), shown as `encode / decode` for single-threaded (`1T`) and auto-multithreaded (`MT`) runs.
+
+### Final Held-Out Evaluation (16 Unseen Publication Datasets, 232.5 MB + CF-Prepared Air Quality)
+
+Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blosc2-Zstd (ByteShuffle & BitShuffle)**, **PCodec**, **FLAC**, the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, and **PNG** (on 2D `u8`/`u16` images) on 16 unseen arrays (`232.54 MB`, 1D–3D, `u8`/`i16`/`u16`/`i64`/`f32`) drawn from the repositories and canonical suites of those codecs plus an unordered 2D categorical land-cover classification map — strictly disjoint from LPCodec's development corpus. Every run verified 100% bit-exact lossless round-trip reconstruction. See the full report, Air Quality CF Conventions lossless preparation study, per-array breakdown, and reproduction scripts in [docs/experiments/heldout_evaluation.md](docs/experiments/heldout_evaluation.md) ([heldout_results.json](docs/experiments/heldout_results.json)).
+
+![Held-out lossless compression ratios across 6 domains and CF-prepared Air Quality](docs/images/heldout/heldout_ratios_by_domain.png)
+
+![Held-out compression ratio vs. decode throughput Pareto frontier](docs/images/heldout/heldout_pareto.png)
+
+| Held-Out Suite (Data Source) | Size | Zstd-3 | Blosc2 ByteShf | Blosc2 BitShf | PCodec-8 | FLAC | CCSDS 123.0-B-2 | PNG-6 | **`LPCodec1` (Default)** |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **All 16 Held-Out Arrays** (primary) | 232.5 MB | `1.66x` | `1.95x` | `1.75x` | `2.15x` | N/A | N/A | N/A | **`2.39x`** (`2.41x` Best) |
+| **5 2D/3D 16-bit Imaging** (HSI + Med) | 114.9 MB | `1.61x` | `1.91x` | `1.72x` | `2.07x` | `1.97x` | **`2.80x`** | N/A | `2.68x` (`2.73x` Best) |
+| **3 Hyperspectral 3D** (CCSDS suite) | 96.5 MB | `1.57x` | `1.84x` | `1.63x` | `1.97x` | `1.87x` | **`2.77x`** | N/A | `2.59x` (`2.64x` Best) |
+| **2 Silesia 16-bit Medical** (Silesia) | 18.4 MB | `1.91x` | `2.37x` | `2.40x` | `2.76x` | `2.81x` | `2.95x` | `1.68x`* | **`3.34x`** |
+| **4 ARCO-ERA5 3D `f32`** (Blosc2 suite) | 67.1 MB | `1.56x` | `1.69x` | `1.54x` | `1.78x` | N/A | N/A | N/A | **`1.80x`** |
+| **4 Air Quality 1D** (raw Parquet) | 16.5 MB | `1.53x` | `2.71x` | `2.15x` | **`6.24x`** | N/A | N/A | N/A | `2.44x` |
+| **4 Air Quality 1D** (CF unit-scaled) | 16.5 MB | `2.98x` | `3.99x` | `3.24x` | **`6.24x`** | N/A | N/A | N/A | `4.69x` (`5.55x` decoupled) |
+| **2 Xiph 48 kHz Audio** (Xiph/FLAC) | 17.3 MB | `1.19x` | `1.38x` | `1.33x` | `1.50x` | **`1.86x`** | N/A | N/A | `1.79x` |
+| **1 Land Cover 2D `u8`** (ESA WorldCover) | 16.8 MB | `19.07x` | `20.51x` | `12.86x` | **`25.77x`** | N/A | N/A | `21.74x` | `18.00x` |
+| **All 9 16-bit Integer** (FLAC-eligible) | 135.5 MB | `1.56x` | `1.84x` | `1.67x` | `2.00x` | `1.98x` | N/A | N/A | **`2.54x`** |
+
+*(\*`PNG-6` on Silesia covers 2D 16-bit `silesia_xray_2d` only (`1.68x` vs. `LPCodec1` `2.33x`); `PNG-9` hits `24.30x` on `esa_worldcover_2d` and `1.66x` on `silesia_xray_2d`. Host: Intel Core Ultra 5 125H, 18 logical CPUs, 61 GiB RAM, Ubuntu 26.04.1 LTS, `rustc 1.96.0-nightly`, `gcc 15.2.0 -O3`.)*
+
+- **Throughput & trade-offs:** Across all 16 primary held-out arrays, `LPCodec1 Default` runs at **`41.5 / 171.3 MB/s` (1T)** and **`286.6 / 875.9 MB/s` (Auto MT)** — decoding **`9.1×` faster 1T (`145 MB/s`) and `38×` faster MT (`611 MB/s`)** than `CCSDS 123.0-B-2` (`15.9 MB/s`) on hyperspectral cubes while matching it on ROSIS PaviaU (`2.40x`) and beating it by **+42%** on Silesia 3D MRI (`5.28x` vs. `3.72x`). On Air Quality 1D data, storing timestamps in standard CF native time units (`ms`/`µs`) and `p_0_3` with CF `scale_factor = 3` nearly doubles `LPCodec1` (`2.44x → 4.69x`, beating `Blosc2-Zstd` `3.99x`), and decoupling redundant ingestion latency reaches `5.55x` (see [§5 of the held-out report](docs/experiments/heldout_evaluation.md#5-deep-dive-air-quality-parquet-anatomy--lossless-cf-conventions-preparation)). Where `LPCodec1` is *not* the right tool: unordered 8-bit categorical maps (`esa_worldcover_2d`: `PCodec-8` `25.77x` / `PNG-6` `21.74x` / `Blosc2-Zstd` `20.51x` / `Zstd-3` `19.07x` vs. `LPCodec1` `18.00x`), unscaled 1D integer-multiple tabular timestamps (`PCodec-8` `6.24x`), 48 kHz audio (`FLAC` `1.86x`), and workloads requiring multi-GB/s throughput (`Blosc2-Zstd` `1.6–9.9 GB/s` MT).
+
+### Development Corpus Snapshot (40 Arrays, 228 MiB, Including Bounded-Error & Complex)
+
+> **Note:** The results below are from our curated 40-array (1D–5D, 228 MiB) **development corpus** ([docs/sample_datasets.md](docs/sample_datasets.md)), covering accuracy-bounded (`0.5σ`/`1.0σ`), subtractive dithering, and `complex64`/`complex128` modes.
 
 ![Pareto comparison on the 33-dataset Pcodec-shared scalar development subset (1T & MT)](docs/images/pareto/pareto_vs_baselines.png)
 
-| Suite (Development Corpus) | Metric | Zstd-3 | ByteShf + Zstd-3 | PCodec-8 | **`LPCodec1` Lossless** | **`LPCodec1` `0.5σ`** | **`LPCodec1` `1.0σ`** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **All 36 scalar arrays** (`200.6 MB`, 1D–5D, 6 domains) | Weighted / Geomean | `1.49x` / `1.77x` | `1.71x` / `1.99x` | `1.84x` / `2.20x` | **`2.10x` / `2.61x`** | **`5.10x` / `6.99x`** | **`6.44x` / `8.55x`** |
-| **30 non-astro scalar arrays** (`162.5 MB`, 1D–5D) | Weighted / Geomean | `1.52x` / `1.85x` | `1.76x` / `2.09x` | `1.93x` / `2.36x` | **`2.26x` / `2.86x`** | **`4.54x` / `6.34x`** | **`5.74x` / `7.70x`** |
-| **6 astrophysics scalar arrays** (`38.1 MB`, 1D–4D) | Weighted / Geomean | `1.41x` / `1.40x` | `1.53x` / `1.55x` | `1.57x` / `1.59x` | **`1.61x` / `1.63x`** | **`10.08x` / `11.50x`** | **`12.43x` / `14.55x`** |
-| **4 complex arrays** (`36.8 MiB`, SAR / MRI / ALMA) | Weighted | `1.22x` | `1.31x` | `1.29x` (Int) / `1.32x` (Spl) | **`1.34x`** | — | — |
+| Suite (Development Corpus) | Zstd-3 | ByteShf + Zstd-3 | PCodec-8 | **`LPCodec1` Lossless** | **`LPCodec1` `0.5σ`** | **`LPCodec1` `1.0σ`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **All 36 scalar arrays** (`200.6 MB`, 1D–5D, 6 domains) | `1.49x` | `1.71x` | `1.84x` | **`2.10x`** | **`5.10x`** | **`6.44x`** |
+| **30 non-astro scalar arrays** (`162.5 MB`, 1D–5D) | `1.52x` | `1.76x` | `1.93x` | **`2.26x`** | **`4.54x`** | **`5.74x`** |
+| **6 astrophysics scalar arrays** (`38.1 MB`, 1D–4D) | `1.41x` | `1.53x` | `1.57x` | **`1.61x`** | **`10.08x`** | **`12.43x`** |
+| **4 complex arrays** (`36.8 MiB`, SAR / MRI / ALMA) | `1.22x` | `1.31x` | `1.29x` (Int) / `1.32x` (Spl) | **`1.34x`** | — | — |
 
 - **Lossless throughput** (encode / decode, decimal MB/s; default portable `x86-64` release build):
 
@@ -223,14 +252,7 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 6. **Refresh MB/s benchmark data, host specs, image assets & docs:** Whenever encode/decode MB/s or compression ratios shift materially, update every checked-in data and image asset in the **same** iteration:
    - Regenerate [docs/experiments/pareto_results.json](docs/experiments/pareto_results.json) via `cargo run --release -p lpcodec-bench -- --mode pareto` (capturing `1T` + `MT` frontier points, feature ladder, and leave-one-out speed/ratio impacts) alongside `--mode prod` and `--mode complex`.
    - Re-render all MB/s charts via `tmp/pyvenv/bin/python scripts/plot_pareto.py` — updating [docs/images/pareto/pareto_vs_baselines.png](docs/images/pareto/pareto_vs_baselines.png), [docs/images/pareto/pareto_ablations.png](docs/images/pareto/pareto_ablations.png), and [docs/images/pareto/feature_loo_tradeoffs.png](docs/images/pareto/feature_loo_tradeoffs.png) — and **visually inspect every PNG** to adjust annotation offsets or axis limits if shifted MB/s points cause label collisions.
-   - Update the current-commit throughput table and machine/OS specs in the [development benchmark snapshot](#benchmarks-development-corpus-snapshot) (without retaining redundant historical "before" columns); link to it from [AGENTS.md](AGENTS.md) rather than copying timings. Keep Verus counts in sync with [docs/verification.md](docs/verification.md).
-
----
-
-## Remaining TODOs
-
-- [ ] **Final held-out evaluation & report:**
-  - Benchmark frozen `LPCodec1` against **Zstd**, **Blosc-Zstd (byte/bit shuffle)**, **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out publication datasets (kept strictly unseen during development), then update the benchmark section above.
+   - Update the current-commit throughput table and machine/OS specs in the [development benchmark snapshot](#development-corpus-snapshot-40-arrays-228-mib-including-bounded-error--complex) (without retaining redundant historical "before" columns); link to it from [AGENTS.md](AGENTS.md) rather than copying timings. Keep Verus counts in sync with [docs/verification.md](docs/verification.md).
 
 ---
 

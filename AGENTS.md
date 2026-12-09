@@ -1,6 +1,6 @@
 # Research & Architectural Notes for Agents
 
-This document captures mathematical derivations, literature connections, invariants, and architectural trade-offs to inform agents working on LPCodec (see Remaining TODOs in [README.md](./README.md)).
+This document captures mathematical derivations, literature connections, invariants, and architectural trade-offs to inform agents working on LPCodec (see [README.md](./README.md)).
 
 **How to use this document:** Treat this as shared research context and a map of mathematical properties and pitfalls — **not** a rigid specification. Prefer simple, clean designs and validate choices empirically on representative data.
 
@@ -268,7 +268,7 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 - `crates/lpcodec-cli` & `crates/lpcodec-capi`: Zero-`unsafe`, zero-dependency standalone `lpcodec` CLI and panic-safe C99/C++11 C-ABI (`liblpcodec` + `include/lpcodec.h`) backed by the verified Rust core.
 - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
 
-See the [development benchmark snapshot](./README.md#benchmarks-development-corpus-snapshot) for current throughput and byte-for-byte comparisons across efforts and thread counts.
+See the [development benchmark snapshot](./README.md#development-corpus-snapshot-40-arrays-228-mib-including-bounded-error--complex) for current throughput and byte-for-byte comparisons across efforts and thread counts.
 
 ### 7.2 CI & GitHub Releases
 

@@ -47,7 +47,7 @@ def style_axes(ax: plt.Axes) -> None:
 
 def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
     """Plot 1: LPCodec1 (1T & MT) vs External Baselines on the 33 shared Pcodec-supported datasets."""
-    fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.6), dpi=180)
     fig.suptitle(
         "LPCodec1 vs. Baselines — Compression Ratio vs. Throughput (33 Shared Datasets, 188.9 MB, Bit-Exact Verified)",
         fontsize=13.5,
@@ -72,10 +72,8 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
     ]
 
     panels = [
-        (axes[0, 0], "pco27_enc_mb_s", "pco27_weighted_ratio", "Encode Speed (MB/s, log scale)", "Weighted Compression Ratio (x)", "Encode Speed vs. Weighted Ratio", 0),
-        (axes[0, 1], "pco27_dec_mb_s", "pco27_weighted_ratio", "Decode Speed (MB/s, log scale)", "Weighted Compression Ratio (x)", "Decode Speed vs. Weighted Ratio", 1),
-        (axes[1, 0], "pco27_enc_mb_s", "pco27_geomean_ratio", "Encode Speed (MB/s, log scale)", "Geomean Compression Ratio (x)", "Encode Speed vs. Geomean Ratio", 0),
-        (axes[1, 1], "pco27_dec_mb_s", "pco27_geomean_ratio", "Decode Speed (MB/s, log scale)", "Geomean Compression Ratio (x)", "Decode Speed vs. Geomean Ratio", 1),
+        (axes[0], "pco27_enc_mb_s", "pco27_weighted_ratio", "Encode Speed (MB/s, log scale)", "Compression Ratio (x)", "Encode Speed vs. Compression Ratio", 0),
+        (axes[1], "pco27_dec_mb_s", "pco27_weighted_ratio", "Decode Speed (MB/s, log scale)", "Compression Ratio (x)", "Decode Speed vs. Compression Ratio", 1),
     ]
 
     single_thread_ids = {
@@ -136,7 +134,7 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
     """Plot 2: Zoomed LPCodec1 Feature Ladder, Effort, Sub-Chunk Sweep, and Rejected Alternatives (all 36 scalar datasets, 1T)."""
     n_ds = pts["ladder_7_signmag"]["n_datasets"]
     raw_mb = pts["ladder_7_signmag"]["raw_bytes"] / 1e6
-    fig, axes = plt.subplots(2, 2, figsize=(16, 11), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 5.8), dpi=180)
     fig.suptitle(
         f"LPCodec1 Feature Ablation & Design-Space Pareto View (All {n_ds} Scalar Datasets, {raw_mb:.1f} MB, Single-Threaded)",
         fontsize=13.5,
@@ -210,51 +208,11 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
             "alt_freerun_kalman": (8, 3),
             "alt_kalman_ma1": (8, 8),
         },
-        "enc_geo": {
-            "ladder_0_min": (-58, 7),
-            "ladder_1_order": (8, -5),
-            "ladder_2_dec": (8, -5),
-            "ladder_3_sparse": (-74, -3),
-            "ladder_4_corrsc": (8, -4),
-            "ladder_5_slicek": (-58, 4),
-            "ladder_6_rice": (10, -10),
-            "ladder_7_signmag": (-68, 26),
-            "sc_4096": (-18, 16),
-            "sc_8192": (8, 13),
-            "sc_32768": (-34, 11),
-            "sc_65536": (-38, 10),
-            "effort_fast": (10, 4),
-            "effort_best": (8, 9),
-            "alt_q8": (-68, -15),
-            "alt_freerun_kalman": (-88, 6),
-            "alt_kalman_ma1": (-2, 12),
-        },
-        "dec_geo": {
-            "ladder_0_min": (-56, 7),
-            "ladder_1_order": (-58, -10),
-            "ladder_2_dec": (-66, -4),
-            "ladder_3_sparse": (8, -6),
-            "ladder_4_corrsc": (-68, -6),
-            "ladder_5_slicek": (-58, 8),
-            "ladder_6_rice": (10, -18),
-            "ladder_7_signmag": (-56, 25),
-            "sc_4096": (14, 15),
-            "sc_8192": (18, 2),
-            "sc_32768": (-82, -4),
-            "sc_65536": (-22, -23),
-            "effort_fast": (22, -11),
-            "effort_best": (-82, 11),
-            "alt_q8": (8, -11),
-            "alt_freerun_kalman": (8, 3),
-            "alt_kalman_ma1": (8, 8),
-        },
     }
 
     panels = [
-        (axes[0, 0], "enc_mb_s", "weighted_ratio", "enc_wgt", "Encode Speed (MB/s, 1T)", "Weighted Compression Ratio (x)", "Encode Speed vs. Weighted Ratio"),
-        (axes[0, 1], "dec_mb_s", "weighted_ratio", "dec_wgt", "Decode Speed (MB/s, 1T)", "Weighted Compression Ratio (x)", "Decode Speed vs. Weighted Ratio"),
-        (axes[1, 0], "enc_mb_s", "geomean_ratio", "enc_geo", "Encode Speed (MB/s, 1T)", "Geomean Compression Ratio (x)", "Encode Speed vs. Geomean Ratio"),
-        (axes[1, 1], "dec_mb_s", "geomean_ratio", "dec_geo", "Decode Speed (MB/s, 1T)", "Geomean Compression Ratio (x)", "Decode Speed vs. Geomean Ratio"),
+        (axes[0], "enc_mb_s", "weighted_ratio", "enc_wgt", "Encode Speed (MB/s, 1T)", "Compression Ratio (x)", "Encode Speed vs. Compression Ratio"),
+        (axes[1], "dec_mb_s", "weighted_ratio", "dec_wgt", "Decode Speed (MB/s, 1T)", "Compression Ratio (x)", "Decode Speed vs. Compression Ratio"),
     ]
 
     for ax, xk, yk, okey, xlabel, ylabel, title in panels:
@@ -378,17 +336,15 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
     for label, loo_id in loo_specs:
         loo = pts[loo_id]
         wgt_saved = (1.0 - base["enc_bytes"] / loo["enc_bytes"]) * 100.0
-        geo_saved = (1.0 - loo["geomean_ratio"] / base["geomean_ratio"]) * 100.0
         enc_delta = (base["enc_mb_s"] / loo["enc_mb_s"] - 1.0) * 100.0
         dec_delta = (base["dec_mb_s"] / loo["dec_mb_s"] - 1.0) * 100.0
-        rows.append((label, wgt_saved, geo_saved, enc_delta, dec_delta))
+        rows.append((label, wgt_saved, enc_delta, dec_delta))
 
     ma1 = pts["alt_kalman_ma1"]
     q8 = pts["alt_q8"]
     rows.append((
         "Kalman MA1 (Q4)\n[rejected in LPCodec0]",
         (1.0 - ma1["enc_bytes"] / q8["enc_bytes"]) * 100.0,
-        (1.0 - q8["geomean_ratio"] / ma1["geomean_ratio"]) * 100.0,
         (ma1["enc_mb_s"] / q8["enc_mb_s"] - 1.0) * 100.0,
         (ma1["dec_mb_s"] / q8["dec_mb_s"] - 1.0) * 100.0,
     ))
@@ -396,11 +352,10 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
     y = np.arange(len(rows))[::-1]
     labels = [r[0] for r in rows]
     wgt_s = [r[1] for r in rows]
-    geo_s = [r[2] for r in rows]
-    enc_d = [r[3] for r in rows]
-    dec_d = [r[4] for r in rows]
+    enc_d = [r[2] for r in rows]
+    dec_d = [r[3] for r in rows]
 
-    fig, axes = plt.subplots(1, 3, figsize=(16, 7.0), dpi=180, sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(16, 6.4), dpi=180, sharey=True)
     fig.suptitle(
         f"Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodec1 Default, {n_ds} Datasets, {raw_mb:.1f} MB, 1T)",
         fontsize=13.2,
@@ -411,19 +366,15 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
     # Panel 1: Bytes saved (%).
     ax = axes[0]
     style_axes(ax)
-    h = 0.34
-    ax.barh(y + h / 2, wgt_s, height=h, color="#2563eb", alpha=0.9, label="Weighted bytes saved (%)")
-    ax.barh(y - h / 2, geo_s, height=h, color="#0ea5e9", alpha=0.85, label="Geomean size reduction (%)")
+    ax.barh(y, wgt_s, height=0.52, color="#2563eb", alpha=0.9, label="Total bytes saved (%)")
     ax.axvline(0, color="#374151", lw=0.9)
-    for yi, ws, gs in zip(y, wgt_s, geo_s):
-        ax.text(ws + 0.08, yi + h / 2, f"+{ws:.2f}%", va="center", ha="left", fontsize=8.0, color="#1e3a8a", fontweight="bold")
-        ax.text(gs + 0.08, yi - h / 2, f"+{gs:.2f}%", va="center", ha="left", fontsize=8.0, color="#0369a1")
+    for yi, ws in zip(y, wgt_s):
+        ax.text(ws + 0.08, yi, f"+{ws:.2f}%", va="center", ha="left", fontsize=8.3, color="#1e3a8a", fontweight="bold")
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=9.0, fontweight="bold")
     ax.set_xlabel("Compression Benefit (% smaller, higher = better)", fontsize=9.2)
     ax.set_title("1. Compression Benefit", fontsize=11, fontweight="bold")
-    ax.set_xlim(0, max(max(wgt_s), max(geo_s)) * 1.26)
-    ax.legend(loc="lower right", fontsize=8.0)
+    ax.set_xlim(0, max(wgt_s) * 1.26)
 
     # Panel 2: Encode throughput impact (%).
     ax = axes[1]

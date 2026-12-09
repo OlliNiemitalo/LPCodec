@@ -1,0 +1,1930 @@
+{
+  "corpus": "lpcodec_heldout_v1",
+  "num_arrays": 21,
+  "total_bytes": 270433422,
+  "host": {
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 125H",
+    "logical_cpus": 18,
+    "ram_gib": 61.0,
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-43-generic",
+    "arch": "x86_64",
+    "rustc": "rustc 1.96.0-nightly (23903d01c 2026-03-26)",
+    "gcc": "gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+    "python": "3.15.2",
+    "versions": {
+      "lpcodec": "0.1.0",
+      "zstandard": "0.26.0",
+      "blosc2": "4.17.0",
+      "pcodec": "1.1.0",
+      "soundfile": "0.14.0",
+      "libsndfile": "1.2.2",
+      "imagecodecs": "2026.11.11",
+      "ccsds123": "Daniel-BG/CCSDS-123.0-B-2 (gcc -O3, Hybrid Entropy Coder)"
+    }
+  },
+  "datasets": [
+    {
+      "name": "hsi_indian_pines_3d",
+      "origin_codec": "CCSDS123",
+      "source": "AVIRIS Indian Pines (mhaut/HSI-datasets, BSQ uint16, 14-bit range)",
+      "shape": [
+        200,
+        145,
+        145
+      ],
+      "dtype": "uint16",
+      "nbytes": 8410000,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "c7673a8224773dbbbedd1de537ae37272e77543d4d572adf40ed3934c96dc662",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 3718041,
+          "enc_s": 0.1883364119566977,
+          "dec_s": 0.06130882306024432
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 3718041,
+          "enc_s": 0.19385530101135373,
+          "dec_s": 0.061793307308107615
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 3718041,
+          "enc_s": 0.20084067294374108,
+          "dec_s": 0.060602420940995216
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 3718041,
+          "enc_s": 0.024936439003795385,
+          "dec_s": 0.010477204341441393
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 3718041,
+          "enc_s": 0.02735114563256502,
+          "dec_s": 0.010748967994004488
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 3718041,
+          "enc_s": 0.02647193893790245,
+          "dec_s": 0.010188267100602388
+        },
+        "zstd_3_1t": {
+          "bytes": 5540248,
+          "enc_s": 0.03621548414230347,
+          "dec_s": 0.01069174986332655
+        },
+        "zstd_9_1t": {
+          "bytes": 5354530,
+          "enc_s": 0.13285909174010158,
+          "dec_s": 0.01062949001789093
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 4807682,
+          "enc_s": 0.03764722915366292,
+          "dec_s": 0.005611579865217209
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 5100370,
+          "enc_s": 0.016699024941772223,
+          "dec_s": 0.005417259410023689
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 4807682,
+          "enc_s": 0.0060732197016477585,
+          "dec_s": 0.0010185940191149712
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 5100370,
+          "enc_s": 0.003641882911324501,
+          "dec_s": 0.0015819580294191837
+        },
+        "pcodec_8_1t": {
+          "bytes": 4271454,
+          "enc_s": 0.06396415503695607,
+          "dec_s": 0.0063282810151577
+        },
+        "flac_1t": {
+          "bytes": 4259060,
+          "enc_s": 0.03577174199745059,
+          "dec_s": 0.035829685628414154
+        },
+        "ccsds123_1t": {
+          "bytes": 3422253,
+          "enc_s": 0.5611483200918883,
+          "dec_s": 0.5489666727371514
+        },
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "hsi_salinas_3d",
+      "origin_codec": "CCSDS123",
+      "source": "AVIRIS Salinas Valley (mhaut/HSI-datasets, BSQ int16, 14-bit range)",
+      "shape": [
+        204,
+        512,
+        217
+      ],
+      "dtype": "int16",
+      "nbytes": 45330432,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0004,
+      "is_primary": true,
+      "data_sha256": "46f4a80be6b712a2f319c78d24a1c262a22d67f9e6526487723c8d84f7c0f0e0",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 15808957,
+          "enc_s": 1.2081851549446583,
+          "dec_s": 0.32488379115238786
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 15808957,
+          "enc_s": 1.1759886420331895,
+          "dec_s": 0.3247618591412902
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 15087135,
+          "enc_s": 1.1946559278294444,
+          "dec_s": 0.3365837698802352
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 15808957,
+          "enc_s": 0.16854526801034808,
+          "dec_s": 0.09390338975936174
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 15808957,
+          "enc_s": 0.15857962518930435,
+          "dec_s": 0.06961727095767856
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 15087135,
+          "enc_s": 0.1648759813979268,
+          "dec_s": 0.07071799924597144
+        },
+        "zstd_3_1t": {
+          "bytes": 21515391,
+          "enc_s": 0.19523924076929688,
+          "dec_s": 0.053513841703534126
+        },
+        "zstd_9_1t": {
+          "bytes": 20534590,
+          "enc_s": 0.6930985157378018,
+          "dec_s": 0.049871867056936026
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 19216203,
+          "enc_s": 0.2865476948209107,
+          "dec_s": 0.04147566808387637
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 24039734,
+          "enc_s": 0.12966370629146695,
+          "dec_s": 0.04345297301188111
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 19216203,
+          "enc_s": 0.03515259316191077,
+          "dec_s": 0.005351866129785776
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 24039734,
+          "enc_s": 0.019228504039347172,
+          "dec_s": 0.006614758633077145
+        },
+        "pcodec_8_1t": {
+          "bytes": 18036138,
+          "enc_s": 0.30652114609256387,
+          "dec_s": 0.034518369007855654
+        },
+        "flac_1t": {
+          "bytes": 20761930,
+          "enc_s": 0.18969548400491476,
+          "dec_s": 0.20035952422767878
+        },
+        "ccsds123_1t": {
+          "bytes": 13588591,
+          "enc_s": 3.0037008146755397,
+          "dec_s": 2.8302166857756674
+        },
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "hsi_paviau_3d",
+      "origin_codec": "CCSDS123",
+      "source": "ROSIS-03 Pavia University (mhaut/HSI-datasets, BSQ uint16, 13-bit range)",
+      "shape": [
+        103,
+        610,
+        340
+      ],
+      "dtype": "uint16",
+      "nbytes": 42724400,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0001,
+      "is_primary": true,
+      "data_sha256": "1e7710506c7f3e76950e5f5aff978592ec16ce79cdfdb85669a7199cf37bca25",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 17784146,
+          "enc_s": 1.0257870787754655,
+          "dec_s": 0.282027626875788
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 17784146,
+          "enc_s": 1.0220854440703988,
+          "dec_s": 0.2796049299649894
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 17784146,
+          "enc_s": 1.0274847750551999,
+          "dec_s": 0.2771627497859299
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 17784146,
+          "enc_s": 0.1486083110794425,
+          "dec_s": 0.06849773693829775
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 17784146,
+          "enc_s": 0.15725871082395315,
+          "dec_s": 0.06865409994497895
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 17784146,
+          "enc_s": 0.15081139421090484,
+          "dec_s": 0.06897024810314178
+        },
+        "zstd_3_1t": {
+          "bytes": 34545880,
+          "enc_s": 0.1171130402944982,
+          "dec_s": 0.0473940959200263
+        },
+        "zstd_9_1t": {
+          "bytes": 32664283,
+          "enc_s": 0.5904769729822874,
+          "dec_s": 0.05398896988481283
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 28412254,
+          "enc_s": 0.2039737538434565,
+          "dec_s": 0.03318087896332145
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 30051391,
+          "enc_s": 0.08286000834777951,
+          "dec_s": 0.03292048070579767
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 28412254,
+          "enc_s": 0.026801215019077063,
+          "dec_s": 0.004997740034013987
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 30051391,
+          "enc_s": 0.013559442013502121,
+          "dec_s": 0.0043222010135650635
+        },
+        "pcodec_8_1t": {
+          "bytes": 26552383,
+          "enc_s": 0.3691433649510145,
+          "dec_s": 0.03239250183105469
+        },
+        "flac_1t": {
+          "bytes": 26626911,
+          "enc_s": 0.19220702396705747,
+          "dec_s": 0.19388741115108132
+        },
+        "ccsds123_1t": {
+          "bytes": 17830825,
+          "enc_s": 2.7749379030428827,
+          "dec_s": 2.7038104333914816
+        },
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "silesia_mr_3d",
+      "origin_codec": "Zstd",
+      "source": "Silesia Corpus `mr` DICOM 16-bit MRI volume (19x512x512 uint16)",
+      "shape": [
+        19,
+        512,
+        512
+      ],
+      "dtype": "uint16",
+      "nbytes": 9961472,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.2808,
+      "is_primary": true,
+      "data_sha256": "53cb9ce85c44350ec9967434c7dab29b3c1b20976dbc878f9131ca94950b8cb3",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 1887017,
+          "enc_s": 0.172738425899297,
+          "dec_s": 0.0462121800519526
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 1887017,
+          "enc_s": 0.177276446018368,
+          "dec_s": 0.04585044085979462
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 1887017,
+          "enc_s": 0.18330860789865255,
+          "dec_s": 0.04624272929504514
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 1887017,
+          "enc_s": 0.023543786257505417,
+          "dec_s": 0.010252031031996012
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 1887017,
+          "enc_s": 0.026121232192963362,
+          "dec_s": 0.00946038868278265
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 1887017,
+          "enc_s": 0.02591515379026532,
+          "dec_s": 0.010021639056503773
+        },
+        "zstd_3_1t": {
+          "bytes": 3546029,
+          "enc_s": 0.03046125266700983,
+          "dec_s": 0.006398049183189869
+        },
+        "zstd_9_1t": {
+          "bytes": 3314603,
+          "enc_s": 0.14385136729106307,
+          "dec_s": 0.006165319122374058
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 3096582,
+          "enc_s": 0.04855679580941796,
+          "dec_s": 0.005989530123770237
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 2983390,
+          "enc_s": 0.037089051213115454,
+          "dec_s": 0.004885015077888966
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 3096582,
+          "enc_s": 0.006321739871054888,
+          "dec_s": 0.0008791671134531498
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 2983390,
+          "enc_s": 0.006105673033744097,
+          "dec_s": 0.0012898482382297516
+        },
+        "pcodec_8_1t": {
+          "bytes": 2937502,
+          "enc_s": 0.05456883693113923,
+          "dec_s": 0.007641246076673269
+        },
+        "flac_1t": {
+          "bytes": 2813646,
+          "enc_s": 0.04177636094391346,
+          "dec_s": 0.04301404906436801
+        },
+        "ccsds123_1t": {
+          "bytes": 2679359,
+          "enc_s": 0.5966900875791907,
+          "dec_s": 0.5869844888802618
+        },
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "silesia_xray_2d",
+      "origin_codec": "Zstd",
+      "source": "Silesia Corpus `x-ray` 16-bit medical X-ray (2230x1900 uint16)",
+      "shape": [
+        2230,
+        1900
+      ],
+      "dtype": "uint16",
+      "nbytes": 8474000,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "9faffb20f5f9970095cfe389b0373fdbec4704cce8ec9a2d490c8fb8b6ef7e2a",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 3631038,
+          "enc_s": 0.15262232394888997,
+          "dec_s": 0.05267281085252762
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 3631038,
+          "enc_s": 0.1540174218825996,
+          "dec_s": 0.050418488681316376
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 3631038,
+          "enc_s": 0.15294848708435893,
+          "dec_s": 0.050794742070138454
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 3631038,
+          "enc_s": 0.021633421070873737,
+          "dec_s": 0.007275044918060303
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 3631038,
+          "enc_s": 0.02236248878762126,
+          "dec_s": 0.00806689029559493
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 3631038,
+          "enc_s": 0.022317079827189445,
+          "dec_s": 0.0070936670526862144
+        },
+        "zstd_3_1t": {
+          "bytes": 6084354,
+          "enc_s": 0.037886729929596186,
+          "dec_s": 0.00812238221988082
+        },
+        "zstd_9_1t": {
+          "bytes": 5361251,
+          "enc_s": 0.12118451995775104,
+          "dec_s": 0.008147279266268015
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 4694809,
+          "enc_s": 0.025619452819228172,
+          "dec_s": 0.0039411550387740135
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 4694232,
+          "enc_s": 0.021754065062850714,
+          "dec_s": 0.0050489711575210094
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 4694809,
+          "enc_s": 0.003472747281193733,
+          "dec_s": 0.0006531071849167347
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 4694232,
+          "enc_s": 0.0038516297936439514,
+          "dec_s": 0.0012241513468325138
+        },
+        "pcodec_8_1t": {
+          "bytes": 3749883,
+          "enc_s": 0.05845501692965627,
+          "dec_s": 0.006326511036604643
+        },
+        "flac_1t": {
+          "bytes": 3745635,
+          "enc_s": 0.035836104303598404,
+          "dec_s": 0.032269132789224386
+        },
+        "ccsds123_1t": {
+          "bytes": 3563668,
+          "enc_s": 0.4581314199604094,
+          "dec_s": 0.4557851415593177
+        },
+        "png_6_1t": {
+          "bytes": 5042843,
+          "enc_s": 0.1605536169372499,
+          "dec_s": 0.043087251018732786
+        },
+        "png_9_1t": {
+          "bytes": 5090775,
+          "enc_s": 0.39169979095458984,
+          "dec_s": 0.040827713906764984
+        }
+      }
+    },
+    {
+      "name": "era5_mslp_3d",
+      "origin_codec": "Blosc2",
+      "source": "ERA5 mean sea-level pressure (Blosc2 benchmark variable)",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "nbytes": 16777216,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "ca5562430deb6554556b5b4f5b7e6e32c3a9b5e0c000b8b7f69653d27ff1bfb4",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 6217843,
+          "enc_s": 0.2592406957410276,
+          "dec_s": 0.06686332868412137
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 6161227,
+          "enc_s": 0.22932724095880985,
+          "dec_s": 0.06496077682822943
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 6161227,
+          "enc_s": 0.46964804269373417,
+          "dec_s": 0.06529904622584581
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 6217843,
+          "enc_s": 0.038845819886773825,
+          "dec_s": 0.013250141870230436
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 6161227,
+          "enc_s": 0.04084089398384094,
+          "dec_s": 0.013284991029649973
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 6161227,
+          "enc_s": 0.06634495127946138,
+          "dec_s": 0.010977014899253845
+        },
+        "zstd_3_1t": {
+          "bytes": 12949141,
+          "enc_s": 0.05819184426218271,
+          "dec_s": 0.011926790233701468
+        },
+        "zstd_9_1t": {
+          "bytes": 11958589,
+          "enc_s": 0.20386483194306493,
+          "dec_s": 0.015623923391103745
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 8791067,
+          "enc_s": 0.030218482948839664,
+          "dec_s": 0.005131667945533991
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 9286594,
+          "enc_s": 0.02156044915318489,
+          "dec_s": 0.006483595818281174
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 8791067,
+          "enc_s": 0.0048973881639540195,
+          "dec_s": 0.0010905689559876919
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 9286594,
+          "enc_s": 0.004207400139421225,
+          "dec_s": 0.0015302086248993874
+        },
+        "pcodec_8_1t": {
+          "bytes": 7609908,
+          "enc_s": 0.07046464085578918,
+          "dec_s": 0.007507761009037495
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "era5_u10_wind_3d",
+      "origin_codec": "Blosc2",
+      "source": "ERA5 10m eastward wind (Blosc2 benchmark variable, zero-crossing)",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "nbytes": 16777216,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "fa8dd22dad451faf0a10521fb60043d4e465fd6117d2f3e3351b8990e907512e",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 12322274,
+          "enc_s": 0.48400525422766805,
+          "dec_s": 0.08039369620382786
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 12249269,
+          "enc_s": 0.46302251191809773,
+          "dec_s": 0.07295249728485942
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 12249269,
+          "enc_s": 0.5093431770801544,
+          "dec_s": 0.07200975995510817
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 12322274,
+          "enc_s": 0.06907740794122219,
+          "dec_s": 0.016855959314852953
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 12249269,
+          "enc_s": 0.07153130695223808,
+          "dec_s": 0.012506959028542042
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 12249269,
+          "enc_s": 0.07208714401349425,
+          "dec_s": 0.012607017997652292
+        },
+        "zstd_3_1t": {
+          "bytes": 15539105,
+          "enc_s": 0.020824677310884,
+          "dec_s": 0.014770003966987133
+        },
+        "zstd_9_1t": {
+          "bytes": 15552514,
+          "enc_s": 0.020391080994158983,
+          "dec_s": 0.013442138209939003
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 13483553,
+          "enc_s": 0.03860078984871507,
+          "dec_s": 0.005561881233006716
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 14688404,
+          "enc_s": 0.025515213143080473,
+          "dec_s": 0.011083407793194056
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 13483553,
+          "enc_s": 0.006671115290373564,
+          "dec_s": 0.0012072869576513767
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 14688404,
+          "enc_s": 0.004934695083647966,
+          "dec_s": 0.0015118750743567944
+        },
+        "pcodec_8_1t": {
+          "bytes": 13158235,
+          "enc_s": 0.06909245625138283,
+          "dec_s": 0.007088806014508009
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "era5_precip_6hr_3d",
+      "origin_codec": "Blosc2",
+      "source": "ERA5 6-hr precipitation (Blosc2 benchmark variable, sparse-zero)",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "nbytes": 16777216,
+      "nodata": "NaN",
+      "nan_frac": 0.0625,
+      "zero_frac": 0.081,
+      "is_primary": true,
+      "data_sha256": "ac0276ee6b75545da86a1eda1aeff516e84ae896b5ce37075839231e11f2e0d3",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 13162663,
+          "enc_s": 0.4717828147113323,
+          "dec_s": 0.07627459010109305
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 12749232,
+          "enc_s": 0.4091806006617844,
+          "dec_s": 0.06237484933808446
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 12749232,
+          "enc_s": 0.4412329029291868,
+          "dec_s": 0.06225721491500735
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 13162663,
+          "enc_s": 0.07837240537628531,
+          "dec_s": 0.016040796414017677
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 12749232,
+          "enc_s": 0.0737664639018476,
+          "dec_s": 0.014014583081007004
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 12749232,
+          "enc_s": 0.07479294575750828,
+          "dec_s": 0.014288993086665869
+        },
+        "zstd_3_1t": {
+          "bytes": 12370547,
+          "enc_s": 0.05606561992317438,
+          "dec_s": 0.01419182913377881
+        },
+        "zstd_9_1t": {
+          "bytes": 12259643,
+          "enc_s": 0.1798679120838642,
+          "dec_s": 0.012573736254125834
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 11535577,
+          "enc_s": 0.1281765066087246,
+          "dec_s": 0.008449926041066647
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 12903982,
+          "enc_s": 0.07665209984406829,
+          "dec_s": 0.014602357055991888
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 11535577,
+          "enc_s": 0.017608772963285446,
+          "dec_s": 0.0016039307229220867
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 12903982,
+          "enc_s": 0.014876971021294594,
+          "dec_s": 0.0020284499041736126
+        },
+        "pcodec_8_1t": {
+          "bytes": 11251836,
+          "enc_s": 0.05705308588221669,
+          "dec_s": 0.005704184994101524
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "era5_sst_3d",
+      "origin_codec": "Blosc2",
+      "source": "ERA5 sea-surface temperature (Blosc2/Zarr float32 with land NaNs)",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "nbytes": 16777216,
+      "nodata": "NaN",
+      "nan_frac": 0.3055,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "769545db7047d40b629f58f84f74546e9dc41f87d749a6902687e148dadc9580",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 6035177,
+          "enc_s": 0.25069038197398186,
+          "dec_s": 0.05857825605198741
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 6035177,
+          "enc_s": 0.26094159111380577,
+          "dec_s": 0.05860352702438831
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 6034569,
+          "enc_s": 0.5356781538575888,
+          "dec_s": 0.05831648502498865
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 6035177,
+          "enc_s": 0.03644319390878081,
+          "dec_s": 0.010710746981203556
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 6035177,
+          "enc_s": 0.04307919414713979,
+          "dec_s": 0.01053303712978959
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 6034569,
+          "enc_s": 0.07137293182313442,
+          "dec_s": 0.009839537087827921
+        },
+        "zstd_3_1t": {
+          "bytes": 2038434,
+          "enc_s": 0.014192132744938135,
+          "dec_s": 0.00357240391895175
+        },
+        "zstd_9_1t": {
+          "bytes": 1985230,
+          "enc_s": 0.04606254119426012,
+          "dec_s": 0.0036692661233246326
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 5798869,
+          "enc_s": 0.08868957217782736,
+          "dec_s": 0.008489636238664389
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 6777210,
+          "enc_s": 0.08340725721791387,
+          "dec_s": 0.01089822081848979
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 5798869,
+          "enc_s": 0.011629329062998295,
+          "dec_s": 0.0013852068223059177
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 6777210,
+          "enc_s": 0.01290130103006959,
+          "dec_s": 0.0017929589375853539
+        },
+        "pcodec_8_1t": {
+          "bytes": 5746510,
+          "enc_s": 0.05242706788703799,
+          "dec_s": 0.007057812996208668
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_timestamp_1d",
+      "origin_codec": "PCodec",
+      "source": "PCodec Air Quality Parquet `timestamp` (823,743 rows)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "nbytes": 6589944,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "9f2827d0a1a9e0ce3c222abe82a2ac6937f01945aae9795b1e9177135e869a42",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 2970215,
+          "enc_s": 0.03516611782833934,
+          "dec_s": 0.014018065761774778
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 2970215,
+          "enc_s": 0.036374503280967474,
+          "dec_s": 0.014226405881345272
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 2970215,
+          "enc_s": 0.035318135749548674,
+          "dec_s": 0.01409507216885686
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 2970215,
+          "enc_s": 0.0071466341614723206,
+          "dec_s": 0.0030226539820432663
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 2970215,
+          "enc_s": 0.007135489024221897,
+          "dec_s": 0.0028341650031507015
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 2970215,
+          "enc_s": 0.0069758836179971695,
+          "dec_s": 0.0028276899829506874
+        },
+        "zstd_3_1t": {
+          "bytes": 5250815,
+          "enc_s": 0.022118340712040663,
+          "dec_s": 0.007086147554218769
+        },
+        "zstd_9_1t": {
+          "bytes": 5394189,
+          "enc_s": 0.06374970823526382,
+          "dec_s": 0.006032590754330158
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 2743690,
+          "enc_s": 0.01771261729300022,
+          "dec_s": 0.0022270758636295795
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 3500026,
+          "enc_s": 0.008241940289735794,
+          "dec_s": 0.002668038010597229
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 2743690,
+          "enc_s": 0.0033031972125172615,
+          "dec_s": 0.0009606783278286457
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 3500026,
+          "enc_s": 0.001804486382752657,
+          "dec_s": 0.0005660690367221832
+        },
+        "pcodec_8_1t": {
+          "bytes": 1543116,
+          "enc_s": 0.017334904987365007,
+          "dec_s": 0.0016441433690488338
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_kafkats_1d",
+      "origin_codec": "PCodec",
+      "source": "PCodec Air Quality Parquet `KafkaTimestamp` (823,743 rows)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "nbytes": 6589944,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "ca93714b2bafdfc20cb0d6a529fc1c020fd4958e78752fe00bccab266eeb109b",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 2925876,
+          "enc_s": 0.03483722684904933,
+          "dec_s": 0.013551834039390087
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 2925876,
+          "enc_s": 0.0344999423250556,
+          "dec_s": 0.013662505894899368
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 2925876,
+          "enc_s": 0.03482940327376127,
+          "dec_s": 0.013655219692736864
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 2925876,
+          "enc_s": 0.008201521821320057,
+          "dec_s": 0.0032825754024088383
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 2925876,
+          "enc_s": 0.007852855138480663,
+          "dec_s": 0.0028679901733994484
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 2925876,
+          "enc_s": 0.006967314053326845,
+          "dec_s": 0.0028007179498672485
+        },
+        "zstd_3_1t": {
+          "bytes": 4458928,
+          "enc_s": 0.02718196716159582,
+          "dec_s": 0.008075993973761797
+        },
+        "zstd_9_1t": {
+          "bytes": 4585701,
+          "enc_s": 0.08394685806706548,
+          "dec_s": 0.007692159619182348
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 2280551,
+          "enc_s": 0.03229308174923062,
+          "dec_s": 0.0032789851538836956
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 3091787,
+          "enc_s": 0.009199738968163729,
+          "dec_s": 0.0038610552437603474
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 2280551,
+          "enc_s": 0.005699002183973789,
+          "dec_s": 0.0007308740168809891
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 3091787,
+          "enc_s": 0.0019580102525651455,
+          "dec_s": 0.0006860522553324699
+        },
+        "pcodec_8_1t": {
+          "bytes": 442044,
+          "enc_s": 0.012579741887748241,
+          "dec_s": 0.0019673900678753853
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_pm25_1d",
+      "origin_codec": "PCodec",
+      "source": "PCodec Air Quality Parquet `pm_2_5` (823,743 rows)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int16",
+      "nbytes": 1647486,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.12,
+      "is_primary": true,
+      "data_sha256": "3b573deff4d293bcca605252db5a31df773bdafd25e07c1098cb00bf7d799756",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 146473,
+          "enc_s": 0.03108933987095952,
+          "dec_s": 0.009940946009010077
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 146473,
+          "enc_s": 0.030833493918180466,
+          "dec_s": 0.00970597192645073
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 146473,
+          "enc_s": 0.030826244968920946,
+          "dec_s": 0.009686666075140238
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 146473,
+          "enc_s": 0.0041993227787315845,
+          "dec_s": 0.0017658127471804619
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 146473,
+          "enc_s": 0.004075204022228718,
+          "dec_s": 0.001562872901558876
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 146473,
+          "enc_s": 0.004195341840386391,
+          "dec_s": 0.001646307297050953
+        },
+        "zstd_3_1t": {
+          "bytes": 240868,
+          "enc_s": 0.004439003765583038,
+          "dec_s": 0.00168290501460433
+        },
+        "zstd_9_1t": {
+          "bytes": 206680,
+          "enc_s": 0.024373546708375216,
+          "dec_s": 0.0011084852740168571
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 181761,
+          "enc_s": 0.0059568919241428375,
+          "dec_s": 0.0009060814045369625
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 202541,
+          "enc_s": 0.0022045797668397427,
+          "dec_s": 0.0006353580392897129
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 181761,
+          "enc_s": 0.0024958178400993347,
+          "dec_s": 0.00046287616714835167
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 202541,
+          "enc_s": 0.000552646815776825,
+          "dec_s": 0.00017924420535564423
+        },
+        "pcodec_8_1t": {
+          "bytes": 133571,
+          "enc_s": 0.006377981975674629,
+          "dec_s": 0.0012283776886761189
+        },
+        "flac_1t": {
+          "bytes": 157444,
+          "enc_s": 0.00664241099730134,
+          "dec_s": 0.005122652277350426
+        },
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_p03_1d",
+      "origin_codec": "PCodec",
+      "source": "PCodec Air Quality Parquet `p_0_3` (823,743 rows)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int16",
+      "nbytes": 1647486,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "22a890872741b2b004d04f548506e4fee26bf1bba36ff62992be2d1234547389",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 706445,
+          "enc_s": 0.017860305961221457,
+          "dec_s": 0.00875229062512517
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 706445,
+          "enc_s": 0.01781492168083787,
+          "dec_s": 0.008609484881162643
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 706445,
+          "enc_s": 0.017826472874730825,
+          "dec_s": 0.008841223083436489
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 706445,
+          "enc_s": 0.003340248018503189,
+          "dec_s": 0.0016017807647585869
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 706445,
+          "enc_s": 0.0033135651610791683,
+          "dec_s": 0.0016060811467468739
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 706445,
+          "enc_s": 0.002932651899755001,
+          "dec_s": 0.0013191369362175465
+        },
+        "zstd_3_1t": {
+          "bytes": 850437,
+          "enc_s": 0.007953102700412273,
+          "dec_s": 0.0017723669297993183
+        },
+        "zstd_9_1t": {
+          "bytes": 798226,
+          "enc_s": 0.02603544108569622,
+          "dec_s": 0.0016045761294662952
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 865072,
+          "enc_s": 0.008509909268468618,
+          "dec_s": 0.001073502004146576
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 876737,
+          "enc_s": 0.0028093350119888783,
+          "dec_s": 0.0011586211621761322
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 865072,
+          "enc_s": 0.0021431120112538338,
+          "dec_s": 0.0003879619762301445
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 876737,
+          "enc_s": 0.0008601541630923748,
+          "dec_s": 0.00020861579105257988
+        },
+        "pcodec_8_1t": {
+          "bytes": 522892,
+          "enc_s": 0.012586434837430716,
+          "dec_s": 0.0013393801636993885
+        },
+        "flac_1t": {
+          "bytes": 707323,
+          "enc_s": 0.006594279780983925,
+          "dec_s": 0.00614284398034215
+        },
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "xiph_ed_audio_stereo_2d",
+      "origin_codec": "FLAC",
+      "source": "Xiph.org Elephants Dream CC-BY 60s 48kHz 16-bit stereo PCM (2880000x2)",
+      "shape": [
+        2880000,
+        2
+      ],
+      "dtype": "int16",
+      "nbytes": 11520000,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0031,
+      "is_primary": true,
+      "data_sha256": "89cfb7eb7e291bddd1c6df1c79802db2ea11762e20d459d2c29d9aaa486349db",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 6343374,
+          "enc_s": 0.23333167424425483,
+          "dec_s": 0.08298587100580335
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 6343374,
+          "enc_s": 0.23435234697535634,
+          "dec_s": 0.08269505808129907
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 6343374,
+          "enc_s": 0.2352232621051371,
+          "dec_s": 0.08251085691154003
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 6343374,
+          "enc_s": 0.03633873723447323,
+          "dec_s": 0.009650163818150759
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 6343374,
+          "enc_s": 0.03480458399280906,
+          "dec_s": 0.01011891895905137
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 6343374,
+          "enc_s": 0.03486293461173773,
+          "dec_s": 0.009494103956967592
+        },
+        "zstd_3_1t": {
+          "bytes": 9699576,
+          "enc_s": 0.02487871702760458,
+          "dec_s": 0.0098348637111485
+        },
+        "zstd_9_1t": {
+          "bytes": 9623150,
+          "enc_s": 0.07762543484568596,
+          "dec_s": 0.009946915786713362
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 8459300,
+          "enc_s": 0.05023945914581418,
+          "dec_s": 0.007285673636943102
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 8650271,
+          "enc_s": 0.019264007918536663,
+          "dec_s": 0.006002767011523247
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 8459300,
+          "enc_s": 0.0071962918154895306,
+          "dec_s": 0.001109912060201168
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 8650271,
+          "enc_s": 0.0039731478318572044,
+          "dec_s": 0.0009865681640803814
+        },
+        "pcodec_8_1t": {
+          "bytes": 7941345,
+          "enc_s": 0.14324090629816055,
+          "dec_s": 0.011393503751605749
+        },
+        "flac_1t": {
+          "bytes": 6081525,
+          "enc_s": 0.06170159485191107,
+          "dec_s": 0.0458921417593956
+        },
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "xiph_ed_audio_mono_1d",
+      "origin_codec": "FLAC",
+      "source": "Xiph.org Elephants Dream CC-BY 60s 48kHz 16-bit left-ch PCM (2880000)",
+      "shape": [
+        2880000
+      ],
+      "dtype": "int16",
+      "nbytes": 5760000,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0032,
+      "is_primary": true,
+      "data_sha256": "a9f953e89ec0c643a34d77a69fd74437469acd8cec804f89320984306edcc29f",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 3313954,
+          "enc_s": 0.06999964313581586,
+          "dec_s": 0.02995687397196889
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 3313954,
+          "enc_s": 0.0703097190707922,
+          "dec_s": 0.029916950035840273
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 3313954,
+          "enc_s": 0.07030323892831802,
+          "dec_s": 0.02992948703467846
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 3313954,
+          "enc_s": 0.010819646995514631,
+          "dec_s": 0.004224469419568777
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 3313954,
+          "enc_s": 0.010642681270837784,
+          "dec_s": 0.004451335873454809
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 3313954,
+          "enc_s": 0.010651167947798967,
+          "dec_s": 0.0040108817629516125
+        },
+        "zstd_3_1t": {
+          "bytes": 4853052,
+          "enc_s": 0.013585813343524933,
+          "dec_s": 0.00522200483828783
+        },
+        "zstd_9_1t": {
+          "bytes": 4801629,
+          "enc_s": 0.038583704736083746,
+          "dec_s": 0.0050399103201925755
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 4075457,
+          "enc_s": 0.026325002312660217,
+          "dec_s": 0.0036247647367417812
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 4379919,
+          "enc_s": 0.009419470094144344,
+          "dec_s": 0.0032383627258241177
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 4075457,
+          "enc_s": 0.003930519800633192,
+          "dec_s": 0.000632213894277811
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 4379919,
+          "enc_s": 0.0023006447590887547,
+          "dec_s": 0.000675917137414217
+        },
+        "pcodec_8_1t": {
+          "bytes": 3572495,
+          "enc_s": 0.04957605805248022,
+          "dec_s": 0.00476324325427413
+        },
+        "flac_1t": {
+          "bytes": 3184799,
+          "enc_s": 0.024439231026917696,
+          "dec_s": 0.026277325116097927
+        },
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "esa_worldcover_2d",
+      "origin_codec": "Categorical",
+      "source": "ESA WorldCover 10m 2021 v200 N60E024 (4096x4096 uint8, 9 unordered land-cover classes)",
+      "shape": [
+        4096,
+        4096
+      ],
+      "dtype": "uint8",
+      "nbytes": 16777216,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": true,
+      "data_sha256": "3b5fa732e4ff397df92346820663effef540c4f74b398807bcb1d43e2adc64f7",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 931810,
+          "enc_s": 1.0903912177309394,
+          "dec_s": 0.17811829689890146
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 931810,
+          "enc_s": 1.0953075150027871,
+          "dec_s": 0.17767319874837995
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 931810,
+          "enc_s": 1.094956493936479,
+          "dec_s": 0.1774970437400043
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 931810,
+          "enc_s": 0.1225109058432281,
+          "dec_s": 0.025424588937312365
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 931810,
+          "enc_s": 0.12271413579583168,
+          "dec_s": 0.025163347832858562
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 931810,
+          "enc_s": 0.12297930382192135,
+          "dec_s": 0.024381559807807207
+        },
+        "zstd_3_1t": {
+          "bytes": 879826,
+          "enc_s": 0.013193120714277029,
+          "dec_s": 0.0073124198243021965
+        },
+        "zstd_9_1t": {
+          "bytes": 677037,
+          "enc_s": 0.09787876484915614,
+          "dec_s": 0.0062723467126488686
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 817887,
+          "enc_s": 0.05500185303390026,
+          "dec_s": 0.00830897269770503
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 1304228,
+          "enc_s": 0.05153253488242626,
+          "dec_s": 0.009214004036039114
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 817887,
+          "enc_s": 0.00540709076449275,
+          "dec_s": 0.0011127591133117676
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 1304228,
+          "enc_s": 0.005878466181457043,
+          "dec_s": 0.0013809176161885262
+        },
+        "pcodec_8_1t": {
+          "bytes": 650958,
+          "enc_s": 0.12251035682857037,
+          "dec_s": 0.024818650912493467
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": {
+          "bytes": 771832,
+          "enc_s": 0.13708053715527058,
+          "dec_s": 0.03089699288830161
+        },
+        "png_9_1t": {
+          "bytes": 690488,
+          "enc_s": 0.4357939148321748,
+          "dec_s": 0.02995788026601076
+        }
+      }
+    },
+    {
+      "name": "pco_airq_kafkats_cf_1d",
+      "origin_codec": "PCodec_CF",
+      "source": "Air Quality `KafkaTimestamp` in CF native ms (`units='milliseconds since 1970-01-01T00:00:00Z'`)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "nbytes": 6589944,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": false,
+      "data_sha256": "75287a2293d0fc53574f7a515322312823c9efb112b6c2a5cc9ad2ec03dab4cb",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 879454,
+          "enc_s": 0.03368454007431865,
+          "dec_s": 0.012973584700375795
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 879454,
+          "enc_s": 0.034178854897618294,
+          "dec_s": 0.012934197206050158
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 879454,
+          "enc_s": 0.03376354789361358,
+          "dec_s": 0.012833820190280676
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 879454,
+          "enc_s": 0.006199996918439865,
+          "dec_s": 0.0028299731202423573
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 879454,
+          "enc_s": 0.0059147728607058525,
+          "dec_s": 0.002709178254008293
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 879454,
+          "enc_s": 0.006111490074545145,
+          "dec_s": 0.002831018064171076
+        },
+        "zstd_3_1t": {
+          "bytes": 1725561,
+          "enc_s": 0.01495539490133524,
+          "dec_s": 0.005637490190565586
+        },
+        "zstd_9_1t": {
+          "bytes": 1725865,
+          "enc_s": 0.07800146285444498,
+          "dec_s": 0.0054791830480098724
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 1027334,
+          "enc_s": 0.013239149004220963,
+          "dec_s": 0.0018326439894735813
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 1578896,
+          "enc_s": 0.010400122962892056,
+          "dec_s": 0.0031296969391405582
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 1027334,
+          "enc_s": 0.0026231990195810795,
+          "dec_s": 0.0005336911417543888
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 1578896,
+          "enc_s": 0.0020632129162549973,
+          "dec_s": 0.000617356039583683
+        },
+        "pcodec_8_1t": {
+          "bytes": 441966,
+          "enc_s": 0.00949495192617178,
+          "dec_s": 0.0015395386144518852
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_timestamp_cf_1d",
+      "origin_codec": "PCodec_CF",
+      "source": "Air Quality `timestamp` in CF native us (`units='microseconds since 1970-01-01T00:00:00Z'`)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "nbytes": 6589944,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": false,
+      "data_sha256": "e085049669abe631e88f5e1a7f9107a397771cbcf5c7c980cdba43a1f19cb96b",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 1941916,
+          "enc_s": 0.03455594275146723,
+          "dec_s": 0.01374817593023181
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 1941916,
+          "enc_s": 0.03443050803616643,
+          "dec_s": 0.013685527257621288
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 1941916,
+          "enc_s": 0.034371168818324804,
+          "dec_s": 0.013697324320673943
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 1941916,
+          "enc_s": 0.007294174283742905,
+          "dec_s": 0.0033361860550940037
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 1941916,
+          "enc_s": 0.00647836783900857,
+          "dec_s": 0.002856713254004717
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 1941916,
+          "enc_s": 0.006461042910814285,
+          "dec_s": 0.002811441197991371
+        },
+        "zstd_3_1t": {
+          "bytes": 2719342,
+          "enc_s": 0.01856419211253524,
+          "dec_s": 0.005921235773712397
+        },
+        "zstd_9_1t": {
+          "bytes": 2718383,
+          "enc_s": 0.0808966588228941,
+          "dec_s": 0.005523849744349718
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 2111876,
+          "enc_s": 0.009248108137398958,
+          "dec_s": 0.002018987201154232
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 2586595,
+          "enc_s": 0.011997981928288937,
+          "dec_s": 0.003386805299669504
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 2111876,
+          "enc_s": 0.002148577943444252,
+          "dec_s": 0.0005588037893176079
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 2586595,
+          "enc_s": 0.0023036268539726734,
+          "dec_s": 0.0005890629254281521
+        },
+        "pcodec_8_1t": {
+          "bytes": 1543038,
+          "enc_s": 0.014997201971709728,
+          "dec_s": 0.0015383921563625336
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_ingest_lag_cf_1d",
+      "origin_codec": "PCodec_CF",
+      "source": "Air Quality Kafka ingestion latency `(KafkaTimestamp - timestamp) // 1000` (CF `units='microseconds'`, i32)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int32",
+      "nbytes": 3294972,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": false,
+      "data_sha256": "fac62fa8c20949d3c647236ebb7ad47dd05dd9fa1db41df356d320e0954fee07",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 1398610,
+          "enc_s": 0.019332970958203077,
+          "dec_s": 0.009666555095463991
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 1398610,
+          "enc_s": 0.019381894264370203,
+          "dec_s": 0.009582895785570145
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 1398610,
+          "enc_s": 0.01922775013372302,
+          "dec_s": 0.00976768508553505
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 1398610,
+          "enc_s": 0.003911726176738739,
+          "dec_s": 0.0018413709476590157
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 1398610,
+          "enc_s": 0.004082556813955307,
+          "dec_s": 0.001903266180306673
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 1398610,
+          "enc_s": 0.0037702550180256367,
+          "dec_s": 0.0016624750569462776
+        },
+        "zstd_3_1t": {
+          "bytes": 1730056,
+          "enc_s": 0.014486419968307018,
+          "dec_s": 0.002755621913820505
+        },
+        "zstd_9_1t": {
+          "bytes": 1638351,
+          "enc_s": 0.04889701772481203,
+          "dec_s": 0.00238762516528368
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 1340491,
+          "enc_s": 0.008320861961692572,
+          "dec_s": 0.0008563180454075336
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 1548420,
+          "enc_s": 0.002102541271597147,
+          "dec_s": 0.0006525777280330658
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 1340491,
+          "enc_s": 0.0018205391243100166,
+          "dec_s": 0.0002900729887187481
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 1548420,
+          "enc_s": 0.00057232566177845,
+          "dec_s": 0.00019362382590770721
+        },
+        "pcodec_8_1t": {
+          "bytes": 1318984,
+          "enc_s": 0.011593894101679325,
+          "dec_s": 0.0010512019507586956
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_p03_cf_1d",
+      "origin_codec": "PCodec_CF",
+      "source": "Air Quality `p_0_3` unscaled count (`p_0_3 // 3`, CF `scale_factor=3, add_offset=0`)",
+      "shape": [
+        823743
+      ],
+      "dtype": "int16",
+      "nbytes": 1647486,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.0,
+      "is_primary": false,
+      "data_sha256": "d36a463472a83b61edfd910a0b634874b2714d369939febff13edfd7bdd9076d",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 546109,
+          "enc_s": 0.017888393718749285,
+          "dec_s": 0.008480500895529985
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 546109,
+          "enc_s": 0.017932557966560125,
+          "dec_s": 0.008672100957483053
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 546109,
+          "enc_s": 0.017791949212551117,
+          "dec_s": 0.008753282949328423
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 546109,
+          "enc_s": 0.0034404927864670753,
+          "dec_s": 0.001664747018367052
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 546109,
+          "enc_s": 0.0033832439221441746,
+          "dec_s": 0.0016573327593505383
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 546109,
+          "enc_s": 0.0029298528097569942,
+          "dec_s": 0.0012941588647663593
+        },
+        "zstd_3_1t": {
+          "bytes": 837499,
+          "enc_s": 0.00728708878159523,
+          "dec_s": 0.0016549271531403065
+        },
+        "zstd_9_1t": {
+          "bytes": 785375,
+          "enc_s": 0.02680691285058856,
+          "dec_s": 0.0016111889854073524
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 812975,
+          "enc_s": 0.005857780110090971,
+          "dec_s": 0.0006689508445560932
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 711919,
+          "enc_s": 0.0027284170500934124,
+          "dec_s": 0.0009940159507095814
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 812975,
+          "enc_s": 0.0019891108386218548,
+          "dec_s": 0.0002283640205860138
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 711919,
+          "enc_s": 0.0007735593244433403,
+          "dec_s": 0.0001913248561322689
+        },
+        "pcodec_8_1t": {
+          "bytes": 522864,
+          "enc_s": 0.009548698086291552,
+          "dec_s": 0.001264113001525402
+        },
+        "flac_1t": {
+          "bytes": 546703,
+          "enc_s": 0.006530710030347109,
+          "dec_s": 0.006093026138842106
+        },
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    },
+    {
+      "name": "pco_airq_sensors_cf_2d",
+      "origin_codec": "PCodec_CF",
+      "source": "Air Quality all 12 correlated PMS5003 channels as 2D (823743x12 int16, `p_0_3` CF `scale_factor=3`)",
+      "shape": [
+        823743,
+        12
+      ],
+      "dtype": "int16",
+      "nbytes": 19769832,
+      "nodata": null,
+      "nan_frac": 0.0,
+      "zero_frac": 0.2388,
+      "is_primary": false,
+      "data_sha256": "3560b4485674794ef116348e724599226c5446f216d517ff26c5a735372dc904",
+      "codecs": {
+        "lpcodec1_fast_1t": {
+          "bytes": 2409055,
+          "enc_s": 0.4985054610297084,
+          "dec_s": 0.10077895922586322
+        },
+        "lpcodec1_default_1t": {
+          "bytes": 2409055,
+          "enc_s": 0.5000370279885828,
+          "dec_s": 0.10058451490476727
+        },
+        "lpcodec1_best_1t": {
+          "bytes": 2409055,
+          "enc_s": 0.4989739409647882,
+          "dec_s": 0.10038708476349711
+        },
+        "lpcodec1_fast_mt": {
+          "bytes": 2409055,
+          "enc_s": 0.06032182602211833,
+          "dec_s": 0.020068152341991663
+        },
+        "lpcodec1_default_mt": {
+          "bytes": 2409055,
+          "enc_s": 0.05992633197456598,
+          "dec_s": 0.019725649151951075
+        },
+        "lpcodec1_best_mt": {
+          "bytes": 2409055,
+          "enc_s": 0.06109840516000986,
+          "dec_s": 0.02098606899380684
+        },
+        "zstd_3_1t": {
+          "bytes": 4405781,
+          "enc_s": 0.04732209676876664,
+          "dec_s": 0.01516607217490673
+        },
+        "zstd_9_1t": {
+          "bytes": 3705102,
+          "enc_s": 0.23427786910906434,
+          "dec_s": 0.010388174094259739
+        },
+        "blosc2_zstd3_shf_1t": {
+          "bytes": 3520329,
+          "enc_s": 0.06424094969406724,
+          "dec_s": 0.015392431989312172
+        },
+        "blosc2_zstd3_bit_1t": {
+          "bytes": 3988288,
+          "enc_s": 0.07833721535280347,
+          "dec_s": 0.013574131764471531
+        },
+        "blosc2_zstd3_shf_mt": {
+          "bytes": 3520329,
+          "enc_s": 0.008636611979454756,
+          "dec_s": 0.002154163084924221
+        },
+        "blosc2_zstd3_bit_mt": {
+          "bytes": 3988288,
+          "enc_s": 0.010754219722002745,
+          "dec_s": 0.002070789225399494
+        },
+        "pcodec_8_1t": {
+          "bytes": 5105808,
+          "enc_s": 0.15466610807925463,
+          "dec_s": 0.015760323964059353
+        },
+        "flac_1t": null,
+        "ccsds123_1t": null,
+        "png_6_1t": null,
+        "png_9_1t": null
+      }
+    }
+  ]
+}
