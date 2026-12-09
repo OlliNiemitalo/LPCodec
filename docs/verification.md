@@ -4,6 +4,8 @@ The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally veri
 
 Current verification baseline: **`2,232 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
 
+The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalence to the original two's-complement specifications for all `i64` values and widths `1..=64`. In particular, `zigzag(x) | 1` is always safe to bit-scan, its unsigned depth needs a correction only for `x == 0`, and sign extension at width 64 is a shift by zero. The decoder specification and proof-count pin are unchanged.
+
 ---
 
 ## 1. What Is Proved

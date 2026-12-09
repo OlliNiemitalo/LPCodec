@@ -30,9 +30,16 @@
 | **6 astrophysics scalar arrays** (`38.1 MB`, 1D–4D) | Weighted / Geomean | `1.41x` / `1.40x` | `1.53x` / `1.55x` | `1.57x` / `1.59x` | **`1.61x` / `1.63x`** | **`10.08x` / `11.50x`** | **`12.43x` / `14.55x`** |
 | **4 complex arrays** (`36.8 MiB`, SAR / MRI / ALMA) | Weighted | `1.22x` | `1.31x` | `1.29x` (Int) / `1.32x` (Spl) | **`1.34x`** | — | — |
 
-- **Throughput on the 36-dataset scalar corpus (`200.6 MB`, lossless, byte-identical across thread counts):**
-  - Single-threaded (`num_threads = 1`): **`26.1 MB/s` encode / `142.0 MB/s` decode** at `Effort::Default` (`29.2` / `142.7 MB/s` at `Effort::Fast`; up from `15.2` / `102.3 MB/s` pre-optimization).
-  - Multi-threaded (`num_threads = 0`, default safe-Rust `par::run`): **`166.9 MB/s` encode / `582.7 MB/s` decode** at `Effort::Default` (`203.0` / `556.1 MB/s` at `Effort::Fast`; `101.0` / `570.9 MB/s` at `Effort::Best`; `201.2` / `519.9 MB/s` on the 4-dataset complex suite; peaking at `1.88 GB/s` decode).
+- **Lossless throughput** on an Intel Core Ultra 5 125H (encode / decode, decimal MB/s):
+
+  | Development suite | Threads | Before (`0a0b981`) | After | Default encoded bytes |
+  | :--- | :--- | ---: | ---: | ---: |
+  | 36 scalar arrays | 1 | 26.0 / 141.4 | **28.2 / 145.2** | 95,463,064 |
+  | 36 scalar arrays | Auto | 155.3 / 574.3 | **164.2 / 592.6** | 95,463,064 |
+  | 4 complex arrays | 1 | 36.7 / 194.3 | **37.8 / 202.2** | 28,903,557 |
+  | 4 complex arrays | Auto | 215.2 / 583.7 | **215.5 / 585.4** | 28,903,557 |
+
+  Both columns used the updated benchmark harness at Default effort (`--mode prod` and `--mode complex`). “Before” used the codec from `0a0b981`, not its harness, which ignored `--threads` in complex mode. On the scalar suite, Fast reached `32.0 / 145.1` (1T) and `213.3 / 588.4` (Auto); Best reached `13.9 / 144.1` and `103.9 / 589.8`. All 40 arrays produced byte-identical streams to the baseline at Fast, Default, and Best with `num_threads = 1, 2, 0`.
 - Enabling `Threefry-4x32-12` subtractive dithering adds only **`+0.49%` bytes at `0.5σ`** (`5.08x`) and **`+1.52%` at `1.0σ`** (`6.35x`) while whitening error autocorrelation to `~0.00` and eliminating sub-chunk boundary seams.
 - Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`).
 
@@ -191,7 +198,7 @@ All performance work on `LPCodec1` follows a strict proof-gated iteration loop s
 5. **Refresh MB/s benchmark data, image assets & docs:** Whenever encode/decode MB/s or compression ratios shift materially, update every checked-in data and image asset in the **same** iteration:
    - Regenerate [docs/experiments/pareto_results.json](docs/experiments/pareto_results.json) via `cargo run --release -p lpcodec-bench -- --mode pareto` (capturing `1T` + `MT` frontier points, feature ladder, and leave-one-out speed/ratio impacts) alongside `--mode prod` and `--mode complex`.
    - Re-render all MB/s charts via `tmp/pyvenv/bin/python scripts/plot_pareto.py` — updating [docs/images/pareto/pareto_vs_baselines.png](docs/images/pareto/pareto_vs_baselines.png), [docs/images/pareto/pareto_ablations.png](docs/images/pareto/pareto_ablations.png), and [docs/images/pareto/feature_loo_tradeoffs.png](docs/images/pareto/feature_loo_tradeoffs.png) — and **visually inspect every PNG** to adjust annotation offsets or axis limits if shifted MB/s points cause label collisions.
-   - Sync headline MB/s, ratios, and Verus counts in `README.md`, [docs/verification.md](docs/verification.md), and [AGENTS.md](AGENTS.md).
+   - Keep headline throughput and ratios in the [development benchmark snapshot](#benchmarks-development-corpus-snapshot); link to it from [AGENTS.md](AGENTS.md) rather than copying timings. Keep Verus counts in sync with [docs/verification.md](docs/verification.md).
 
 ---
 

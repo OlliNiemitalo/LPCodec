@@ -98,27 +98,19 @@ pub fn sign_extend(raw: u64, width: u32) -> (res: i64)
         res == sign_extend_spec(raw, width),
         in_signed_width(res, width),
 {
-    let res = if width == 64 {
-        #[cfg_attr(verus_only, verifier::truncate)]
-        let r = raw as i64;
-        proof {
-            assert(((r as u64) as i64) == r) by (bit_vector);
+    let shift = 64 - width;
+    #[cfg_attr(verus_only, verifier::truncate)]
+    let shifted = (raw << shift) as i64;
+    let res = shifted >> shift;
+    proof {
+        assert(((((res as u64) << shift) as i64) >> shift) == res) by (bit_vector)
+            requires shift <= 63, res == (((raw << shift) as i64) >> shift);
+        if width == 64 {
+            assert(res == raw as i64) by (bit_vector)
+                requires shift == 0, res == (((raw << shift) as i64) >> shift);
+            assert((res as u64) as i64 == res) by (bit_vector);
         }
-        r
-    } else {
-        let shift: u32 = 64 - width;
-        #[cfg_attr(verus_only, verifier::truncate)]
-        let shifted = (raw << shift) as i64;
-        let r = shifted >> shift;
-        proof {
-            assert(
-                (((((raw << shift) as i64) >> shift) as u64) << shift) as i64 >> shift
-                == ((raw << shift) as i64) >> shift
-            ) by (bit_vector)
-                requires 1 <= shift <= 63;
-        }
-        r
-    };
+    }
     res
 }
 
@@ -443,24 +435,17 @@ pub fn signed_bit_depth(x: i64) -> (d: u32)
         d == signed_bit_depth_spec(x),
         d <= 64,
 {
-    if x == 0 {
-        0
-    } else if x == -1 {
-        1
-    } else {
-        #[cfg_attr(verus_only, verifier::truncate)]
-        let folded: u64 = (x ^ (x >> 63)) as u64;
-        proof {
-            assert(folded > 0) by (bit_vector) requires x != 0 && x != -1, folded == ((x ^ (x >> 63i64)) as u64);
-            lemma_unsigned_bit_depth_bounds(folded);
-            assert(folded < (1u64 << 63u32)) by (bit_vector) requires folded == ((x ^ (x >> 63i64)) as u64);
-            lemma_pow2_eq_u64_shift(63);
-            if unsigned_bit_depth_spec(folded) == 64 {
-                assert(false);
-            }
-        }
-        1 + unsigned_bit_depth(folded)
+    // The top bit of zigzag(x) selects the signed depth bucket. Force bit zero
+    // on so even targets without LZCNT can use a nonzero bit scan.
+    let z = zigzag_encode(x) | 1;
+    let d = unsigned_bit_depth(z);
+    proof {
+        assert(z != 0 && z / 2 == (x ^ (x >> 63i64)) as u64
+            && ((x == 0 || x == -1) ==> z == 1)) by (bit_vector)
+            requires z == ((((x << 1i64) ^ (x >> 63i64)) as u64) | 1u64);
+        reveal_with_fuel(unsigned_bit_depth_spec, 2);
     }
+    d - (x == 0) as u32
 }
 
 /// Codeword length in bits for a signed `width`-bit value with bit depth `d` and parameter `k`.
@@ -1724,13 +1709,8 @@ pub(crate) const fn mantissa_hist_len(width: u32) -> usize {
 /// - `z >= 8` (`b = floor(log2(z)) >= 3`) => `((b - 2) << 3) | ((z >> (b - 3)) & 7)`.
 #[inline]
 pub(crate) const fn mantissa_bin(z: u64) -> usize {
-    if z < 8 {
-        z as usize
-    } else {
-        let b = 63 - z.leading_zeros();
-        let m = ((z >> (b - 3)) & 7) as usize;
-        ((b as usize - 2) << 3) | m
-    }
+    let shift = 60 - (z | 8).leading_zeros();
+    ((shift as usize) << 3) + ((z >> shift) as usize)
 }
 
 /// Unified single-pass `(exponent, 3-bit mantissa)` histogram yielding **100% exact** optimal `k`

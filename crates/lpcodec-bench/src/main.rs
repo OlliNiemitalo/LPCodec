@@ -959,6 +959,7 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         (geo_lpcodec0 / n).exp(),
         (geo_lpcodec1 / n).exp(),
     );
+    println!("LPCodec1 encoded bytes: {sum_lpcodec1}");
 }
 
 fn run_header_audit(datasets: &[LoadedDataset]) {
@@ -1723,7 +1724,7 @@ fn eval_pareto_lpcodec1(
         datasets: per_ds,
     };
     println!(
-        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (27-ds: {:>5.3}x / {:>5.3}x)",
+        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (Pco-shared: {:>5.3}x / {:>5.3}x); {} encoded bytes",
         pt.label,
         pt.group,
         pt.weighted_ratio,
@@ -1732,6 +1733,7 @@ fn eval_pareto_lpcodec1(
         pt.dec_mb_s,
         pt.pco27_weighted_ratio,
         pt.pco27_geomean_ratio,
+        pt.enc_bytes,
     );
     pt
 }
@@ -2735,7 +2737,8 @@ fn run_prod_lpcodec1_verified(
 
     let n_elems: usize = shape.iter().product();
     let t1 = Instant::now();
-    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodec1 decode failed");
+    let dec = lpcodec::decode_array_with_threads(&enc, n_elems, cfg.num_threads)
+        .expect("LPCodec1 decode failed");
     let dec_s = t1.elapsed().as_secs_f64();
 
     assert_eq!(dec.dtype, dtype);
@@ -2746,7 +2749,12 @@ fn run_prod_lpcodec1_verified(
     (enc.len(), enc_s, dec_s, stats, dec.data)
 }
 
-fn run_complex_benchmark(datasets: &[LoadedDataset]) {
+fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
+    let config = |effort| lpcodec::EncodeConfig {
+        num_threads,
+        nodata: lpcodec::NodataValue::FloatNaN,
+        ..lpcodec::EncodeConfig::with_effort(effort)
+    };
     println!(
         "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodec1 vs External Baselines, bit-exact lossless) ==="
     );
@@ -2798,7 +2806,6 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
             Dtype::F64 => lpcodec::Dtype::F64,
             other => panic!("unexpected complex component dtype {other:?}"),
         };
-        let prod_nodata = lpcodec::NodataValue::FloatNaN;
         let (re_plane, im_plane) = split_complex_planes(raw, comp_bw);
         let mut planar_buf = Vec::with_capacity(raw_len);
         planar_buf.extend_from_slice(&re_plane);
@@ -2817,17 +2824,14 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         let mut shape_inter = ds.arr.shape.clone();
         shape_inter.push(2);
 
-        let mut cfg_f = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Fast);
-        cfg_f.nodata = prod_nodata;
+        let cfg_f = config(lpcodec::Effort::Fast);
         let (b_lpc_f, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
 
-        let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
-        cfg_d.nodata = prod_nodata;
+        let cfg_d = config(lpcodec::Effort::Default);
         let (b_lpc_d, enc_s, dec_s, stats_d, _) =
             run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
 
-        let mut cfg_b = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Best);
-        cfg_b.nodata = prod_nodata;
+        let cfg_b = config(lpcodec::Effort::Best);
         let (b_lpc_b, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
 
         // Adapter 2: leading (2, ...) planar [re, im] axis
@@ -2846,8 +2850,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
 
         // Adapter 4: trailing (..., 2) with forced spatial-first, component-last dim_order
         let forced_perm: Vec<usize> = (0..shape_inter.len()).collect();
-        let mut cfg_sf = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
-        cfg_sf.nodata = prod_nodata;
+        let mut cfg_sf = config(lpcodec::Effort::Default);
         cfg_sf.order_strategy =
             lpcodec::OrderStrategy::Fixed(lpcodec::DimPlan::from_perm(forced_perm).unwrap());
         let (b_lpc_sf, _, _, _, _) =
@@ -2916,6 +2919,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
         (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
     );
+    println!("LPCodec1 Default encoded bytes: {tot_lpc_d}");
 
     // Bounded-error Tolerance baselines on the (..., 2) adapter and Split Re+Im adapter
     println!(
@@ -2953,8 +2957,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         shape_inter.push(2);
 
         let run_tol = |tol: lpcodec::Tolerance| -> f64 {
-            let mut cfg = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
-            cfg.nodata = lpcodec::NodataValue::FloatNaN;
+            let mut cfg = config(lpcodec::Effort::Default);
             cfg.tolerance = tol;
             let (b, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg, false);
             ratio(raw_len, b)
@@ -2968,8 +2971,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         let r_abs05 = run_tol(lpcodec::Tolerance::from_noise_sigma(sigma, 0.5));
         let r_abs10 = run_tol(lpcodec::Tolerance::from_noise_sigma(sigma, 1.0));
 
-        let mut cfg_sp = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
-        cfg_sp.nodata = lpcodec::NodataValue::FloatNaN;
+        let mut cfg_sp = config(lpcodec::Effort::Default);
         cfg_sp.tolerance = lpcodec::Tolerance::from_noise_sigma(sigma, 1.0);
         let (b_re, _, _, _, _) =
             run_prod_lpcodec1_verified(&re_plane, prod_dt, &ds.arr.shape, &cfg_sp, false);
@@ -3042,8 +3044,7 @@ fn run_complex_benchmark(datasets: &[LoadedDataset]) {
         let mut shape_inter = ds.arr.shape.clone();
         shape_inter.push(2);
 
-        let mut cfg_d = lpcodec::EncodeConfig::with_effort(lpcodec::Effort::Default);
-        cfg_d.nodata = lpcodec::NodataValue::FloatNaN;
+        let cfg_d = config(lpcodec::Effort::Default);
         let (b_lpcd, _, _, _, _) =
             run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
 
@@ -3361,7 +3362,7 @@ fn main() {
         "tolerance" => run_tolerance_benchmark(&datasets),
         "dither" => dither::run_dither_benchmark(&datasets),
         "dither-rng" => dither_rng_boundary::run_dither_rng_and_boundary_study(&datasets),
-        "complex" => run_complex_benchmark(&datasets),
+        "complex" => run_complex_benchmark(&datasets, num_threads),
         "signmag" => run_signmag_corpus_ablation(&datasets),
         "all" => {
             run_baselines(&datasets);

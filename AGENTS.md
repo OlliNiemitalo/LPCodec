@@ -268,6 +268,8 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 - Optional `crates/lpcodec-cli` / `crates/lpcodec-capi` (planned): Standalone CLI and C-ABI (`liblpcodec` + `lpcodec.h`) backed by the verified Rust core.
 - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
 
+See the [development benchmark snapshot](./README.md#benchmarks-development-corpus-snapshot) for current throughput and byte-for-byte comparisons across efforts and thread counts.
+
 ### 7.2 CI & GitHub Releases
 
 - **PR CI:** Run `cargo test --workspace`, `cargo verus verify` (on `crates/lpcodec`), `cargo clippy` (`lpcodec-zarrs` & `lpcodec-py`), and Python/Zarr v3 interop `pytest`.

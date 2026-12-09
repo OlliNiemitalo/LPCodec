@@ -6,9 +6,9 @@ use crate::dtype::Dtype;
 use crate::error::LpcodecError;
 use crate::float_map::soft_ieee_mul_i64;
 use crate::subexp::{
-    DualEntropyHist, best_signed_subexp_k, read_rice_esc, read_signed_subexp, read_unsigned_subexp,
-    rice_esc_len, sign_extend, signed_bit_depth, signed_subexp_len, write_rice_esc,
-    write_signed_subexp, write_unsigned_subexp,
+    DualEntropyHist, best_signed_subexp_k, mantissa_bin, read_rice_esc, read_signed_subexp,
+    read_unsigned_subexp, rice_esc_len, sign_extend, signed_bit_depth, signed_subexp_len,
+    write_rice_esc, write_signed_subexp, write_unsigned_subexp,
 };
 
 struct Rng(u64);
@@ -93,6 +93,24 @@ fn subexp_signed_and_unsigned_all_widths() {
             for &v in &uvals {
                 let dec = read_unsigned_subexp(&mut reader, k, w).expect("unsigned decode");
                 assert_eq!(dec, v & mask);
+            }
+        }
+    }
+}
+
+#[test]
+fn mantissa_bin_matches_documented_buckets() {
+    for z in 0..8 {
+        assert_eq!(mantissa_bin(z), z as usize);
+    }
+    for exponent in 3..64 {
+        let span = 1u64 << (exponent - 3);
+        for mantissa in 0..8 {
+            let expected = 8 * (exponent - 2) + mantissa;
+            let first = (8 + mantissa as u64) * span;
+            let last = first + (span - 1);
+            for z in [first, last] {
+                assert_eq!(mantissa_bin(z), expected, "z={z:#x}");
             }
         }
     }
