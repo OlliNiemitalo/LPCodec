@@ -826,9 +826,61 @@ fn run_prod_verified(
     (enc.len(), enc_s, dec_s, stats)
 }
 
+fn host_specs_summary() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let cpu_model = fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_else(|| format!("{arch} CPU"));
+
+    let os_pretty = fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("PRETTY_NAME="))
+                .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| os.to_string());
+
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let mem_gib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<f64>().ok())
+                .map(|kb| kb / (1024.0 * 1024.0))
+        });
+
+    let mut out = format!("{cpu_model} ({logical_cpus} logical CPUs, {arch}) | {os_pretty}");
+    if !kernel.is_empty() {
+        out.push_str(&format!(" (kernel {kernel})"));
+    }
+    if let Some(gib) = mem_gib {
+        out.push_str(&format!(" | {gib:.0} GiB RAM"));
+    }
+    out
+}
+
 fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     println!(
-        "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (threads={}, bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        num_threads,
         "Dataset",
         "Dtype",
         "Raw KB",
@@ -960,6 +1012,51 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         (geo_lpcodec1 / n).exp(),
     );
     println!("LPCodec1 encoded bytes: {sum_lpcodec1}");
+}
+
+fn run_profile(datasets: &[LoadedDataset], num_threads: usize) {
+    println!(
+        "\n=== LPCODEC1 PROFILE (Effort::Default, threads={}, {} datasets) ===",
+        num_threads,
+        datasets.len()
+    );
+    let mut tot_raw = 0usize;
+    let mut tot_enc = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+        let (b1, e1, d1, st1) = run_prod_verified(
+            &ds.arr.data,
+            ds.arr.dtype,
+            &ds.arr.shape,
+            ds.nodata,
+            lpcodec::Effort::Default,
+            num_threads,
+        );
+        tot_raw += raw_len;
+        tot_enc += b1;
+        tot_enc_s += e1;
+        tot_dec_s += d1;
+        println!(
+            "{:32} {:7} {:>8.1} KB | {:>6.2}x | {:>6.1} enc {:>6.1} dec MB/s | {}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            raw_len as f64 / 1024.0,
+            ratio(raw_len, b1),
+            (raw_len as f64 / 1e6) / e1.max(1e-9),
+            (raw_len as f64 / 1e6) / d1.max(1e-9),
+            st1.chosen_plan.label(),
+        );
+    }
+    println!(
+        "TOTAL: {:.1} MB -> {} bytes ({:.2}x) | {:.1} enc / {:.1} dec MB/s",
+        tot_raw as f64 / 1e6,
+        tot_enc,
+        ratio(tot_raw, tot_enc),
+        (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+    );
 }
 
 fn run_header_audit(datasets: &[LoadedDataset]) {
@@ -2756,7 +2853,8 @@ fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
         ..lpcodec::EncodeConfig::with_effort(effort)
     };
     println!(
-        "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodec1 vs External Baselines, bit-exact lossless) ==="
+        "\n=== COMPLEX DATA ADAPTER BASELINES (LPCodec1 vs External Baselines, threads={}, bit-exact lossless) ===",
+        num_threads
     );
     println!(
         "{:32} {:10} {:>7} | {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>6} {:>6} {:16}",
@@ -2796,6 +2894,10 @@ fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
     let mut tot_lpc_sf = 0usize;
     let mut tot_enc_s = 0.0f64;
     let mut tot_dec_s = 0.0f64;
+    let mut tot_enc_f_s = 0.0f64;
+    let mut tot_dec_f_s = 0.0f64;
+    let mut tot_enc_b_s = 0.0f64;
+    let mut tot_dec_b_s = 0.0f64;
 
     for ds in datasets {
         let raw = &ds.arr.data;
@@ -2825,14 +2927,16 @@ fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
         shape_inter.push(2);
 
         let cfg_f = config(lpcodec::Effort::Fast);
-        let (b_lpc_f, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
+        let (b_lpc_f, enc_f_s, dec_f_s, _, _) =
+            run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_f, true);
 
         let cfg_d = config(lpcodec::Effort::Default);
         let (b_lpc_d, enc_s, dec_s, stats_d, _) =
             run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_d, true);
 
         let cfg_b = config(lpcodec::Effort::Best);
-        let (b_lpc_b, _, _, _, _) = run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
+        let (b_lpc_b, enc_b_s, dec_b_s, _, _) =
+            run_prod_lpcodec1_verified(raw, prod_dt, &shape_inter, &cfg_b, true);
 
         // Adapter 2: leading (2, ...) planar [re, im] axis
         let mut shape_planar = Vec::with_capacity(ds.arr.shape.len() + 1);
@@ -2896,6 +3000,10 @@ fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
         tot_lpc_sf += b_lpc_sf;
         tot_enc_s += enc_s;
         tot_dec_s += dec_s;
+        tot_enc_f_s += enc_f_s;
+        tot_dec_f_s += dec_f_s;
+        tot_enc_b_s += enc_b_s;
+        tot_dec_b_s += dec_b_s;
     }
 
     println!("{}", "-".repeat(178));
@@ -2919,7 +3027,19 @@ fn run_complex_benchmark(datasets: &[LoadedDataset], num_threads: usize) {
         (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
         (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
     );
-    println!("LPCodec1 Default encoded bytes: {tot_lpc_d}");
+    println!(
+        "LPCodec1 Complex (threads={}): Fast {:.1}/{:.1} MB/s ({} B) | Default {:.1}/{:.1} MB/s ({} B) | Best {:.1}/{:.1} MB/s ({} B)",
+        num_threads,
+        (tot_raw as f64 / 1e6) / tot_enc_f_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_f_s.max(1e-9),
+        tot_lpc_f,
+        (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+        tot_lpc_d,
+        (tot_raw as f64 / 1e6) / tot_enc_b_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_b_s.max(1e-9),
+        tot_lpc_b,
+    );
 
     // Bounded-error Tolerance baselines on the (..., 2) adapter and Split Re+Im adapter
     println!(
@@ -3309,7 +3429,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcodec-bench [--mode prod|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcodec-bench [--mode prod|profile|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--threads N] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -3326,6 +3446,7 @@ fn main() {
         eprintln!("Error loading datasets: {e}");
         std::process::exit(1);
     });
+    println!("Host: {}", host_specs_summary());
     println!(
         "Loaded {} datasets ({:.1} MB uncompressed) from {}",
         datasets.len(),
@@ -3348,6 +3469,7 @@ fn main() {
 
     match mode.as_str() {
         "prod" => run_prod(&datasets, num_threads),
+        "profile" => run_profile(&datasets, num_threads),
         "baselines" => run_baselines(&datasets),
         "order" => run_order_ablation(&datasets),
         "flatten" => run_flatten_ablation(&datasets),

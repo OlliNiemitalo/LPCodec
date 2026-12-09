@@ -1453,7 +1453,46 @@ impl<'a> BitReader<'a> {
         self.data.len() * 8 - self.bits_read
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).data_spec() == old(self).data_spec(),
+            final(self).pos() == old(self).pos(),
+            final(self).nacc >= 56 || final(self).byte_pos == final(self).data@.len(),
+    {
+        while self.nacc <= 55 && self.byte_pos < self.data.len()
+            invariant
+                self.wf(),
+                self.data@ == old(self).data@,
+                self.bits_read == old(self).bits_read,
+            decreases self.data@.len() - self.byte_pos,
+        {
+            let b: u64 = self.data[self.byte_pos] as u64;
+            let ghost cur_acc = self.acc;
+            let ghost cur_nacc = self.nacc;
+            let ghost cur_bp = self.byte_pos;
+            proof {
+                let bb = bytes_bits(self.data@);
+                lemma_bytes_bits(self.data@);
+                lemma_wbits_bound(bb, self.bits_read as int, cur_nacc as nat);
+                lemma2_to64();
+                assert((b as nat) < pow2(8));
+                lemma_u64_or_shift(cur_acc, b, cur_nacc, 8);
+                lemma_wbits_split(bb, self.bits_read as int, cur_nacc as nat, 8);
+                assert(self.bits_read as int + cur_nacc as int == 8 * cur_bp as int);
+                assert(wbits(bb, 8 * cur_bp as int, 8) == b as nat);
+            }
+            self.acc |= b << self.nacc;
+            self.nacc += 8;
+            self.byte_pos += 1;
+        }
+    }
+
+    #[inline(always)]
     fn refill(&mut self)
         requires
             old(self).wf(),
@@ -1506,35 +1545,10 @@ impl<'a> BitReader<'a> {
             self.byte_pos = p + (nbytes as usize);
             return;
         }
-        while self.nacc <= 55 && self.byte_pos < self.data.len()
-            invariant
-                self.wf(),
-                self.data@ == old(self).data@,
-                self.bits_read == old(self).bits_read,
-            decreases self.data@.len() - self.byte_pos,
-        {
-            let b: u64 = self.data[self.byte_pos] as u64;
-            let ghost cur_acc = self.acc;
-            let ghost cur_nacc = self.nacc;
-            let ghost cur_bp = self.byte_pos;
-            proof {
-                let bb = bytes_bits(self.data@);
-                lemma_bytes_bits(self.data@);
-                lemma_wbits_bound(bb, self.bits_read as int, cur_nacc as nat);
-                lemma2_to64();
-                assert((b as nat) < pow2(8));
-                lemma_u64_or_shift(cur_acc, b, cur_nacc, 8);
-                lemma_wbits_split(bb, self.bits_read as int, cur_nacc as nat, 8);
-                assert(self.bits_read as int + cur_nacc as int == 8 * cur_bp as int);
-                assert(wbits(bb, 8 * cur_bp as int, 8) == b as nat);
-            }
-            self.acc |= b << self.nacc;
-            self.nacc += 8;
-            self.byte_pos += 1;
-        }
+        self.refill_tail();
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn ensure_refill(&mut self)
         requires
             old(self).wf(),
@@ -1549,7 +1563,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn ensure_refill_min(&mut self, min_bits: u32)
         requires
             old(self).wf(),

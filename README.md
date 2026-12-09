@@ -2,7 +2,7 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, and native Zarr v3 & Python/`numcodecs` integration.
 
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen, throughput-optimized, and formally verified in Verus** (`2,232 verified, 0 errors`). Release packaging and the final held-out benchmark report are next (see [Remaining TODOs](#remaining-todos)).
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,338 verified, 0 errors`). While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) alongside release packaging and the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
 
 ---
 
@@ -30,16 +30,18 @@
 | **6 astrophysics scalar arrays** (`38.1 MB`, 1D–4D) | Weighted / Geomean | `1.41x` / `1.40x` | `1.53x` / `1.55x` | `1.57x` / `1.59x` | **`1.61x` / `1.63x`** | **`10.08x` / `11.50x`** | **`12.43x` / `14.55x`** |
 | **4 complex arrays** (`36.8 MiB`, SAR / MRI / ALMA) | Weighted | `1.22x` | `1.31x` | `1.29x` (Int) / `1.32x` (Spl) | **`1.34x`** | — | — |
 
-- **Lossless throughput** on an Intel Core Ultra 5 125H (encode / decode, decimal MB/s):
+- **Lossless throughput** (encode / decode, decimal MB/s; default portable `x86-64` release build):
 
-  | Development suite | Threads | Before (`0a0b981`) | After | Default encoded bytes |
+  | Development suite | Effort | 1 Thread (MB/s) | Auto Threads (MB/s) | Encoded bytes |
   | :--- | :--- | ---: | ---: | ---: |
-  | 36 scalar arrays | 1 | 26.0 / 141.4 | **28.2 / 145.2** | 95,463,064 |
-  | 36 scalar arrays | Auto | 155.3 / 574.3 | **164.2 / 592.6** | 95,463,064 |
-  | 4 complex arrays | 1 | 36.7 / 194.3 | **37.8 / 202.2** | 28,903,557 |
-  | 4 complex arrays | Auto | 215.2 / 583.7 | **215.5 / 585.4** | 28,903,557 |
+  | 36 scalar arrays (`200.6 MB`) | Fast | 38.4 / 170.5 | 256.9 / 636.0 | 95,579,362 |
+  | 36 scalar arrays (`200.6 MB`) | **Default** | **33.9 / 169.6** | **199.9 / 639.1** | **95,463,064** |
+  | 36 scalar arrays (`200.6 MB`) | Best | 16.9 / 169.8 | 125.9 / 630.0 | 95,388,688 |
+  | 4 complex arrays (`36.8 MiB`) | Fast | 46.8 / 207.7 | 274.5 / 611.9 | 28,920,266 |
+  | 4 complex arrays (`36.8 MiB`) | **Default** | **42.2 / 213.7** | **237.9 / 626.5** | **28,903,557** |
+  | 4 complex arrays (`36.8 MiB`) | Best | 14.5 / 233.7 | 111.1 / 631.7 | 28,938,462 |
 
-  Both columns used the updated benchmark harness at Default effort (`--mode prod` and `--mode complex`). “Before” used the codec from `0a0b981`, not its harness, which ignored `--threads` in complex mode. On the scalar suite, Fast reached `32.0 / 145.1` (1T) and `213.3 / 588.4` (Auto); Best reached `13.9 / 144.1` and `103.9 / 589.8`. All 40 arrays produced byte-identical streams to the baseline at Fast, Default, and Best with `num_threads = 1, 2, 0`.
+  - **Host & toolchain:** Intel Core Ultra 5 125H (14 cores / 18 logical CPUs; AVX2, FMA, BMI1/BMI2, AVX-VNNI, F16C; 448 KiB L1d / 14 MiB L2 / 18 MiB L3), 61 GiB RAM, Ubuntu 26.04.1 LTS (Linux `7.0.0-43-generic` `x86_64`), `rustc 1.96.0-nightly` (`--mode pareto` for scalar efforts and `--mode complex` for complex efforts; standalone `--mode prod` Default measures `33.7 / 169.8` 1T and `189.9 / 637.3` Auto). All 40 arrays produce byte-identical streams across `num_threads = 1, 2, 0`.
 - Enabling `Threefry-4x32-12` subtractive dithering adds only **`+0.49%` bytes at `0.5σ`** (`5.08x`) and **`+1.52%` at `1.0σ`** (`6.35x`) while whitening error autocorrelation to `~0.00` and eliminating sub-chunk boundary seams.
 - Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`).
 
@@ -153,7 +155,7 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,232 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,338 verified, 0 errors`):
 
 - **Decoder safety, soundness & completeness:** All 7 public decoder/partial-decode entry points (including `decode_array_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
 - **Encoder totality & accuracy:** `encode_array` is proved total for all 5 tolerance variants (`data.len() < u32::MAX`), satisfies the worst-case byte bound, composes unconditionally with `decode_array` in lossless mode, produces 100% byte-identical output across thread counts, and isolates all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
@@ -181,32 +183,42 @@ All performance work on `LPCodec1` follows a strict proof-gated iteration loop s
 4. **Held-out dataset isolation:** Profile and benchmark **exclusively** on the 40-array development corpus ([scripts/download_samples.py](scripts/download_samples.py)); never fetch, inspect, or tune against held-out publication datasets.
 
 ### Step-by-Step Iteration Loop
-1. **Uncontended baseline:** Before editing, record single-threaded (`--threads 1`) and multi-threaded (`--threads 0`) MB/s and exact byte counts on an idle machine (`cargo run --release -p lpcodec-bench -- --mode prod --threads 1`, `--threads 0`, `--mode efforts`, `--mode complex`). Never run throughput timings concurrently with builds, tests, or Verus.
-2. **Implement & prove equivalence:** Specialize hot paths (unit-stride loop order, 4-wide/16-wide SIMD-vectorizable blocks, branchless valid-suffix loops, lazy bit-buffer refills, stack tile coordinates) and prove exact observational equivalence to the reference specs inside `verus!`.
-3. **Self-audit fast paths & heuristic symmetry:** Confirm that fast-path guards actually fire on real pipeline states (e.g., per-block validity on anchor-peeled `diff_layers`, `inner == 1` / `tail_len == 1` fibers) and that candidate pass/entropy pricing remains symmetric across modes (`0.00%` unintended compression regression; update `EXPECTED_VERIFIED_COUNT` in [scripts/verify_verus_report.py](scripts/verify_verus_report.py) when adding lemmas).
-4. **Run all verification, lint & interop gates:**
+1. **Uncontended baseline & host/OS specs:** Before editing, record the machine/OS/toolchain specs (CPU model, core/thread count, ISA flags, cache sizes, RAM, OS/kernel, `rustc` version, and target CPU/build profile — printed at startup by `lpcodec-bench`) alongside single-threaded (`--threads 1`) and multi-threaded (`--threads 0`) MB/s and exact byte counts on an idle machine (`cargo run --release -p lpcodec-bench -- --mode prod --threads 1`, `--threads 0`, `--mode complex --threads 1`, `--mode complex --threads 0`). Never run throughput timings concurrently with builds, tests, or Verus.
+2. **Fast, targeted profiling & disassembly:** Avoid running external baselines (`zstd`, `pco`), `lpcodec-lab`, or all 40 datasets under instrumentation. Instead, build into a dedicated profiling target directory with line-table debug info (`RUSTFLAGS="-C debuginfo=1" cargo build --release -p lpcodec-bench --target-dir target/prof`) and use `--mode profile`, which executes **only** `LPCodec1` `Effort::Default` encode + decode on selected datasets:
+   - **Instruction-level profiling (`valgrind` / Callgrind):** Run on a compact, diverse ~15 MB subset (e.g., 16-bit integer, 32-bit float, 64-bit decimal float, and `nodata`/mask-heavy arrays — ~20 s total under Callgrind):
+     ```sh
+     valgrind --tool=callgrind --callgrind-out-file=tmp/callgrind.out \
+       target/prof/release/lpcodec-bench --mode profile --threads 1 \
+       --only sentinel2_l2a_4d,openneuro_fmri_bold_4d,noaa_ssh_sla_3d,cmip6_ocean_thetao_bitround_4d
+     callgrind_annotate --inclusive=no --auto=yes tmp/callgrind.out | head -n 80
+     ```
+     Callgrind provides deterministic instruction counts (`Ir`) and line-level attribution even on hosts where `kernel.perf_event_paranoid` restricts hardware `perf` counters.
+   - **Disassembly & vectorization inspection (`objdump`, `cargo-show-asm`, LLVM remarks):** Inspect generated code for hot kernels with `objdump -d --demangle target/prof/release/lpcodec-bench` or `cargo asm -p lpcodec --lib <symbol>` (from `cargo-show-asm`) to confirm packed SIMD instructions (`paddd`/`psubd`/`divpd`/`cvtdq2pd`), hot-path inlining (`#[inline(always)]` + `#[cold] #[inline(never)]` slow-path outlining), and absence of per-element bounds checks inside inner loops. Use `RUSTFLAGS="-C remark=loop-vectorize"` when diagnosing missed auto-vectorization.
+3. **Implement & prove equivalence:** Specialize hot paths (unit-stride loop order, auto-vectorizable `i32`/`i64`/`f64` multi-lane blocks, fused multi-candidate bit-cost evaluation, branchless valid-suffix loops, lazy bit-buffer refills, hoisted slice bounds / `vstd::slice::slice_subrange`) and prove exact observational equivalence to the reference specs inside `verus!`.
+4. **Self-audit fast paths & heuristic symmetry:** Confirm that fast-path guards actually fire on real pipeline states (e.g., per-block validity on anchor-peeled `diff_layers`, `inner == 1` / `tail_len == 1` fibers, `width <= 25` / `width <= 57` modular AR(2) bounds) and that candidate pass/entropy pricing remains symmetric across modes (`0.00%` unintended compression regression; update `EXPECTED_VERIFIED_COUNT` in [scripts/verify_verus_report.py](scripts/verify_verus_report.py) when adding lemmas).
+5. **Run all verification, lint & interop gates:**
    ```sh
    cargo verus verify --manifest-path crates/lpcodec/Cargo.toml \
-     -- --triggers-mode silent --time --output-json > /tmp/verus-report.json
-   python3 scripts/verify_verus_report.py /tmp/verus-report.json
+     -- --triggers-mode silent --time --output-json > tmp/verus-report.json
+   python3 scripts/verify_verus_report.py tmp/verus-report.json
    cargo test --workspace
-   cargo clippy --manifest-path crates/lpcodec-zarrs/Cargo.toml --all-targets -- -D warnings
-   cargo clippy --manifest-path crates/lpcodec-py/Cargo.toml --all-targets -- -D warnings
+   cargo clippy --manifest-path crates/lpcodec-zarrs/Cargo.toml --no-deps --all-targets -- -D warnings
+   cargo clippy --manifest-path crates/lpcodec-py/Cargo.toml --no-deps --all-targets -- -D warnings
    VIRTUAL_ENV="$PWD/tmp/pyvenv" tmp/pyvenv/bin/maturin develop --manifest-path crates/lpcodec-py/Cargo.toml
    tmp/pyvenv/bin/pytest -v crates/lpcodec-py/tests
    ```
-5. **Refresh MB/s benchmark data, image assets & docs:** Whenever encode/decode MB/s or compression ratios shift materially, update every checked-in data and image asset in the **same** iteration:
+6. **Refresh MB/s benchmark data, host specs, image assets & docs:** Whenever encode/decode MB/s or compression ratios shift materially, update every checked-in data and image asset in the **same** iteration:
    - Regenerate [docs/experiments/pareto_results.json](docs/experiments/pareto_results.json) via `cargo run --release -p lpcodec-bench -- --mode pareto` (capturing `1T` + `MT` frontier points, feature ladder, and leave-one-out speed/ratio impacts) alongside `--mode prod` and `--mode complex`.
    - Re-render all MB/s charts via `tmp/pyvenv/bin/python scripts/plot_pareto.py` — updating [docs/images/pareto/pareto_vs_baselines.png](docs/images/pareto/pareto_vs_baselines.png), [docs/images/pareto/pareto_ablations.png](docs/images/pareto/pareto_ablations.png), and [docs/images/pareto/feature_loo_tradeoffs.png](docs/images/pareto/feature_loo_tradeoffs.png) — and **visually inspect every PNG** to adjust annotation offsets or axis limits if shifted MB/s points cause label collisions.
-   - Keep headline throughput and ratios in the [development benchmark snapshot](#benchmarks-development-corpus-snapshot); link to it from [AGENTS.md](AGENTS.md) rather than copying timings. Keep Verus counts in sync with [docs/verification.md](docs/verification.md).
+   - Update the current-commit throughput table and machine/OS specs in the [development benchmark snapshot](#benchmarks-development-corpus-snapshot) (without retaining redundant historical "before" columns); link to it from [AGENTS.md](AGENTS.md) rather than copying timings. Keep Verus counts in sync with [docs/verification.md](docs/verification.md).
 
 ---
 
 ## Remaining TODOs
 
-- [x] **Throughput & parallelism optimization (under the Verus proof ratchet):**
-  - Multithreaded sub-chunk encode/decode via safe-Rust `std::thread::scope` (`par::run`) with byte-identical output across thread counts, wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`).
-  - Wide 64-bit word I/O in `bitstream.rs`, fused symbol encode/decode loops, 64-bit predictor fast paths, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12` & 4-wide unit-stride OLS hot loops.
+- [ ] **Ongoing throughput & SIMD optimization (under the [Iterative Optimization Protocol](#iterative-optimization-protocol)):**
+  - *Already completed:* safe-Rust multithreading (`par::run`) wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`), 64-bit bit-buffer I/O with outlined cold paths, fused `Subexp`/`Rice+Esc16` encode/decode and single-pass `DualEntropyHist` histogramming, register-resident 2-wide `f64` OLS (`cvtdq2pd`/`divpd`), fused multi-candidate SIMD bit-cost evaluators, Verus-verified branchless `i32`/`i64` 4-lane cascade kernels, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12`.
+  - *Open for further rounds:* additional safe-Rust auto-vectorization, cache/memory-bandwidth tuning, and encoder-heuristic speedups while keeping the frozen `LPCodec1` wire format and Verus proofs intact.
 - [ ] **Packaging & releases:**
   - Polish crates.io / PyPI package metadata, add optional `lpcodec-cli` / `lpcodec-capi` crates, and set up Verus-gated GitHub Releases (`.github/workflows/release.yml` with checksums and benchmark summaries).
 - [ ] **Final held-out evaluation & report:**

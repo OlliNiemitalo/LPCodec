@@ -153,6 +153,19 @@ fn best_subexp_k_matches_bruteforce() {
         }
         let ((sk, sbits), (rk, rbits)) = hist.solve_both();
 
+        let mut hist_slice = DualEntropyHist::new(w);
+        hist_slice.push_slice(&vals);
+        assert_eq!(hist_slice.solve_both(), ((sk, sbits), (rk, rbits)), "w={w}");
+        for &prefix_len in &[0usize, 1, 7, 8, 9, 17] {
+            let mut h1 = DualEntropyHist::new(w);
+            for &v in &vals[..prefix_len] {
+                h1.push(v);
+            }
+            let mut h2 = DualEntropyHist::new(w);
+            h2.push_slice(&vals[..prefix_len]);
+            assert_eq!(h2.solve_both(), h1.solve_both(), "w={w} len={prefix_len}");
+        }
+
         let mut bf_sbits = u64::MAX;
         let mut bf_rbits = u64::MAX;
         for k in 0..w {

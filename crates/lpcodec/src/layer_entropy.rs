@@ -1713,6 +1713,27 @@ fn find_all_true_suffix(valid: &[bool]) -> (res: Option<usize>)
         k0 += 1;
     }
     let mut i: usize = k0;
+    while n - i >= 8
+        invariant
+            k0 <= i <= n,
+            n == valid@.len(),
+            forall|j: int| 0 <= j < k0 ==> !#[trigger] valid@[j],
+            forall|j: int| k0 <= j < i ==> #[trigger] valid@[j],
+        decreases n - i,
+    {
+        let ok = valid[i]
+            & valid[i + 1]
+            & valid[i + 2]
+            & valid[i + 3]
+            & valid[i + 4]
+            & valid[i + 5]
+            & valid[i + 6]
+            & valid[i + 7];
+        if !ok {
+            return None;
+        }
+        i += 8;
+    }
     while i < n
         invariant
             k0 <= i <= n,
@@ -1736,7 +1757,32 @@ fn check_slice_all_true(valid: &[bool], base: usize, len: usize) -> (b: bool)
         b <==> forall|j: int| base <= j < base + len ==> #[trigger] valid@[j],
 {
     let vlen = valid.len();
+    if base > vlen || len > vlen - base {
+        return false;
+    }
     let mut i: usize = 0;
+    while len - i >= 8
+        invariant
+            0 <= i <= len,
+            vlen == valid@.len(),
+            base + len <= vlen,
+            forall|j: int| base <= j < base + i ==> #[trigger] valid@[j],
+        decreases len - i,
+    {
+        let p = base + i;
+        let ok = valid[p]
+            & valid[p + 1]
+            & valid[p + 2]
+            & valid[p + 3]
+            & valid[p + 4]
+            & valid[p + 5]
+            & valid[p + 6]
+            & valid[p + 7];
+        if !ok {
+            return false;
+        }
+        i += 8;
+    }
     while i < len
         invariant
             0 <= i <= len,

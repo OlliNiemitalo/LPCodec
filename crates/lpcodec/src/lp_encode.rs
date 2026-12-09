@@ -7290,35 +7290,47 @@ pub(crate) fn encode_one_subchunk_lossless(
         };
     }
 
-    let mut nodata_valid: Vec<bool> = Vec::with_capacity(n);
-    let mut num_valid: usize = 0;
-    let mut first_valid_idx: usize = 0;
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == raw_perm@.len(),
-            nodata_valid@.len() == i,
-            num_valid <= i,
-            num_valid > 0 ==> (first_valid_idx < i && nodata_valid@[first_valid_idx as int]),
-            num_valid == 0 ==> forall|k: int| #![trigger nodata_valid@[k]] 0 <= k < i ==> !nodata_valid@[k],
-            num_valid == i ==> forall|k: int| #![trigger nodata_valid@[k]] 0 <= k < i ==> nodata_valid@[k],
-            forall|k: int| #![trigger nodata_valid@[k]] #![trigger raw_perm@[k]] 0 <= k < i ==>
-                nodata_valid@[k] == !is_lp_masked_raw_spec(dtype, nodata, raw_perm@[k]),
-        decreases n - i,
-    {
-        let is_v = !is_lp_masked_raw(dtype, nodata, raw_perm[i]);
-        let ghost pre_nv = nodata_valid@;
-        nodata_valid.push(is_v);
-        proof { assert(nodata_valid@ =~= pre_nv.push(is_v)); }
-        if is_v {
-            if num_valid == 0 {
-                first_valid_idx = i;
+    let (nodata_valid, num_valid, first_valid_idx) =
+        if matches!(nodata, NodataValue::None) && !dtype.is_float() {
+            let nv = make_bool_vec(n, true);
+            proof {
+                assert forall|k: int| #![trigger nv@[k]] #![trigger raw_perm@[k]] 0 <= k < n implies
+                    nv@[k] == !is_lp_masked_raw_spec(dtype, nodata, raw_perm@[k])
+                by {};
             }
-            num_valid += 1;
-        }
-        i += 1;
-    }
+            (nv, n, 0usize)
+        } else {
+            let mut nodata_valid: Vec<bool> = Vec::with_capacity(n);
+            let mut num_valid: usize = 0;
+            let mut first_valid_idx: usize = 0;
+            let mut i: usize = 0;
+            while i < n
+                invariant
+                    0 <= i <= n,
+                    n == raw_perm@.len(),
+                    nodata_valid@.len() == i,
+                    num_valid <= i,
+                    num_valid > 0 ==> (first_valid_idx < i && nodata_valid@[first_valid_idx as int]),
+                    num_valid == 0 ==> forall|k: int| #![trigger nodata_valid@[k]] 0 <= k < i ==> !nodata_valid@[k],
+                    num_valid == i ==> forall|k: int| #![trigger nodata_valid@[k]] 0 <= k < i ==> nodata_valid@[k],
+                    forall|k: int| #![trigger nodata_valid@[k]] #![trigger raw_perm@[k]] 0 <= k < i ==>
+                        nodata_valid@[k] == !is_lp_masked_raw_spec(dtype, nodata, raw_perm@[k]),
+                decreases n - i,
+            {
+                let is_v = !is_lp_masked_raw(dtype, nodata, raw_perm[i]);
+                let ghost pre_nv = nodata_valid@;
+                nodata_valid.push(is_v);
+                proof { assert(nodata_valid@ =~= pre_nv.push(is_v)); }
+                if is_v {
+                    if num_valid == 0 {
+                        first_valid_idx = i;
+                    }
+                    num_valid += 1;
+                }
+                i += 1;
+            }
+            (nodata_valid, num_valid, first_valid_idx)
+        };
     let has_nodata = num_valid < n;
 
     // 1. ALL_NODATA mode.

@@ -57,139 +57,32 @@ impl Ar2Gram {
         self.count += 1;
     }
 
-    /// Unit-stride, 4-wide SIMD-vectorizable Gram accumulation for an `all_valid` block
-    /// (`vals[base .. base + axis_len * inner]`), zero temporary allocations.
-    pub(crate) fn push_block_all_valid(
+    #[inline(always)]
+    fn merge_pair(
         &mut self,
-        vals: &[i64],
-        base: usize,
-        axis_len: usize,
-        inner: usize,
+        g11: [f64; 2],
+        g12: [f64; 2],
+        g22: [f64; 2],
+        b1: [f64; 2],
+        b2: [f64; 2],
+        rg11: [f64; 2],
+        rg12: [f64; 2],
+        rg22: [f64; 2],
+        rb1: [f64; 2],
+        rb2: [f64; 2],
+        vec_cnt: u64,
     ) {
-        if axis_len < 3 || inner == 0 {
-            return;
-        }
-        if inner == 1 {
-            let slice = &vals[base..base + axis_len];
-            let n = axis_len - 2;
-            let mut g11 = [0.0f64; 4];
-            let mut g12 = [0.0f64; 4];
-            let mut g22 = [0.0f64; 4];
-            let mut b1 = [0.0f64; 4];
-            let mut b2 = [0.0f64; 4];
-            let mut rg11 = [0.0f64; 4];
-            let mut rg12 = [0.0f64; 4];
-            let mut rg22 = [0.0f64; 4];
-            let mut rb1 = [0.0f64; 4];
-            let mut rb2 = [0.0f64; 4];
-            let mut t = 0usize;
-            while t + 4 <= n {
-                for l in 0..4 {
-                    let x2 = slice[t + l] as f64;
-                    let x1 = slice[t + l + 1] as f64;
-                    let y = slice[t + l + 2] as f64;
-                    let x1_sq = x1 * x1;
-                    let x2_sq = x2 * x2;
-                    let y_sq = y * y;
-                    let x1x2 = x1 * x2;
-                    let x1y = x1 * y;
-                    let x2y = x2 * y;
-                    g11[l] += x1_sq;
-                    g12[l] += x1x2;
-                    g22[l] += x2_sq;
-                    b1[l] += x1y;
-                    b2[l] += x2y;
-                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
-                    rg11[l] += w * x1_sq;
-                    rg12[l] += w * x1x2;
-                    rg22[l] += w * x2_sq;
-                    rb1[l] += w * x1y;
-                    rb2[l] += w * x2y;
-                }
-                t += 4;
-            }
-            for l in 0..4 {
-                self.g11 += g11[l];
-                self.g12 += g12[l];
-                self.g22 += g22[l];
-                self.b1 += b1[l];
-                self.b2 += b2[l];
-                if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
-                    && rb1[l].is_finite() && rb2[l].is_finite()
-                {
-                    self.rg11 += rg11[l];
-                    self.rg12 += rg12[l];
-                    self.rg22 += rg22[l];
-                    self.rb1 += rb1[l];
-                    self.rb2 += rb2[l];
-                }
-            }
-            self.count += t as u64;
-            while t < n {
-                self.push(slice[t], slice[t + 1], slice[t + 2]);
-                t += 1;
-            }
-            return;
-        }
-
-        let mut g11 = [0.0f64; 4];
-        let mut g12 = [0.0f64; 4];
-        let mut g22 = [0.0f64; 4];
-        let mut b1 = [0.0f64; 4];
-        let mut b2 = [0.0f64; 4];
-        let mut rg11 = [0.0f64; 4];
-        let mut rg12 = [0.0f64; 4];
-        let mut rg22 = [0.0f64; 4];
-        let mut rb1 = [0.0f64; 4];
-        let mut rb2 = [0.0f64; 4];
-        let mut vec_cnt = 0u64;
-
-        let mut t = 2usize;
-        while t < axis_len {
-            let r2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
-            let r1 = &vals[base + (t - 1) * inner..base + t * inner];
-            let r0 = &vals[base + t * inner..base + (t + 1) * inner];
-            let mut i = 0usize;
-            while i + 4 <= inner {
-                for l in 0..4 {
-                    let x2 = r2[i + l] as f64;
-                    let x1 = r1[i + l] as f64;
-                    let y = r0[i + l] as f64;
-                    let x1_sq = x1 * x1;
-                    let x2_sq = x2 * x2;
-                    let y_sq = y * y;
-                    let x1x2 = x1 * x2;
-                    let x1y = x1 * y;
-                    let x2y = x2 * y;
-                    g11[l] += x1_sq;
-                    g12[l] += x1x2;
-                    g22[l] += x2_sq;
-                    b1[l] += x1y;
-                    b2[l] += x2y;
-                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
-                    rg11[l] += w * x1_sq;
-                    rg12[l] += w * x1x2;
-                    rg22[l] += w * x2_sq;
-                    rb1[l] += w * x1y;
-                    rb2[l] += w * x2y;
-                }
-                i += 4;
-                vec_cnt += 4;
-            }
-            while i < inner {
-                self.push(r2[i], r1[i], r0[i]);
-                i += 1;
-            }
-            t += 1;
-        }
-        for l in 0..4 {
-            self.g11 += g11[l];
-            self.g12 += g12[l];
-            self.g22 += g22[l];
-            self.b1 += b1[l];
-            self.b2 += b2[l];
-            if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
-                && rb1[l].is_finite() && rb2[l].is_finite()
+        self.g11 += g11[0] + g11[1];
+        self.g12 += g12[0] + g12[1];
+        self.g22 += g22[0] + g22[1];
+        self.b1 += b1[0] + b1[1];
+        self.b2 += b2[0] + b2[1];
+        for l in 0..2 {
+            if rg11[l].is_finite()
+                && rg12[l].is_finite()
+                && rg22[l].is_finite()
+                && rb1[l].is_finite()
+                && rb2[l].is_finite()
             {
                 self.rg11 += rg11[l];
                 self.rg12 += rg12[l];
@@ -201,7 +94,149 @@ impl Ar2Gram {
         self.count += vec_cnt;
     }
 
-    /// Unit-stride, 4-wide SIMD-vectorizable delta Gram accumulation for an `all_valid` undiff layer.
+    /// Unit-stride, register-resident 2-wide SIMD (`mulpd`/`addpd`/`divpd`, `cvtdq2pd` for `width <= 32`)
+    /// Gram accumulation for an `all_valid` block (`vals[base .. base + axis_len * inner]`).
+    pub(crate) fn push_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+        width: u32,
+    ) {
+        if axis_len < 3 || inner == 0 {
+            return;
+        }
+        let mut g11 = [0.0f64; 2];
+        let mut g12 = [0.0f64; 2];
+        let mut g22 = [0.0f64; 2];
+        let mut b1 = [0.0f64; 2];
+        let mut b2 = [0.0f64; 2];
+        let mut rg11 = [0.0f64; 2];
+        let mut rg12 = [0.0f64; 2];
+        let mut rg22 = [0.0f64; 2];
+        let mut rb1 = [0.0f64; 2];
+        let mut rb2 = [0.0f64; 2];
+        let mut vec_cnt = 0u64;
+
+        macro_rules! acc2 {
+            ($x2:expr, $x1:expr, $y:expr) => {{
+                let x2: [f64; 2] = $x2;
+                let x1: [f64; 2] = $x1;
+                let y: [f64; 2] = $y;
+                let x1_sq = [x1[0] * x1[0], x1[1] * x1[1]];
+                let x2_sq = [x2[0] * x2[0], x2[1] * x2[1]];
+                let y_sq = [y[0] * y[0], y[1] * y[1]];
+                let x1x2 = [x1[0] * x2[0], x1[1] * x2[1]];
+                let x1y = [x1[0] * y[0], x1[1] * y[1]];
+                let x2y = [x2[0] * y[0], x2[1] * y[1]];
+                let den = [
+                    1.0 + x1_sq[0] + x2_sq[0] + y_sq[0],
+                    1.0 + x1_sq[1] + x2_sq[1] + y_sq[1],
+                ];
+                let w = [1.0 / den[0], 1.0 / den[1]];
+                for l in 0..2 {
+                    g11[l] += x1_sq[l];
+                    g12[l] += x1x2[l];
+                    g22[l] += x2_sq[l];
+                    b1[l] += x1y[l];
+                    b2[l] += x2y[l];
+                    rg11[l] += w[l] * x1_sq[l];
+                    rg12[l] += w[l] * x1x2[l];
+                    rg22[l] += w[l] * x2_sq[l];
+                    rb1[l] += w[l] * x1y[l];
+                    rb2[l] += w[l] * x2y[l];
+                }
+            }};
+        }
+
+        if inner == 1 {
+            let slice = &vals[base..base + axis_len];
+            let n = axis_len - 2;
+            let pairs = n & !1;
+            if pairs > 0 {
+                let s2 = &slice[..pairs];
+                let s1 = &slice[1..1 + pairs];
+                let s0 = &slice[2..2 + pairs];
+                if width <= 32 {
+                    for ((a2, a1), a0) in s2.chunks_exact(2).zip(s1.chunks_exact(2)).zip(s0.chunks_exact(2)) {
+                        acc2!(
+                            [(a2[0] as i32) as f64, (a2[1] as i32) as f64],
+                            [(a1[0] as i32) as f64, (a1[1] as i32) as f64],
+                            [(a0[0] as i32) as f64, (a0[1] as i32) as f64]
+                        );
+                    }
+                } else {
+                    for ((a2, a1), a0) in s2.chunks_exact(2).zip(s1.chunks_exact(2)).zip(s0.chunks_exact(2)) {
+                        acc2!(
+                            [a2[0] as f64, a2[1] as f64],
+                            [a1[0] as f64, a1[1] as f64],
+                            [a0[0] as f64, a0[1] as f64]
+                        );
+                    }
+                }
+                vec_cnt = pairs as u64;
+            }
+            self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
+            if pairs < n {
+                self.push(slice[pairs], slice[pairs + 1], slice[pairs + 2]);
+            }
+            return;
+        }
+
+        let pairs = inner & !1;
+        let has_tail = pairs < inner;
+        if width <= 32 {
+            let mut t = 2usize;
+            while t < axis_len {
+                let r2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                let r1 = &vals[base + (t - 1) * inner..base + t * inner];
+                let r0 = &vals[base + t * inner..base + (t + 1) * inner];
+                for ((a2, a1), a0) in r2[..pairs]
+                    .chunks_exact(2)
+                    .zip(r1[..pairs].chunks_exact(2))
+                    .zip(r0[..pairs].chunks_exact(2))
+                {
+                    acc2!(
+                        [(a2[0] as i32) as f64, (a2[1] as i32) as f64],
+                        [(a1[0] as i32) as f64, (a1[1] as i32) as f64],
+                        [(a0[0] as i32) as f64, (a0[1] as i32) as f64]
+                    );
+                }
+                vec_cnt += pairs as u64;
+                if has_tail {
+                    self.push(r2[pairs], r1[pairs], r0[pairs]);
+                }
+                t += 1;
+            }
+        } else {
+            let mut t = 2usize;
+            while t < axis_len {
+                let r2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                let r1 = &vals[base + (t - 1) * inner..base + t * inner];
+                let r0 = &vals[base + t * inner..base + (t + 1) * inner];
+                for ((a2, a1), a0) in r2[..pairs]
+                    .chunks_exact(2)
+                    .zip(r1[..pairs].chunks_exact(2))
+                    .zip(r0[..pairs].chunks_exact(2))
+                {
+                    acc2!(
+                        [a2[0] as f64, a2[1] as f64],
+                        [a1[0] as f64, a1[1] as f64],
+                        [a0[0] as f64, a0[1] as f64]
+                    );
+                }
+                vec_cnt += pairs as u64;
+                if has_tail {
+                    self.push(r2[pairs], r1[pairs], r0[pairs]);
+                }
+                t += 1;
+            }
+        }
+        self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
+    }
+
+    /// Unit-stride, register-resident 2-wide SIMD delta Gram accumulation for an `all_valid` undiff layer.
     pub(crate) fn push_delta_block_all_valid(
         &mut self,
         vals: &[i64],
@@ -212,143 +247,192 @@ impl Ar2Gram {
         if axis_len < 4 || tail_len == 0 {
             return;
         }
-        let mut g11 = [0.0f64; 4];
-        let mut g12 = [0.0f64; 4];
-        let mut g22 = [0.0f64; 4];
-        let mut b1 = [0.0f64; 4];
-        let mut b2 = [0.0f64; 4];
-        let mut rg11 = [0.0f64; 4];
-        let mut rg12 = [0.0f64; 4];
-        let mut rg22 = [0.0f64; 4];
-        let mut rb1 = [0.0f64; 4];
-        let mut rb2 = [0.0f64; 4];
+        let mut g11 = [0.0f64; 2];
+        let mut g12 = [0.0f64; 2];
+        let mut g22 = [0.0f64; 2];
+        let mut b1 = [0.0f64; 2];
+        let mut b2 = [0.0f64; 2];
+        let mut rg11 = [0.0f64; 2];
+        let mut rg12 = [0.0f64; 2];
+        let mut rg22 = [0.0f64; 2];
+        let mut rb1 = [0.0f64; 2];
+        let mut rb2 = [0.0f64; 2];
         let mut vec_cnt = 0u64;
+
+        macro_rules! acc2 {
+            ($x2:expr, $x1:expr, $y:expr) => {{
+                let x2: [f64; 2] = $x2;
+                let x1: [f64; 2] = $x1;
+                let y: [f64; 2] = $y;
+                let x1_sq = [x1[0] * x1[0], x1[1] * x1[1]];
+                let x2_sq = [x2[0] * x2[0], x2[1] * x2[1]];
+                let y_sq = [y[0] * y[0], y[1] * y[1]];
+                let x1x2 = [x1[0] * x2[0], x1[1] * x2[1]];
+                let x1y = [x1[0] * y[0], x1[1] * y[1]];
+                let x2y = [x2[0] * y[0], x2[1] * y[1]];
+                let den = [
+                    1.0 + x1_sq[0] + x2_sq[0] + y_sq[0],
+                    1.0 + x1_sq[1] + x2_sq[1] + y_sq[1],
+                ];
+                let w = [1.0 / den[0], 1.0 / den[1]];
+                for l in 0..2 {
+                    g11[l] += x1_sq[l];
+                    g12[l] += x1x2[l];
+                    g22[l] += x2_sq[l];
+                    b1[l] += x1y[l];
+                    b2[l] += x2y[l];
+                    rg11[l] += w[l] * x1_sq[l];
+                    rg12[l] += w[l] * x1x2[l];
+                    rg22[l] += w[l] * x2_sq[l];
+                    rb1[l] += w[l] * x1y[l];
+                    rb2[l] += w[l] * x2y[l];
+                }
+            }};
+        }
 
         if tail_len == 1 {
             let n = axis_len - 3;
-            let mut t = 0usize;
-            while t + 4 <= n {
-                for l in 0..4 {
-                    let v3 = vals[t + l];
-                    let v2 = vals[t + l + 1];
-                    let v1 = vals[t + l + 2];
-                    let v0 = vals[t + l + 3];
-                    let x2 = crate::subexp::wrap_sub(v2, v3, width) as f64;
-                    let x1 = crate::subexp::wrap_sub(v1, v2, width) as f64;
-                    let y = crate::subexp::wrap_sub(v0, v1, width) as f64;
-                    let x1_sq = x1 * x1;
-                    let x2_sq = x2 * x2;
-                    let y_sq = y * y;
-                    let x1x2 = x1 * x2;
-                    let x1y = x1 * y;
-                    let x2y = x2 * y;
-                    g11[l] += x1_sq;
-                    g12[l] += x1x2;
-                    g22[l] += x2_sq;
-                    b1[l] += x1y;
-                    b2[l] += x2y;
-                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
-                    rg11[l] += w * x1_sq;
-                    rg12[l] += w * x1x2;
-                    rg22[l] += w * x2_sq;
-                    rb1[l] += w * x1y;
-                    rb2[l] += w * x2y;
+            let pairs = n & !1;
+            if pairs > 0 {
+                let s3 = &vals[..pairs];
+                let s2 = &vals[1..1 + pairs];
+                let s1 = &vals[2..2 + pairs];
+                let s0 = &vals[3..3 + pairs];
+                if width <= 32 {
+                    let sh32 = 32 - width;
+                    for (((a3, a2), a1), a0) in s3
+                        .chunks_exact(2)
+                        .zip(s2.chunks_exact(2))
+                        .zip(s1.chunks_exact(2))
+                        .zip(s0.chunks_exact(2))
+                    {
+                        let x2 = [
+                            (((a2[0] as i32).wrapping_sub(a3[0] as i32) << sh32) >> sh32) as f64,
+                            (((a2[1] as i32).wrapping_sub(a3[1] as i32) << sh32) >> sh32) as f64,
+                        ];
+                        let x1 = [
+                            (((a1[0] as i32).wrapping_sub(a2[0] as i32) << sh32) >> sh32) as f64,
+                            (((a1[1] as i32).wrapping_sub(a2[1] as i32) << sh32) >> sh32) as f64,
+                        ];
+                        let y = [
+                            (((a0[0] as i32).wrapping_sub(a1[0] as i32) << sh32) >> sh32) as f64,
+                            (((a0[1] as i32).wrapping_sub(a1[1] as i32) << sh32) >> sh32) as f64,
+                        ];
+                        acc2!(x2, x1, y);
+                    }
+                } else {
+                    let sh64 = 64 - width;
+                    for (((a3, a2), a1), a0) in s3
+                        .chunks_exact(2)
+                        .zip(s2.chunks_exact(2))
+                        .zip(s1.chunks_exact(2))
+                        .zip(s0.chunks_exact(2))
+                    {
+                        let x2 = [
+                            ((a2[0].wrapping_sub(a3[0]) << sh64) >> sh64) as f64,
+                            ((a2[1].wrapping_sub(a3[1]) << sh64) >> sh64) as f64,
+                        ];
+                        let x1 = [
+                            ((a1[0].wrapping_sub(a2[0]) << sh64) >> sh64) as f64,
+                            ((a1[1].wrapping_sub(a2[1]) << sh64) >> sh64) as f64,
+                        ];
+                        let y = [
+                            ((a0[0].wrapping_sub(a1[0]) << sh64) >> sh64) as f64,
+                            ((a0[1].wrapping_sub(a1[1]) << sh64) >> sh64) as f64,
+                        ];
+                        acc2!(x2, x1, y);
+                    }
                 }
-                t += 4;
+                vec_cnt = pairs as u64;
             }
-            for l in 0..4 {
-                self.g11 += g11[l];
-                self.g12 += g12[l];
-                self.g22 += g22[l];
-                self.b1 += b1[l];
-                self.b2 += b2[l];
-                if rg11[l].is_finite()
-                    && rg12[l].is_finite()
-                    && rg22[l].is_finite()
-                    && rb1[l].is_finite()
-                    && rb2[l].is_finite()
-                {
-                    self.rg11 += rg11[l];
-                    self.rg12 += rg12[l];
-                    self.rg22 += rg22[l];
-                    self.rb1 += rb1[l];
-                    self.rb2 += rb2[l];
-                }
-            }
-            self.count += t as u64;
-            while t < n {
-                let d2 = crate::subexp::wrap_sub(vals[t + 1], vals[t], width);
-                let d1 = crate::subexp::wrap_sub(vals[t + 2], vals[t + 1], width);
-                let d0 = crate::subexp::wrap_sub(vals[t + 3], vals[t + 2], width);
+            self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
+            if pairs < n {
+                let d2 = crate::subexp::wrap_sub(vals[pairs + 1], vals[pairs], width);
+                let d1 = crate::subexp::wrap_sub(vals[pairs + 2], vals[pairs + 1], width);
+                let d0 = crate::subexp::wrap_sub(vals[pairs + 3], vals[pairs + 2], width);
                 self.push(d2, d1, d0);
-                t += 1;
             }
             return;
         }
 
-        let mut t = 3usize;
-        while t < axis_len {
-            let r3 = &vals[(t - 3) * tail_len..(t - 2) * tail_len];
-            let r2 = &vals[(t - 2) * tail_len..(t - 1) * tail_len];
-            let r1 = &vals[(t - 1) * tail_len..t * tail_len];
-            let r0 = &vals[t * tail_len..(t + 1) * tail_len];
-            let mut i = 0usize;
-            while i + 4 <= tail_len {
-                for l in 0..4 {
-                    let v3 = r3[i + l];
-                    let v2 = r2[i + l];
-                    let v1 = r1[i + l];
-                    let v0 = r0[i + l];
-                    let x2 = crate::subexp::wrap_sub(v2, v3, width) as f64;
-                    let x1 = crate::subexp::wrap_sub(v1, v2, width) as f64;
-                    let y = crate::subexp::wrap_sub(v0, v1, width) as f64;
-                    let x1_sq = x1 * x1;
-                    let x2_sq = x2 * x2;
-                    let y_sq = y * y;
-                    let x1x2 = x1 * x2;
-                    let x1y = x1 * y;
-                    let x2y = x2 * y;
-                    g11[l] += x1_sq;
-                    g12[l] += x1x2;
-                    g22[l] += x2_sq;
-                    b1[l] += x1y;
-                    b2[l] += x2y;
-                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
-                    rg11[l] += w * x1_sq;
-                    rg12[l] += w * x1x2;
-                    rg22[l] += w * x2_sq;
-                    rb1[l] += w * x1y;
-                    rb2[l] += w * x2y;
+        let pairs = tail_len & !1;
+        let has_tail = pairs < tail_len;
+        if width <= 32 {
+            let sh32 = 32 - width;
+            let mut t = 3usize;
+            while t < axis_len {
+                let r3 = &vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                let r2 = &vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                let r1 = &vals[(t - 1) * tail_len..t * tail_len];
+                let r0 = &vals[t * tail_len..(t + 1) * tail_len];
+                for (((a3, a2), a1), a0) in r3[..pairs]
+                    .chunks_exact(2)
+                    .zip(r2[..pairs].chunks_exact(2))
+                    .zip(r1[..pairs].chunks_exact(2))
+                    .zip(r0[..pairs].chunks_exact(2))
+                {
+                    let x2 = [
+                        (((a2[0] as i32).wrapping_sub(a3[0] as i32) << sh32) >> sh32) as f64,
+                        (((a2[1] as i32).wrapping_sub(a3[1] as i32) << sh32) >> sh32) as f64,
+                    ];
+                    let x1 = [
+                        (((a1[0] as i32).wrapping_sub(a2[0] as i32) << sh32) >> sh32) as f64,
+                        (((a1[1] as i32).wrapping_sub(a2[1] as i32) << sh32) >> sh32) as f64,
+                    ];
+                    let y = [
+                        (((a0[0] as i32).wrapping_sub(a1[0] as i32) << sh32) >> sh32) as f64,
+                        (((a0[1] as i32).wrapping_sub(a1[1] as i32) << sh32) >> sh32) as f64,
+                    ];
+                    acc2!(x2, x1, y);
                 }
-                i += 4;
-                vec_cnt += 4;
+                vec_cnt += pairs as u64;
+                if has_tail {
+                    let d2 = crate::subexp::wrap_sub(r2[pairs], r3[pairs], width);
+                    let d1 = crate::subexp::wrap_sub(r1[pairs], r2[pairs], width);
+                    let d0 = crate::subexp::wrap_sub(r0[pairs], r1[pairs], width);
+                    self.push(d2, d1, d0);
+                }
+                t += 1;
             }
-            while i < tail_len {
-                let d2 = crate::subexp::wrap_sub(r2[i], r3[i], width);
-                let d1 = crate::subexp::wrap_sub(r1[i], r2[i], width);
-                let d0 = crate::subexp::wrap_sub(r0[i], r1[i], width);
-                self.push(d2, d1, d0);
-                i += 1;
+        } else {
+            let sh64 = 64 - width;
+            let mut t = 3usize;
+            while t < axis_len {
+                let r3 = &vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                let r2 = &vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                let r1 = &vals[(t - 1) * tail_len..t * tail_len];
+                let r0 = &vals[t * tail_len..(t + 1) * tail_len];
+                for (((a3, a2), a1), a0) in r3[..pairs]
+                    .chunks_exact(2)
+                    .zip(r2[..pairs].chunks_exact(2))
+                    .zip(r1[..pairs].chunks_exact(2))
+                    .zip(r0[..pairs].chunks_exact(2))
+                {
+                    let x2 = [
+                        ((a2[0].wrapping_sub(a3[0]) << sh64) >> sh64) as f64,
+                        ((a2[1].wrapping_sub(a3[1]) << sh64) >> sh64) as f64,
+                    ];
+                    let x1 = [
+                        ((a1[0].wrapping_sub(a2[0]) << sh64) >> sh64) as f64,
+                        ((a1[1].wrapping_sub(a2[1]) << sh64) >> sh64) as f64,
+                    ];
+                    let y = [
+                        ((a0[0].wrapping_sub(a1[0]) << sh64) >> sh64) as f64,
+                        ((a0[1].wrapping_sub(a1[1]) << sh64) >> sh64) as f64,
+                    ];
+                    acc2!(x2, x1, y);
+                }
+                vec_cnt += pairs as u64;
+                if has_tail {
+                    let d2 = crate::subexp::wrap_sub(r2[pairs], r3[pairs], width);
+                    let d1 = crate::subexp::wrap_sub(r1[pairs], r2[pairs], width);
+                    let d0 = crate::subexp::wrap_sub(r0[pairs], r1[pairs], width);
+                    self.push(d2, d1, d0);
+                }
+                t += 1;
             }
-            t += 1;
         }
-        for l in 0..4 {
-            self.g11 += g11[l];
-            self.g12 += g12[l];
-            self.g22 += g22[l];
-            self.b1 += b1[l];
-            self.b2 += b2[l];
-            if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
-                && rb1[l].is_finite() && rb2[l].is_finite()
-            {
-                self.rg11 += rg11[l];
-                self.rg12 += rg12[l];
-                self.rg22 += rg22[l];
-                self.rb1 += rb1[l];
-                self.rb2 += rb2[l];
-            }
-        }
-        self.count += vec_cnt;
+        self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
     }
 
     /// Accumulate valid triples from a 1D fiber with validity mask.

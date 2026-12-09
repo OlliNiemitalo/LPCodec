@@ -16,11 +16,21 @@ use crate::cascade_proofs::{
     peel_layer_forward_spec, peel_layer_inverse_spec, peel_validity_masks_spec,
 };
 use crate::decoder::{Layer, make_bool_vec, make_i64_zeros, shape_product_checked};
-use crate::predictor::{Ar2Coefs, Ar2State, DeltaAr2State, predict_ar2, predict_gain};
+use crate::predictor::{
+    Ar2Coefs, Ar2State, DeltaAr2State, ar2_fwd_4_i32, ar2_fwd_4_i64, ar2_fwd_lane_i32,
+    ar2_fwd_lane_i64, ar2_inv_4_i32, ar2_inv_4_i64, ar2_inv_lane_i32, ar2_inv_lane_i64,
+    delta_ar2_fwd_4_i32, delta_ar2_fwd_4_i64, delta_ar2_inv_4_i32, delta_ar2_inv_4_i64,
+    predict_ar2, predict_gain,
+};
 #[cfg(verus_only)]
-use crate::predictor::{lemma_delta_ar2_d1_eq_wrap_sub, predict_ar2_spec};
+use crate::predictor::{
+    lemma_ar2_i32_step_equiv, lemma_ar2_i64_step_equiv, lemma_delta_ar2_d1_eq_wrap_sub,
+    lemma_delta_ar2_i32_step_equiv, lemma_delta_ar2_i64_step_equiv, predict_ar2_spec,
+};
 #[cfg(verus_only)]
-use crate::subexp::{in_signed_width, lemma_wrap_add_sub_inverse, wrap_add_spec, wrap_sub_spec};
+use crate::subexp::{
+    in_signed_width, lemma_wrap_add_sub_inverse, sign_extend_spec, wrap_add_spec, wrap_sub_spec,
+};
 use crate::subexp::{sign_extend, wrap_add, wrap_sub};
 use vstd::prelude::*;
 
@@ -108,21 +118,125 @@ fn check_all_valid_range(valid: &[bool], start: usize, len: usize) -> (b: bool)
         b <==> forall|k: int| start <= k < start + len ==> #[trigger] valid@[k],
 {
     let vlen = valid.len();
+    let s = vstd::slice::slice_subrange(valid, start, start + len);
     let mut i: usize = 0;
+    while len - i >= 8
+        invariant
+            0 <= i <= len,
+            vlen == valid@.len(),
+            start + len <= vlen,
+            len == s@.len(),
+            s@ =~= valid@.subrange(start as int, (start + len) as int),
+            forall|k: int| 0 <= k < i ==> #[trigger] s@[k],
+        decreases len - i,
+    {
+        let ok = s[i + 7] & s[i + 6] & s[i + 5] & s[i + 4] & s[i + 3] & s[i + 2] & s[i + 1] & s[i];
+        if !ok {
+            proof {
+                if !s@[i as int] {
+                    assert(!valid@[start + i]);
+                } else if !s@[i + 1] {
+                    assert(!valid@[start + i + 1]);
+                } else if !s@[i + 2] {
+                    assert(!valid@[start + i + 2]);
+                } else if !s@[i + 3] {
+                    assert(!valid@[start + i + 3]);
+                } else if !s@[i + 4] {
+                    assert(!valid@[start + i + 4]);
+                } else if !s@[i + 5] {
+                    assert(!valid@[start + i + 5]);
+                } else if !s@[i + 6] {
+                    assert(!valid@[start + i + 6]);
+                } else {
+                    assert(!valid@[start + i + 7]);
+                }
+            }
+            return false;
+        }
+        i += 8;
+    }
     while i < len
         invariant
             0 <= i <= len,
             vlen == valid@.len(),
             start + len <= vlen,
-            forall|k: int| start <= k < start + i ==> #[trigger] valid@[k],
+            len == s@.len(),
+            s@ =~= valid@.subrange(start as int, (start + len) as int),
+            forall|k: int| 0 <= k < i ==> #[trigger] s@[k],
         decreases len - i,
     {
-        if !valid[start + i] {
+        if !s[i] {
+            proof {
+                assert(!valid@[start + i]);
+            }
             return false;
         }
         i += 1;
     }
+    proof {
+        assert forall|k: int| start <= k < start + len implies #[trigger] valid@[k] by {
+            assert(s@[k - (start as int)] == valid@[k]);
+        };
+    }
     true
+}
+
+/// Find the smallest `k0 <= valid.len()` such that `valid[k0..]` is all `true`.
+/// Covers both all-valid layers (`k0 == 0`) and anchor-peeled `diff_layers` (`k0 == tail_len`)
+/// in a single backwards scan, avoiding per-block validity rescans in `apply_ar2_*_layer`.
+fn find_all_true_from(valid: &[bool]) -> (k0: usize)
+    ensures
+        k0 <= valid@.len(),
+        forall|j: int| k0 <= j < valid@.len() ==> #[trigger] valid@[j],
+{
+    let mut k = valid.len();
+    while k >= 8
+        invariant
+            k <= valid@.len(),
+            forall|j: int| k <= j < valid@.len() ==> #[trigger] valid@[j],
+        decreases k,
+    {
+        let p = k - 8;
+        let ok = valid[p]
+            & valid[p + 1]
+            & valid[p + 2]
+            & valid[p + 3]
+            & valid[p + 4]
+            & valid[p + 5]
+            & valid[p + 6]
+            & valid[p + 7];
+        if !ok {
+            break;
+        }
+        k = p;
+    }
+    while k > 0 && valid[k - 1]
+        invariant
+            k <= valid@.len(),
+            forall|j: int| k <= j < valid@.len() ==> #[trigger] valid@[j],
+        decreases k,
+    {
+        k -= 1;
+    }
+    k
+}
+
+proof fn lemma_wrap_add_spec_in_signed_width(a: i64, b: i64, width: u32)
+    requires
+        1 <= width <= 64,
+    ensures
+        in_signed_width(wrap_add_spec(a, b, width), width),
+{
+    if width == 64 {
+        let r = wrap_add_spec(a, b, width);
+        assert(((r as u64) as i64) == r) by (bit_vector);
+    } else {
+        let sh: u32 = (64 - width) as u32;
+        let sum: u64 = add(a as u64, b as u64);
+        let r: i64 = ((sum << sh) as i64) >> sh;
+        assert(((((r as u64) << sh) as i64) >> sh) == r) by (bit_vector)
+            requires 1 <= sh <= 63, r == (((sum << sh) as i64) >> sh);
+    }
 }
 
 proof fn lemma_ar2_decode_all_valid_ind(
@@ -149,15 +263,18 @@ proof fn lemma_ar2_decode_all_valid_ind(
                 width: eff_width,
             })
             && ar2_fiber_decode_spec(f_orig, f_val, st_t, t) =~= f_dec.subrange(t, f_orig.len() as int)
-            && (t < f_orig.len() ==> f_dec[t] == wrap_add_spec(
-                predict_ar2_spec(
-                    if t == 0 { 0i64 } else { f_dec[t - 1] },
-                    if t <= 1 { 0i64 } else { f_dec[t - 2] },
-                    coefs,
+            && (t < f_orig.len() ==> (
+                f_dec[t] == wrap_add_spec(
+                    predict_ar2_spec(
+                        if t == 0 { 0i64 } else { f_dec[t - 1] },
+                        if t <= 1 { 0i64 } else { f_dec[t - 2] },
+                        coefs,
+                        eff_width,
+                    ),
+                    f_orig[t],
                     eff_width,
-                ),
-                f_orig[t],
-                eff_width,
+                )
+                && in_signed_width(f_dec[t], eff_width)
             ))
         }),
     decreases t,
@@ -196,6 +313,16 @@ proof fn lemma_ar2_decode_all_valid_ind(
             f_dec,
             t,
             f_orig.len() as int,
+        );
+        lemma_wrap_add_spec_in_signed_width(
+            predict_ar2_spec(
+                if t == 0 { 0i64 } else { f_dec[t - 1] },
+                if t <= 1 { 0i64 } else { f_dec[t - 2] },
+                coefs,
+                eff_width,
+            ),
+            f_orig[t],
+            eff_width,
         );
     }
     st_t
@@ -423,6 +550,956 @@ proof fn lemma_delta_ar2_encode_all_valid_ind(
         );
     }
     st_t
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[inline(always)]
+fn ar2_inv_row_fast(
+    vals: &mut Vec<i64>,
+    row_m2: usize,
+    row_m1: usize,
+    row_t: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+)
+    requires
+        row_m2 + inner <= row_m1,
+        row_m1 + inner <= row_t,
+        row_t + inner <= old(vals)@.len(),
+        1 <= eff_width <= 64,
+        coefs.is_valid_q4(),
+        forall|c: int| 0 <= c < inner ==>
+            in_signed_width(#[trigger] old(vals)@[row_m1 + c], eff_width)
+            && in_signed_width(old(vals)@[row_m2 + c], eff_width),
+    ensures
+        final(vals)@.len() == old(vals)@.len(),
+        forall|idx: int| #![trigger final(vals)@[idx]]
+            0 <= idx < old(vals)@.len() && (idx < row_t || idx >= row_t + inner) ==>
+                final(vals)@[idx] == old(vals)@[idx],
+        forall|c: int| #![trigger final(vals)@[row_t + c]]
+            0 <= c < inner ==>
+                final(vals)@[row_t + c] == wrap_add_spec(
+                    predict_ar2_spec(old(vals)@[row_m1 + c], old(vals)@[row_m2 + c], coefs, eff_width),
+                    old(vals)@[row_t + c],
+                    eff_width,
+                ),
+{
+    let total = vals.len();
+    if row_t > total || inner > total - row_t || row_m1 > row_t || inner > row_t - row_m1 || row_m2 > row_m1 || inner > row_m1 - row_m2 {
+        return;
+    }
+    let ghost orig = old(vals)@;
+    let mut i: usize = 0;
+    if eff_width <= 25 {
+        let sh32: u32 = 32 - eff_width;
+        let half32: i32 = 1i32 << (eff_width - 1);
+        proof {
+            assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                requires 1 <= eff_width <= 25;
+        }
+        let lo32: i32 = 0i32 - half32;
+        let hi32: i32 = half32 - 1i32;
+        while inner - i >= 4
+            invariant
+                0 <= i <= inner,
+                row_m2 + inner <= row_m1,
+                row_m1 + inner <= row_t,
+                row_t + inner <= total,
+                total == orig.len(),
+                vals@.len() == total,
+                1 <= eff_width <= 25,
+                sh32 == 32 - eff_width,
+                half32 == 1i32 << ((eff_width - 1) as u32),
+                lo32 == (0i32 - half32) as i32,
+                hi32 == (half32 - 1i32) as i32,
+                coefs.is_valid_q4(),
+                forall|c: int| 0 <= c < inner ==>
+                    in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                    && in_signed_width(orig[row_m2 + c], eff_width),
+                forall|idx: int| #![trigger vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+                forall|c: int| #![trigger vals@[row_t + c]]
+                    0 <= c < i ==> vals@[row_t + c] == wrap_add_spec(
+                        predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                        orig[row_t + c],
+                        eff_width,
+                    ),
+            decreases inner - i,
+        {
+            let x2_0 = vals[row_m2 + i];
+            let x2_1 = vals[row_m2 + i + 1];
+            let x2_2 = vals[row_m2 + i + 2];
+            let x2_3 = vals[row_m2 + i + 3];
+            let x1_0 = vals[row_m1 + i];
+            let x1_1 = vals[row_m1 + i + 1];
+            let x1_2 = vals[row_m1 + i + 2];
+            let x1_3 = vals[row_m1 + i + 3];
+            let r_0 = vals[row_t + i];
+            let r_1 = vals[row_t + i + 1];
+            let r_2 = vals[row_t + i + 2];
+            let r_3 = vals[row_t + i + 3];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m2 = [x2_0 as i32, x2_1 as i32, x2_2 as i32, x2_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m1 = [x1_0 as i32, x1_1 as i32, x1_2 as i32, x1_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let rt = [r_0 as i32, r_1 as i32, r_2 as i32, r_3 as i32];
+            let out = ar2_inv_4_i32(m2, m1, rt, coefs.c1, coefs.c2, lo32, hi32, sh32);
+            vals.set(row_t + i, out[0]);
+            vals.set(row_t + i + 1, out[1]);
+            vals.set(row_t + i + 2, out[2]);
+            vals.set(row_t + i + 3, out[3]);
+            proof {
+                assert(x1_0 == orig[(row_m1 as int) + (i as int)] && x2_0 == orig[(row_m2 as int) + (i as int)]);
+                assert(x1_1 == orig[(row_m1 as int) + ((i + 1) as int)] && x2_1 == orig[(row_m2 as int) + ((i + 1) as int)]);
+                assert(x1_2 == orig[(row_m1 as int) + ((i + 2) as int)] && x2_2 == orig[(row_m2 as int) + ((i + 2) as int)]);
+                assert(x1_3 == orig[(row_m1 as int) + ((i + 3) as int)] && x2_3 == orig[(row_m2 as int) + ((i + 3) as int)]);
+                lemma_ar2_i32_step_equiv(x1_0, x2_0, r_0, coefs, eff_width);
+                lemma_ar2_i32_step_equiv(x1_1, x2_1, r_1, coefs, eff_width);
+                lemma_ar2_i32_step_equiv(x1_2, x2_2, r_2, coefs, eff_width);
+                lemma_ar2_i32_step_equiv(x1_3, x2_3, r_3, coefs, eff_width);
+                assert(out[0] == vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    } else if eff_width <= 57 {
+        let sh64: u32 = 64 - eff_width;
+        let half64: i64 = 1i64 << (eff_width - 1);
+        proof {
+            assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                requires 1 <= eff_width <= 57;
+        }
+        let lo64: i64 = 0i64 - half64;
+        let hi64: i64 = half64 - 1i64;
+        let c1_64: i64 = coefs.c1 as i64;
+        let c2_64: i64 = coefs.c2 as i64;
+        while inner - i >= 4
+            invariant
+                0 <= i <= inner,
+                row_m2 + inner <= row_m1,
+                row_m1 + inner <= row_t,
+                row_t + inner <= total,
+                total == orig.len(),
+                vals@.len() == total,
+                1 <= eff_width <= 57,
+                sh64 == 64 - eff_width,
+                half64 == 1i64 << ((eff_width - 1) as u32),
+                lo64 == (0i64 - half64) as i64,
+                hi64 == (half64 - 1i64) as i64,
+                c1_64 == coefs.c1 as i64,
+                c2_64 == coefs.c2 as i64,
+                coefs.is_valid_q4(),
+                forall|c: int| 0 <= c < inner ==>
+                    in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                    && in_signed_width(orig[row_m2 + c], eff_width),
+                forall|idx: int| #![trigger vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+                forall|c: int| #![trigger vals@[row_t + c]]
+                    0 <= c < i ==> vals@[row_t + c] == wrap_add_spec(
+                        predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                        orig[row_t + c],
+                        eff_width,
+                    ),
+            decreases inner - i,
+        {
+            let m2 = [vals[row_m2 + i], vals[row_m2 + i + 1], vals[row_m2 + i + 2], vals[row_m2 + i + 3]];
+            let m1 = [vals[row_m1 + i], vals[row_m1 + i + 1], vals[row_m1 + i + 2], vals[row_m1 + i + 3]];
+            let rt = [vals[row_t + i], vals[row_t + i + 1], vals[row_t + i + 2], vals[row_t + i + 3]];
+            let out = ar2_inv_4_i64(m2, m1, rt, c1_64, c2_64, lo64, hi64, sh64);
+            vals.set(row_t + i, out[0]);
+            vals.set(row_t + i + 1, out[1]);
+            vals.set(row_t + i + 2, out[2]);
+            vals.set(row_t + i + 3, out[3]);
+            proof {
+                assert(m1[0] == orig[(row_m1 as int) + (i as int)] && m2[0] == orig[(row_m2 as int) + (i as int)]);
+                assert(m1[1] == orig[(row_m1 as int) + ((i + 1) as int)] && m2[1] == orig[(row_m2 as int) + ((i + 1) as int)]);
+                assert(m1[2] == orig[(row_m1 as int) + ((i + 2) as int)] && m2[2] == orig[(row_m2 as int) + ((i + 2) as int)]);
+                assert(m1[3] == orig[(row_m1 as int) + ((i + 3) as int)] && m2[3] == orig[(row_m2 as int) + ((i + 3) as int)]);
+                lemma_ar2_i64_step_equiv(m1[0], m2[0], rt[0], coefs, eff_width);
+                lemma_ar2_i64_step_equiv(m1[1], m2[1], rt[1], coefs, eff_width);
+                lemma_ar2_i64_step_equiv(m1[2], m2[2], rt[2], coefs, eff_width);
+                lemma_ar2_i64_step_equiv(m1[3], m2[3], rt[3], coefs, eff_width);
+                assert(out[0] == vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    }
+    while i < inner
+        invariant
+            0 <= i <= inner,
+            row_m2 + inner <= row_m1,
+            row_m1 + inner <= row_t,
+            row_t + inner <= total,
+            total == orig.len(),
+            vals@.len() == total,
+            1 <= eff_width <= 64,
+            coefs.is_valid_q4(),
+            forall|idx: int| #![trigger vals@[idx]]
+                0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+            forall|c: int| #![trigger vals@[row_t + c]]
+                0 <= c < i ==> vals@[row_t + c] == wrap_add_spec(
+                    predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                    orig[row_t + c],
+                    eff_width,
+                ),
+        decreases inner - i,
+    {
+        let idx = row_t + i;
+        let p = predict_ar2(vals[row_m1 + i], vals[row_m2 + i], coefs, eff_width);
+        let v = wrap_add(p, vals[idx], eff_width);
+        vals.set(idx, v);
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[inline(always)]
+fn ar2_fwd_row_fast(
+    vals: &mut Vec<i64>,
+    row_m2: usize,
+    row_m1: usize,
+    row_t: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+    all_in_w: Ghost<bool>,
+)
+    requires
+        row_m2 + inner <= row_m1,
+        row_m1 + inner <= row_t,
+        row_t + inner <= old(vals)@.len(),
+        1 <= eff_width <= 64,
+        coefs.is_valid_q4(),
+        all_in_w@ ==> forall|c: int| 0 <= c < inner ==>
+            in_signed_width(#[trigger] old(vals)@[row_m1 + c], eff_width)
+            && in_signed_width(old(vals)@[row_m2 + c], eff_width)
+            && in_signed_width(old(vals)@[row_t + c], eff_width),
+    ensures
+        final(vals)@.len() == old(vals)@.len(),
+        forall|idx: int| #![trigger final(vals)@[idx]]
+            0 <= idx < old(vals)@.len() && (idx < row_t || idx >= row_t + inner) ==>
+                final(vals)@[idx] == old(vals)@[idx],
+        all_in_w@ ==> forall|c: int| #![trigger final(vals)@[row_t + c]]
+            0 <= c < inner ==>
+                final(vals)@[row_t + c] == wrap_sub_spec(
+                    old(vals)@[row_t + c],
+                    predict_ar2_spec(old(vals)@[row_m1 + c], old(vals)@[row_m2 + c], coefs, eff_width),
+                    eff_width,
+                ),
+{
+    let total = vals.len();
+    if row_t > total || inner > total - row_t || row_m1 > row_t || inner > row_t - row_m1 || row_m2 > row_m1 || inner > row_m1 - row_m2 {
+        return;
+    }
+    let ghost orig = old(vals)@;
+    proof {
+        if all_in_w@ {
+            assert forall|c: int| 0 <= c < inner implies
+                in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                && in_signed_width(orig[row_m2 + c], eff_width)
+                && in_signed_width(orig[row_t + c], eff_width)
+            by {
+                assert(orig[row_m1 + c] == old(vals)@[row_m1 + c]);
+            };
+        }
+    }
+    let mut i: usize = 0;
+    if eff_width <= 25 {
+        let sh32: u32 = 32 - eff_width;
+        let half32: i32 = 1i32 << (eff_width - 1);
+        proof {
+            assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                requires 1 <= eff_width <= 25;
+        }
+        let lo32: i32 = 0i32 - half32;
+        let hi32: i32 = half32 - 1i32;
+        while inner - i >= 4
+            invariant
+                0 <= i <= inner,
+                row_m2 + inner <= row_m1,
+                row_m1 + inner <= row_t,
+                row_t + inner <= total,
+                total == orig.len(),
+                vals@.len() == total,
+                1 <= eff_width <= 25,
+                sh32 == 32 - eff_width,
+                half32 == 1i32 << ((eff_width - 1) as u32),
+                lo32 == (0i32 - half32) as i32,
+                hi32 == (half32 - 1i32) as i32,
+                coefs.is_valid_q4(),
+                all_in_w@ ==> forall|c: int| 0 <= c < inner ==>
+                    in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                    && in_signed_width(orig[row_m2 + c], eff_width)
+                    && in_signed_width(orig[row_t + c], eff_width),
+                forall|idx: int| #![trigger vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+                all_in_w@ ==> forall|c: int| #![trigger vals@[row_t + c]]
+                    0 <= c < i ==> vals@[row_t + c] == wrap_sub_spec(
+                        orig[row_t + c],
+                        predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                        eff_width,
+                    ),
+            decreases inner - i,
+        {
+            let x2_0 = vals[row_m2 + i];
+            let x2_1 = vals[row_m2 + i + 1];
+            let x2_2 = vals[row_m2 + i + 2];
+            let x2_3 = vals[row_m2 + i + 3];
+            let x1_0 = vals[row_m1 + i];
+            let x1_1 = vals[row_m1 + i + 1];
+            let x1_2 = vals[row_m1 + i + 2];
+            let x1_3 = vals[row_m1 + i + 3];
+            let r_0 = vals[row_t + i];
+            let r_1 = vals[row_t + i + 1];
+            let r_2 = vals[row_t + i + 2];
+            let r_3 = vals[row_t + i + 3];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m2 = [x2_0 as i32, x2_1 as i32, x2_2 as i32, x2_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m1 = [x1_0 as i32, x1_1 as i32, x1_2 as i32, x1_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let rt = [r_0 as i32, r_1 as i32, r_2 as i32, r_3 as i32];
+            let out = ar2_fwd_4_i32(m2, m1, rt, coefs.c1, coefs.c2, lo32, hi32, sh32);
+            vals.set(row_t + i, out[0]);
+            vals.set(row_t + i + 1, out[1]);
+            vals.set(row_t + i + 2, out[2]);
+            vals.set(row_t + i + 3, out[3]);
+            proof {
+                if all_in_w@ {
+                    assert(x1_0 == orig[(row_m1 as int) + (i as int)] && x2_0 == orig[(row_m2 as int) + (i as int)] && r_0 == orig[(row_t as int) + (i as int)]);
+                    assert(x1_1 == orig[(row_m1 as int) + ((i + 1) as int)] && x2_1 == orig[(row_m2 as int) + ((i + 1) as int)] && r_1 == orig[(row_t as int) + ((i + 1) as int)]);
+                    assert(x1_2 == orig[(row_m1 as int) + ((i + 2) as int)] && x2_2 == orig[(row_m2 as int) + ((i + 2) as int)] && r_2 == orig[(row_t as int) + ((i + 2) as int)]);
+                    assert(x1_3 == orig[(row_m1 as int) + ((i + 3) as int)] && x2_3 == orig[(row_m2 as int) + ((i + 3) as int)] && r_3 == orig[(row_t as int) + ((i + 3) as int)]);
+                    lemma_ar2_i32_step_equiv(x1_0, x2_0, r_0, coefs, eff_width);
+                    lemma_ar2_i32_step_equiv(x1_1, x2_1, r_1, coefs, eff_width);
+                    lemma_ar2_i32_step_equiv(x1_2, x2_2, r_2, coefs, eff_width);
+                    lemma_ar2_i32_step_equiv(x1_3, x2_3, r_3, coefs, eff_width);
+                    assert(out[0] == vals@[(row_t as int) + (i as int)]);
+                    assert(out[1] == vals@[(row_t as int) + (i as int) + 1]);
+                    assert(out[2] == vals@[(row_t as int) + (i as int) + 2]);
+                    assert(out[3] == vals@[(row_t as int) + (i as int) + 3]);
+                }
+            }
+            i += 4;
+        }
+    } else if eff_width <= 57 {
+        let sh64: u32 = 64 - eff_width;
+        let half64: i64 = 1i64 << (eff_width - 1);
+        proof {
+            assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                requires 1 <= eff_width <= 57;
+        }
+        let lo64: i64 = 0i64 - half64;
+        let hi64: i64 = half64 - 1i64;
+        let c1_64: i64 = coefs.c1 as i64;
+        let c2_64: i64 = coefs.c2 as i64;
+        while inner - i >= 4
+            invariant
+                0 <= i <= inner,
+                row_m2 + inner <= row_m1,
+                row_m1 + inner <= row_t,
+                row_t + inner <= total,
+                total == orig.len(),
+                vals@.len() == total,
+                1 <= eff_width <= 57,
+                sh64 == 64 - eff_width,
+                half64 == 1i64 << ((eff_width - 1) as u32),
+                lo64 == (0i64 - half64) as i64,
+                hi64 == (half64 - 1i64) as i64,
+                c1_64 == coefs.c1 as i64,
+                c2_64 == coefs.c2 as i64,
+                coefs.is_valid_q4(),
+                all_in_w@ ==> forall|c: int| 0 <= c < inner ==>
+                    in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                    && in_signed_width(orig[row_m2 + c], eff_width)
+                    && in_signed_width(orig[row_t + c], eff_width),
+                forall|idx: int| #![trigger vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+                all_in_w@ ==> forall|c: int| #![trigger vals@[row_t + c]]
+                    0 <= c < i ==> vals@[row_t + c] == wrap_sub_spec(
+                        orig[row_t + c],
+                        predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                        eff_width,
+                    ),
+            decreases inner - i,
+        {
+            let m2 = [vals[row_m2 + i], vals[row_m2 + i + 1], vals[row_m2 + i + 2], vals[row_m2 + i + 3]];
+            let m1 = [vals[row_m1 + i], vals[row_m1 + i + 1], vals[row_m1 + i + 2], vals[row_m1 + i + 3]];
+            let rt = [vals[row_t + i], vals[row_t + i + 1], vals[row_t + i + 2], vals[row_t + i + 3]];
+            let out = ar2_fwd_4_i64(m2, m1, rt, c1_64, c2_64, lo64, hi64, sh64);
+            vals.set(row_t + i, out[0]);
+            vals.set(row_t + i + 1, out[1]);
+            vals.set(row_t + i + 2, out[2]);
+            vals.set(row_t + i + 3, out[3]);
+            proof {
+                if all_in_w@ {
+                    assert(m1[0] == orig[(row_m1 as int) + (i as int)] && m2[0] == orig[(row_m2 as int) + (i as int)] && rt[0] == orig[(row_t as int) + (i as int)]);
+                    assert(m1[1] == orig[(row_m1 as int) + ((i + 1) as int)] && m2[1] == orig[(row_m2 as int) + ((i + 1) as int)] && rt[1] == orig[(row_t as int) + ((i + 1) as int)]);
+                    assert(m1[2] == orig[(row_m1 as int) + ((i + 2) as int)] && m2[2] == orig[(row_m2 as int) + ((i + 2) as int)] && rt[2] == orig[(row_t as int) + ((i + 2) as int)]);
+                    assert(m1[3] == orig[(row_m1 as int) + ((i + 3) as int)] && m2[3] == orig[(row_m2 as int) + ((i + 3) as int)] && rt[3] == orig[(row_t as int) + ((i + 3) as int)]);
+                    lemma_ar2_i64_step_equiv(m1[0], m2[0], rt[0], coefs, eff_width);
+                    lemma_ar2_i64_step_equiv(m1[1], m2[1], rt[1], coefs, eff_width);
+                    lemma_ar2_i64_step_equiv(m1[2], m2[2], rt[2], coefs, eff_width);
+                    lemma_ar2_i64_step_equiv(m1[3], m2[3], rt[3], coefs, eff_width);
+                    assert(out[0] == vals@[(row_t as int) + (i as int)]);
+                    assert(out[1] == vals@[(row_t as int) + (i as int) + 1]);
+                    assert(out[2] == vals@[(row_t as int) + (i as int) + 2]);
+                    assert(out[3] == vals@[(row_t as int) + (i as int) + 3]);
+                }
+            }
+            i += 4;
+        }
+    }
+    while i < inner
+        invariant
+            0 <= i <= inner,
+            row_m2 + inner <= row_m1,
+            row_m1 + inner <= row_t,
+            row_t + inner <= total,
+            total == orig.len(),
+            vals@.len() == total,
+            1 <= eff_width <= 64,
+            coefs.is_valid_q4(),
+            all_in_w@ ==> forall|c: int| 0 <= c < inner ==>
+                in_signed_width(#[trigger] orig[row_m1 + c], eff_width)
+                && in_signed_width(orig[row_m2 + c], eff_width)
+                && in_signed_width(orig[row_t + c], eff_width),
+            forall|idx: int| #![trigger vals@[idx]]
+                0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> vals@[idx] == orig[idx],
+            all_in_w@ ==> forall|c: int| #![trigger vals@[row_t + c]]
+                0 <= c < i ==> vals@[row_t + c] == wrap_sub_spec(
+                    orig[row_t + c],
+                    predict_ar2_spec(orig[row_m1 + c], orig[row_m2 + c], coefs, eff_width),
+                    eff_width,
+                ),
+        decreases inner - i,
+    {
+        let idx = row_t + i;
+        let x1 = vals[row_m1 + i];
+        let x2 = vals[row_m2 + i];
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let sv = sign_extend(vals[idx] as u64, eff_width);
+        let p = predict_ar2(x1, x2, coefs, eff_width);
+        let v = wrap_sub(sv, p, eff_width);
+        vals.set(idx, v);
+        i += 1;
+    }
+}
+
+spec fn delta_ar2_fwd_elem_spec(
+    lv3: i64,
+    lv2: i64,
+    lv1: i64,
+    rt: i64,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+) -> i64 {
+    let d1 = wrap_sub_spec(lv1, lv2, eff_width);
+    let d2 = wrap_sub_spec(lv2, lv3, eff_width);
+    let pd = predict_ar2_spec(d1, d2, coefs, eff_width);
+    let pl = wrap_add_spec(lv1, pd, eff_width);
+    wrap_sub_spec(sign_extend_spec(rt as u64, eff_width), pl, eff_width)
+}
+
+spec fn delta_ar2_inv_elem_spec(
+    lv3: i64,
+    lv2: i64,
+    lv1: i64,
+    rt: i64,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+) -> i64 {
+    let d1 = wrap_sub_spec(lv1, lv2, eff_width);
+    let d2 = wrap_sub_spec(lv2, lv3, eff_width);
+    let pd = predict_ar2_spec(d1, d2, coefs, eff_width);
+    let pl = wrap_add_spec(lv1, pd, eff_width);
+    wrap_add_spec(pl, rt, eff_width)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[inline(always)]
+fn delta_ar2_fwd_row_fast(
+    undiff_vals: &[i64],
+    body_vals: &mut Vec<i64>,
+    row_m3: usize,
+    row_m2: usize,
+    row_m1: usize,
+    row_t: usize,
+    tail_len: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+)
+    requires
+        row_m3 + tail_len <= undiff_vals@.len(),
+        row_m2 + tail_len <= undiff_vals@.len(),
+        row_m1 + tail_len <= undiff_vals@.len(),
+        row_t + tail_len <= undiff_vals@.len(),
+        row_t + tail_len <= old(body_vals)@.len(),
+        1 <= eff_width <= 64,
+        coefs.is_valid_q4(),
+    ensures
+        final(body_vals)@.len() == old(body_vals)@.len(),
+        forall|idx: int| #![trigger final(body_vals)@[idx]]
+            0 <= idx < old(body_vals)@.len() && (idx < row_t || idx >= row_t + tail_len) ==>
+                final(body_vals)@[idx] == old(body_vals)@[idx],
+        forall|c: int| #![trigger final(body_vals)@[row_t + c]]
+            0 <= c < tail_len ==>
+                final(body_vals)@[row_t + c] == delta_ar2_fwd_elem_spec(
+                    undiff_vals@[row_m3 + c],
+                    undiff_vals@[row_m2 + c],
+                    undiff_vals@[row_m1 + c],
+                    undiff_vals@[row_t + c],
+                    coefs,
+                    eff_width,
+                ),
+{
+    let total = body_vals.len();
+    let ulen = undiff_vals.len();
+    if row_t > total || tail_len > total - row_t
+        || row_t > ulen || tail_len > ulen - row_t
+        || row_m1 > ulen || tail_len > ulen - row_m1
+        || row_m2 > ulen || tail_len > ulen - row_m2
+        || row_m3 > ulen || tail_len > ulen - row_m3
+    {
+        return;
+    }
+    let ghost orig = old(body_vals)@;
+    let mut i: usize = 0;
+    if eff_width <= 25 {
+        let sh32: u32 = 32 - eff_width;
+        let half32: i32 = 1i32 << (eff_width - 1);
+        proof {
+            assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                requires 1 <= eff_width <= 25;
+        }
+        let lo32: i32 = 0i32 - half32;
+        let hi32: i32 = half32 - 1i32;
+        while tail_len - i >= 4
+            invariant
+                0 <= i <= tail_len,
+                ulen == undiff_vals@.len(),
+                row_m3 + tail_len <= ulen,
+                row_m2 + tail_len <= ulen,
+                row_m1 + tail_len <= ulen,
+                row_t + tail_len <= ulen,
+                row_t + tail_len <= total,
+                total == orig.len(),
+                body_vals@.len() == total,
+                1 <= eff_width <= 25,
+                sh32 == 32 - eff_width,
+                half32 == 1i32 << ((eff_width - 1) as u32),
+                lo32 == (0i32 - half32) as i32,
+                hi32 == (half32 - 1i32) as i32,
+                coefs.is_valid_q4(),
+                forall|idx: int| #![trigger body_vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> body_vals@[idx] == orig[idx],
+                forall|c: int| #![trigger body_vals@[row_t + c]]
+                    0 <= c < i ==> body_vals@[row_t + c] == delta_ar2_fwd_elem_spec(
+                        undiff_vals@[row_m3 + c],
+                        undiff_vals@[row_m2 + c],
+                        undiff_vals@[row_m1 + c],
+                        undiff_vals@[row_t + c],
+                        coefs,
+                        eff_width,
+                    ),
+            decreases tail_len - i,
+        {
+            let v3_0 = undiff_vals[row_m3 + i];
+            let v3_1 = undiff_vals[row_m3 + i + 1];
+            let v3_2 = undiff_vals[row_m3 + i + 2];
+            let v3_3 = undiff_vals[row_m3 + i + 3];
+            let v2_0 = undiff_vals[row_m2 + i];
+            let v2_1 = undiff_vals[row_m2 + i + 1];
+            let v2_2 = undiff_vals[row_m2 + i + 2];
+            let v2_3 = undiff_vals[row_m2 + i + 3];
+            let v1_0 = undiff_vals[row_m1 + i];
+            let v1_1 = undiff_vals[row_m1 + i + 1];
+            let v1_2 = undiff_vals[row_m1 + i + 2];
+            let v1_3 = undiff_vals[row_m1 + i + 3];
+            let v0_0 = undiff_vals[row_t + i];
+            let v0_1 = undiff_vals[row_t + i + 1];
+            let v0_2 = undiff_vals[row_t + i + 2];
+            let v0_3 = undiff_vals[row_t + i + 3];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m3 = [v3_0 as i32, v3_1 as i32, v3_2 as i32, v3_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m2 = [v2_0 as i32, v2_1 as i32, v2_2 as i32, v2_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m1 = [v1_0 as i32, v1_1 as i32, v1_2 as i32, v1_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let rt = [v0_0 as i32, v0_1 as i32, v0_2 as i32, v0_3 as i32];
+            let out = delta_ar2_fwd_4_i32(m3, m2, m1, rt, coefs.c1, coefs.c2, lo32, hi32, sh32);
+            body_vals.set(row_t + i, out[0]);
+            body_vals.set(row_t + i + 1, out[1]);
+            body_vals.set(row_t + i + 2, out[2]);
+            body_vals.set(row_t + i + 3, out[3]);
+            proof {
+                lemma_delta_ar2_i32_step_equiv(v3_0, v2_0, v1_0, v0_0, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_1, v2_1, v1_1, v0_1, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_2, v2_2, v1_2, v0_2, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_3, v2_3, v1_3, v0_3, coefs, eff_width);
+                assert(out[0] == body_vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == body_vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == body_vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == body_vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    } else if eff_width <= 57 {
+        let sh64: u32 = 64 - eff_width;
+        let half64: i64 = 1i64 << (eff_width - 1);
+        proof {
+            assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                requires 1 <= eff_width <= 57;
+        }
+        let lo64: i64 = 0i64 - half64;
+        let hi64: i64 = half64 - 1i64;
+        let c1_64: i64 = coefs.c1 as i64;
+        let c2_64: i64 = coefs.c2 as i64;
+        while tail_len - i >= 4
+            invariant
+                0 <= i <= tail_len,
+                ulen == undiff_vals@.len(),
+                row_m3 + tail_len <= ulen,
+                row_m2 + tail_len <= ulen,
+                row_m1 + tail_len <= ulen,
+                row_t + tail_len <= ulen,
+                row_t + tail_len <= total,
+                total == orig.len(),
+                body_vals@.len() == total,
+                1 <= eff_width <= 57,
+                sh64 == 64 - eff_width,
+                half64 == 1i64 << ((eff_width - 1) as u32),
+                lo64 == (0i64 - half64) as i64,
+                hi64 == (half64 - 1i64) as i64,
+                c1_64 == coefs.c1 as i64,
+                c2_64 == coefs.c2 as i64,
+                coefs.is_valid_q4(),
+                forall|idx: int| #![trigger body_vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> body_vals@[idx] == orig[idx],
+                forall|c: int| #![trigger body_vals@[row_t + c]]
+                    0 <= c < i ==> body_vals@[row_t + c] == delta_ar2_fwd_elem_spec(
+                        undiff_vals@[row_m3 + c],
+                        undiff_vals@[row_m2 + c],
+                        undiff_vals@[row_m1 + c],
+                        undiff_vals@[row_t + c],
+                        coefs,
+                        eff_width,
+                    ),
+            decreases tail_len - i,
+        {
+            let m3 = [undiff_vals[row_m3 + i], undiff_vals[row_m3 + i + 1], undiff_vals[row_m3 + i + 2], undiff_vals[row_m3 + i + 3]];
+            let m2 = [undiff_vals[row_m2 + i], undiff_vals[row_m2 + i + 1], undiff_vals[row_m2 + i + 2], undiff_vals[row_m2 + i + 3]];
+            let m1 = [undiff_vals[row_m1 + i], undiff_vals[row_m1 + i + 1], undiff_vals[row_m1 + i + 2], undiff_vals[row_m1 + i + 3]];
+            let rt = [undiff_vals[row_t + i], undiff_vals[row_t + i + 1], undiff_vals[row_t + i + 2], undiff_vals[row_t + i + 3]];
+            let out = delta_ar2_fwd_4_i64(m3, m2, m1, rt, c1_64, c2_64, lo64, hi64, sh64);
+            body_vals.set(row_t + i, out[0]);
+            body_vals.set(row_t + i + 1, out[1]);
+            body_vals.set(row_t + i + 2, out[2]);
+            body_vals.set(row_t + i + 3, out[3]);
+            proof {
+                lemma_delta_ar2_i64_step_equiv(m3[0], m2[0], m1[0], rt[0], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[1], m2[1], m1[1], rt[1], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[2], m2[2], m1[2], rt[2], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[3], m2[3], m1[3], rt[3], coefs, eff_width);
+                assert(out[0] == body_vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == body_vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == body_vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == body_vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    }
+    while i < tail_len
+        invariant
+            0 <= i <= tail_len,
+            ulen == undiff_vals@.len(),
+            row_m3 + tail_len <= ulen,
+            row_m2 + tail_len <= ulen,
+            row_m1 + tail_len <= ulen,
+            row_t + tail_len <= ulen,
+            row_t + tail_len <= total,
+            total == orig.len(),
+            body_vals@.len() == total,
+            1 <= eff_width <= 64,
+            coefs.is_valid_q4(),
+            forall|idx: int| #![trigger body_vals@[idx]]
+                0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> body_vals@[idx] == orig[idx],
+            forall|c: int| #![trigger body_vals@[row_t + c]]
+                0 <= c < i ==> body_vals@[row_t + c] == delta_ar2_fwd_elem_spec(
+                    undiff_vals@[row_m3 + c],
+                    undiff_vals@[row_m2 + c],
+                    undiff_vals@[row_m1 + c],
+                    undiff_vals@[row_t + c],
+                    coefs,
+                    eff_width,
+                ),
+        decreases tail_len - i,
+    {
+        let idx = row_t + i;
+        let lv1 = undiff_vals[row_m1 + i];
+        let lv2 = undiff_vals[row_m2 + i];
+        let lv3 = undiff_vals[row_m3 + i];
+        let d1 = wrap_sub(lv1, lv2, eff_width);
+        let d2 = wrap_sub(lv2, lv3, eff_width);
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let sv = sign_extend(undiff_vals[idx] as u64, eff_width);
+        let pd = predict_ar2(d1, d2, coefs, eff_width);
+        let pl = wrap_add(lv1, pd, eff_width);
+        let r = wrap_sub(sv, pl, eff_width);
+        body_vals.set(idx, r);
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_only, verifier::rlimit(25))]
+#[inline(always)]
+fn delta_ar2_inv_row_fast(
+    body_vals: &[i64],
+    prev_vals: &mut Vec<i64>,
+    row_m3: usize,
+    row_m2: usize,
+    row_m1: usize,
+    row_t: usize,
+    tail_len: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+)
+    requires
+        row_m3 + tail_len <= row_m2,
+        row_m2 + tail_len <= row_m1,
+        row_m1 + tail_len <= row_t,
+        row_t + tail_len <= old(prev_vals)@.len(),
+        row_t + tail_len <= body_vals@.len(),
+        1 <= eff_width <= 64,
+        coefs.is_valid_q4(),
+    ensures
+        final(prev_vals)@.len() == old(prev_vals)@.len(),
+        forall|idx: int| #![trigger final(prev_vals)@[idx]]
+            0 <= idx < old(prev_vals)@.len() && (idx < row_t || idx >= row_t + tail_len) ==>
+                final(prev_vals)@[idx] == old(prev_vals)@[idx],
+        forall|c: int| #![trigger final(prev_vals)@[row_t + c]]
+            0 <= c < tail_len ==>
+                final(prev_vals)@[row_t + c] == delta_ar2_inv_elem_spec(
+                    old(prev_vals)@[row_m3 + c],
+                    old(prev_vals)@[row_m2 + c],
+                    old(prev_vals)@[row_m1 + c],
+                    body_vals@[row_t + c],
+                    coefs,
+                    eff_width,
+                ),
+{
+    let total = prev_vals.len();
+    let blen = body_vals.len();
+    if row_t > total || tail_len > total - row_t
+        || row_t > blen || tail_len > blen - row_t
+        || row_m1 > row_t || tail_len > row_t - row_m1
+        || row_m2 > row_m1 || tail_len > row_m1 - row_m2
+        || row_m3 > row_m2 || tail_len > row_m2 - row_m3
+    {
+        return;
+    }
+    let ghost orig = old(prev_vals)@;
+    let mut i: usize = 0;
+    if eff_width <= 25 {
+        let sh32: u32 = 32 - eff_width;
+        let half32: i32 = 1i32 << (eff_width - 1);
+        proof {
+            assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                requires 1 <= eff_width <= 25;
+        }
+        let lo32: i32 = 0i32 - half32;
+        let hi32: i32 = half32 - 1i32;
+        while tail_len - i >= 4
+            invariant
+                0 <= i <= tail_len,
+                row_m3 + tail_len <= row_m2,
+                row_m2 + tail_len <= row_m1,
+                row_m1 + tail_len <= row_t,
+                row_t + tail_len <= total,
+                row_t + tail_len <= body_vals@.len(),
+                total == orig.len(),
+                prev_vals@.len() == total,
+                1 <= eff_width <= 25,
+                sh32 == 32 - eff_width,
+                half32 == 1i32 << ((eff_width - 1) as u32),
+                lo32 == (0i32 - half32) as i32,
+                hi32 == (half32 - 1i32) as i32,
+                coefs.is_valid_q4(),
+                forall|idx: int| #![trigger prev_vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> prev_vals@[idx] == orig[idx],
+                forall|c: int| #![trigger prev_vals@[row_t + c]]
+                    0 <= c < i ==> prev_vals@[row_t + c] == delta_ar2_inv_elem_spec(
+                        orig[row_m3 + c],
+                        orig[row_m2 + c],
+                        orig[row_m1 + c],
+                        body_vals@[row_t + c],
+                        coefs,
+                        eff_width,
+                    ),
+            decreases tail_len - i,
+        {
+            let v3_0 = prev_vals[row_m3 + i];
+            let v3_1 = prev_vals[row_m3 + i + 1];
+            let v3_2 = prev_vals[row_m3 + i + 2];
+            let v3_3 = prev_vals[row_m3 + i + 3];
+            let v2_0 = prev_vals[row_m2 + i];
+            let v2_1 = prev_vals[row_m2 + i + 1];
+            let v2_2 = prev_vals[row_m2 + i + 2];
+            let v2_3 = prev_vals[row_m2 + i + 3];
+            let v1_0 = prev_vals[row_m1 + i];
+            let v1_1 = prev_vals[row_m1 + i + 1];
+            let v1_2 = prev_vals[row_m1 + i + 2];
+            let v1_3 = prev_vals[row_m1 + i + 3];
+            let r_0 = body_vals[row_t + i];
+            let r_1 = body_vals[row_t + i + 1];
+            let r_2 = body_vals[row_t + i + 2];
+            let r_3 = body_vals[row_t + i + 3];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m3 = [v3_0 as i32, v3_1 as i32, v3_2 as i32, v3_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m2 = [v2_0 as i32, v2_1 as i32, v2_2 as i32, v2_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let m1 = [v1_0 as i32, v1_1 as i32, v1_2 as i32, v1_3 as i32];
+            #[cfg_attr(verus_only, verifier::truncate)]
+            let rt = [r_0 as i32, r_1 as i32, r_2 as i32, r_3 as i32];
+            let out = delta_ar2_inv_4_i32(m3, m2, m1, rt, coefs.c1, coefs.c2, lo32, hi32, sh32);
+            prev_vals.set(row_t + i, out[0]);
+            prev_vals.set(row_t + i + 1, out[1]);
+            prev_vals.set(row_t + i + 2, out[2]);
+            prev_vals.set(row_t + i + 3, out[3]);
+            proof {
+                lemma_delta_ar2_i32_step_equiv(v3_0, v2_0, v1_0, r_0, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_1, v2_1, v1_1, r_1, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_2, v2_2, v1_2, r_2, coefs, eff_width);
+                lemma_delta_ar2_i32_step_equiv(v3_3, v2_3, v1_3, r_3, coefs, eff_width);
+                assert(out[0] == prev_vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == prev_vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == prev_vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == prev_vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    } else if eff_width <= 57 {
+        let sh64: u32 = 64 - eff_width;
+        let half64: i64 = 1i64 << (eff_width - 1);
+        proof {
+            assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                requires 1 <= eff_width <= 57;
+        }
+        let lo64: i64 = 0i64 - half64;
+        let hi64: i64 = half64 - 1i64;
+        let c1_64: i64 = coefs.c1 as i64;
+        let c2_64: i64 = coefs.c2 as i64;
+        while tail_len - i >= 4
+            invariant
+                0 <= i <= tail_len,
+                row_m3 + tail_len <= row_m2,
+                row_m2 + tail_len <= row_m1,
+                row_m1 + tail_len <= row_t,
+                row_t + tail_len <= total,
+                row_t + tail_len <= body_vals@.len(),
+                total == orig.len(),
+                prev_vals@.len() == total,
+                1 <= eff_width <= 57,
+                sh64 == 64 - eff_width,
+                half64 == 1i64 << ((eff_width - 1) as u32),
+                lo64 == (0i64 - half64) as i64,
+                hi64 == (half64 - 1i64) as i64,
+                c1_64 == coefs.c1 as i64,
+                c2_64 == coefs.c2 as i64,
+                coefs.is_valid_q4(),
+                forall|idx: int| #![trigger prev_vals@[idx]]
+                    0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> prev_vals@[idx] == orig[idx],
+                forall|c: int| #![trigger prev_vals@[row_t + c]]
+                    0 <= c < i ==> prev_vals@[row_t + c] == delta_ar2_inv_elem_spec(
+                        orig[row_m3 + c],
+                        orig[row_m2 + c],
+                        orig[row_m1 + c],
+                        body_vals@[row_t + c],
+                        coefs,
+                        eff_width,
+                    ),
+            decreases tail_len - i,
+        {
+            let m3 = [prev_vals[row_m3 + i], prev_vals[row_m3 + i + 1], prev_vals[row_m3 + i + 2], prev_vals[row_m3 + i + 3]];
+            let m2 = [prev_vals[row_m2 + i], prev_vals[row_m2 + i + 1], prev_vals[row_m2 + i + 2], prev_vals[row_m2 + i + 3]];
+            let m1 = [prev_vals[row_m1 + i], prev_vals[row_m1 + i + 1], prev_vals[row_m1 + i + 2], prev_vals[row_m1 + i + 3]];
+            let rt = [body_vals[row_t + i], body_vals[row_t + i + 1], body_vals[row_t + i + 2], body_vals[row_t + i + 3]];
+            let out = delta_ar2_inv_4_i64(m3, m2, m1, rt, c1_64, c2_64, lo64, hi64, sh64);
+            prev_vals.set(row_t + i, out[0]);
+            prev_vals.set(row_t + i + 1, out[1]);
+            prev_vals.set(row_t + i + 2, out[2]);
+            prev_vals.set(row_t + i + 3, out[3]);
+            proof {
+                lemma_delta_ar2_i64_step_equiv(m3[0], m2[0], m1[0], rt[0], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[1], m2[1], m1[1], rt[1], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[2], m2[2], m1[2], rt[2], coefs, eff_width);
+                lemma_delta_ar2_i64_step_equiv(m3[3], m2[3], m1[3], rt[3], coefs, eff_width);
+                assert(out[0] == prev_vals@[(row_t as int) + (i as int)]);
+                assert(out[1] == prev_vals@[(row_t as int) + (i as int) + 1]);
+                assert(out[2] == prev_vals@[(row_t as int) + (i as int) + 2]);
+                assert(out[3] == prev_vals@[(row_t as int) + (i as int) + 3]);
+            }
+            i += 4;
+        }
+    }
+    while i < tail_len
+        invariant
+            0 <= i <= tail_len,
+            row_m3 + tail_len <= row_m2,
+            row_m2 + tail_len <= row_m1,
+            row_m1 + tail_len <= row_t,
+            row_t + tail_len <= total,
+            row_t + tail_len <= body_vals@.len(),
+            total == orig.len(),
+            prev_vals@.len() == total,
+            1 <= eff_width <= 64,
+            coefs.is_valid_q4(),
+            forall|idx: int| #![trigger prev_vals@[idx]]
+                0 <= idx < total && (idx < row_t || idx >= row_t + (i as int)) ==> prev_vals@[idx] == orig[idx],
+            forall|c: int| #![trigger prev_vals@[row_t + c]]
+                0 <= c < i ==> prev_vals@[row_t + c] == delta_ar2_inv_elem_spec(
+                    orig[row_m3 + c],
+                    orig[row_m2 + c],
+                    orig[row_m1 + c],
+                    body_vals@[row_t + c],
+                    coefs,
+                    eff_width,
+                ),
+        decreases tail_len - i,
+    {
+        let idx = row_t + i;
+        let lv1 = prev_vals[row_m1 + i];
+        let lv2 = prev_vals[row_m2 + i];
+        let lv3 = prev_vals[row_m3 + i];
+        let d1 = wrap_sub(lv1, lv2, eff_width);
+        let d2 = wrap_sub(lv2, lv3, eff_width);
+        let pd = predict_ar2(d1, d2, coefs, eff_width);
+        let pl = wrap_add(lv1, pd, eff_width);
+        let s = wrap_add(pl, body_vals[idx], eff_width);
+        prev_vals.set(idx, s);
+        i += 1;
+    }
 }
 
 // =========================================================================
@@ -945,6 +2022,7 @@ fn ar2_inverse_one_fiber(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ar2_inverse_one_block(
     vals: &mut Vec<i64>,
     valid: &[bool],
@@ -954,6 +2032,7 @@ fn ar2_inverse_one_block(
     block: usize,
     coefs: Ar2Coefs,
     eff_width: u32,
+    known_all_valid: bool,
 )
     requires
         axis_len >= 1,
@@ -963,6 +2042,7 @@ fn ar2_inverse_one_block(
         base + block <= old(vals)@.len(),
         1 <= eff_width <= 64,
         coefs.is_valid_q4(),
+        known_all_valid ==> forall|k: int| base <= k < base + block ==> #[trigger] valid@[k],
     ensures
         final(vals)@.len() == old(vals)@.len(),
         forall|idx: int| #![trigger final(vals)@[idx]]
@@ -980,7 +2060,8 @@ fn ar2_inverse_one_block(
     let total = vals.len();
     let ghost init_vals = old(vals)@;
     let ghost st0 = Ar2State { x1: 0, x2: 0, coefs, width: eff_width };
-    if inner == 1 && check_all_valid_range(valid, base, block) {
+    let block_all_valid = known_all_valid || check_all_valid_range(valid, base, block);
+    if inner == 1 && block_all_valid {
         let ghost f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int);
         let ghost f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int);
         proof {
@@ -991,44 +2072,167 @@ fn ar2_inverse_one_block(
         let mut x1: i64 = 0;
         let mut x2: i64 = 0;
         let mut t: usize = 0;
-        while t < axis_len
-            invariant
-                0 <= t <= axis_len,
-                axis_len >= 1,
-                inner == 1,
-                block == axis_len,
-                total == init_vals.len(),
-                valid@.len() == total,
-                vals@.len() == total,
-                base + block <= total,
-                1 <= eff_width <= 64,
-                coefs.is_valid_q4(),
-                st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
-                f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
-                f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
-                forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
-                x1 == (if t == 0 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 1] }),
-                x2 == (if t <= 1 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 2] }),
-                forall|idx: int| #![trigger vals@[idx]]
-                    0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
-                forall|idx: int| #![trigger vals@[idx]]
-                    base <= idx < base + (t as int) ==>
-                        vals@[idx] == ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[idx - base],
-                forall|idx: int| #![trigger vals@[idx]]
-                    base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
-            decreases axis_len - t,
-        {
-            let idx = base + t;
-            let p = predict_ar2(x1, x2, coefs, eff_width);
-            let s = wrap_add(p, vals[idx], eff_width);
-            vals.set(idx, s);
+        if eff_width <= 25 {
+            let sh32: u32 = 32 - eff_width;
+            let half32: i32 = 1i32 << (eff_width - 1);
             proof {
-                lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
-                assert(init_vals[idx as int] == f_orig[t as int]);
+                assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                    && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                    requires 1 <= eff_width <= 25;
+                assert(in_signed_width(0i64, eff_width)) by (bit_vector)
+                    requires 1 <= eff_width <= 25;
             }
-            x2 = x1;
-            x1 = s;
-            t += 1;
+            let lo32: i32 = 0i32 - half32;
+            let hi32: i32 = half32 - 1i32;
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 25,
+                    sh32 == 32 - eff_width,
+                    half32 == 1i32 << ((eff_width - 1) as u32),
+                    lo32 == (0i32 - half32) as i32,
+                    hi32 == (half32 - 1i32) as i32,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    x1 == (if t == 0 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 1] }),
+                    x2 == (if t <= 1 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 2] }),
+                    in_signed_width(x1, eff_width),
+                    in_signed_width(x2, eff_width),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[idx - base],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                let cur = vals[idx];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let s = ar2_inv_lane_i32(x2 as i32, x1 as i32, cur as i32, coefs.c1, coefs.c2, lo32, hi32, sh32);
+                vals.set(idx, s);
+                proof {
+                    lemma_ar2_i32_step_equiv(x1, x2, cur, coefs, eff_width);
+                    lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    assert(init_vals[idx as int] == f_orig[t as int]);
+                }
+                x2 = x1;
+                x1 = s;
+                t += 1;
+            }
+        } else if eff_width <= 57 {
+            let sh64: u32 = 64 - eff_width;
+            let half64: i64 = 1i64 << (eff_width - 1);
+            proof {
+                assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                    && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                    requires 1 <= eff_width <= 57;
+                assert(in_signed_width(0i64, eff_width)) by (bit_vector)
+                    requires 1 <= eff_width <= 57;
+            }
+            let lo64: i64 = 0i64 - half64;
+            let hi64: i64 = half64 - 1i64;
+            let c1_64: i64 = coefs.c1 as i64;
+            let c2_64: i64 = coefs.c2 as i64;
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 57,
+                    sh64 == 64 - eff_width,
+                    half64 == 1i64 << ((eff_width - 1) as u32),
+                    lo64 == (0i64 - half64) as i64,
+                    hi64 == (half64 - 1i64) as i64,
+                    c1_64 == coefs.c1 as i64,
+                    c2_64 == coefs.c2 as i64,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    x1 == (if t == 0 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 1] }),
+                    x2 == (if t <= 1 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 2] }),
+                    in_signed_width(x1, eff_width),
+                    in_signed_width(x2, eff_width),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[idx - base],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                let cur = vals[idx];
+                let s = ar2_inv_lane_i64(x2, x1, cur, c1_64, c2_64, lo64, hi64, sh64);
+                vals.set(idx, s);
+                proof {
+                    lemma_ar2_i64_step_equiv(x1, x2, cur, coefs, eff_width);
+                    lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    assert(init_vals[idx as int] == f_orig[t as int]);
+                }
+                x2 = x1;
+                x1 = s;
+                t += 1;
+            }
+        } else {
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 64,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    x1 == (if t == 0 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 1] }),
+                    x2 == (if t <= 1 { 0i64 } else { ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[t - 2] }),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_decode_spec(f_orig, f_val, st0, 0)[idx - base],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                let p = predict_ar2(x1, x2, coefs, eff_width);
+                let s = wrap_add(p, vals[idx], eff_width);
+                vals.set(idx, s);
+                proof {
+                    lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    assert(init_vals[idx as int] == f_orig[t as int]);
+                }
+                x2 = x1;
+                x1 = s;
+                t += 1;
+            }
         }
         proof {
             assert forall|idx: int| #![trigger vals@[idx]] base <= idx < base + block implies
@@ -1044,7 +2248,7 @@ fn ar2_inverse_one_block(
         }
         return;
     }
-    if inner > 1 && check_all_valid_range(valid, base, block) {
+    if inner > 1 && block_all_valid {
         let mut t: usize = 0;
         while t < axis_len
             invariant
@@ -1196,63 +2400,56 @@ fn ar2_inverse_one_block(
                 }
                 let row_m1: usize = row_t - inner;
                 let row_m2: usize = row_m1 - inner;
-                let mut i: usize = 0;
-                while i < inner
-                    invariant
-                        0 <= i <= inner,
-                        2 <= t < axis_len,
-                        row_t == base + t * inner,
-                        row_m1 == base + (t - 1) * inner,
-                        row_m2 == base + (t - 2) * inner,
-                        row_m2 < row_m1,
-                        row_m1 < row_t,
-                        axis_len >= 3,
-                        inner > 1,
-                        block == axis_len * inner,
-                        total == init_vals.len(),
-                        valid@.len() == total,
-                        vals@.len() == total,
-                        base + block <= total,
-                        row_t + inner <= base + block,
-                        1 <= eff_width <= 64,
-                        coefs.is_valid_q4(),
-                        st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
-                        forall|k: int| base <= k < base + block ==> #[trigger] valid@[k],
-                        forall|idx: int| #![trigger vals@[idx]]
-                            0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
-                        forall|idx: int| #![trigger vals@[idx]]
-                            base <= idx < row_t + (i as int) ==>
-                                vals@[idx] == ar2_fiber_decode_spec(
-                                    extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
-                                    extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
-                                    st0,
-                                    0,
-                                )[idx_div(idx - base, inner as int)],
-                        forall|idx: int| #![trigger vals@[idx]]
-                            row_t + (i as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
-                    decreases inner - i,
-                {
-                    let idx = row_t + i;
-                    let x1 = vals[row_m1 + i];
-                    let x2 = vals[row_m2 + i];
-                    let p = predict_ar2(x1, x2, coefs, eff_width);
-                    let v = wrap_add(p, vals[idx], eff_width);
-                    vals.set(idx, v);
-                    proof {
-                        let f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, i as int);
-                        let f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, i as int);
+                let ghost pre_row_vals = vals@;
+                proof {
+                    assert forall|c: int| 0 <= c < inner implies
+                        in_signed_width(#[trigger] pre_row_vals[row_m1 + c], eff_width)
+                        && in_signed_width(pre_row_vals[row_m2 + c], eff_width)
+                    by {
+                        let f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, c);
+                        let f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, c);
                         assert forall|k: int| 0 <= k < f_val.len() implies f_val[k] by {
-                            let jk = (base as int) + k * (inner as int) + (i as int);
+                            let jk = (base as int) + k * (inner as int) + c;
                             assert(base <= jk < base + block) by (nonlinear_arith)
-                                requires 0 <= k < axis_len, 0 <= i < inner, block == axis_len * inner,
-                                         jk == (base as int) + k * (inner as int) + (i as int);
+                                requires 0 <= k < axis_len, 0 <= c < inner, block == axis_len * inner,
+                                         jk == (base as int) + k * (inner as int) + c;
                         };
-                        lemma_idx_div_mod_converse((t - 2) as int, i as int, inner as int);
-                        lemma_idx_div_mod_converse((t - 1) as int, i as int, inner as int);
-                        lemma_idx_div_mod_converse(t as int, i as int, inner as int);
+                        lemma_idx_div_mod_converse((t - 2) as int, c, inner as int);
+                        lemma_idx_div_mod_converse((t - 1) as int, c, inner as int);
+                        lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, (t - 2) as int);
+                        lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, (t - 1) as int);
+                    };
+                }
+                ar2_inv_row_fast(vals, row_m2, row_m1, row_t, inner, coefs, eff_width);
+                proof {
+                    assert forall|idx: int| #![trigger vals@[idx]]
+                        row_t <= idx < row_t + (inner as int) implies
+                            vals@[idx] == ar2_fiber_decode_spec(
+                                extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
+                                extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
+                                st0,
+                                0,
+                            )[idx_div(idx - base, inner as int)]
+                    by {
+                        let c = idx - (row_t as int);
+                        let f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, c);
+                        let f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, c);
+                        assert forall|k: int| 0 <= k < f_val.len() implies f_val[k] by {
+                            let jk = (base as int) + k * (inner as int) + c;
+                            assert(base <= jk < base + block) by (nonlinear_arith)
+                                requires 0 <= k < axis_len, 0 <= c < inner, block == axis_len * inner,
+                                         jk == (base as int) + k * (inner as int) + c;
+                        };
+                        lemma_idx_div_mod_converse((t - 2) as int, c, inner as int);
+                        lemma_idx_div_mod_converse((t - 1) as int, c, inner as int);
+                        lemma_idx_div_mod_converse(t as int, c, inner as int);
                         lemma_ar2_decode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
-                    }
-                    i += 1;
+                        assert(vals@[row_t + c] == wrap_add_spec(
+                            predict_ar2_spec(pre_row_vals[row_m1 + c], pre_row_vals[row_m2 + c], coefs, eff_width),
+                            pre_row_vals[row_t + c],
+                            eff_width,
+                        ));
+                    };
                 }
             }
             proof {
@@ -1385,6 +2582,7 @@ pub(crate) fn apply_ar2_inverse_layer(
     let block: usize = axis_len * inner;
     let total = layer.vals.len();
     let outer = total / block;
+    let all_true_from = find_all_true_from(layer.valid.as_slice());
     let ghost orig_vals = layer.vals@;
     let ghost target = ar2_layer_inverse_spec(orig_vals, layer.valid@, axis_len as nat, inner as nat, coefs, eff_width);
     let mut o: usize = 0;
@@ -1398,6 +2596,8 @@ pub(crate) fn apply_ar2_inverse_layer(
             block == axis_len * inner,
             block > 0,
             total == orig_vals.len(),
+            all_true_from <= total,
+            forall|j: int| all_true_from <= j < total ==> #[trigger] layer.valid@[j],
             layer.vals@.len() == total,
             layer.valid@.len() == total,
             layer.valid@ == old(layer).valid@,
@@ -1419,7 +2619,7 @@ pub(crate) fn apply_ar2_inverse_layer(
         let base: usize = o * block;
         let ghost pre_vals = layer.vals@;
         ar2_inverse_one_block(
-            &mut layer.vals, layer.valid.as_slice(), base, axis_len, inner, block, coefs, eff_width,
+            &mut layer.vals, layer.valid.as_slice(), base, axis_len, inner, block, coefs, eff_width, base >= all_true_from,
         );
         proof {
             reveal(ar2_layer_inverse_spec);
@@ -1651,6 +2851,7 @@ fn ar2_forward_one_block(
     block: usize,
     coefs: Ar2Coefs,
     eff_width: u32,
+    known_all_valid: bool,
     Ghost(all_in_w): Ghost<bool>,
 )
     requires
@@ -1661,6 +2862,7 @@ fn ar2_forward_one_block(
         base + block <= old(vals)@.len(),
         1 <= eff_width <= 64,
         coefs.is_valid_q4(),
+        known_all_valid ==> forall|k: int| base <= k < base + block ==> #[trigger] valid@[k],
         all_in_w ==> forall|idx: int| #![trigger old(vals)@[idx]]
             base <= idx < base + block && valid@[idx] ==> in_signed_width(old(vals)@[idx], eff_width),
     ensures
@@ -1680,7 +2882,8 @@ fn ar2_forward_one_block(
     let total = vals.len();
     let ghost init_vals = old(vals)@;
     let ghost st0 = Ar2State { x1: 0, x2: 0, coefs, width: eff_width };
-    if inner == 1 && check_all_valid_range(valid, base, block) {
+    let block_all_valid = known_all_valid || check_all_valid_range(valid, base, block);
+    if inner == 1 && block_all_valid {
         let ghost f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int);
         let ghost f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int);
         proof {
@@ -1691,52 +2894,181 @@ fn ar2_forward_one_block(
         let mut x1: i64 = 0;
         let mut x2: i64 = 0;
         let mut t: usize = 0;
-        while t < axis_len
-            invariant
-                0 <= t <= axis_len,
-                axis_len >= 1,
-                inner == 1,
-                block == axis_len,
-                total == init_vals.len(),
-                valid@.len() == total,
-                vals@.len() == total,
-                base + block <= total,
-                1 <= eff_width <= 64,
-                coefs.is_valid_q4(),
-                st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
-                f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
-                f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
-                forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
-                all_in_w ==> forall|idx: int| #![trigger init_vals[idx]]
-                    base <= idx < base + block ==> in_signed_width(init_vals[idx], eff_width),
-                all_in_w ==> x1 == (if t == 0 { 0i64 } else { f_orig[t - 1] }),
-                all_in_w ==> x2 == (if t <= 1 { 0i64 } else { f_orig[t - 2] }),
-                forall|idx: int| #![trigger vals@[idx]]
-                    0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
-                forall|idx: int| #![trigger vals@[idx]]
-                    base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
-                all_in_w ==> forall|idx: int| #![trigger vals@[idx]]
-                    base <= idx < base + (t as int) ==>
-                        vals@[idx] == ar2_fiber_encode_spec(f_orig, f_val, st0, 0)[idx - base],
-            decreases axis_len - t,
-        {
-            let idx = base + t;
-            #[cfg_attr(verus_only, verifier::truncate)]
-            let sv = sign_extend(vals[idx] as u64, eff_width);
-            let p = predict_ar2(x1, x2, coefs, eff_width);
-            let v = wrap_sub(sv, p, eff_width);
-            vals.set(idx, v);
+        if eff_width <= 25 {
+            let sh32: u32 = 32 - eff_width;
+            let half32: i32 = 1i32 << (eff_width - 1);
             proof {
-                if all_in_w {
-                    assert(in_signed_width(init_vals[idx as int], eff_width));
-                    assert(sv == init_vals[idx as int]);
-                    assert(sv == f_orig[t as int]);
-                    lemma_ar2_encode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
-                }
+                assert(1i32 <= (1i32 << ((eff_width - 1) as u32))
+                    && (1i32 << ((eff_width - 1) as u32)) <= 16_777_216i32) by (bit_vector)
+                    requires 1 <= eff_width <= 25;
+                assert(in_signed_width(0i64, eff_width)) by (bit_vector)
+                    requires 1 <= eff_width <= 25;
             }
-            x2 = x1;
-            x1 = sv;
-            t += 1;
+            let lo32: i32 = 0i32 - half32;
+            let hi32: i32 = half32 - 1i32;
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 25,
+                    sh32 == 32 - eff_width,
+                    half32 == 1i32 << ((eff_width - 1) as u32),
+                    lo32 == (0i32 - half32) as i32,
+                    hi32 == (half32 - 1i32) as i32,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    all_in_w ==> forall|idx: int| #![trigger init_vals[idx]]
+                        base <= idx < base + block ==> in_signed_width(init_vals[idx], eff_width),
+                    all_in_w ==> x1 == (if t == 0 { 0i64 } else { f_orig[t - 1] }),
+                    all_in_w ==> x2 == (if t <= 1 { 0i64 } else { f_orig[t - 2] }),
+                    all_in_w ==> (in_signed_width(x1, eff_width) && in_signed_width(x2, eff_width)),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                    all_in_w ==> forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_encode_spec(f_orig, f_val, st0, 0)[idx - base],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                let cur = vals[idx];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let v = ar2_fwd_lane_i32(x2 as i32, x1 as i32, cur as i32, coefs.c1, coefs.c2, lo32, hi32, sh32);
+                vals.set(idx, v);
+                proof {
+                    if all_in_w {
+                        assert(cur == f_orig[t as int] && in_signed_width(cur, eff_width));
+                        lemma_ar2_i32_step_equiv(x1, x2, cur, coefs, eff_width);
+                        lemma_ar2_encode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    }
+                }
+                x2 = x1;
+                x1 = cur;
+                t += 1;
+            }
+        } else if eff_width <= 57 {
+            let sh64: u32 = 64 - eff_width;
+            let half64: i64 = 1i64 << (eff_width - 1);
+            proof {
+                assert(1i64 <= (1i64 << ((eff_width - 1) as u32))
+                    && (1i64 << ((eff_width - 1) as u32)) <= 0x0100_0000_0000_0000i64) by (bit_vector)
+                    requires 1 <= eff_width <= 57;
+                assert(in_signed_width(0i64, eff_width)) by (bit_vector)
+                    requires 1 <= eff_width <= 57;
+            }
+            let lo64: i64 = 0i64 - half64;
+            let hi64: i64 = half64 - 1i64;
+            let c1_64: i64 = coefs.c1 as i64;
+            let c2_64: i64 = coefs.c2 as i64;
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 57,
+                    sh64 == 64 - eff_width,
+                    half64 == 1i64 << ((eff_width - 1) as u32),
+                    lo64 == (0i64 - half64) as i64,
+                    hi64 == (half64 - 1i64) as i64,
+                    c1_64 == coefs.c1 as i64,
+                    c2_64 == coefs.c2 as i64,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    all_in_w ==> forall|idx: int| #![trigger init_vals[idx]]
+                        base <= idx < base + block ==> in_signed_width(init_vals[idx], eff_width),
+                    all_in_w ==> x1 == (if t == 0 { 0i64 } else { f_orig[t - 1] }),
+                    all_in_w ==> x2 == (if t <= 1 { 0i64 } else { f_orig[t - 2] }),
+                    all_in_w ==> (in_signed_width(x1, eff_width) && in_signed_width(x2, eff_width)),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                    all_in_w ==> forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_encode_spec(f_orig, f_val, st0, 0)[idx - base],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                let cur = vals[idx];
+                let v = ar2_fwd_lane_i64(x2, x1, cur, c1_64, c2_64, lo64, hi64, sh64);
+                vals.set(idx, v);
+                proof {
+                    if all_in_w {
+                        assert(cur == f_orig[t as int] && in_signed_width(cur, eff_width));
+                        lemma_ar2_i64_step_equiv(x1, x2, cur, coefs, eff_width);
+                        lemma_ar2_encode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    }
+                }
+                x2 = x1;
+                x1 = cur;
+                t += 1;
+            }
+        } else {
+            while t < axis_len
+                invariant
+                    0 <= t <= axis_len,
+                    axis_len >= 1,
+                    inner == 1,
+                    block == axis_len,
+                    total == init_vals.len(),
+                    valid@.len() == total,
+                    vals@.len() == total,
+                    base + block <= total,
+                    1 <= eff_width <= 64,
+                    coefs.is_valid_q4(),
+                    st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
+                    f_orig == extract_fiber_i64(init_vals, base as int, axis_len as nat, 1int, 0int),
+                    f_val == extract_fiber_bool(valid@, base as int, axis_len as nat, 1int, 0int),
+                    forall|k: int| 0 <= k < f_val.len() ==> f_val[k],
+                    all_in_w ==> forall|idx: int| #![trigger init_vals[idx]]
+                        base <= idx < base + block ==> in_signed_width(init_vals[idx], eff_width),
+                    all_in_w ==> x1 == (if t == 0 { 0i64 } else { f_orig[t - 1] }),
+                    all_in_w ==> x2 == (if t <= 1 { 0i64 } else { f_orig[t - 2] }),
+                    forall|idx: int| #![trigger vals@[idx]]
+                        0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
+                    forall|idx: int| #![trigger vals@[idx]]
+                        base + (t as int) <= idx < base + block ==> vals@[idx] == init_vals[idx],
+                    all_in_w ==> forall|idx: int| #![trigger vals@[idx]]
+                        base <= idx < base + (t as int) ==>
+                            vals@[idx] == ar2_fiber_encode_spec(f_orig, f_val, st0, 0)[idx - base],
+                decreases axis_len - t,
+            {
+                let idx = base + t;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let sv = sign_extend(vals[idx] as u64, eff_width);
+                let p = predict_ar2(x1, x2, coefs, eff_width);
+                let v = wrap_sub(sv, p, eff_width);
+                vals.set(idx, v);
+                proof {
+                    if all_in_w {
+                        assert(in_signed_width(init_vals[idx as int], eff_width));
+                        assert(sv == init_vals[idx as int]);
+                        assert(sv == f_orig[t as int]);
+                        lemma_ar2_encode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
+                    }
+                }
+                x2 = x1;
+                x1 = sv;
+                t += 1;
+            }
         }
         proof {
             if all_in_w {
@@ -1754,7 +3086,7 @@ fn ar2_forward_one_block(
         }
         return;
     }
-    if inner > 1 && check_all_valid_range(valid, base, block) {
+    if inner > 1 && block_all_valid {
         let mut t: usize = axis_len;
         while t > 0
             invariant
@@ -1806,73 +3138,55 @@ fn ar2_forward_one_block(
                 }
                 let row_m1: usize = row_t - inner;
                 let row_m2: usize = row_m1 - inner;
-                let mut i: usize = 0;
-                while i < inner
-                    invariant
-                        0 <= i <= inner,
-                        2 <= t < axis_len,
-                        row_t == base + t * inner,
-                        row_m1 == base + (t - 1) * inner,
-                        row_m2 == base + (t - 2) * inner,
-                        row_m2 < row_m1,
-                        row_m1 < row_t,
-                        axis_len >= 3,
-                        inner > 1,
-                        block == axis_len * inner,
-                        total == init_vals.len(),
-                        valid@.len() == total,
-                        vals@.len() == total,
-                        base + block <= total,
-                        row_t + inner <= base + block,
-                        1 <= eff_width <= 64,
-                        coefs.is_valid_q4(),
-                        st0 == (Ar2State { x1: 0, x2: 0, coefs, width: eff_width }),
-                        forall|k: int| base <= k < base + block ==> #[trigger] valid@[k],
-                        all_in_w ==> forall|idx: int| #![trigger init_vals[idx]]
-                            base <= idx < base + block ==> in_signed_width(init_vals[idx], eff_width),
-                        forall|idx: int| #![trigger vals@[idx]]
-                            0 <= idx < total && (idx < base || idx >= base + block) ==> vals@[idx] == init_vals[idx],
-                        forall|idx: int| #![trigger vals@[idx]]
-                            base <= idx < row_t ==> vals@[idx] == init_vals[idx],
-                        forall|idx: int| #![trigger vals@[idx]]
-                            row_t + (i as int) <= idx < row_t + (inner as int) ==> vals@[idx] == init_vals[idx],
-                        all_in_w ==> forall|idx: int| #![trigger vals@[idx]]
-                            (row_t <= idx < row_t + (i as int) || row_t + (inner as int) <= idx < base + block) ==>
+                let ghost pre_row_vals = vals@;
+                proof {
+                    if all_in_w {
+                        assert forall|c: int| 0 <= c < inner implies
+                            in_signed_width(#[trigger] pre_row_vals[row_m1 + c], eff_width)
+                            && in_signed_width(pre_row_vals[row_m2 + c], eff_width)
+                            && in_signed_width(pre_row_vals[row_t + c], eff_width)
+                        by {
+                            assert(base <= row_m2 + c && row_m2 + c < row_t
+                                && base <= row_m1 + c && row_m1 + c < row_t
+                                && base <= row_t + c && row_t + c < base + block) by (nonlinear_arith)
+                                requires 2 <= t < axis_len, inner > 1, 0 <= c < inner, block == axis_len * inner,
+                                         row_t == base + t * inner, row_m1 == base + (t - 1) * inner, row_m2 == base + (t - 2) * inner;
+                        };
+                    }
+                }
+                ar2_fwd_row_fast(vals, row_m2, row_m1, row_t, inner, coefs, eff_width, Ghost(all_in_w));
+                proof {
+                    if all_in_w {
+                        assert forall|idx: int| #![trigger vals@[idx]]
+                            row_t <= idx < row_t + (inner as int) implies
                                 vals@[idx] == ar2_fiber_encode_spec(
                                     extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
                                     extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, idx_mod(idx - base, inner as int)),
                                     st0,
                                     0,
-                                )[idx_div(idx - base, inner as int)],
-                    decreases inner - i,
-                {
-                    let idx = row_t + i;
-                    let x1 = vals[row_m1 + i];
-                    let x2 = vals[row_m2 + i];
-                    #[cfg_attr(verus_only, verifier::truncate)]
-                    let sv = sign_extend(vals[idx] as u64, eff_width);
-                    let p = predict_ar2(x1, x2, coefs, eff_width);
-                    let v = wrap_sub(sv, p, eff_width);
-                    vals.set(idx, v);
-                    proof {
-                        if all_in_w {
-                            let f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, i as int);
-                            let f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, i as int);
+                                )[idx_div(idx - base, inner as int)]
+                        by {
+                            let c = idx - (row_t as int);
+                            let f_orig = extract_fiber_i64(init_vals, base as int, axis_len as nat, inner as int, c);
+                            let f_val = extract_fiber_bool(valid@, base as int, axis_len as nat, inner as int, c);
                             assert forall|k: int| 0 <= k < f_val.len() implies f_val[k] by {
-                                let jk = (base as int) + k * (inner as int) + (i as int);
+                                let jk = (base as int) + k * (inner as int) + c;
                                 assert(base <= jk < base + block) by (nonlinear_arith)
-                                    requires 0 <= k < axis_len, 0 <= i < inner, block == axis_len * inner,
-                                             jk == (base as int) + k * (inner as int) + (i as int);
+                                    requires 0 <= k < axis_len, 0 <= c < inner, block == axis_len * inner,
+                                             jk == (base as int) + k * (inner as int) + c;
                             };
-                            assert(row_m1 + i < row_t && row_m2 + i < row_t) by (nonlinear_arith)
-                                requires 2 <= t, inner > 1, 0 <= i < inner,
+                            assert(base <= row_m2 + c && row_m2 + c < row_t && base <= row_m1 + c && row_m1 + c < row_t) by (nonlinear_arith)
+                                requires 2 <= t, inner > 1, 0 <= c < inner,
                                          row_t == base + t * inner, row_m1 == base + (t - 1) * inner, row_m2 == base + (t - 2) * inner;
-                            assert(x1 == f_orig[(t - 1) as int] && x2 == f_orig[(t - 2) as int] && sv == f_orig[t as int]);
-                            lemma_idx_div_mod_converse(t as int, i as int, inner as int);
+                            lemma_idx_div_mod_converse(t as int, c, inner as int);
                             lemma_ar2_encode_all_valid_ind(f_orig, f_val, coefs, eff_width, t as int);
-                        }
+                            assert(vals@[row_t + c] == wrap_sub_spec(
+                                pre_row_vals[row_t + c],
+                                predict_ar2_spec(pre_row_vals[row_m1 + c], pre_row_vals[row_m2 + c], coefs, eff_width),
+                                eff_width,
+                            ));
+                        };
                     }
-                    i += 1;
                 }
             } else if t == 1 {
                 let row_m1: usize = base;
@@ -1938,6 +3252,10 @@ fn ar2_forward_one_block(
                     i += 1;
                 }
             } else {
+                proof {
+                    assert(row_t == base) by (nonlinear_arith)
+                        requires t == 0, row_t == base + t * inner;
+                }
                 let mut i: usize = 0;
                 while i < inner
                     invariant
@@ -2153,6 +3471,7 @@ pub(crate) fn apply_ar2_forward_layer(
     let block: usize = axis_len * inner;
     let total = layer.vals.len();
     let outer = total / block;
+    let all_true_from = find_all_true_from(layer.valid.as_slice());
     let ghost orig_vals = layer.vals@;
     let ghost all_in_w = forall|idx: int| #![trigger orig_vals[idx]]
         0 <= idx < orig_vals.len() && layer.valid@[idx] ==> in_signed_width(orig_vals[idx], eff_width);
@@ -2169,6 +3488,8 @@ pub(crate) fn apply_ar2_forward_layer(
             block == axis_len * inner,
             block > 0,
             total == orig_vals.len(),
+            all_true_from <= total,
+            forall|j: int| all_true_from <= j < total ==> #[trigger] layer.valid@[j],
             layer.vals@.len() == total,
             layer.valid@.len() == total,
             layer.valid@ == old(layer).valid@,
@@ -2203,7 +3524,7 @@ pub(crate) fn apply_ar2_forward_layer(
             }
         }
         ar2_forward_one_block(
-            &mut layer.vals, layer.valid.as_slice(), base, axis_len, inner, block, coefs, eff_width, Ghost(all_in_w),
+            &mut layer.vals, layer.valid.as_slice(), base, axis_len, inner, block, coefs, eff_width, base >= all_true_from, Ghost(all_in_w),
         );
         proof {
             if all_in_w {
@@ -3127,13 +4448,15 @@ pub(crate) fn peel_undiff_forward(
                         if all_in_w {
                             let fx = extract_fiber_i64(undiff.vals@, 0, axis_len as nat, tail_len as int, i as int);
                             let fv = extract_fiber_bool(undiff.valid@, 0, axis_len as nat, tail_len as int, i as int);
-                            assert forall|k: int| 0 <= k < fv.len() implies fv[k] && in_signed_width(fx[k], eff_width) by {
+                            assert forall|k: int| 0 <= k < fv.len() implies #[trigger] fv[k] && in_signed_width(fx[k], eff_width) by {
                                 let jk = k * (tail_len as int) + (i as int);
                                 assert(0 <= jk < body_len) by (nonlinear_arith)
                                     requires 0 <= k < axis_len, 0 <= i < tail_len, body_len == axis_len * tail_len,
                                              jk == k * (tail_len as int) + (i as int);
                                 assert(undiff.valid@[jk]);
                                 assert(in_signed_width(undiff.vals@[jk], eff_width));
+                                assert(fv[k] == undiff.valid@[jk]);
+                                assert(fx[k] == undiff.vals@[jk]);
                             };
                             assert(sv == fx[2]);
                             lemma_idx_div_mod_converse(2, i as int, tail_len as int);
@@ -3153,74 +4476,57 @@ pub(crate) fn peel_undiff_forward(
                 }
                 let row_m2: usize = row_m1 - tail_len;
                 let row_m3: usize = row_m2 - tail_len;
-                let mut i: usize = 0;
-                while i < tail_len
-                    invariant
-                        0 <= i <= tail_len,
-                        3 <= t < axis_len,
-                        row_t == t * tail_len,
-                        row_m1 == (t - 1) * tail_len,
-                        row_m2 == (t - 2) * tail_len,
-                        row_m3 == (t - 3) * tail_len,
-                        row_m3 < row_m2,
-                        row_m2 < row_m1,
-                        row_m1 < row_t,
-                        tail_len <= row_t,
-                        tail_len > 1,
-                        body_len == axis_len * tail_len,
-                        row_t + tail_len <= body_len,
-                        undiff.vals@.len() == body_len,
-                        undiff.valid@.len() == body_len,
-                        body_vals@.len() == body_len,
-                        1 <= eff_width <= 64,
-                        coefs.is_valid_q4(),
-                        forall|k: int| 0 <= k < body_len ==> #[trigger] undiff.valid@[k],
-                        all_in_w ==> forall|k: int| #![trigger undiff.vals@[k]] 0 <= k < body_len ==> in_signed_width(undiff.vals@[k], eff_width),
-                        forall|idx: int| 0 <= idx < tail_len ==> body_vals@[idx] == 0i64,
-                        all_in_w ==> forall|idx: int| #![trigger body_vals@[idx]]
-                            tail_len <= idx < row_t + (i as int) ==> ({
+                delta_ar2_fwd_row_fast(
+                    undiff.vals.as_slice(),
+                    &mut body_vals,
+                    row_m3,
+                    row_m2,
+                    row_m1,
+                    row_t,
+                    tail_len,
+                    coefs,
+                    eff_width,
+                );
+                proof {
+                    if all_in_w {
+                        assert forall|idx: int| #![trigger body_vals@[idx]]
+                            row_t <= idx < row_t + (tail_len as int) implies ({
                                 let col = idx_mod(idx, tail_len as int);
                                 let row = idx_div(idx, tail_len as int);
                                 let fv = extract_fiber_bool(undiff.valid@, 0, axis_len as nat, tail_len as int, col);
                                 let fx = extract_fiber_i64(undiff.vals@, 0, axis_len as nat, tail_len as int, col);
                                 let st0 = DeltaAr2State { level: fx[0], d1: 0, d2: 0, gap: false, coefs, width: eff_width };
                                 body_vals@[idx] == delta_ar2_fiber_encode_spec(fx, fv, st0, 1)[row - 1]
-                            }),
-                    decreases tail_len - i,
-                {
-                    let idx = row_t + i;
-                    let lv1 = undiff.vals[row_m1 + i];
-                    let lv2 = undiff.vals[row_m2 + i];
-                    let lv3 = undiff.vals[row_m3 + i];
-                    let d1 = wrap_sub(lv1, lv2, eff_width);
-                    let d2 = wrap_sub(lv2, lv3, eff_width);
-                    #[cfg_attr(verus_only, verifier::truncate)]
-                    let sv = sign_extend(undiff.vals[idx] as u64, eff_width);
-                    let pd = predict_ar2(d1, d2, coefs, eff_width);
-                    let pl = wrap_add(lv1, pd, eff_width);
-                    let r = wrap_sub(sv, pl, eff_width);
-                    body_vals.set(idx, r);
-                    proof {
-                        if all_in_w {
-                            let fx = extract_fiber_i64(undiff.vals@, 0, axis_len as nat, tail_len as int, i as int);
-                            let fv = extract_fiber_bool(undiff.valid@, 0, axis_len as nat, tail_len as int, i as int);
+                            }) by {
+                            let c = idx - (row_t as int);
+                            let fx = extract_fiber_i64(undiff.vals@, 0, axis_len as nat, tail_len as int, c);
+                            let fv = extract_fiber_bool(undiff.valid@, 0, axis_len as nat, tail_len as int, c);
                             assert forall|k: int| 0 <= k < fv.len() implies fv[k] && in_signed_width(fx[k], eff_width) by {
-                                let jk = k * (tail_len as int) + (i as int);
+                                let jk = k * (tail_len as int) + c;
                                 assert(0 <= jk < body_len) by (nonlinear_arith)
-                                    requires 0 <= k < axis_len, 0 <= i < tail_len, body_len == axis_len * tail_len,
-                                             jk == k * (tail_len as int) + (i as int);
+                                    requires 0 <= k < axis_len, 0 <= c < tail_len, body_len == axis_len * tail_len,
+                                             jk == k * (tail_len as int) + c;
                                 assert(undiff.valid@[jk]);
                                 assert(in_signed_width(undiff.vals@[jk], eff_width));
                             };
-                            assert(sv == fx[t as int]);
-                            assert(lv1 == fx[(t - 1) as int]);
-                            assert(lv2 == fx[(t - 2) as int]);
-                            assert(lv3 == fx[(t - 3) as int]);
-                            lemma_idx_div_mod_converse(t as int, i as int, tail_len as int);
+                            lemma_idx_div_mod_converse(t as int, c, tail_len as int);
                             lemma_delta_ar2_encode_all_valid_ind(fx, fv, coefs, eff_width, t as int);
-                        }
+                            assert(body_vals@[row_t + c] == wrap_sub_spec(
+                                sign_extend_spec(undiff.vals@[row_t + c] as u64, eff_width),
+                                wrap_add_spec(
+                                    undiff.vals@[row_m1 + c],
+                                    predict_ar2_spec(
+                                        wrap_sub_spec(undiff.vals@[row_m1 + c], undiff.vals@[row_m2 + c], eff_width),
+                                        wrap_sub_spec(undiff.vals@[row_m2 + c], undiff.vals@[row_m3 + c], eff_width),
+                                        coefs,
+                                        eff_width,
+                                    ),
+                                    eff_width,
+                                ),
+                                eff_width,
+                            ));
+                        };
                     }
-                    i += 1;
                 }
             }
             proof {
@@ -3991,79 +5297,68 @@ pub(crate) fn peel_undiff_inverse(
                 }
                 let row_m2: usize = row_m1 - tail_len;
                 let row_m3: usize = row_m2 - tail_len;
-                let mut i: usize = 0;
-                while i < tail_len
-                    invariant
-                        0 <= i <= tail_len,
-                        3 <= t < axis_len,
-                        row_t == t * tail_len,
-                        row_m1 == (t - 1) * tail_len,
-                        row_m2 == (t - 2) * tail_len,
-                        row_m3 == (t - 3) * tail_len,
-                        row_m3 < row_m2,
-                        row_m2 < row_m1,
-                        row_m1 < row_t,
-                        tail_len > 1,
-                        body_len == axis_len * tail_len,
-                        row_t + tail_len <= body_len,
-                        next_undiff.vals@.len() == tail_len,
-                        next_undiff.valid@.len() == tail_len,
-                        body_p.vals@.len() == body_len,
-                        prev_valid@.len() == body_len,
-                        prev_vals@.len() == body_len,
-                        1 <= eff_width <= 64,
-                        coefs.is_valid_q4(),
-                        forall|k: int| 0 <= k < body_len ==> #[trigger] prev_valid@[k],
-                        forall|k: int| 0 <= k < tail_len ==> #[trigger] next_undiff.valid@[k],
-                        forall|idx: int| 0 <= idx < tail_len ==> prev_vals@[idx] == next_undiff.vals@[idx],
-                        forall|idx: int| #![trigger prev_vals@[idx]]
-                            tail_len <= idx < row_t + (i as int) ==> ({
-                                let col = idx_mod(idx, tail_len as int);
-                                let row = idx_div(idx, tail_len as int);
-                                let fv = extract_fiber_bool(prev_valid@, 0, axis_len as nat, tail_len as int, col);
-                                let fr = extract_fiber_i64(body_p.vals@, 0, axis_len as nat, tail_len as int, col);
-                                let st0 = DeltaAr2State { level: next_undiff.vals@[col], d1: 0, d2: 0, gap: false, coefs, width: eff_width };
-                                prev_vals@[idx] == delta_ar2_fiber_decode_spec(fr, fv, st0, 1)[row - 1]
-                            }),
-                    decreases tail_len - i,
-                {
-                    let idx = row_t + i;
-                    let lv1 = prev_vals[row_m1 + i];
-                    let lv2 = prev_vals[row_m2 + i];
-                    let lv3 = prev_vals[row_m3 + i];
-                    let d1 = wrap_sub(lv1, lv2, eff_width);
-                    let d2 = wrap_sub(lv2, lv3, eff_width);
-                    let pd = predict_ar2(d1, d2, coefs, eff_width);
-                    let pl = wrap_add(lv1, pd, eff_width);
-                    let s = wrap_add(pl, body_p.vals[idx], eff_width);
-                    prev_vals.set(idx, s);
-                    proof {
-                        let fr = extract_fiber_i64(body_p.vals@, 0, axis_len as nat, tail_len as int, i as int);
-                        let fv = extract_fiber_bool(prev_valid@, 0, axis_len as nat, tail_len as int, i as int);
+                let ghost pre_row_vals = prev_vals@;
+                delta_ar2_inv_row_fast(
+                    body_p.vals.as_slice(),
+                    &mut prev_vals,
+                    row_m3,
+                    row_m2,
+                    row_m1,
+                    row_t,
+                    tail_len,
+                    coefs,
+                    eff_width,
+                );
+                proof {
+                    assert forall|idx: int| #![trigger prev_vals@[idx]]
+                        row_t <= idx < row_t + (tail_len as int) implies ({
+                            let col = idx_mod(idx, tail_len as int);
+                            let row = idx_div(idx, tail_len as int);
+                            let fv = extract_fiber_bool(prev_valid@, 0, axis_len as nat, tail_len as int, col);
+                            let fr = extract_fiber_i64(body_p.vals@, 0, axis_len as nat, tail_len as int, col);
+                            let st0 = DeltaAr2State { level: next_undiff.vals@[col], d1: 0, d2: 0, gap: false, coefs, width: eff_width };
+                            prev_vals@[idx] == delta_ar2_fiber_decode_spec(fr, fv, st0, 1)[row - 1]
+                        }) by {
+                        let c = idx - (row_t as int);
+                        let fr = extract_fiber_i64(body_p.vals@, 0, axis_len as nat, tail_len as int, c);
+                        let fv = extract_fiber_bool(prev_valid@, 0, axis_len as nat, tail_len as int, c);
                         assert forall|k: int| 0 <= k < fv.len() implies fv[k] by {
-                            let jk = k * (tail_len as int) + (i as int);
+                            let jk = k * (tail_len as int) + c;
                             assert(0 <= jk < body_len) by (nonlinear_arith)
-                                requires 0 <= k < axis_len, 0 <= i < tail_len, body_len == axis_len * tail_len,
-                                         jk == k * (tail_len as int) + (i as int);
+                                requires 0 <= k < axis_len, 0 <= c < tail_len, body_len == axis_len * tail_len,
+                                         jk == k * (tail_len as int) + c;
                         };
-                        assert(tail_len <= row_m2 + i && row_m2 + i < row_t + i && row_m1 + i < row_t + i) by (nonlinear_arith)
-                            requires 3 <= t, tail_len > 1, 0 <= i < tail_len,
+                        assert(tail_len <= row_m2 + c && row_m2 + c < row_t && row_m1 + c < row_t) by (nonlinear_arith)
+                            requires 3 <= t, tail_len > 1, 0 <= c < tail_len,
                                      row_t == t * tail_len, row_m1 == (t - 1) * tail_len, row_m2 == (t - 2) * tail_len;
                         if t == 3 {
                             assert(row_m3 == 0) by (nonlinear_arith)
                                 requires t == 3, row_m3 == (t - 3) * tail_len;
                         } else {
-                            assert(tail_len <= row_m3 + i && row_m3 + i < row_t + i) by (nonlinear_arith)
-                                requires 4 <= t, tail_len > 1, 0 <= i < tail_len,
+                            assert(tail_len <= row_m3 + c && row_m3 + c < row_t) by (nonlinear_arith)
+                                requires 4 <= t, tail_len > 1, 0 <= c < tail_len,
                                          row_t == t * tail_len, row_m3 == (t - 3) * tail_len;
                         }
-                        lemma_idx_div_mod_converse((t - 3) as int, i as int, tail_len as int);
-                        lemma_idx_div_mod_converse((t - 2) as int, i as int, tail_len as int);
-                        lemma_idx_div_mod_converse((t - 1) as int, i as int, tail_len as int);
-                        lemma_idx_div_mod_converse(t as int, i as int, tail_len as int);
-                        lemma_delta_ar2_decode_all_valid_ind(fr, fv, next_undiff.vals@[i as int], coefs, eff_width, t as int);
-                    }
-                    i += 1;
+                        lemma_idx_div_mod_converse((t - 3) as int, c, tail_len as int);
+                        lemma_idx_div_mod_converse((t - 2) as int, c, tail_len as int);
+                        lemma_idx_div_mod_converse((t - 1) as int, c, tail_len as int);
+                        lemma_idx_div_mod_converse(t as int, c, tail_len as int);
+                        lemma_delta_ar2_decode_all_valid_ind(fr, fv, next_undiff.vals@[c], coefs, eff_width, t as int);
+                        assert(prev_vals@[row_t + c] == wrap_add_spec(
+                            wrap_add_spec(
+                                pre_row_vals[row_m1 + c],
+                                predict_ar2_spec(
+                                    wrap_sub_spec(pre_row_vals[row_m1 + c], pre_row_vals[row_m2 + c], eff_width),
+                                    wrap_sub_spec(pre_row_vals[row_m2 + c], pre_row_vals[row_m3 + c], eff_width),
+                                    coefs,
+                                    eff_width,
+                                ),
+                                eff_width,
+                            ),
+                            body_p.vals@[row_t + c],
+                            eff_width,
+                        ));
+                    };
                 }
             }
             proof {

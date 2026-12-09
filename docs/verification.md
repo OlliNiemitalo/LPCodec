@@ -2,9 +2,9 @@
 
 The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally verified with [Verus](https://github.com/verus-lang/verus) (Z3 SMT) while compiling cleanly under stable `rustc` with zero runtime dependencies (build-time `vstd` proof annotations erase completely).
 
-Current verification baseline: **`2,232 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
+Current verification baseline: **`2,338 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
 
-The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalence to the original two's-complement specifications for all `i64` values and widths `1..=64`. In particular, `zigzag(x) | 1` is always safe to bit-scan, its unsigned depth needs a correction only for `x == 0`, and sign extension at width 64 is a shift by zero. The decoder specification and proof-count pin are unchanged.
+The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalence to the original two's-complement specifications for all `i64` values and widths `1..=64` (`zigzag(x) | 1` is always safe to bit-scan, its unsigned depth needs a correction only for `x == 0`, and sign extension at width 64 is a shift by zero). Similarly, [predictor.rs](../crates/lpcodec/src/predictor.rs) and [cascade_exec.rs](../crates/lpcodec/src/cascade_exec.rs) prove bit-exact observational equivalence of branchless `i32` (`width <= 25`) and `i64` (`width <= 57`) 4-lane SIMD-vectorizable AR(2) and Delta-AR(2) cascade row kernels to the reference `predict_ar2` / `wrap_add` / `wrap_sub` specifications. The decoder specification is unchanged.
 
 ---
 
@@ -67,7 +67,7 @@ CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) enforces three inde
 
 1. **Independent Theorem Sentinels & SMT Report Gate**:
    - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 10 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` across all 12 dtypes, prefix/partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 7 public decoder entry points).
-   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`2,232`), zero errors, and that all 10 sentinels plus all 22 public API entry points ran and succeeded in SMT.
+   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`2,338`), zero errors, and that all 10 sentinels plus all 22 public API entry points ran and succeeded in SMT.
 2. **Static TCB & Loophole Scanner (`verification_harness_audit.rs`)**:
    - [crates/lpcodec/tests/verification_harness_audit.rs](../crates/lpcodec/tests/verification_harness_audit.rs) strips comments/strings/chars across `crates/lpcodec/src/` and asserts:
      - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`, `external_trait_specification`, `external_derive`, `exec_allows_no_decreases_clause`, `inline_air_stmt`, `unsafe`, `uninterp`, `axiom`, `verus_keep_ghost`, `cfg!(...)`, or unauthorized `external` / `cfg` / `not(verus_only)` attributes.

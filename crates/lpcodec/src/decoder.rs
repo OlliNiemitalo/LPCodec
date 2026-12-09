@@ -4397,7 +4397,8 @@ fn compute_tile_clipped_shape(
     Ok(clip_vec)
 }
 
-#[cfg_attr(verus_only, verifier::rlimit(40))]
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(60))]
 proof fn lemma_tile_coord_div_mod_matches_spec(
     shape: Seq<usize>,
     grid: Seq<usize>,
