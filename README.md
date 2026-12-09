@@ -174,7 +174,7 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 
 ## Iterative Optimization Protocol
 
-All performance work on `LPCodec1` follows a strict proof-gated iteration loop so throughput and parallelism can be pushed aggressively without wire drift, silent accuracy regressions, or stale benchmark visuals:
+`LPCodec1` already incorporates substantial proof-gated optimizations — safe-Rust multithreading (`par::run`) wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`), 64-bit bit-buffer I/O with outlined cold paths, fused `Subexp`/`Rice+Esc16` encode/decode and single-pass `DualEntropyHist` histogramming, register-resident 2-wide `f64` OLS (`cvtdq2pd`/`divpd`), fused multi-candidate SIMD bit-cost evaluators, Verus-verified branchless `i32`/`i64` 4-lane cascade kernels, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12`. Further optimization rounds follow this strict proof-gated loop so throughput and parallelism can keep advancing without wire drift, silent accuracy regressions, or stale benchmark visuals:
 
 ### Hard Invariants ("The Ratchet")
 1. **Frozen `LPCodec1` wire format:** Never change `b"LPCodec1"` framing or `spec_decode_array` semantics ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md)); pinned golden wire fixtures in `verification_harness_audit.rs` must pass byte-for-byte.
@@ -216,9 +216,6 @@ All performance work on `LPCodec1` follows a strict proof-gated iteration loop s
 
 ## Remaining TODOs
 
-- [ ] **Ongoing throughput & SIMD optimization (under the [Iterative Optimization Protocol](#iterative-optimization-protocol)):**
-  - *Already completed:* safe-Rust multithreading (`par::run`) wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`), 64-bit bit-buffer I/O with outlined cold paths, fused `Subexp`/`Rice+Esc16` encode/decode and single-pass `DualEntropyHist` histogramming, register-resident 2-wide `f64` OLS (`cvtdq2pd`/`divpd`), fused multi-candidate SIMD bit-cost evaluators, Verus-verified branchless `i32`/`i64` 4-lane cascade kernels, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12`.
-  - *Open for further rounds:* additional safe-Rust auto-vectorization, cache/memory-bandwidth tuning, and encoder-heuristic speedups while keeping the frozen `LPCodec1` wire format and Verus proofs intact.
 - [ ] **Packaging & releases:**
   - Polish crates.io / PyPI package metadata, add optional `lpcodec-cli` / `lpcodec-capi` crates, and set up Verus-gated GitHub Releases (`.github/workflows/release.yml` with checksums and benchmark summaries).
 - [ ] **Final held-out evaluation & report:**
