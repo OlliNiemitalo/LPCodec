@@ -463,6 +463,264 @@ pub(crate) fn dither_u64_at(sc_key: [u32; 4], idx: usize) -> (res: u64)
     }
 }
 
+/// Vectorizable 8-lane SoA `Threefry-4x32-12` mix step (`a += b; b = rotl(b, r) ^ a`).
+#[inline]
+fn mix_x8(a: &mut [u32; 8], b: &mut [u32; 8], r: u32)
+    requires
+        1 <= r < 32,
+    ensures
+        forall|l: int| 0 <= l < 8 ==> (
+            final(a)@[l] == add(old(a)@[l], old(b)@[l])
+            && final(b)@[l] == (rotl32_spec(old(b)@[l], r) ^ final(a)@[l])
+        ),
+{
+    let mut l: usize = 0;
+    while l < 8
+        invariant
+            0 <= l <= 8,
+            1 <= r < 32,
+            forall|j: int| 0 <= j < l ==> (
+                a@[j] == add(old(a)@[j], old(b)@[j])
+                && b@[j] == (rotl32_spec(old(b)@[j], r) ^ a@[j])
+            ),
+            forall|j: int| l <= j < 8 ==> a@[j] == old(a)@[j] && b@[j] == old(b)@[j],
+        decreases 8 - l,
+    {
+        let ai = add32(a[l], b[l]);
+        let bi = rotl32(b[l], r) ^ ai;
+        a[l] = ai;
+        b[l] = bi;
+        l += 1;
+    }
+}
+
+#[inline]
+fn add_key_x8(x: &mut [u32; 8], k: u32)
+    ensures
+        forall|l: int| 0 <= l < 8 ==> final(x)@[l] == add(old(x)@[l], k),
+{
+    let mut l: usize = 0;
+    while l < 8
+        invariant
+            0 <= l <= 8,
+            forall|j: int| 0 <= j < l ==> x@[j] == add(old(x)@[j], k),
+            forall|j: int| l <= j < 8 ==> x@[j] == old(x)@[j],
+        decreases 8 - l,
+    {
+        x[l] = add32(x[l], k);
+        l += 1;
+    }
+}
+
+/// Verified SIMD/AVX2-vectorizable 8-block (`16`-element) `Threefry-4x32-12` keystream batch.
+/// Proved bit-for-bit identical lane-by-lane to `dither_u64_at_spec(sc_key, base_idx + j)` for all `j in 0..16`!
+#[inline]
+pub(crate) fn dither_u64_x16(sc_key: [u32; 4], base_idx: usize) -> (out16: [u64; 16])
+    requires
+        (base_idx & 15usize) == 0usize,
+        (base_idx as nat) + 16 <= usize::MAX as nat,
+    ensures
+        forall|j: int| 0 <= j < 16 ==> #[trigger] out16@[j] == dither_u64_at_spec(sc_key, (base_idx as nat) + (j as nat)),
+{
+    let ks0 = sc_key[0];
+    let ks1 = sc_key[1];
+    let ks2 = sc_key[2];
+    let ks3 = sc_key[3];
+    let ks4: u32 = ks0 ^ ks1 ^ ks2 ^ ks3 ^ 0x1BD1_1BDAu32;
+
+    let blk0: u64 = (base_idx as u64) >> 1;
+    let mut x0: [u32; 8] = [0u32; 8];
+    let mut x1: [u32; 8] = [0u32; 8];
+    let mut x2: [u32; 8] = [ks2; 8];
+    let mut x3: [u32; 8] = [ks3; 8];
+    let mut l: usize = 0;
+    while l < 8
+        invariant
+            0 <= l <= 8,
+            (base_idx & 15usize) == 0usize,
+            (base_idx as nat) + 16 <= usize::MAX as nat,
+            blk0 == ((base_idx as u64) >> 1u64),
+            forall|j: int| #![trigger x0@[j]] #![trigger x1@[j]] 0 <= j < l ==> ({
+                let bj: u64 = (blk0 + (j as u64)) as u64;
+                x0@[j] == add(bj as u32, ks0)
+                && x1@[j] == add((bj >> 32u64) as u32, ks1)
+            }),
+            forall|j: int| 0 <= j < 8 ==> x2@[j] == ks2 && x3@[j] == ks3,
+        decreases 8 - l,
+    {
+        proof {
+            assert((blk0 as nat) + (l as nat) < u64::MAX as nat) by (bit_vector)
+                requires blk0 == ((base_idx as u64) >> 1u64), (l as u64) < 8u64;
+        }
+        let b: u64 = blk0 + (l as u64);
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let b_lo: u32 = b as u32;
+        #[cfg_attr(verus_only, verifier::truncate)]
+        let b_hi: u32 = (b >> 32) as u32;
+        x0[l] = add32(b_lo, ks0);
+        x1[l] = add32(b_hi, ks1);
+        l += 1;
+    }
+
+    // Rounds 0..3
+    mix_x8(&mut x0, &mut x1, 10);
+    mix_x8(&mut x2, &mut x3, 26);
+    mix_x8(&mut x0, &mut x3, 11);
+    mix_x8(&mut x2, &mut x1, 21);
+    mix_x8(&mut x0, &mut x1, 13);
+    mix_x8(&mut x2, &mut x3, 27);
+    mix_x8(&mut x0, &mut x3, 23);
+    mix_x8(&mut x2, &mut x1, 5);
+    add_key_x8(&mut x0, ks1);
+    add_key_x8(&mut x1, ks2);
+    add_key_x8(&mut x2, ks3);
+    add_key_x8(&mut x3, ks4);
+    add_key_x8(&mut x3, 1);
+
+    // Rounds 4..7
+    mix_x8(&mut x0, &mut x1, 6);
+    mix_x8(&mut x2, &mut x3, 20);
+    mix_x8(&mut x0, &mut x3, 17);
+    mix_x8(&mut x2, &mut x1, 11);
+    mix_x8(&mut x0, &mut x1, 25);
+    mix_x8(&mut x2, &mut x3, 10);
+    mix_x8(&mut x0, &mut x3, 18);
+    mix_x8(&mut x2, &mut x1, 20);
+    add_key_x8(&mut x0, ks2);
+    add_key_x8(&mut x1, ks3);
+    add_key_x8(&mut x2, ks4);
+    add_key_x8(&mut x3, ks0);
+    add_key_x8(&mut x3, 2);
+
+    // Rounds 8..11
+    mix_x8(&mut x0, &mut x1, 10);
+    mix_x8(&mut x2, &mut x3, 26);
+    mix_x8(&mut x0, &mut x3, 11);
+    mix_x8(&mut x2, &mut x1, 21);
+    mix_x8(&mut x0, &mut x1, 13);
+    mix_x8(&mut x2, &mut x3, 27);
+    mix_x8(&mut x0, &mut x3, 23);
+    mix_x8(&mut x2, &mut x1, 5);
+    add_key_x8(&mut x0, ks3);
+    add_key_x8(&mut x1, ks4);
+    add_key_x8(&mut x2, ks0);
+    add_key_x8(&mut x3, ks1);
+    add_key_x8(&mut x3, 3);
+
+    proof {
+        reveal(threefry4x32_12_words_spec);
+        assert forall|lane: int| #![trigger x0@[lane]] 0 <= lane < 8 implies ({
+            let bj: u64 = (blk0 + (lane as u64)) as u64;
+            let sp = threefry4x32_12_spec(sc_key, [bj as u32, (bj >> 32u64) as u32, 0u32, 0u32]);
+            x0@[lane] == sp[0] && x1@[lane] == sp[1] && x2@[lane] == sp[2] && x3@[lane] == sp[3]
+        }) by {
+            assert(add(0u32, ks2) == ks2 && add(0u32, ks3) == ks3) by (bit_vector);
+        };
+    }
+
+    let mut out16: [u64; 16] = [0u64; 16];
+    let mut p: usize = 0;
+    while p < 8
+        invariant
+            0 <= p <= 8,
+            (base_idx & 15usize) == 0usize,
+            (base_idx as nat) + 16 <= usize::MAX as nat,
+            blk0 == ((base_idx as u64) >> 1u64),
+            forall|lane: int| #![trigger x0@[lane]] 0 <= lane < 8 ==> ({
+                let bj: u64 = (blk0 + (lane as u64)) as u64;
+                let sp = threefry4x32_12_spec(sc_key, [bj as u32, (bj >> 32u64) as u32, 0u32, 0u32]);
+                x0@[lane] == sp[0] && x1@[lane] == sp[1] && x2@[lane] == sp[2] && x3@[lane] == sp[3]
+            }),
+            forall|j: int| 0 <= j < 2 * (p as int) ==>
+                #[trigger] out16@[j] == dither_u64_at_spec(sc_key, (base_idx as nat) + (j as nat)),
+        decreases 8 - p,
+    {
+        let w_even: u64 = (x0[p] as u64) | ((x1[p] as u64) << 32);
+        let w_odd: u64 = (x2[p] as u64) | ((x3[p] as u64) << 32);
+        out16[2 * p] = w_even;
+        out16[2 * p + 1] = w_odd;
+        proof {
+            let b_u64 = base_idx as u64;
+            let p_u64 = p as u64;
+            let i_even: u64 = add(b_u64, mul(2u64, p_u64));
+            let i_odd: u64 = add(i_even, 1u64);
+            assert(
+                (i_even >> 1u64) == add(blk0, p_u64)
+                && (i_even & 1u64) == 0u64
+                && (i_odd >> 1u64) == add(blk0, p_u64)
+                && (i_odd & 1u64) == 1u64
+            ) by (bit_vector)
+                requires (b_u64 & 15u64) == 0u64, b_u64 <= 0xFFFF_FFFF_FFFF_FFEFu64,
+                         blk0 == (b_u64 >> 1u64), p_u64 < 8u64,
+                         i_even == add(b_u64, mul(2u64, p_u64)), i_odd == add(i_even, 1u64);
+        }
+        p += 1;
+    }
+    out16
+}
+
+/// 16-element (`x8` `Threefry-4x32-12`) buffered dither keystream cache for encode/decode loops.
+struct DitherStream16 {
+    sc_key: [u32; 4],
+    buf: [u64; 16],
+    base: usize,
+    loaded: bool,
+}
+
+impl DitherStream16 {
+    closed spec fn wf(&self, key: [u32; 4]) -> bool {
+        self.sc_key == key
+        && (self.loaded ==> (
+            (self.base & 15usize) == 0usize
+            && forall|j: int| 0 <= j < 16 ==> #[trigger] self.buf@[j] == dither_u64_at_spec(key, (self.base as nat) + (j as nat))
+        ))
+    }
+
+    #[inline]
+    fn new(sc_key: [u32; 4]) -> (res: Self)
+        ensures
+            res.wf(sc_key),
+    {
+        Self {
+            sc_key,
+            buf: [0u64; 16],
+            base: 0,
+            loaded: false,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, idx: usize) -> (r64: u64)
+        requires
+            old(self).wf(old(self).sc_key),
+        ensures
+            final(self).sc_key == old(self).sc_key,
+            final(self).wf(old(self).sc_key),
+            r64 == dither_u64_at_spec(old(self).sc_key, idx as nat),
+    {
+        let blk_base: usize = idx & !15usize;
+        let lane: usize = idx & 15usize;
+        proof {
+            assert(
+                (blk_base & 15usize) == 0usize
+                && lane < 16usize
+                && (blk_base as nat) + (lane as nat) == (idx as nat)
+            ) by (bit_vector)
+                requires blk_base == (idx & !15usize), lane == (idx & 15usize);
+        }
+        if blk_base <= usize::MAX - 16 {
+            if !self.loaded || self.base != blk_base {
+                self.buf = dither_u64_x16(self.sc_key, blk_base);
+                self.base = blk_base;
+                self.loaded = true;
+            }
+            self.buf[lane]
+        } else {
+            dither_u64_at(self.sc_key, idx)
+        }
+    }
+}
+
 // =========================================================================
 // 2. Pure-Integer FPU-Free Dither Samplers & Dequantizers (Spec + Exec)
 // =========================================================================
@@ -1571,6 +1829,7 @@ pub(crate) fn decode_dithered_subchunk_verified(
         let mut out: Vec<u64> = Vec::with_capacity(n);
         let mut pt_idx: usize = 0;
         let mut i: usize = 0;
+        let mut dstream = DitherStream16::new(sc_key);
         proof {
             assert(out@ =~= Seq::<u64>::empty());
             assert(spec_decode_dithered_subchunk_seq(
@@ -1583,6 +1842,8 @@ pub(crate) fn decode_dithered_subchunk_verified(
                 0 <= i <= n,
                 q_raw_orig@.len() == n,
                 out@.len() == i,
+                dstream.sc_key == sc_key,
+                dstream.wf(sc_key),
                 pt_mode <= 1,
                 bw == dtype.byte_width_spec(),
                 pt_mode == 1 ==> pt_slice@.len() == (pt_total as nat) * (bw as nat),
@@ -1635,7 +1896,7 @@ pub(crate) fn decode_dithered_subchunk_verified(
                 }
             } else {
                 let q_i = int_raw_to_signed(q_dtype, qr);
-                let r64 = dither_u64_at(sc_key, i);
+                let r64 = dstream.get(i);
                 let v = if kind == DITHER_KIND_INT_ABS {
                     let d_i = dither_int_mulhi64(r64, param_u64);
                     int_dither_recon(dtype, q_i, param_u64, d_i)
@@ -1690,11 +1951,14 @@ pub(crate) fn decode_dithered_subchunk_verified(
         )?;
         let mut out: Vec<u64> = Vec::with_capacity(n);
         let mut i: usize = 0;
+        let mut dstream = DitherStream16::new(sc_key);
         while i < n
             invariant
                 0 <= i <= n,
                 wire_orig@.len() == n,
                 out@.len() == i,
+                dstream.sc_key == sc_key,
+                dstream.wf(sc_key),
                 dtype.is_float_spec(),
                 1 <= drop_dith < crate::quant::float_mant_bits_spec(dtype),
                 forall|j: int| #![trigger out@[j]] 0 <= j < i ==>
@@ -1703,7 +1967,7 @@ pub(crate) fn decode_dithered_subchunk_verified(
                     ),
             decreases n - i,
         {
-            let r64 = dither_u64_at(sc_key, i);
+            let r64 = dstream.get(i);
             let v = float_rel_dither_recon(dtype, nodata, wire_orig[i], drop_dith, r64);
             out.push(v);
             i += 1;
@@ -2530,6 +2794,7 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
     let mut pt_words: Vec<u64> = Vec::new();
     let mut all_pt_same = true;
     let mut pt_default: u64 = 0u64;
+    let mut dstream = DitherStream16::new(sc_key);
     proof {
         assert((0u64 & wm) == 0u64) by (bit_vector);
     }
@@ -2539,6 +2804,8 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
         invariant
             0 <= idx <= n,
             n == raw_orig@.len(),
+            dstream.sc_key == sc_key,
+            dstream.wf(sc_key),
             !dtype.is_float_spec(),
             3u64 <= int_step && int_step <= wm && wm == dtype.width_mask_spec(),
             q_id <= 3u8,
@@ -2589,7 +2856,7 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
         let mut active_recon = 0u64;
 
         if !skip {
-            let r64 = dither_u64_at(sc_key, idx);
+            let r64 = dstream.get(idx);
             let d_i = dither_int_mulhi64(r64, int_step);
             let x_i128: i128 = if dtype.is_unsigned_int() {
                 r as i128
@@ -2849,11 +3116,14 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
         assert((0u64 & wm) == 0u64) by (bit_vector);
     }
 
+    let mut dstream = DitherStream16::new(sc_key);
     let mut idx: usize = 0;
     while idx < n
         invariant
             0 <= idx <= n,
             n == raw_orig@.len(),
+            dstream.sc_key == sc_key,
+            dstream.wf(sc_key),
             q_cands@.len() == n,
             dtype.is_float_spec(),
             crate::quant::float_is_finite_spec(Dtype::F64, max_err_f64_bits),
@@ -2921,7 +3191,7 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
             }
             if qr != sent_raw {
                 let q_dec = int_raw_to_signed(q_dtype, qr);
-                let r64 = dither_u64_at(sc_key, idx);
+                let r64 = dstream.get(idx);
                 let recon = float_abs_dither_recon(dtype, q_dec, scale_sub_bits, b_bits_try, r64);
                 if crate::quant::float_abs_error_check_exec(dtype, r, recon, max_err_f64_bits) {
                     used_active = true;
@@ -3124,11 +3394,14 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
     let n = raw_orig.len();
     let mut wire_orig: Vec<u64> = Vec::with_capacity(n);
     let mut eff_raw_orig: Vec<u64> = Vec::with_capacity(n);
+    let mut dstream = DitherStream16::new(sc_key);
     let mut idx: usize = 0;
     while idx < n
         invariant
             0 <= idx <= n,
             n == raw_orig@.len(),
+            dstream.sc_key == sc_key,
+            dstream.wf(sc_key),
             dtype.is_float_spec(),
             1 <= drop_dith < crate::quant::float_mant_bits_spec(dtype),
             p_wire == m - drop_dith,
@@ -3162,7 +3435,7 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
                 requires exp == ((r >> m) & exp_mask),
                          exp_mask == 0x1Fu64 || exp_mask == 0xFFu64 || exp_mask == 0x7FFu64;
         }
-        let r64 = dither_u64_at(sc_key, idx);
+        let r64 = dstream.get(idx);
         let wire_r: u64 = if is_nd || exp < 2 || exp + 1 >= exp_mask {
             if is_nd || is_special {
                 r

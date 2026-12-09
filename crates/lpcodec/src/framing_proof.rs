@@ -582,6 +582,7 @@ proof fn lemma_apply_header_meta_bits(
     reveal(header_meta_bits_ok);
 }
 
+#[cfg_attr(verus_only, verifier::rlimit(25))]
 fn write_chunk_header_meta(
     writer: &mut BitWriter,
     dtype: Dtype,
@@ -1215,7 +1216,7 @@ fn assemble_chunk_frame_empty(
 ///    `153 + dir_bound + sum(sc_lens) <= usize::MAX / 8`.
 /// 2. Exact header & directory round-trip: `parse_chunk_header_spec(out@, num_elems) == Some(...)`.
 /// 3. Exact payload slice identity: every sub-chunk `si` occupies `out@[data_offset + prefix_sum(si) .. + sc_lens[si]]`!
-#[cfg_attr(verus_only, verifier::rlimit(50))]
+#[cfg_attr(verus_only, verifier::rlimit(100))]
 pub fn assemble_chunk_frame(
     dtype: Dtype,
     shape: &[usize],

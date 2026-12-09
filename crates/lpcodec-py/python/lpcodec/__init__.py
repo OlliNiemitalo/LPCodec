@@ -36,6 +36,7 @@ from ._types import (
     validate_bool_flag,
     validate_dim_order,
     validate_effort,
+    validate_num_threads,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
 )
@@ -65,6 +66,7 @@ def encode_with_stats(
     preserve_zero_in_lossy: bool = True,
     exact_value: Any = None,
     exact_special_bits: int | None = None,
+    num_threads: int = 0,
 ) -> tuple[bytes, EncodeStats]:
     """Encode an ND NumPy array into a self-describing `LPCodec1` chunk plus `EncodeStats`."""
     arr = np.asarray(array)
@@ -78,6 +80,7 @@ def encode_with_stats(
     target = validate_subchunk_target_elems(subchunk_target_elems)
     sc = validate_subchunk_shape(subchunk_shape)
     order = validate_dim_order(dim_order)
+    threads = validate_num_threads(num_threads)
     nodata_kind, nodata_bits = scalar_to_nodata_args(lp_dtype, nodata)
     tol_mode, tol_a, tol_b, tol_kb = tol.to_rust_args()
     dith_mode, dith_key = dith.to_rust_args()
@@ -100,6 +103,7 @@ def encode_with_stats(
         preserve_signed_zero=psz,
         preserve_zero_in_lossy=pzl,
         exact_special_bits=spec_bits,
+        num_threads=threads,
     )
 
 
@@ -117,6 +121,7 @@ def encode(
     preserve_zero_in_lossy: bool = True,
     exact_value: Any = None,
     exact_special_bits: int | None = None,
+    num_threads: int = 0,
 ) -> bytes:
     """Encode an ND NumPy array into a self-describing `LPCodec1` chunk."""
     encoded, _stats = encode_with_stats(
@@ -132,6 +137,7 @@ def encode(
         preserve_zero_in_lossy=preserve_zero_in_lossy,
         exact_value=exact_value,
         exact_special_bits=exact_special_bits,
+        num_threads=num_threads,
     )
     return encoded
 
@@ -140,12 +146,14 @@ def decode(
     encoded: bytes | bytearray | memoryview,
     *,
     max_elements: int | None = None,
+    num_threads: int = 0,
 ) -> np.ndarray[Any, Any]:
     """Decode an `LPCodec1` chunk buffer into a NumPy ndarray."""
+    threads = validate_num_threads(num_threads)
     if max_elements is None:
-        lp_dtype, shape, raw_le = decode_bytes(encoded)
+        lp_dtype, shape, raw_le = decode_bytes(encoded, num_threads=threads)
     else:
-        lp_dtype, shape, raw_le = decode_bytes(encoded, max_elements)
+        lp_dtype, shape, raw_le = decode_bytes(encoded, max_elements, num_threads=threads)
     return le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
 
 

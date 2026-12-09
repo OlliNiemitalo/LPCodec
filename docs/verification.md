@@ -2,7 +2,7 @@
 
 The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally verified with [Verus](https://github.com/verus-lang/verus) (Z3 SMT) while compiling cleanly under stable `rustc` with zero runtime dependencies (build-time `vstd` proof annotations erase completely).
 
-Current verification baseline: **`1,963 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder `external_body`, and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
+Current verification baseline: **`2,232 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
 
 ---
 
@@ -20,12 +20,12 @@ Current verification baseline: **`1,963 verified, 0 errors`**, zero `assume`, `a
   - Exact `0x02` mode byte for `SC_MODE_RAW` and exact `0xA6` outer tag for `SC_TAG_DITHERED`.
   - Exact end-of-slice consumption for every sub-chunk and exact total chunk byte length with zero trailing bytes.
   - Non-zero `sc_shape` for non-empty chunks.
-- `decode_array` is proved **strictly sound and complete** against `spec_decode_array`:
+- `decode_array` and `decode_array_with_threads` are proved **strictly sound and complete** against `spec_decode_array`:
   - `Ok(arr) ==> spec_decode_array == Some(...)`
   - `Err(_) ==> spec_decode_array.is_none()`
-  - Zero error escape hatches, zero decoder `external_body`, and verified `decreases` termination measures on every loop.
-- All six public decoder entry points (`decode_array`, `parse_chunk_directory`, `parse_chunk_directory_prefix`, `decode_one_subchunk`, `plan_partial_decode`, `gather_partial_decode`) verify with `requires: true` (pinned by `audit_corrupt_input_decoder_no_panic`). Arbitrary or malicious `&[u8]` inputs cannot panic, overflow, divide by zero, shift out of range, index out of bounds, or loop infinitely.
-- **Allocation & layout guards:** Enforces caller-bounded output element count (`out.len() <= max_elements * bw`) and Rust's `isize::MAX` layout limit on output, per-subchunk, and partial-decode buffers (`total_bytes <= isize::MAX`, `n_tile <= isize::MAX / 8`, `num_reqs <= isize::MAX / 24`) before allocating. Heap `Vec` allocations follow `vstd`'s standard model rather than adding an unconditional `Err(AllocationFailed)` escape hatch that would weaken decoder completeness; process OOM aborts via Rust's global allocator, and transient per-tile cascade buffers are $O(n_{\text{tile}})$.
+  - Zero error escape hatches and verified `decreases` termination measures on every loop.
+- All seven public decoder entry points (`decode_array`, `decode_array_with_threads`, `parse_chunk_directory`, `parse_chunk_directory_prefix`, `decode_one_subchunk`, `plan_partial_decode`, `gather_partial_decode`) verify with `requires: true` (pinned by `audit_corrupt_input_decoder_no_panic`). Arbitrary or malicious `&[u8]` inputs cannot panic, overflow, divide by zero, shift out of range, index out of bounds, or loop infinitely.
+- **Allocation & layout guards:** Enforces caller-bounded output element count (`out.len() <= max_elements * bw`) and Rust's `isize::MAX` layout limit on output, per-subchunk, and partial-decode buffers (`total_bytes <= isize::MAX`, `n_tile <= isize::MAX / 8`, `num_reqs <= isize::MAX / 24`) before allocating. Heap `Vec` allocations follow `vstd`'s standard model rather than adding an unconditional `Err(AllocationFailed)` escape hatch that would weaken decoder completeness; process OOM aborts via Rust's global allocator, transient per-tile cascade buffers are $O(n_{\text{tile}})$, and parallel sub-chunk decoding processes bounded L3-resident batches (`MAX_PAR_DECODE_BATCH_U64 = 2_097_152`, $\le 16\text{ MiB}$ live `u64`s).
 
 ### 1.3 Verified Partial-Decode Core & Prefix Agreement
 - `parse_chunk_directory_prefix` is proved sound and complete against `parse_chunk_header_prefix_spec` (precomputing sub-chunk byte prefix sums once).
@@ -56,6 +56,7 @@ Current verification baseline: **`1,963 verified, 0 errors`**, zero `assume`, `a
 The verified core's TCB consists solely of:
 - Verus / Z3, `vstd`, and `rustc` / LLVM;
 - The two 1-expression bit-reinterpretation wrappers `f64_to_bits_exec` (`x.to_bits()`) and `f64_from_bits_exec` (`f64::from_bits(b)`) plus `ExTolerance` / `ExDitherMode` type specifications;
+- The minimal safe-Rust (`zero unsafe`) `std::thread::scope` parallel map `par::run` (using non-panicking `Builder::new().spawn_scoped` and returning `Vec<Option<T>>` with verified serial fallback on `None`, guaranteeing byte-identical output across thread counts; its exact signature, contract, and body are pinned verbatim in `verification_harness_audit.rs`);
 - The pure specification `spec_decode_array` (audited 1-to-1 against [docs/lpcodec1_spec.md](./lpcodec1_spec.md)).
 
 Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates/lpcodec-py` zero-`unsafe` PyO3 bindings) sit outside Verus and delegate chunk encoding, directory parsing, tile planning, sub-chunk decoding, and partial-decode gathering to `crates/lpcodec`.
@@ -63,12 +64,12 @@ Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates
 CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) enforces three independent regression layers:
 
 1. **Independent Theorem Sentinels & SMT Report Gate**:
-   - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 10 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` across all 12 dtypes, prefix/partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 6 public decoder entry points).
-   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`1,963`), zero errors, and that all 10 sentinels plus all 21 public API entry points ran and succeeded in SMT.
+   - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 10 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` across all 12 dtypes, prefix/partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 7 public decoder entry points).
+   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`2,232`), zero errors, and that all 10 sentinels plus all 22 public API entry points ran and succeeded in SMT.
 2. **Static TCB & Loophole Scanner (`verification_harness_audit.rs`)**:
    - [crates/lpcodec/tests/verification_harness_audit.rs](../crates/lpcodec/tests/verification_harness_audit.rs) strips comments/strings/chars across `crates/lpcodec/src/` and asserts:
      - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`, `external_trait_specification`, `external_derive`, `exec_allows_no_decreases_clause`, `inline_air_stmt`, `unsafe`, `uninterp`, `axiom`, `verus_keep_ghost`, `cfg!(...)`, or unauthorized `external` / `cfg` / `not(verus_only)` attributes.
-     - Exact `external_type_specification` (`ExTolerance`, `ExDitherMode`) and `external_body` allowlists (10 postcondition-free encoder heuristic hints + `f64_to_bits_exec` / `f64_from_bits_exec` with pinned signatures and bodies).
+     - Exact `external_type_specification` (`ExTolerance`, `ExDitherMode`) and `external_body` allowlists (11 postcondition-free encoder heuristic / thread-count hints + `f64_to_bits_exec`, `f64_from_bits_exec`, and `par::run` with pinned signatures, contracts, and bodies).
      - Zero `pub mod` in `lib.rs`, **zero `pub fn` / `pub const fn` outside `verus!`**, and zero `requires` on any public API.
      - Pure-integer `U256`/`U512` rational certificate checking all 53 `rel_db_ceil_f64_bits` constants, adversarial scanner self-tests, and runtime corrupt-input fuzzing.
 3. **Pinned `LPCodec1` Golden Wire Fixtures**:

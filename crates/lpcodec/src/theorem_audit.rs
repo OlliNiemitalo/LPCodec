@@ -1040,6 +1040,7 @@ pub(crate) fn audit_corrupt_input_decoder_no_panic(
         },
 {
     let r_arr = decode_array(corrupt_bytes, max_elements);
+    let _r_arr_par = crate::decoder::decode_array_with_threads(corrupt_bytes, max_elements, 4);
     let r_dir = parse_chunk_directory(corrupt_bytes, max_elements);
     let r_pre = parse_chunk_directory_prefix(corrupt_bytes, max_elements);
     let r_sc = decode_one_subchunk(corrupt_bytes, clipped, plan, dtype, nodata);
@@ -1769,6 +1770,7 @@ fn clone_config_with_tolerance(c: &EncodeConfig, tol: Tolerance) -> (res: Encode
         preserve_signed_zero: c.preserve_signed_zero,
         preserve_zero_in_lossy: c.preserve_zero_in_lossy,
         exact_special_bits: c.exact_special_bits,
+        num_threads: c.num_threads,
     }
 }
 

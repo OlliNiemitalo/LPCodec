@@ -796,4 +796,29 @@ fn zarrs_v3_dither_signed_zero_exact_special_and_inf_metadata_roundtrip() {
     let got_sub: Vec<f32> = reopened.retrieve_array_subset(&sub).unwrap();
     assert_eq!(got_sub[5].to_bits(), f32::INFINITY.to_bits());
     assert_eq!(got_sub[19].to_bits(), special_f32.to_bits());
+
+    // `recommended_concurrency` honors explicit `subchunk_shape` tile count.
+    use zarrs_codec::ArrayCodecTraits;
+    let nz32 = std::num::NonZeroU64::new(32).unwrap();
+    let small_tiles_cfg = LpcodecCodecConfiguration {
+        subchunk_target_elems: 16_384,
+        subchunk_shape: Some(vec![8, 8]), // 16 tiles on [32, 32], even though 1024 < 16384!
+        ..Default::default()
+    };
+    let small_tiles_codec = LpcodecCodec::new_with_configuration(&small_tiles_cfg).unwrap();
+    let rc_small = small_tiles_codec
+        .recommended_concurrency(&[nz32, nz32], &data_type::float32())
+        .unwrap();
+    assert_eq!((rc_small.min(), rc_small.max()), (1, 16));
+
+    let full_tile_cfg = LpcodecCodecConfiguration {
+        subchunk_target_elems: 64,
+        subchunk_shape: Some(vec![32, 32]), // 1 tile on [32, 32], even though target_elems = 64!
+        ..Default::default()
+    };
+    let full_tile_codec = LpcodecCodec::new_with_configuration(&full_tile_cfg).unwrap();
+    let rc_full = full_tile_codec
+        .recommended_concurrency(&[nz32, nz32], &data_type::float32())
+        .unwrap();
+    assert_eq!((rc_full.min(), rc_full.max()), (1, 1));
 }

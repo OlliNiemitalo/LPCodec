@@ -95,6 +95,8 @@ pub struct EncodeConfig {
     pub preserve_zero_in_lossy: bool,
     /// Optional non-`nodata` special scalar raw bit pattern (e.g. `0` or domain sentinel) kept 100% bit-exact in lossy modes.
     pub exact_special_bits: Option<u64>,
+    /// Number of worker threads for parallel sub-chunk encoding (`0` = automatic `available_parallelism()`, `1` = single-threaded).
+    pub num_threads: usize,
 }
 
 /// Summary metadata returned alongside encoded `LPCodec1` bytes.
@@ -143,6 +145,7 @@ impl EncodeConfig {
             preserve_signed_zero: None,
             preserve_zero_in_lossy: true,
             exact_special_bits: None,
+            num_threads: 0,
         }
     }
 }
@@ -468,6 +471,14 @@ fn shape_product(slice: &[usize]) -> usize {
 
 fn layer_counts(vals: &[i64], valid: &[bool], eff_width: u32) -> ([u64; 65], usize) {
     let mut counts = [0u64; 65];
+    if let Some(k0) = valid_true_suffix_start(valid) {
+        let n_valid = vals.len() - k0;
+        for &v in &vals[k0..] {
+            let d = signed_bit_depth(v).min(eff_width) as usize;
+            counts[d] += 1;
+        }
+        return (counts, n_valid);
+    }
     let mut n_valid = 0usize;
     let mut i = 0;
     while i < vals.len() {
@@ -494,6 +505,33 @@ fn coef_bit_cost(coefs: Ar2Coefs) -> u64 {
     1 + signed_subexp_len(d1, k, w1) as u64 + signed_subexp_len(d2, k, w2) as u64
 }
 
+#[inline]
+fn all_true(valid: &[bool]) -> bool {
+    valid.iter().all(|&b| b)
+}
+
+#[inline]
+fn all_false(valid: &[bool]) -> bool {
+    valid.iter().all(|&b| !b)
+}
+
+/// If `valid` consists of `k0` leading `false` entries followed exclusively by `true` entries
+/// (`valid[0..k0]` all `false` and `valid[k0..]` all `true`), returns `Some(k0)` (`0 <= k0 <= valid.len()`).
+/// Every delta-peeled residual layer `body_p` on a valid-only sub-chunk satisfies this with `k0 == tail_p`.
+#[inline]
+fn valid_true_suffix_start(valid: &[bool]) -> Option<usize> {
+    let n = valid.len();
+    let mut k0 = 0usize;
+    while k0 < n && !valid[k0] {
+        k0 += 1;
+    }
+    if all_true(&valid[k0..]) {
+        Some(k0)
+    } else {
+        None
+    }
+}
+
 fn fit_body_ar2_pair(layers: &[Layer], eff_shape: &[usize], p: usize) -> (Ar2Coefs, Ar2Coefs) {
     let axis_len = eff_shape[p];
     if axis_len < 3 {
@@ -503,28 +541,65 @@ fn fit_body_ar2_pair(layers: &[Layer], eff_shape: &[usize], p: usize) -> (Ar2Coe
     let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
     let mut gram = Ar2Gram::new();
-    let mut fvals = vec![0i64; axis_len];
-    let mut fvalid = vec![false; axis_len];
+    let mut fvals = Vec::new();
+    let mut fvalid = Vec::new();
     let mut li = 0;
     while li < layers.len() {
         let layer = &layers[li];
         let outer = layer.vals.len() / block;
-        let mut o = 0;
-        while o < outer {
-            let base = o * block;
-            let mut i = 0;
-            while i < inner {
-                let mut t = 0;
-                while t < axis_len {
-                    let idx = base + t * inner + i;
-                    fvals[t] = layer.vals[idx];
-                    fvalid[t] = layer.valid[idx];
-                    t += 1;
+        if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+            let mut o = k0 / block;
+            if k0 % block != 0 && o < outer {
+                if fvals.len() < axis_len {
+                    fvals.resize(axis_len, 0);
+                    fvalid.resize(axis_len, false);
                 }
-                gram.push_fiber(&fvals, &fvalid, true);
-                i += 1;
+                let base = o * block;
+                let mut i = 0;
+                while i < inner {
+                    let mut t = 0;
+                    while t < axis_len {
+                        let idx = base + t * inner + i;
+                        fvals[t] = layer.vals[idx];
+                        fvalid[t] = layer.valid[idx];
+                        t += 1;
+                    }
+                    gram.push_fiber(&fvals[..axis_len], &fvalid[..axis_len], true);
+                    i += 1;
+                }
+                o += 1;
             }
-            o += 1;
+            while o < outer {
+                gram.push_block_all_valid(&layer.vals, o * block, axis_len, inner);
+                o += 1;
+            }
+        } else {
+            let mut o = 0;
+            while o < outer {
+                let base = o * block;
+                let bvalid = &layer.valid[base..base + block];
+                if all_true(bvalid) {
+                    gram.push_block_all_valid(&layer.vals, base, axis_len, inner);
+                } else if !all_false(bvalid) {
+                    if fvals.len() < axis_len {
+                        fvals.resize(axis_len, 0);
+                        fvalid.resize(axis_len, false);
+                    }
+                    let mut i = 0;
+                    while i < inner {
+                        let mut t = 0;
+                        while t < axis_len {
+                            let idx = base + t * inner + i;
+                            fvals[t] = layer.vals[idx];
+                            fvalid[t] = layer.valid[idx];
+                            t += 1;
+                        }
+                        gram.push_fiber(&fvals[..axis_len], &fvalid[..axis_len], true);
+                        i += 1;
+                    }
+                }
+                o += 1;
+            }
         }
         li += 1;
     }
@@ -536,35 +611,112 @@ fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize) -> Ar2Coefs {
 }
 
 fn fit_channel_gains_pair(layers: &[Layer], c_len: usize) -> (Vec<i32>, Vec<i32>) {
-    let mut gains = vec![0i32; c_len - 1];
-    let mut gains_rob = vec![0i32; c_len - 1];
-    let mut prev_v = Vec::new();
-    let mut prev_m = Vec::new();
-    let mut cur_v = Vec::new();
-    let mut cur_m = Vec::new();
-    let mut c = 1;
-    while c < c_len {
-        prev_v.clear();
-        prev_m.clear();
-        cur_v.clear();
-        cur_m.clear();
-        let mut li = 0;
-        while li < layers.len() {
-            let layer = &layers[li];
-            let outer = layer.vals.len() / c_len;
+    let g_len = c_len - 1;
+    let mut xx = [0.0f64; MAX_CHANNEL_SLICES];
+    let mut xy = [0.0f64; MAX_CHANNEL_SLICES];
+    let mut cnt = [0u64; MAX_CHANNEL_SLICES];
+    let mut rxx = [0.0f64; MAX_CHANNEL_SLICES];
+    let mut rxy = [0.0f64; MAX_CHANNEL_SLICES];
+    let mut rcnt = [0u64; MAX_CHANNEL_SLICES];
+
+    let mut li = 0;
+    while li < layers.len() {
+        let layer = &layers[li];
+        let outer = layer.vals.len() / c_len;
+        if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+            let mut o = k0 / c_len;
+            if k0 % c_len != 0 && o < outer {
+                let base = o * c_len;
+                let mut c = 0;
+                while c < g_len {
+                    if layer.valid[base + c] && layer.valid[base + c + 1] {
+                        let x = layer.vals[base + c] as f64;
+                        let y = layer.vals[base + c + 1] as f64;
+                        let x2 = x * x;
+                        let x_y = x * y;
+                        xx[c] += x2;
+                        xy[c] += x_y;
+                        cnt[c] += 1;
+                        let w = 1.0 / (1.0 + x2 + y * y);
+                        if w.is_finite() {
+                            rxx[c] += w * x2;
+                            rxy[c] += w * x_y;
+                            rcnt[c] += 1;
+                        }
+                    }
+                    c += 1;
+                }
+                o += 1;
+            }
+            while o < outer {
+                let row = &layer.vals[o * c_len..o * c_len + c_len];
+                let mut c = 0;
+                while c < g_len {
+                    let x = row[c] as f64;
+                    let y = row[c + 1] as f64;
+                    let x2 = x * x;
+                    let x_y = x * y;
+                    xx[c] += x2;
+                    xy[c] += x_y;
+                    cnt[c] += 1;
+                    let w = 1.0 / (1.0 + x2 + y * y);
+                    if w.is_finite() {
+                        rxx[c] += w * x2;
+                        rxy[c] += w * x_y;
+                        rcnt[c] += 1;
+                    }
+                    c += 1;
+                }
+                o += 1;
+            }
+        } else {
             let mut o = 0;
             while o < outer {
                 let base = o * c_len;
-                prev_v.push(layer.vals[base + c - 1]);
-                prev_m.push(layer.valid[base + c - 1]);
-                cur_v.push(layer.vals[base + c]);
-                cur_m.push(layer.valid[base + c]);
+                let mut c = 0;
+                while c < g_len {
+                    if layer.valid[base + c] && layer.valid[base + c + 1] {
+                        let x = layer.vals[base + c] as f64;
+                        let y = layer.vals[base + c + 1] as f64;
+                        let x2 = x * x;
+                        let x_y = x * y;
+                        xx[c] += x2;
+                        xy[c] += x_y;
+                        cnt[c] += 1;
+                        let w = 1.0 / (1.0 + x2 + y * y);
+                        if w.is_finite() {
+                            rxx[c] += w * x2;
+                            rxy[c] += w * x_y;
+                            rcnt[c] += 1;
+                        }
+                    }
+                    c += 1;
+                }
                 o += 1;
             }
-            li += 1;
         }
-        gains[c - 1] = fit_cross_gain(&prev_v, &prev_m, &cur_v, &cur_m);
-        gains_rob[c - 1] = fit_cross_gain_robust(&prev_v, &prev_m, &cur_v, &cur_m);
+        li += 1;
+    }
+
+    let scale = COEF_DIVISOR as f64;
+    let max_g = (COEF_DIVISOR * 4) - 1;
+    let quant = |s_xx: f64, s_xy: f64, n: u64| -> i32 {
+        if n < 2 || !(s_xx > 0.0) || !s_xx.is_finite() {
+            return 0;
+        }
+        let v = (s_xy / s_xx) * scale;
+        if !v.is_finite() {
+            0
+        } else {
+            (v.round().clamp(-32768.0, 32767.0) as i32).clamp(-max_g, max_g)
+        }
+    };
+    let mut gains = vec![0i32; g_len];
+    let mut gains_rob = vec![0i32; g_len];
+    let mut c = 0;
+    while c < g_len {
+        gains[c] = quant(xx[c], xy[c], cnt[c]);
+        gains_rob[c] = quant(rxx[c], rxy[c], rcnt[c]);
         c += 1;
     }
     (gains, gains_rob)
@@ -581,19 +733,23 @@ fn fit_undiff_delta_ar2_pair(
         return (z, z);
     }
     let mut gram = Ar2Gram::new();
-    let mut fvals = vec![0i64; axis_len];
-    let mut fvalid = vec![false; axis_len];
-    let mut i = 0;
-    while i < tail_len {
-        let mut t = 0;
-        while t < axis_len {
-            let idx = t * tail_len + i;
-            fvals[t] = undiff.vals[idx];
-            fvalid[t] = undiff.valid[idx];
-            t += 1;
+    if all_true(&undiff.valid) {
+        gram.push_delta_block_all_valid(&undiff.vals, axis_len, tail_len, eff_width);
+    } else {
+        let mut fvals = vec![0i64; axis_len];
+        let mut fvalid = vec![false; axis_len];
+        let mut i = 0;
+        while i < tail_len {
+            let mut t = 0;
+            while t < axis_len {
+                let idx = t * tail_len + i;
+                fvals[t] = undiff.vals[idx];
+                fvalid[t] = undiff.valid[idx];
+                t += 1;
+            }
+            gram.push_delta_fiber(&fvals, &fvalid, eff_width, true);
+            i += 1;
         }
-        gram.push_delta_fiber(&fvals, &fvalid, eff_width, true);
-        i += 1;
     }
     (gram.solve(), gram.solve_robust())
 }
@@ -623,20 +779,9 @@ fn choose_layer_entropy(
     eff_width: u32,
     allow_rice: bool,
     allow_slice: bool,
+    suffix_k0: Option<usize>,
 ) -> (bool, SliceKMode, Vec<u32>, u64) {
     let k_hdr = k_header_bits(eff_width, 0);
-    let mut hist = DualEntropyHist::new(eff_width);
-    let mut i = 0;
-    while i < layer.vals.len() {
-        if layer.valid[i] {
-            hist.push(layer.vals[i]);
-        }
-        i += 1;
-    }
-    if hist.total() == 0 {
-        return (false, SliceKMode::Single, vec![0], 0);
-    }
-
     let layer_shape = &eff_shape[layer.start_axis..];
     let first_len = layer_shape.first().copied().unwrap_or(1);
     let last_len = layer_shape.last().copied().unwrap_or(1);
@@ -651,77 +796,16 @@ fn choose_layer_entropy(
             0
         };
 
-    let ((single_sk, single_sbody), (single_rk, single_rbody)) = hist.solve_both();
+    let mut single_hist = DualEntropyHist::new(eff_width);
     let mut best_rice = false;
     let mut best_mode = SliceKMode::Single;
-    let mut best_ks = vec![single_sk];
-    let mut best_total = mode_hdr_bits + k_hdr as u64 + single_sbody;
-
-    if allow_rice {
-        let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
-        if rtotal_single < best_total {
-            best_rice = true;
-            best_mode = SliceKMode::Single;
-            best_ks = vec![single_rk];
-            best_total = rtotal_single;
-        }
-    }
-
-    if allow_slice && can_last {
-        let outer = layer.vals.len() / last_len;
-        let mut sub_ks = vec![0u32; last_len];
-        let mut rice_ks = vec![0u32; last_len];
-        let mut sub_total = mode_hdr_bits;
-        let mut rice_total = mode_hdr_bits;
-        let mut prev_sub_k: Option<u32> = None;
-        let mut prev_rice_k: Option<u32> = None;
-        let mut c = 0;
-        while c < last_len {
-            hist.reset(eff_width);
-            let mut o = 0;
-            while o < outer {
-                let idx = o * last_len + c;
-                if layer.valid[idx] {
-                    hist.push(layer.vals[idx]);
-                }
-                o += 1;
-            }
-            if hist.total() > 0 {
-                let ((kc, bc), (rk, rb)) = hist.solve_both();
-                sub_ks[c] = kc;
-                let hdr_cost = match prev_sub_k {
-                    None => k_hdr as u64,
-                    Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
-                };
-                prev_sub_k = Some(kc);
-                sub_total += hdr_cost + bc;
-
-                rice_ks[c] = rk;
-                let rhdr_cost = match prev_rice_k {
-                    None => k_hdr as u64,
-                    Some(pk) => slice_k_delta_len(rk as i64 - pk as i64, k_hdr),
-                };
-                prev_rice_k = Some(rk);
-                rice_total += rhdr_cost + rb;
-            }
-            c += 1;
-        }
-        if sub_total < best_total {
-            best_rice = false;
-            best_mode = SliceKMode::LastAxis;
-            best_ks = sub_ks;
-            best_total = sub_total;
-        }
-        if allow_rice && rice_total < best_total {
-            best_rice = true;
-            best_mode = SliceKMode::LastAxis;
-            best_ks = rice_ks;
-            best_total = rice_total;
-        }
-    }
+    let mut best_ks = vec![0u32];
+    let mut best_total = u64::MAX;
 
     if allow_slice && can_first {
+        // Build `FirstAxis` slice histograms AND merge into `single_hist` in ONE sequential scan!
         let inner = layer.vals.len() / first_len;
+        let mut slice_hist = DualEntropyHist::new(eff_width);
         let mut sub_ks = vec![0u32; first_len];
         let mut rice_ks = vec![0u32; first_len];
         let mut sub_total = mode_hdr_bits;
@@ -730,18 +814,28 @@ fn choose_layer_entropy(
         let mut prev_rice_k: Option<u32> = None;
         let mut s = 0;
         while s < first_len {
-            hist.reset(eff_width);
+            slice_hist.reset(eff_width);
             let base = s * inner;
-            let mut i = 0;
-            while i < inner {
-                let idx = base + i;
-                if layer.valid[idx] {
-                    hist.push(layer.vals[idx]);
+            let end = base + inner;
+            if let Some(k0) = suffix_k0 {
+                if end > k0 {
+                    let start = base.max(k0);
+                    for &v in &layer.vals[start..end] {
+                        slice_hist.push(v);
+                    }
                 }
-                i += 1;
+            } else {
+                let mut i = base;
+                while i < end {
+                    if layer.valid[i] {
+                        slice_hist.push(layer.vals[i]);
+                    }
+                    i += 1;
+                }
             }
-            if hist.total() > 0 {
-                let ((kc, bc), (rk, rb)) = hist.solve_both();
+            if slice_hist.total() > 0 {
+                single_hist.merge_from(&slice_hist);
+                let ((kc, bc), (rk, rb)) = slice_hist.solve_both();
                 sub_ks[s] = kc;
                 let hdr_cost = match prev_sub_k {
                     None => k_hdr as u64,
@@ -760,6 +854,20 @@ fn choose_layer_entropy(
             }
             s += 1;
         }
+        if single_hist.total() == 0 {
+            return (false, SliceKMode::Single, vec![0], 0);
+        }
+        let ((single_sk, single_sbody), (single_rk, single_rbody)) = single_hist.solve_both();
+        best_ks[0] = single_sk;
+        best_total = mode_hdr_bits + k_hdr as u64 + single_sbody;
+        if allow_rice {
+            let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
+            if rtotal_single < best_total {
+                best_rice = true;
+                best_ks[0] = single_rk;
+                best_total = rtotal_single;
+            }
+        }
         if sub_total < best_total {
             best_rice = false;
             best_mode = SliceKMode::FirstAxis;
@@ -769,6 +877,172 @@ fn choose_layer_entropy(
         if allow_rice && rice_total < best_total {
             best_rice = true;
             best_mode = SliceKMode::FirstAxis;
+            best_ks = rice_ks;
+            best_total = rice_total;
+        }
+    } else {
+        if let Some(k0) = suffix_k0 {
+            for &v in &layer.vals[k0..] {
+                single_hist.push(v);
+            }
+        } else {
+            let mut i = 0;
+            while i < layer.vals.len() {
+                if layer.valid[i] {
+                    single_hist.push(layer.vals[i]);
+                }
+                i += 1;
+            }
+        }
+        if single_hist.total() == 0 {
+            return (false, SliceKMode::Single, vec![0], 0);
+        }
+        let ((single_sk, single_sbody), (single_rk, single_rbody)) = single_hist.solve_both();
+        best_ks[0] = single_sk;
+        best_total = mode_hdr_bits + k_hdr as u64 + single_sbody;
+        if allow_rice {
+            let rtotal_single = mode_hdr_bits + k_hdr as u64 + single_rbody;
+            if rtotal_single < best_total {
+                best_rice = true;
+                best_ks[0] = single_rk;
+                best_total = rtotal_single;
+            }
+        }
+    }
+
+    if allow_slice && can_last {
+        let outer = layer.vals.len() / last_len;
+        let mut sub_ks = vec![0u32; last_len];
+        let mut rice_ks = vec![0u32; last_len];
+        let mut sub_total = mode_hdr_bits;
+        let mut rice_total = mode_hdr_bits;
+        let mut prev_sub_k: Option<u32> = None;
+        let mut prev_rice_k: Option<u32> = None;
+
+        if last_len <= 16 {
+            // Single unit-stride sequential pass over `layer.vals` updating up to 16 column histograms!
+            let mut col_hists = Vec::with_capacity(last_len);
+            let mut c = 0;
+            while c < last_len {
+                col_hists.push(DualEntropyHist::new(eff_width));
+                c += 1;
+            }
+            if let Some(k0) = suffix_k0 {
+                let mut o = k0 / last_len;
+                if k0 % last_len != 0 && o < outer {
+                    let base = o * last_len;
+                    let mut c = k0 % last_len;
+                    while c < last_len {
+                        col_hists[c].push(layer.vals[base + c]);
+                        c += 1;
+                    }
+                    o += 1;
+                }
+                while o < outer {
+                    let row = &layer.vals[o * last_len..o * last_len + last_len];
+                    let mut c = 0;
+                    while c < last_len {
+                        col_hists[c].push(row[c]);
+                        c += 1;
+                    }
+                    o += 1;
+                }
+            } else {
+                let mut o = 0;
+                while o < outer {
+                    let base = o * last_len;
+                    let mut c = 0;
+                    while c < last_len {
+                        if layer.valid[base + c] {
+                            col_hists[c].push(layer.vals[base + c]);
+                        }
+                        c += 1;
+                    }
+                    o += 1;
+                }
+            }
+            let mut c = 0;
+            while c < last_len {
+                if col_hists[c].total() > 0 {
+                    let ((kc, bc), (rk, rb)) = col_hists[c].solve_both();
+                    sub_ks[c] = kc;
+                    let hdr_cost = match prev_sub_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    };
+                    prev_sub_k = Some(kc);
+                    sub_total += hdr_cost + bc;
+
+                    rice_ks[c] = rk;
+                    let rhdr_cost = match prev_rice_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(rk as i64 - pk as i64, k_hdr),
+                    };
+                    prev_rice_k = Some(rk);
+                    rice_total += rhdr_cost + rb;
+                }
+                c += 1;
+            }
+        } else {
+            let mut hist = DualEntropyHist::new(eff_width);
+            let mut c = 0;
+            while c < last_len {
+                hist.reset(eff_width);
+                if let Some(k0) = suffix_k0 {
+                    let o_start = if c >= k0 % last_len {
+                        k0 / last_len
+                    } else {
+                        k0 / last_len + 1
+                    };
+                    let mut idx = o_start * last_len + c;
+                    let mut o = o_start;
+                    while o < outer {
+                        hist.push(layer.vals[idx]);
+                        idx += last_len;
+                        o += 1;
+                    }
+                } else {
+                    let mut idx = c;
+                    let mut o = 0;
+                    while o < outer {
+                        if layer.valid[idx] {
+                            hist.push(layer.vals[idx]);
+                        }
+                        idx += last_len;
+                        o += 1;
+                    }
+                }
+                if hist.total() > 0 {
+                    let ((kc, bc), (rk, rb)) = hist.solve_both();
+                    sub_ks[c] = kc;
+                    let hdr_cost = match prev_sub_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+                    };
+                    prev_sub_k = Some(kc);
+                    sub_total += hdr_cost + bc;
+
+                    rice_ks[c] = rk;
+                    let rhdr_cost = match prev_rice_k {
+                        None => k_hdr as u64,
+                        Some(pk) => slice_k_delta_len(rk as i64 - pk as i64, k_hdr),
+                    };
+                    prev_rice_k = Some(rk);
+                    rice_total += rhdr_cost + rb;
+                }
+                c += 1;
+            }
+        }
+
+        if sub_total < best_total {
+            best_rice = false;
+            best_mode = SliceKMode::LastAxis;
+            best_ks = sub_ks;
+            best_total = sub_total;
+        }
+        if allow_rice && rice_total < best_total {
+            best_rice = true;
+            best_mode = SliceKMode::LastAxis;
             best_ks = rice_ks;
             best_total = rice_total;
         }
@@ -814,6 +1088,659 @@ pub(crate) fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u
     }
 }
 
+/// Helper: stream one valid-only `o`-block (`vals[base .. base + block]`) into `counts`.
+#[inline]
+fn push_ar2_block_all_valid_counts(
+    vals: &[i64],
+    base: usize,
+    axis_len: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+    counts: &mut [u64; 65],
+) {
+    if inner == 1 {
+        let slice = &vals[base..base + axis_len];
+        let mut x1 = 0i64;
+        let mut x2 = 0i64;
+        for &v in slice {
+            let pred = crate::predictor::predict_ar2(x1, x2, coefs, eff_width);
+            let r = wrap_sub(v, pred, eff_width);
+            counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+            x2 = x1;
+            x1 = v;
+        }
+    } else {
+        for &v in &vals[base..base + inner] {
+            counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
+        }
+        if axis_len >= 2 {
+            let r0 = &vals[base..base + inner];
+            let r1 = &vals[base + inner..base + 2 * inner];
+            let mut i = 0;
+            while i < inner {
+                let pred = crate::predictor::predict_ar2(r0[i], 0, coefs, eff_width);
+                let r = wrap_sub(r1[i], pred, eff_width);
+                counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                i += 1;
+            }
+        }
+        let mut t = 2;
+        while t < axis_len {
+            let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+            let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
+            let rt = &vals[base + t * inner..base + (t + 1) * inner];
+            let mut i = 0;
+            while i < inner {
+                let pred = crate::predictor::predict_ar2(rm1[i], rm2[i], coefs, eff_width);
+                let r = wrap_sub(rt[i], pred, eff_width);
+                counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                i += 1;
+            }
+            t += 1;
+        }
+    }
+}
+
+#[inline]
+fn push_ar2_block_masked_counts(
+    vals: &[i64],
+    valid: &[bool],
+    base: usize,
+    axis_len: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+    counts: &mut [u64; 65],
+) {
+    let mut i = 0;
+    while i < inner {
+        let mut st = Ar2State::new(coefs, eff_width);
+        let mut t = 0;
+        while t < axis_len {
+            let idx = base + t * inner + i;
+            if valid[idx] {
+                let sv = crate::subexp::sign_extend(vals[idx] as u64, eff_width);
+                let r = st.encode_valid(sv);
+                counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+            } else {
+                st.on_nodata();
+            }
+            t += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Zero-allocation streaming bit-cost estimator for homogeneous AR(2) across a slice of layers.
+fn eval_ar2_layers_bits_stream(
+    layers: &[Layer],
+    eff_shape: &[usize],
+    p: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+) -> u64 {
+    let axis_len = eff_shape[p];
+    let inner = shape_product(&eff_shape[p + 1..]);
+    let block = axis_len * inner;
+    let mut total_bits = coef_bit_cost(coefs);
+    let mut counts = [0u64; 65];
+    let ew_u = eff_width as usize;
+    let mut li = 0;
+    while li < layers.len() {
+        let layer = &layers[li];
+        counts[..=ew_u].fill(0);
+        let outer = layer.vals.len() / block;
+        if coefs.is_zero() {
+            if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+                for &v in &layer.vals[k0..] {
+                    counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
+                }
+            } else {
+                for (i, &v) in layer.vals.iter().enumerate() {
+                    if layer.valid[i] {
+                        counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
+                    }
+                }
+            }
+        } else if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+            let mut o = k0 / block;
+            if k0 % block != 0 && o < outer {
+                push_ar2_block_masked_counts(
+                    &layer.vals,
+                    &layer.valid,
+                    o * block,
+                    axis_len,
+                    inner,
+                    coefs,
+                    eff_width,
+                    &mut counts,
+                );
+                o += 1;
+            }
+            while o < outer {
+                push_ar2_block_all_valid_counts(
+                    &layer.vals,
+                    o * block,
+                    axis_len,
+                    inner,
+                    coefs,
+                    eff_width,
+                    &mut counts,
+                );
+                o += 1;
+            }
+        } else {
+            let mut o = 0;
+            while o < outer {
+                let base = o * block;
+                let bvalid = &layer.valid[base..base + block];
+                if all_true(bvalid) {
+                    push_ar2_block_all_valid_counts(
+                        &layer.vals,
+                        base,
+                        axis_len,
+                        inner,
+                        coefs,
+                        eff_width,
+                        &mut counts,
+                    );
+                } else if !all_false(bvalid) {
+                    push_ar2_block_masked_counts(
+                        &layer.vals,
+                        &layer.valid,
+                        base,
+                        axis_len,
+                        inner,
+                        coefs,
+                        eff_width,
+                        &mut counts,
+                    );
+                }
+                o += 1;
+            }
+        }
+        total_bits += best_signed_subexp_k(&counts, eff_width, 0).1;
+        li += 1;
+    }
+    total_bits
+}
+
+/// Zero-allocation streaming bit-cost estimator for `peel_undiff_forward` body residuals.
+fn eval_peel_delta_bits_stream(
+    u: &Layer,
+    axis_len: usize,
+    tail_len: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+) -> u64 {
+    let mut counts = [0u64; 65];
+    if all_true(&u.valid) {
+        if tail_len == 1 {
+            let mut st = crate::predictor::DeltaAr2State::new(u.vals[0], coefs, eff_width);
+            let mut t = 1;
+            while t < axis_len {
+                let sv = crate::subexp::sign_extend(u.vals[t] as u64, eff_width);
+                let r = st.encode_valid(sv);
+                counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                t += 1;
+            }
+        } else {
+            // t = 1: pred_delta = 0
+            if axis_len >= 2 {
+                let r0 = &u.vals[0..tail_len];
+                let r1 = &u.vals[tail_len..2 * tail_len];
+                let mut i = 0;
+                while i < tail_len {
+                    let r = wrap_sub(r1[i], r0[i], eff_width);
+                    counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    i += 1;
+                }
+            }
+            // t = 2: d1 = r1 - r0, d2 = 0
+            if axis_len >= 3 {
+                let r0 = &u.vals[0..tail_len];
+                let r1 = &u.vals[tail_len..2 * tail_len];
+                let r2 = &u.vals[2 * tail_len..3 * tail_len];
+                let mut i = 0;
+                while i < tail_len {
+                    let d1 = wrap_sub(r1[i], r0[i], eff_width);
+                    let pd = crate::predictor::predict_ar2(d1, 0, coefs, eff_width);
+                    let pl = crate::subexp::wrap_add(r1[i], pd, eff_width);
+                    let r = wrap_sub(r2[i], pl, eff_width);
+                    counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    i += 1;
+                }
+            }
+            // t >= 3
+            let mut t = 3;
+            while t < axis_len {
+                let rm3 = &u.vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                let rm2 = &u.vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                let rm1 = &u.vals[(t - 1) * tail_len..t * tail_len];
+                let rt = &u.vals[t * tail_len..(t + 1) * tail_len];
+                let mut i = 0;
+                while i < tail_len {
+                    let d1 = wrap_sub(rm1[i], rm2[i], eff_width);
+                    let d2 = wrap_sub(rm2[i], rm3[i], eff_width);
+                    let pd = crate::predictor::predict_ar2(d1, d2, coefs, eff_width);
+                    let pl = crate::subexp::wrap_add(rm1[i], pd, eff_width);
+                    let r = wrap_sub(rt[i], pl, eff_width);
+                    counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    i += 1;
+                }
+                t += 1;
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i < tail_len {
+            let mut t0 = 0;
+            while t0 < axis_len && !u.valid[t0 * tail_len + i] {
+                t0 += 1;
+            }
+            if t0 < axis_len {
+                let anchor = u.vals[t0 * tail_len + i];
+                let mut st = crate::predictor::DeltaAr2State::new(anchor, coefs, eff_width);
+                let mut t = t0 + 1;
+                while t < axis_len {
+                    let idx = t * tail_len + i;
+                    if u.valid[idx] {
+                        let sv = crate::subexp::sign_extend(u.vals[idx] as u64, eff_width);
+                        let r = st.encode_valid(sv);
+                        counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    } else {
+                        st.on_nodata();
+                    }
+                    t += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    coef_bit_cost(coefs) + best_signed_subexp_k(&counts, eff_width, 0).1
+}
+
+/// Zero-allocation anchor cost estimator for `use_delta` decision in `choose_pass_hint_outside`.
+fn estimate_peel_anchor_bits(
+    u: &Layer,
+    eff_shape: &[usize],
+    p: usize,
+    axis_len: usize,
+    tail_len: usize,
+    eff_width: u32,
+) -> u64 {
+    let m = eff_shape.len();
+    if all_true(&u.valid) {
+        let anchors = &u.vals[0..tail_len];
+        let anchor_valid = tail_len as u64;
+        if p + 1 < m {
+            let next_axis_len = eff_shape[p + 1];
+            let next_tail = shape_product(&eff_shape[p + 2..]);
+            let mut dcounts = [0u64; 65];
+            let n_anchors_next = next_tail as u64;
+            if next_tail == 1 {
+                let mut t = 1;
+                while t < next_axis_len {
+                    let diff = wrap_sub(anchors[t], anchors[t - 1], eff_width);
+                    let d = signed_bit_depth(diff).min(eff_width) as usize;
+                    dcounts[d] += 1;
+                    t += 1;
+                }
+            } else {
+                let mut t = 1;
+                while t < next_axis_len {
+                    let prev_r = &anchors[(t - 1) * next_tail..t * next_tail];
+                    let cur_r = &anchors[t * next_tail..(t + 1) * next_tail];
+                    let mut j = 0;
+                    while j < next_tail {
+                        let diff = wrap_sub(cur_r[j], prev_r[j], eff_width);
+                        let d = signed_bit_depth(diff).min(eff_width) as usize;
+                        dcounts[d] += 1;
+                        j += 1;
+                    }
+                    t += 1;
+                }
+            }
+            let (_, bits_ad) = best_signed_subexp_k(&dcounts, eff_width, 0);
+            (bits_ad + n_anchors_next * (eff_width as u64)).min(anchor_valid * (eff_width as u64))
+        } else {
+            anchor_valid * (eff_width as u64)
+        }
+    } else {
+        // Extract just the `tail_len` anchors (small: `1/axis_len` of layer).
+        let mut a_vals = vec![0i64; tail_len];
+        let mut a_valid = vec![false; tail_len];
+        let mut anchor_valid = 0u64;
+        let mut i = 0;
+        while i < tail_len {
+            let mut t0 = 0;
+            while t0 < axis_len && !u.valid[t0 * tail_len + i] {
+                t0 += 1;
+            }
+            if t0 < axis_len {
+                a_vals[i] = u.vals[t0 * tail_len + i];
+                a_valid[i] = true;
+                anchor_valid += 1;
+            }
+            i += 1;
+        }
+        if p + 1 < m {
+            let next_axis_len = eff_shape[p + 1];
+            let next_tail = shape_product(&eff_shape[p + 2..]);
+            let mut dcounts = [0u64; 65];
+            let mut n_anchors_next = 0u64;
+            let mut j = 0;
+            while j < next_tail {
+                let mut prev: Option<i64> = None;
+                let mut t = 0;
+                while t < next_axis_len {
+                    let idx = t * next_tail + j;
+                    if a_valid[idx] {
+                        let v = a_vals[idx];
+                        if let Some(pv) = prev {
+                            let diff = wrap_sub(v, pv, eff_width);
+                            let d = signed_bit_depth(diff).min(eff_width) as usize;
+                            dcounts[d] += 1;
+                        } else {
+                            n_anchors_next += 1;
+                        }
+                        prev = Some(v);
+                    }
+                    t += 1;
+                }
+                j += 1;
+            }
+            let (_, bits_ad) = best_signed_subexp_k(&dcounts, eff_width, 0);
+            (bits_ad + n_anchors_next * (eff_width as u64)).min(anchor_valid * (eff_width as u64))
+        } else {
+            anchor_valid * (eff_width as u64)
+        }
+    }
+}
+
+/// Score `axis_len` stack depth histograms symmetrically for `Homogeneous`/`Identity` vs `Channel`.
+fn score_trailing_col_counts(
+    col_counts: &[[u64; 65]; MAX_CHANNEL_SLICES],
+    all_counts: &mut [u64; 65],
+    layer_start_axis: usize,
+    eff_shape: &[usize],
+    axis_len: usize,
+    eff_width: u32,
+    k_hdr: u32,
+    enable_slice_k: bool,
+) -> u64 {
+    let layer_shape = &eff_shape[layer_start_axis..];
+    let first_len = layer_shape.first().copied().unwrap_or(1);
+    let can_last = axis_len >= 2 && axis_len <= MAX_PER_SLICE_K;
+    let can_first = layer_shape.len() >= 2 && first_len >= 2 && first_len <= MAX_PER_SLICE_K;
+    let mode_hdr_bits: u64 = 1
+        + if can_last && can_first {
+            2
+        } else if can_last || can_first {
+            1
+        } else {
+            0
+        };
+
+    let ew_u = eff_width as usize;
+    all_counts[..=ew_u].fill(0);
+    let mut total_valid = 0u64;
+    let mut slice_bits = mode_hdr_bits;
+    let mut prev_k: Option<u32> = None;
+    let mut c = 0;
+    while c < axis_len {
+        let mut c_sum = 0u64;
+        let mut b = 0;
+        while b <= ew_u {
+            let cnt = col_counts[c][b];
+            all_counts[b] += cnt;
+            c_sum += cnt;
+            b += 1;
+        }
+        total_valid += c_sum;
+        if enable_slice_k && can_last && c_sum > 0 {
+            let (kc, bc) = best_signed_subexp_k(&col_counts[c], eff_width, 0);
+            let hdr_cost = match prev_k {
+                None => k_hdr as u64,
+                Some(pk) => slice_k_delta_len(kc as i64 - pk as i64, k_hdr),
+            };
+            prev_k = Some(kc);
+            slice_bits += hdr_cost + bc;
+        }
+        c += 1;
+    }
+    if total_valid == 0 {
+        return 0;
+    }
+    let single_bits = mode_hdr_bits + k_hdr as u64 + best_signed_subexp_k(all_counts, eff_width, 0).1;
+    if enable_slice_k && can_last {
+        single_bits.min(slice_bits)
+    } else {
+        single_bits
+    }
+}
+
+/// Zero-allocation stack-only streaming bit-cost estimator for homogeneous `Ar2` / `Identity` on a
+/// trailing channel-eligible axis (`p + 1 == m`, `axis_len <= MAX_CHANNEL_SLICES`), scored
+/// identically to `eval_channel_layers_bits_stream` (including `is_channel = 0` and `LastAxis` `SliceK`).
+fn eval_trailing_ar2_layers_bits_stream(
+    layers: &[Layer],
+    eff_shape: &[usize],
+    axis_len: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+    enable_slice_k: bool,
+) -> u64 {
+    let mut cost_h = 1 + coef_bit_cost(coefs);
+    let k_hdr = k_header_bits(eff_width, 0);
+    let ew_u = eff_width as usize;
+    let mut col_counts = [[0u64; 65]; MAX_CHANNEL_SLICES];
+    let mut all_counts = [0u64; 65];
+
+    let push_row_valid = |row: &[i64], col_counts: &mut [[u64; 65]; MAX_CHANNEL_SLICES]| {
+        if coefs.is_zero() {
+            let mut c = 0;
+            while c < axis_len {
+                col_counts[c][signed_bit_depth(row[c]).min(eff_width) as usize] += 1;
+                c += 1;
+            }
+        } else {
+            let mut x1 = 0i64;
+            let mut x2 = 0i64;
+            let mut c = 0;
+            while c < axis_len {
+                let v = row[c];
+                let pred = crate::predictor::predict_ar2(x1, x2, coefs, eff_width);
+                let r = wrap_sub(v, pred, eff_width);
+                col_counts[c][signed_bit_depth(r).min(eff_width) as usize] += 1;
+                x2 = x1;
+                x1 = v;
+                c += 1;
+            }
+        }
+    };
+
+    let push_row_masked = |vals: &[i64],
+                           valid: &[bool],
+                           base: usize,
+                           col_counts: &mut [[u64; 65]; MAX_CHANNEL_SLICES]| {
+        let mut st = Ar2State::new(coefs, eff_width);
+        let mut c = 0;
+        while c < axis_len {
+            let idx = base + c;
+            if valid[idx] {
+                let sv = crate::subexp::sign_extend(vals[idx] as u64, eff_width);
+                let r = st.encode_valid(sv);
+                col_counts[c][signed_bit_depth(r).min(eff_width) as usize] += 1;
+            } else {
+                st.on_nodata();
+            }
+            c += 1;
+        }
+    };
+
+    let mut li = 0;
+    while li < layers.len() {
+        let layer = &layers[li];
+        let outer = layer.vals.len() / axis_len;
+        let mut c = 0;
+        while c < axis_len {
+            col_counts[c][..=ew_u].fill(0);
+            c += 1;
+        }
+        if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+            let mut o = k0 / axis_len;
+            if k0 % axis_len != 0 && o < outer {
+                push_row_masked(&layer.vals, &layer.valid, o * axis_len, &mut col_counts);
+                o += 1;
+            }
+            while o < outer {
+                let row = &layer.vals[o * axis_len..o * axis_len + axis_len];
+                push_row_valid(row, &mut col_counts);
+                o += 1;
+            }
+        } else {
+            let mut o = 0;
+            while o < outer {
+                let base = o * axis_len;
+                let rvalid = &layer.valid[base..base + axis_len];
+                if all_true(rvalid) {
+                    push_row_valid(&layer.vals[base..base + axis_len], &mut col_counts);
+                } else if !all_false(rvalid) {
+                    push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                }
+                o += 1;
+            }
+        }
+        cost_h += score_trailing_col_counts(
+            &col_counts,
+            &mut all_counts,
+            layer.start_axis,
+            eff_shape,
+            axis_len,
+            eff_width,
+            k_hdr,
+            enable_slice_k,
+        );
+        li += 1;
+    }
+    cost_h
+}
+
+/// Zero-allocation stack-only streaming bit-cost estimator for `BodyPass::Channel(gains)`.
+fn eval_channel_layers_bits_stream(
+    layers: &[Layer],
+    eff_shape: &[usize],
+    axis_len: usize,
+    gains: &[i32],
+    eff_width: u32,
+    enable_slice_k: bool,
+) -> u64 {
+    let mut cost_c = 1u64; // `is_channel = 1` bit
+    let mut gi = 0;
+    while gi < gains.len() {
+        let g = gains[gi];
+        if g == 0 {
+            cost_c += 1;
+        } else {
+            let d = signed_bit_depth(g as i64).min(COEF_SHIFT + 3);
+            cost_c += 1 + signed_subexp_len(d, COEF_SHIFT, COEF_SHIFT + 3) as u64;
+        }
+        gi += 1;
+    }
+    let k_hdr = k_header_bits(eff_width, 0);
+    let ew_u = eff_width as usize;
+    let mut col_counts = [[0u64; 65]; MAX_CHANNEL_SLICES];
+    let mut all_counts = [0u64; 65];
+
+    let push_row_valid = |row: &[i64], col_counts: &mut [[u64; 65]; MAX_CHANNEL_SLICES]| {
+        col_counts[0][signed_bit_depth(row[0]).min(eff_width) as usize] += 1;
+        let mut c = 1;
+        while c < axis_len {
+            let g = gains[c - 1];
+            let v = if g != 0 {
+                let pred = crate::predictor::predict_gain(row[c - 1], g, eff_width);
+                wrap_sub(row[c], pred, eff_width)
+            } else {
+                row[c]
+            };
+            col_counts[c][signed_bit_depth(v).min(eff_width) as usize] += 1;
+            c += 1;
+        }
+    };
+
+    let push_row_masked = |vals: &[i64],
+                           valid: &[bool],
+                           base: usize,
+                           col_counts: &mut [[u64; 65]; MAX_CHANNEL_SLICES]| {
+        if valid[base] {
+            col_counts[0][signed_bit_depth(vals[base]).min(eff_width) as usize] += 1;
+        }
+        let mut c = 1;
+        while c < axis_len {
+            if valid[base + c] {
+                let g = gains[c - 1];
+                let v = if g != 0 && valid[base + c - 1] {
+                    let pred = crate::predictor::predict_gain(vals[base + c - 1], g, eff_width);
+                    wrap_sub(vals[base + c], pred, eff_width)
+                } else {
+                    vals[base + c]
+                };
+                col_counts[c][signed_bit_depth(v).min(eff_width) as usize] += 1;
+            }
+            c += 1;
+        }
+    };
+
+    let mut li = 0;
+    while li < layers.len() {
+        let layer = &layers[li];
+        let outer = layer.vals.len() / axis_len;
+        let mut c = 0;
+        while c < axis_len {
+            col_counts[c][..=ew_u].fill(0);
+            c += 1;
+        }
+        if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+            let mut o = k0 / axis_len;
+            if k0 % axis_len != 0 && o < outer {
+                push_row_masked(&layer.vals, &layer.valid, o * axis_len, &mut col_counts);
+                o += 1;
+            }
+            while o < outer {
+                let row = &layer.vals[o * axis_len..o * axis_len + axis_len];
+                push_row_valid(row, &mut col_counts);
+                o += 1;
+            }
+        } else {
+            let mut o = 0;
+            while o < outer {
+                let base = o * axis_len;
+                let rvalid = &layer.valid[base..base + axis_len];
+                if all_true(rvalid) {
+                    push_row_valid(&layer.vals[base..base + axis_len], &mut col_counts);
+                } else if !all_false(rvalid) {
+                    push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                }
+                o += 1;
+            }
+        }
+        cost_c += score_trailing_col_counts(
+            &col_counts,
+            &mut all_counts,
+            layer.start_axis,
+            eff_shape,
+            axis_len,
+            eff_width,
+            k_hdr,
+            enable_slice_k,
+        );
+        li += 1;
+    }
+    cost_c
+}
+
 /// Untrusted heuristic oracle choosing `(body_pass, use_delta, undiff_coefs)` at pass `p` (`axis_len >= 2`).
 /// All returned coefficients/gains are sanitized inside verified `lp_encode.rs` before use.
 pub(crate) fn choose_pass_hint_outside(
@@ -822,67 +1749,22 @@ pub(crate) fn choose_pass_hint_outside(
     undiff: &Option<Layer>,
     diff_layers: &[Layer],
     eff_width: u32,
-    enable_rice: bool,
+    _enable_rice: bool,
     enable_slice_k: bool,
 ) -> (BodyPass, bool, Ar2Coefs) {
     let m = eff_shape.len();
     let axis_len = eff_shape[p];
     let tail_len = shape_product(&eff_shape[p + 1..]);
     let can_channel = p + 1 == m && axis_len <= MAX_CHANNEL_SLICES && !diff_layers.is_empty();
-    let eval_homog_cost = |c: Ar2Coefs| -> u64 {
-        let mut trial = diff_layers.to_vec();
-        let mut li = 0;
-        while li < trial.len() {
-            apply_ar2_forward_layer(&mut trial[li], eff_shape, p, c, eff_width);
-            li += 1;
-        }
-        let mut cost = coef_bit_cost(c);
-        let mut li = 0;
-        while li < trial.len() {
-            cost += choose_layer_entropy(&trial[li], eff_shape, eff_width, enable_rice, enable_slice_k).3;
-            li += 1;
-        }
-        cost
-    };
-    let eval_chan_cost = |gains: &[i32]| -> u64 {
-        let mut trial_c = diff_layers.to_vec();
-        let mut li = 0;
-        while li < trial_c.len() {
-            apply_channel_forward_layer(&mut trial_c[li], axis_len, gains, eff_width);
-            li += 1;
-        }
-        let mut cost_c = 0u64;
-        let mut gi = 0;
-        while gi < gains.len() {
-            let g = gains[gi];
-            if g == 0 {
-                cost_c += 1;
-            } else {
-                let d = signed_bit_depth(g as i64).min(COEF_SHIFT + 3);
-                cost_c += 1 + signed_subexp_len(d, COEF_SHIFT, COEF_SHIFT + 3) as u64;
-            }
-            gi += 1;
-        }
-        let mut li = 0;
-        while li < trial_c.len() {
-            cost_c += choose_layer_entropy(
-                &trial_c[li],
-                eff_shape,
-                eff_width,
-                enable_rice,
-                enable_slice_k,
-            )
-            .3;
-            li += 1;
-        }
-        cost_c
-    };
 
     let body_pass = if diff_layers.is_empty() {
         BodyPass::Identity
     } else if !can_channel {
         let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p);
-        let coefs = if c_rob != c_ols && eval_homog_cost(c_rob) < eval_homog_cost(c_ols) {
+        let coefs = if c_rob != c_ols
+            && eval_ar2_layers_bits_stream(diff_layers, eff_shape, p, c_rob, eff_width)
+                < eval_ar2_layers_bits_stream(diff_layers, eff_shape, p, c_ols, eff_width)
+        {
             c_rob
         } else {
             c_ols
@@ -894,9 +1776,23 @@ pub(crate) fn choose_pass_hint_outside(
         }
     } else {
         let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p);
-        let cost_ols = eval_homog_cost(c_ols);
-        let (coefs_h, cost_h) = if c_rob != c_ols {
-            let cost_rob = eval_homog_cost(c_rob);
+        let cost_ols = eval_trailing_ar2_layers_bits_stream(
+            diff_layers,
+            eff_shape,
+            axis_len,
+            c_ols,
+            eff_width,
+            enable_slice_k,
+        );
+        let (mut coefs_h, mut cost_h) = if c_rob != c_ols {
+            let cost_rob = eval_trailing_ar2_layers_bits_stream(
+                diff_layers,
+                eff_shape,
+                axis_len,
+                c_rob,
+                eff_width,
+                enable_slice_k,
+            );
             if cost_rob < cost_ols {
                 (c_rob, cost_rob)
             } else {
@@ -905,11 +1801,40 @@ pub(crate) fn choose_pass_hint_outside(
         } else {
             (c_ols, cost_ols)
         };
+        let z_coefs = Ar2Coefs::default();
+        if !coefs_h.is_zero() {
+            let cost_id = eval_trailing_ar2_layers_bits_stream(
+                diff_layers,
+                eff_shape,
+                axis_len,
+                z_coefs,
+                eff_width,
+                enable_slice_k,
+            );
+            if cost_id <= cost_h {
+                coefs_h = z_coefs;
+                cost_h = cost_id;
+            }
+        }
 
         let (gains_ols, gains_rob) = fit_channel_gains_pair(diff_layers, axis_len);
-        let cost_c_ols = eval_chan_cost(&gains_ols);
+        let cost_c_ols = eval_channel_layers_bits_stream(
+            diff_layers,
+            eff_shape,
+            axis_len,
+            &gains_ols,
+            eff_width,
+            enable_slice_k,
+        );
         let (gains, cost_c) = if gains_rob != gains_ols {
-            let cost_c_rob = eval_chan_cost(&gains_rob);
+            let cost_c_rob = eval_channel_layers_bits_stream(
+                diff_layers,
+                eff_shape,
+                axis_len,
+                &gains_rob,
+                eff_width,
+                enable_slice_k,
+            );
             if cost_c_rob < cost_c_ols {
                 (gains_rob, cost_c_rob)
             } else {
@@ -932,19 +1857,13 @@ pub(crate) fn choose_pass_hint_outside(
     let mut chosen_coefs = Ar2Coefs::default();
     if let Some(u) = undiff {
         let (c_ols, c_rob) = fit_undiff_delta_ar2_pair(u, axis_len, tail_len, eff_width);
-        let (mut next_u_d, body_d) =
-            peel_undiff_forward(u, p, axis_len, tail_len, c_ols, eff_width);
-        let (cnt_o, _) = layer_counts(&body_d.vals, &body_d.valid, eff_width);
         let mut c_delta = c_ols;
-        let mut bits_d_total = coef_bit_cost(c_ols) + best_signed_subexp_k(&cnt_o, eff_width, 0).1;
+        let mut bits_d_total = eval_peel_delta_bits_stream(u, axis_len, tail_len, c_ols, eff_width);
 
         if axis_len >= 4 && c_rob != c_ols {
-            let (nur, br) = peel_undiff_forward(u, p, axis_len, tail_len, c_rob, eff_width);
-            let (cntr, _) = layer_counts(&br.vals, &br.valid, eff_width);
-            let bitsr = coef_bit_cost(c_rob) + best_signed_subexp_k(&cntr, eff_width, 0).1;
+            let bitsr = eval_peel_delta_bits_stream(u, axis_len, tail_len, c_rob, eff_width);
             if bitsr < bits_d_total {
                 c_delta = c_rob;
-                next_u_d = nur;
                 bits_d_total = bitsr;
             }
         }
@@ -954,70 +1873,22 @@ pub(crate) fn choose_pass_hint_outside(
             c2: 0,
         };
         if axis_len >= 4 && c_delta != c_d2 {
-            let (nu2, b2) = peel_undiff_forward(u, p, axis_len, tail_len, c_d2, eff_width);
-            let (cnt2, _) = layer_counts(&b2.vals, &b2.valid, eff_width);
-            let bits2 = coef_bit_cost(c_d2) + best_signed_subexp_k(&cnt2, eff_width, 0).1;
+            let bits2 = eval_peel_delta_bits_stream(u, axis_len, tail_len, c_d2, eff_width);
             if bits2 < bits_d_total {
                 c_delta = c_d2;
-                next_u_d = nu2;
                 bits_d_total = bits2;
             }
         }
 
-        let mut anchor_valid = 0u64;
-        let mut ai = 0;
-        while ai < next_u_d.valid.len() {
-            if next_u_d.valid[ai] {
-                anchor_valid += 1;
-            }
-            ai += 1;
-        }
-        let anchor_est = if p + 1 < m {
-            let next_axis_len = eff_shape[p + 1];
-            let next_tail = shape_product(&eff_shape[p + 2..]);
-            let mut dcounts = [0u64; 65];
-            let mut n_anchors_next = 0u64;
-            let mut j = 0;
-            while j < next_tail {
-                let mut prev: Option<i64> = None;
-                let mut t = 0;
-                while t < next_axis_len {
-                    let idx = t * next_tail + j;
-                    if next_u_d.valid[idx] {
-                        let v = next_u_d.vals[idx];
-                        if let Some(pv) = prev {
-                            let diff = wrap_sub(v, pv, eff_width);
-                            let d = signed_bit_depth(diff).min(eff_width) as usize;
-                            dcounts[d] += 1;
-                        } else {
-                            n_anchors_next += 1;
-                        }
-                        prev = Some(v);
-                    }
-                    t += 1;
-                }
-                j += 1;
-            }
-            let (_, bits_ad) = best_signed_subexp_k(&dcounts, eff_width, 0);
-            (bits_ad + n_anchors_next * (eff_width as u64)).min(anchor_valid * (eff_width as u64))
-        } else {
-            anchor_valid * (eff_width as u64)
-        };
+        let anchor_est = estimate_peel_anchor_bits(u, eff_shape, p, axis_len, tail_len, eff_width);
         let cost_delta = bits_d_total + anchor_est;
 
-        let (c_nd_ols, c_nd_rob) = fit_body_ar2_pair(core::slice::from_ref(u), eff_shape, p);
-        let mut u_nd = u.clone();
-        apply_ar2_forward_layer(&mut u_nd, eff_shape, p, c_nd_ols, eff_width);
-        let (cnt_nd, _) = layer_counts(&u_nd.vals, &u_nd.valid, eff_width);
+        let u_slice = core::slice::from_ref(u);
+        let (c_nd_ols, c_nd_rob) = fit_body_ar2_pair(u_slice, eff_shape, p);
         let mut c_nodelta = c_nd_ols;
-        let mut cost_nodelta =
-            coef_bit_cost(c_nd_ols) + best_signed_subexp_k(&cnt_nd, eff_width, 0).1;
+        let mut cost_nodelta = eval_ar2_layers_bits_stream(u_slice, eff_shape, p, c_nd_ols, eff_width);
         if c_nd_rob != c_nd_ols {
-            let mut u_ndr = u.clone();
-            apply_ar2_forward_layer(&mut u_ndr, eff_shape, p, c_nd_rob, eff_width);
-            let (cnt_ndr, _) = layer_counts(&u_ndr.vals, &u_ndr.valid, eff_width);
-            let cost_ndr =
-                coef_bit_cost(c_nd_rob) + best_signed_subexp_k(&cnt_ndr, eff_width, 0).1;
+            let cost_ndr = eval_ar2_layers_bits_stream(u_slice, eff_shape, p, c_nd_rob, eff_width);
             if cost_ndr < cost_nodelta {
                 c_nodelta = c_nd_rob;
                 cost_nodelta = cost_ndr;
@@ -1041,18 +1912,26 @@ pub(crate) fn choose_layer_entropy_choice(
     allow_slice: bool,
     allow_sparse: bool,
 ) -> crate::layer_entropy::LayerEntropyChoice {
-    let mut n_valid = 0usize;
-    let mut n_zero = 0usize;
-    let mut vi = 0;
-    while vi < layer.vals.len() {
-        if layer.valid[vi] {
-            n_valid += 1;
-            if layer.vals[vi] == 0 {
-                n_zero += 1;
+    let suffix_k0 = valid_true_suffix_start(&layer.valid);
+    let (n_valid, n_zero) = if let Some(k0) = suffix_k0 {
+        let nv = layer.vals.len() - k0;
+        let nz = layer.vals[k0..].iter().filter(|&&v| v == 0).count();
+        (nv, nz)
+    } else {
+        let mut nv = 0usize;
+        let mut nz = 0usize;
+        let mut vi = 0;
+        while vi < layer.vals.len() {
+            if layer.valid[vi] {
+                nv += 1;
+                if layer.vals[vi] == 0 {
+                    nz += 1;
+                }
             }
+            vi += 1;
         }
-        vi += 1;
-    }
+        (nv, nz)
+    };
     if n_valid == 0 {
         return crate::layer_entropy::LayerEntropyChoice::AllZero;
     }
@@ -1060,24 +1939,38 @@ pub(crate) fn choose_layer_entropy_choice(
         return crate::layer_entropy::LayerEntropyChoice::AllZero;
     }
     let (use_rice, slice_mode, ks, dense_bits) =
-        choose_layer_entropy(layer, eff_shape, eff_width, allow_rice, allow_slice);
+        choose_layer_entropy(layer, eff_shape, eff_width, allow_rice, allow_slice, suffix_k0);
     if allow_sparse && n_zero * 2 > n_valid && n_valid >= 16 {
         let layer_shape = &eff_shape[layer.start_axis..];
         let mut nz_mask = vec![false; layer.vals.len()];
         let mut nz_counts = [0u64; 65];
-        let mut i = 0;
-        while i < layer.vals.len() {
-            if layer.valid[i] && layer.vals[i] != 0 {
-                nz_mask[i] = true;
-                let enc_v = if layer.vals[i] > 0 {
-                    layer.vals[i] - 1
-                } else {
-                    layer.vals[i]
-                };
-                let d = signed_bit_depth(enc_v).min(eff_width) as usize;
-                nz_counts[d] += 1;
+        if let Some(k0) = suffix_k0 {
+            let mut i = k0;
+            while i < layer.vals.len() {
+                let val = layer.vals[i];
+                if val != 0 {
+                    nz_mask[i] = true;
+                    let enc_v = if val > 0 { val - 1 } else { val };
+                    let d = signed_bit_depth(enc_v).min(eff_width) as usize;
+                    nz_counts[d] += 1;
+                }
+                i += 1;
             }
-            i += 1;
+        } else {
+            let mut i = 0;
+            while i < layer.vals.len() {
+                if layer.valid[i] && layer.vals[i] != 0 {
+                    nz_mask[i] = true;
+                    let enc_v = if layer.vals[i] > 0 {
+                        layer.vals[i] - 1
+                    } else {
+                        layer.vals[i]
+                    };
+                    let d = signed_bit_depth(enc_v).min(eff_width) as usize;
+                    nz_counts[d] += 1;
+                }
+                i += 1;
+            }
         }
         let (k_nz, nz_body_bits) = best_signed_subexp_k(&nz_counts, eff_width, 0);
         let mut mask_trial = BitWriter::new();
@@ -1102,6 +1995,18 @@ fn extract_subchunk_raw(
     origin: &[usize],
     sc_shape: &[usize],
 ) -> Vec<u64> {
+    let total_elems = data.len() / dtype.byte_width();
+    if let Ok(out) = crate::tile_proof::extract_subchunk_raw_verified(
+        data,
+        dtype,
+        full_shape,
+        full_strides,
+        origin,
+        sc_shape,
+        total_elems,
+    ) {
+        return out;
+    }
     let ndim = full_shape.len();
     let n = shape_product(sc_shape);
     let mut out = Vec::with_capacity(n);
@@ -1234,6 +2139,86 @@ pub(crate) fn select_sample_tile_indices(num_tiles: usize, max_samples: usize) -
     out
 }
 
+/// Unit-stride in-place AR(2) forward pass over `(vals, valid)` along `axis_len` with stride `inner`.
+fn apply_ar2_forward_slice(
+    vals: &mut [i64],
+    valid: &[bool],
+    axis_len: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+) {
+    if axis_len < 2 || coefs.is_zero() || inner == 0 {
+        return;
+    }
+    let block = axis_len * inner;
+    let outer = vals.len() / block;
+    let run_block_valid = |vals: &mut [i64], base: usize| {
+        if inner == 1 {
+            let mut x1 = 0i64;
+            let mut x2 = 0i64;
+            for t in 0..axis_len {
+                let v = vals[base + t];
+                let pred = crate::predictor::predict_ar2(x1, x2, coefs, eff_width);
+                vals[base + t] = wrap_sub(v, pred, eff_width);
+                x2 = x1;
+                x1 = v;
+            }
+        } else {
+            for t in (2..axis_len).rev() {
+                let row_t = base + t * inner;
+                let row_m1 = row_t - inner;
+                let row_m2 = row_m1 - inner;
+                for i in 0..inner {
+                    let pred =
+                        crate::predictor::predict_ar2(vals[row_m1 + i], vals[row_m2 + i], coefs, eff_width);
+                    vals[row_t + i] = wrap_sub(vals[row_t + i], pred, eff_width);
+                }
+            }
+            let row_1 = base + inner;
+            for i in 0..inner {
+                let pred = crate::predictor::predict_ar2(vals[base + i], 0, coefs, eff_width);
+                vals[row_1 + i] = wrap_sub(vals[row_1 + i], pred, eff_width);
+            }
+        }
+    };
+    let run_block_masked = |vals: &mut [i64], base: usize| {
+        for i in 0..inner {
+            let mut st = Ar2State::new(coefs, eff_width);
+            for t in 0..axis_len {
+                let idx = base + t * inner + i;
+                if valid[idx] {
+                    vals[idx] = st.encode_valid(vals[idx]);
+                } else {
+                    st.on_nodata();
+                }
+            }
+        }
+    };
+
+    if let Some(k0) = valid_true_suffix_start(valid) {
+        let mut o = k0 / block;
+        if k0 % block != 0 && o < outer {
+            run_block_masked(vals, o * block);
+            o += 1;
+        }
+        while o < outer {
+            run_block_valid(vals, o * block);
+            o += 1;
+        }
+    } else {
+        for o in 0..outer {
+            let base = o * block;
+            let bvalid = &valid[base..base + block];
+            if all_true(bvalid) {
+                run_block_valid(vals, base);
+            } else if !all_false(bvalid) {
+                run_block_masked(vals, base);
+            }
+        }
+    }
+}
+
 fn greedy_step_pass(
     undiff: &Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
     diff_layers: &[(Vec<i64>, Vec<bool>, Vec<usize>)],
@@ -1251,6 +2236,8 @@ fn greedy_step_pass(
     let axis_in_diff = chosen_so_far + rem_axis_idx;
     if !diff_layers.is_empty() {
         let mut gram = Ar2Gram::new();
+        let mut fv = Vec::new();
+        let mut fm = Vec::new();
         for (vals, valid, shape) in diff_layers {
             let axis_len = shape[axis_in_diff];
             if axis_len < 3 {
@@ -1259,17 +2246,48 @@ fn greedy_step_pass(
             let inner = shape_product(&shape[axis_in_diff + 1..]);
             let block = axis_len * inner;
             let outer = vals.len() / block;
-            let mut fv = vec![0i64; axis_len];
-            let mut fm = vec![false; axis_len];
-            for o in 0..outer {
-                let base = o * block;
-                for i in 0..inner {
-                    for t in 0..axis_len {
-                        let idx = base + t * inner + i;
-                        fv[t] = vals[idx];
-                        fm[t] = valid[idx];
+            if let Some(k0) = valid_true_suffix_start(valid) {
+                let mut o = k0 / block;
+                if k0 % block != 0 && o < outer {
+                    if fv.len() < axis_len {
+                        fv.resize(axis_len, 0);
+                        fm.resize(axis_len, false);
                     }
-                    gram.push_fiber(&fv, &fm, true);
+                    let base = o * block;
+                    for i in 0..inner {
+                        for t in 0..axis_len {
+                            let idx = base + t * inner + i;
+                            fv[t] = vals[idx];
+                            fm[t] = valid[idx];
+                        }
+                        gram.push_fiber(&fv[..axis_len], &fm[..axis_len], true);
+                    }
+                    o += 1;
+                }
+                while o < outer {
+                    gram.push_block_all_valid(vals, o * block, axis_len, inner);
+                    o += 1;
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * block;
+                    let bvalid = &valid[base..base + block];
+                    if all_true(bvalid) {
+                        gram.push_block_all_valid(vals, base, axis_len, inner);
+                    } else if !all_false(bvalid) {
+                        if fv.len() < axis_len {
+                            fv.resize(axis_len, 0);
+                            fm.resize(axis_len, false);
+                        }
+                        for i in 0..inner {
+                            for t in 0..axis_len {
+                                let idx = base + t * inner + i;
+                                fv[t] = vals[idx];
+                                fm[t] = valid[idx];
+                            }
+                            gram.push_fiber(&fv[..axis_len], &fm[..axis_len], true);
+                        }
+                    }
                 }
             }
         }
@@ -1280,22 +2298,7 @@ fn greedy_step_pass(
             let axis_len = shape[axis_in_diff];
             if axis_len >= 2 && !coefs.is_zero() {
                 let inner = shape_product(&shape[axis_in_diff + 1..]);
-                let block = axis_len * inner;
-                let outer = v.len() / block;
-                for o in 0..outer {
-                    let base = o * block;
-                    for i in 0..inner {
-                        let mut st = Ar2State::new(coefs, eff_width);
-                        for t in 0..axis_len {
-                            let idx = base + t * inner + i;
-                            if valid[idx] {
-                                v[idx] = st.encode_valid(v[idx]);
-                            } else {
-                                st.on_nodata();
-                            }
-                        }
-                    }
-                }
+                apply_ar2_forward_slice(&mut v, valid, axis_len, inner, coefs, eff_width);
             }
             let mut perm: Vec<usize> = (0..shape.len()).collect();
             let ax = perm.remove(axis_in_diff);
@@ -1354,6 +2357,59 @@ fn greedy_step_pass(
     (next_undiff, new_diffs, est_bits)
 }
 
+/// Evaluate total encoded bytes for each candidate `DimPlan` across `raw_samples`,
+/// parallelizing independent `(plan, sample)` trials via `par::run` with deterministic reduction.
+fn eval_plans_bytes_batch(
+    plans: &[DimPlan],
+    raw_samples: &[(Vec<u64>, Vec<usize>)],
+    dtype: Dtype,
+    config: &EncodeConfig,
+) -> Vec<usize> {
+    let n_plans = plans.len();
+    let n_samp = raw_samples.len();
+    if n_plans == 0 || n_samp == 0 {
+        return vec![0usize; n_plans];
+    }
+    let mut trial_cfg = config.clone();
+    trial_cfg.num_threads = 1;
+    let total_tasks = n_plans * n_samp;
+    let sample_elems: usize = raw_samples.iter().map(|(r, _)| r.len()).sum();
+    let eff_threads =
+        crate::par::effective_threads(config.num_threads, sample_elems.saturating_mul(n_plans));
+
+    let mut totals = vec![0usize; n_plans];
+    if eff_threads > 1 && total_tasks > 1 {
+        let slots = crate::par::run(total_tasks, eff_threads, &|ti: usize| {
+            let pi = ti / n_samp;
+            let si = ti % n_samp;
+            let (ref raw, ref sc_shape) = raw_samples[si];
+            crate::lp_encode::encode_one_subchunk_for_order_trial(
+                raw, sc_shape, &plans[pi], dtype, &trial_cfg,
+            )
+        });
+        for (ti, slot) in slots.into_iter().enumerate() {
+            let pi = ti / n_samp;
+            let si = ti % n_samp;
+            let b = slot.unwrap_or_else(|| {
+                let (ref raw, ref sc_shape) = raw_samples[si];
+                crate::lp_encode::encode_one_subchunk_for_order_trial(
+                    raw, sc_shape, &plans[pi], dtype, &trial_cfg,
+                )
+            });
+            totals[pi] += b;
+        }
+    } else {
+        for pi in 0..n_plans {
+            for (raw, sc_shape) in raw_samples {
+                totals[pi] += crate::lp_encode::encode_one_subchunk_for_order_trial(
+                    raw, sc_shape, &plans[pi], dtype, &trial_cfg,
+                );
+            }
+        }
+    }
+    totals
+}
+
 fn select_order_greedy_forward(
     raw_samples: &[(Vec<u64>, Vec<usize>)],
     mapped_samples: &[(Vec<i64>, Vec<bool>, Vec<usize>, u32)],
@@ -1396,35 +2452,26 @@ fn select_order_greedy_forward(
                 perm: p2,
                 groups: vec![1; ndim],
             };
-            let mut bytes1 = 0usize;
-            let mut bytes2 = 0usize;
-            for (raw, sc_shape) in raw_samples {
-                bytes1 += crate::lp_encode::encode_one_subchunk_for_order_trial(
-                    raw, sc_shape, &plan1, dtype, config,
-                );
-                bytes2 += crate::lp_encode::encode_one_subchunk_for_order_trial(
-                    raw, sc_shape, &plan2, dtype, config,
-                );
-            }
-            let greedy_plan = if bytes2 < bytes1 { plan2 } else { plan1 };
-            let greedy_bytes = bytes1.min(bytes2);
             let corr_samples: Vec<(Vec<i64>, Vec<bool>, Vec<usize>)> = mapped_samples
                 .iter()
                 .map(|(v, m, s, _)| (v.clone(), m.clone(), s.clone()))
                 .collect();
             let corr_plan = select_order_greedy_corr(&corr_samples, ndim);
-            if corr_plan.perm != greedy_plan.perm {
-                let mut corr_bytes = 0usize;
-                for (raw, sc_shape) in raw_samples {
-                    corr_bytes += crate::lp_encode::encode_one_subchunk_for_order_trial(
-                        raw, sc_shape, &corr_plan, dtype, config,
-                    );
-                }
-                if corr_bytes < greedy_bytes {
-                    return corr_plan;
-                }
+            let has_distinct_corr = corr_plan.perm != plan1.perm && corr_plan.perm != plan2.perm;
+            let mut cand_plans = vec![plan1, plan2];
+            if has_distinct_corr {
+                cand_plans.push(corr_plan);
             }
-            return greedy_plan;
+            let bytes = eval_plans_bytes_batch(&cand_plans, raw_samples, dtype, config);
+            let (greedy_idx, greedy_bytes) = if bytes[1] < bytes[0] {
+                (1usize, bytes[1])
+            } else {
+                (0usize, bytes[0])
+            };
+            if has_distinct_corr && bytes[2] < greedy_bytes {
+                return cand_plans.swap_remove(2);
+            }
+            return cand_plans.swap_remove(greedy_idx);
         }
 
         let mut best_ci = 0usize;
@@ -1486,22 +2533,16 @@ fn select_order_exhaustive(
     }
 
     let perms = DimPlan::all_permutations(ndim);
-    let mut best_plan = DimPlan::identity(ndim);
+    let bytes = eval_plans_bytes_batch(&perms, raw_samples, dtype, config);
+    let mut best_idx = 0usize;
     let mut best_bits = usize::MAX;
-
-    for plan in perms {
-        let mut total_bytes = 0usize;
-        for (raw, sc_shape) in raw_samples {
-            total_bytes += crate::lp_encode::encode_one_subchunk_for_order_trial(
-                raw, sc_shape, &plan, dtype, config,
-            );
-        }
+    for (pi, &total_bytes) in bytes.iter().enumerate() {
         if total_bytes < best_bits {
             best_bits = total_bytes;
-            best_plan = plan;
+            best_idx = pi;
         }
     }
-    best_plan
+    perms.into_iter().nth(best_idx).unwrap_or_else(|| DimPlan::identity(ndim))
 }
 
 /// Untrusted heuristic subchunk-shape proposer (clamped inside verified `encode_array_lossless`).

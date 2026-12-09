@@ -1,9 +1,10 @@
-use crate::bitstream::{BitReader, BitWriter};
+use crate::bitstream::{BitReader, BitWriter, u64_trailing_ones};
 #[cfg(verus_only)]
 use crate::bitstream::{
-    bits_of, bytes_bits, lemma_bits_of, lemma_bytes_bits, lemma_pow2_eq_u64_shift,
-    lemma_read_unary_prefix, lemma_wbits_bound, lemma_wbits_prefix, lemma_wbits_subrange,
-    lemma_wbits_suffix, ones_seq, read_unary_spec, wbits,
+    bits_of, bytes_bits, is_bits, lemma_bits_of, lemma_bits_of_ones, lemma_bits_of_split,
+    lemma_bytes_bits, lemma_pow2_eq_u64_shift, lemma_read_unary_prefix, lemma_read_unary_skip_ones,
+    lemma_wbits_bit_at, lemma_wbits_bound, lemma_wbits_divmod, lemma_wbits_prefix,
+    lemma_wbits_subrange, lemma_wbits_suffix, ones_seq, read_unary_spec, wbits,
 };
 use crate::error::LpcodecError;
 #[cfg(verus_only)]
@@ -494,6 +495,243 @@ pub open spec fn signed_subexp_bits(value: i64, k: u32, width: u32) -> Seq<nat> 
     }
 }
 
+#[inline]
+fn low_mask_u64(n: u32) -> (m: u64)
+    requires
+        n < 64,
+    ensures
+        m == sub(1u64 << n, 1u64),
+        m as nat == low_bits_mask(n as nat),
+        (m as nat) + 1 == pow2(n as nat),
+{
+    proof {
+        lemma_pow2_eq_u64_shift(n);
+        lemma_pow2_pos(n as nat);
+        assert((1u64 << n) >= 1u64 && sub(1u64 << n, 1u64) == ((1u64 << n) - 1) as u64)
+            by (bit_vector)
+            requires n < 64u32;
+    }
+    (1u64 << n) - 1
+}
+
+proof fn lemma_bits_of_mod_eq(a: nat, b: nat, n: nat)
+    requires
+        a % pow2(n) == b % pow2(n),
+    ensures
+        bits_of(a, n) =~= bits_of(b, n),
+{
+    let ba = bits_of(a, n);
+    let bb = bits_of(b, n);
+    lemma_bits_of(a, n);
+    lemma_bits_of(b, n);
+    crate::bitstream::lemma_bits_of_ext(ba, 0, n);
+    crate::bitstream::lemma_bits_of_ext(bb, 0, n);
+    assert(ba.subrange(0, n as int) =~= ba);
+    assert(bb.subrange(0, n as int) =~= bb);
+}
+
+/// Proof helper: packing `u` ones + `0` + low `n` bits of `v` into a single `u64` codeword.
+proof fn lemma_pack_ones_zero_suffix(u: u32, v: u64, n: u32, cw: u64)
+    requires
+        u + 1 + n <= 64,
+        cw == (if u == 0 {
+            v << 1u32
+        } else if u + 1 == 64 {
+            sub(1u64 << u, 1u64)
+        } else {
+            sub(1u64 << u, 1u64) | (v << ((u + 1) as u32))
+        }),
+    ensures
+        bits_of(cw as nat, (u + 1 + n) as nat)
+            =~= ones_seq(u as nat) + seq![0nat] + bits_of(v as nat, n as nat),
+{
+    lemma2_to64();
+    let u1: u32 = (u + 1) as u32;
+    let ones: u64 = sub(1u64 << u, 1u64);
+    lemma_pow2_eq_u64_shift(u);
+    lemma_pow2_pos(u as nat);
+    assert(ones as nat == pow2(u as nat) - 1) by {
+        assert((1u64 << u) >= 1u64 && (sub(1u64 << u, 1u64) as u128) + 1u128 == (1u64 << u) as u128)
+            by (bit_vector)
+            requires u < 64u32;
+    };
+    if u1 == 64 {
+        assert(u == 63 && n == 0);
+        assert(cw == ones);
+        lemma_bits_of_split(cw as nat, 63, 1);
+        lemma_bits_of_ones(63);
+        assert((cw as nat) / pow2(63) == 0nat) by (nonlinear_arith)
+            requires cw as nat == pow2(63) - 1, pow2(63) > 0;
+        assert(bits_of(0nat, 1) =~= seq![0nat] + bits_of(0nat, 0));
+        assert(bits_of(0nat, 1) =~= seq![0nat]);
+    } else {
+        lemma_pow2_eq_u64_shift(u1);
+        lemma_pow2_pos(u1 as nat);
+        let m_u1: u64 = sub(1u64 << u1, 1u64);
+        assert(m_u1 as nat == pow2(u1 as nat) - 1) by {
+            assert((1u64 << u1) >= 1u64 && (sub(1u64 << u1, 1u64) as u128) + 1u128 == (1u64 << u1) as u128)
+                by (bit_vector)
+                requires u1 < 64u32;
+        };
+        let rem_w: u32 = (64 - u1) as u32;
+        let m_rem: u64 = sub(1u64 << rem_w, 1u64);
+        lemma_pow2_eq_u64_shift(rem_w);
+        lemma_pow2_pos(rem_w as nat);
+        assert(m_rem as nat == pow2(rem_w as nat) - 1) by {
+            assert((1u64 << rem_w) >= 1u64 && (sub(1u64 << rem_w, 1u64) as u128) + 1u128 == (1u64 << rem_w) as u128)
+                by (bit_vector)
+                requires rem_w < 64u32;
+        };
+        lemma_bits_of_split(cw as nat, u1 as nat, n as nat);
+        assert((cw & m_u1) == ones && (cw >> u1) == (v & m_rem))
+            by (bit_vector)
+            requires
+                1 <= u1 <= 63,
+                u == sub(u1, 1u32),
+                rem_w == sub(64u32, u1),
+                ones == sub(1u64 << u, 1u64),
+                m_u1 == sub(1u64 << u1, 1u64),
+                m_rem == sub(1u64 << rem_w, 1u64),
+                cw == (if u == 0u32 { v << 1u32 } else { ones | (v << u1) });
+        lemma_u64_low_bits_mask_is_mod(cw, u1 as nat);
+        assert((cw as nat) % pow2(u1 as nat) == ones as nat);
+        lemma_small_mod(ones as nat, pow2(u1 as nat));
+        lemma_bits_of_mod_eq(cw as nat, ones as nat, u1 as nat);
+        lemma_bits_of_split(ones as nat, u as nat, 1);
+        lemma_bits_of_ones(u as nat);
+        assert((ones as nat) / pow2(u as nat) == 0nat) by (nonlinear_arith)
+            requires ones as nat == pow2(u as nat) - 1, pow2(u as nat) > 0;
+        assert(bits_of(0nat, 1) =~= seq![0nat] + bits_of(0nat, 0));
+        assert(bits_of(0nat, 1) =~= seq![0nat]);
+        assert(bits_of(cw as nat, u1 as nat) =~= ones_seq(u as nat) + seq![0nat]);
+
+        lemma_u64_shr_is_div(cw, u1 as u64);
+        assert((cw >> u1) == (cw >> (u1 as u64))) by (bit_vector) requires 1 <= u1 <= 63;
+        let hi = (cw >> u1) as u64;
+        assert((cw as nat) / pow2(u1 as nat) == hi as nat);
+        if n > 0 {
+            lemma_u64_low_bits_mask_is_mod(v, rem_w as nat);
+            assert(hi as nat == (v as nat) % pow2(rem_w as nat));
+            lemma_pow2_adds(n as nat, (rem_w - n) as nat);
+            lemma_pow2_pos(n as nat);
+            lemma_pow2_pos((rem_w - n) as nat);
+            lemma_mod_mod((v as int), pow2(n as nat) as int, pow2((rem_w - n) as nat) as int);
+            lemma_bits_of_mod_eq(hi as nat, v as nat, n as nat);
+        }
+    }
+}
+
+/// Proof helper: packing `u` ones + low `n` bits of `v` into a single `u64` codeword.
+proof fn lemma_pack_ones_suffix(u: u32, v: u64, n: u32, cw: u64)
+    requires
+        1 <= u < 64,
+        u + n <= 64,
+        cw == (sub(1u64 << u, 1u64) | (v << u)),
+    ensures
+        bits_of(cw as nat, (u + n) as nat) =~= ones_seq(u as nat) + bits_of(v as nat, n as nat),
+{
+    lemma2_to64();
+    let ones: u64 = sub(1u64 << u, 1u64);
+    lemma_pow2_eq_u64_shift(u);
+    lemma_pow2_pos(u as nat);
+    assert(ones as nat == pow2(u as nat) - 1) by {
+        assert((1u64 << u) >= 1u64 && (sub(1u64 << u, 1u64) as u128) + 1u128 == (1u64 << u) as u128)
+            by (bit_vector)
+            requires u < 64u32;
+    };
+    let rem_w: u32 = (64 - u) as u32;
+    let m_rem: u64 = sub(1u64 << rem_w, 1u64);
+    lemma_pow2_eq_u64_shift(rem_w);
+    lemma_pow2_pos(rem_w as nat);
+    assert(m_rem as nat == pow2(rem_w as nat) - 1) by {
+        assert((1u64 << rem_w) >= 1u64 && (sub(1u64 << rem_w, 1u64) as u128) + 1u128 == (1u64 << rem_w) as u128)
+            by (bit_vector)
+            requires rem_w < 64u32;
+    };
+    lemma_bits_of_split(cw as nat, u as nat, n as nat);
+    assert((cw & ones) == ones && (cw >> u) == (v & m_rem))
+        by (bit_vector)
+        requires
+            1 <= u <= 63,
+            rem_w == sub(64u32, u),
+            ones == sub(1u64 << u, 1u64),
+            m_rem == sub(1u64 << rem_w, 1u64),
+            cw == (ones | (v << u));
+    lemma_u64_low_bits_mask_is_mod(cw, u as nat);
+    assert((cw as nat) % pow2(u as nat) == ones as nat);
+    lemma_small_mod(ones as nat, pow2(u as nat));
+    lemma_bits_of_mod_eq(cw as nat, ones as nat, u as nat);
+    lemma_bits_of_ones(u as nat);
+
+    lemma_u64_shr_is_div(cw, u as u64);
+    assert((cw >> u) == (cw >> (u as u64))) by (bit_vector) requires 1 <= u <= 63;
+    let hi = (cw >> u) as u64;
+    assert((cw as nat) / pow2(u as nat) == hi as nat);
+    if n > 0 {
+        lemma_u64_low_bits_mask_is_mod(v, rem_w as nat);
+        assert(hi as nat == (v as nat) % pow2(rem_w as nat));
+        lemma_pow2_adds(n as nat, (rem_w - n) as nat);
+        lemma_pow2_pos(n as nat);
+        lemma_pow2_pos((rem_w - n) as nat);
+        lemma_mod_mod((v as int), pow2(n as nat) as int, pow2((rem_w - n) as nat) as int);
+        lemma_bits_of_mod_eq(hi as nat, v as nat, n as nat);
+    }
+}
+
+/// Proof helper: fused unary + suffix extraction directly from `BitReader::peek_bits_avail()`.
+proof fn lemma_peek_unary_and_suffix(
+    bb: Seq<nat>,
+    p: int,
+    acc: u64,
+    avail: u32,
+    max_ones: u32,
+    u: u32,
+    n: u32,
+)
+    requires
+        is_bits(bb),
+        0 <= p,
+        avail <= 63,
+        p + avail <= bb.len(),
+        acc as nat == wbits(bb, p, avail as nat),
+        u < max_ones,
+        u + 1 + n <= avail,
+        forall|i: u32| #![auto] i < u ==> ((acc >> i) & 1u64) == 1u64,
+        ((acc >> u) & 1u64) == 0u64,
+    ensures
+        read_unary_spec(bb, p, max_ones) == Some((u, p + u + 1)),
+        n == 0 ==> wbits(bb, p + u + 1, 0) == 0nat,
+        n > 0 ==> (((acc >> ((u + 1) as u32)) & sub(1u64 << n, 1u64)) as nat
+            == wbits(bb, p + u + 1, n as nat)),
+{
+    assert forall|j: int| p <= j < p + u implies bb[j] == 1 by {
+        let idx: u32 = (j - p) as u32;
+        lemma_wbits_bit_at(bb, p, avail as nat, idx);
+        assert(((acc >> idx) & 1u64) == 1u64);
+    };
+    lemma_wbits_bit_at(bb, p, avail as nat, u);
+    assert(bb[p + u] == 0);
+    lemma_read_unary_skip_ones(bb, p, max_ones, u);
+    assert(read_unary_spec(bb, p + u, (max_ones - u) as u32) == Some((0u32, p + u + 1)));
+
+    if n > 0 {
+        let u1: u32 = (u + 1) as u32;
+        lemma_wbits_divmod(bb, p, u1 as nat, avail as nat);
+        lemma_u64_shr_is_div(acc, u1 as u64);
+        assert((acc >> u1) == (acc >> (u1 as u64))) by (bit_vector) requires 1 <= u1 <= 63;
+        let shifted: u64 = acc >> u1;
+        assert(shifted as nat == wbits(bb, p + u1, (avail - u1) as nat));
+        lemma_wbits_divmod(bb, p + u1, n as nat, (avail - u1) as nat);
+        lemma_u64_low_bits_mask_is_mod(shifted, n as nat);
+        lemma_pow2_eq_u64_shift(n);
+        lemma_pow2_pos(n as nat);
+        assert((1u64 << n) >= 1u64 && (sub(1u64 << n, 1u64) as u128) + 1u128 == (1u64 << n) as u128)
+            by (bit_vector)
+            requires n < 64u32;
+        assert(sub(1u64 << n, 1u64) as nat == low_bits_mask(n as nat));
+    }
+}
+
 /// Encode a `width`-bit signed integer using bounded signed Howard & Vitter subexponential code.
 #[inline]
 pub fn write_signed_subexp(writer: &mut BitWriter, value: i64, k: u32, width: u32)
@@ -510,15 +748,44 @@ pub fn write_signed_subexp(writer: &mut BitWriter, value: i64, k: u32, width: u3
     #[cfg_attr(verus_only, verifier::truncate)]
     let v_u64 = value as u64;
     if d <= k {
-        writer.write_bit(false);
-        writer.write_bits(v_u64, k);
+        let cw: u64 = v_u64 << 1;
+        proof {
+            lemma_pack_ones_zero_suffix(0, v_u64, k, cw);
+            assert(ones_seq(0nat) + seq![0nat] + bits_of(v_u64 as nat, k as nat)
+                =~= seq![0nat] + bits_of(v_u64 as nat, k as nat));
+        }
+        writer.write_bits(cw, k + 1);
     } else if d == width {
-        writer.write_ones(width - k);
-        writer.write_bits(v_u64, width - 1);
+        let u = width - k;
+        let suf = width - 1;
+        if u < 64 && u + suf <= 64 {
+            let cw: u64 = low_mask_u64(u) | (v_u64 << u);
+            proof {
+                lemma_pack_ones_suffix(u, v_u64, suf, cw);
+            }
+            writer.write_bits(cw, u + suf);
+        } else {
+            writer.write_ones(u);
+            writer.write_bits(v_u64, suf);
+        }
     } else {
-        writer.write_ones(d - k);
-        writer.write_bit(false);
-        writer.write_bits(v_u64, d - 1);
+        let u = d - k;
+        let suf = d - 1;
+        if u + 1 + suf <= 64 {
+            let cw: u64 = if u + 1 == 64 {
+                low_mask_u64(u)
+            } else {
+                low_mask_u64(u) | (v_u64 << (u + 1))
+            };
+            proof {
+                lemma_pack_ones_zero_suffix(u, v_u64, suf, cw);
+            }
+            writer.write_bits(cw, u + 1 + suf);
+        } else {
+            writer.write_ones(u);
+            writer.write_bit(false);
+            writer.write_bits(v_u64, suf);
+        }
     }
 }
 
@@ -544,8 +811,66 @@ pub fn read_signed_subexp(
         },
 {
     let ghost bb = bytes_bits(reader.data_spec());
+    let ghost p0 = reader.pos() as int;
     proof { lemma_bytes_bits(reader.data_spec()); }
     let max_ones = width - k;
+
+    // Fused lazy-refill fast path (refills only when `nacc < 32` for `k < 28`, avoiding per-symbol refills).
+    reader.ensure_refill_min(if k < 28 { 32 } else { k + 5 });
+    let (acc, avail) = reader.peek_bits_avail();
+    let u_fast = u64_trailing_ones(acc);
+    if u_fast == 0 {
+        if k + 1 <= avail {
+            if k == 0 {
+                proof {
+                    lemma_peek_unary_and_suffix(bb, p0, acc, avail, max_ones, 0, 0);
+                    if width < 64 {
+                        let shift: u32 = (64 - width) as u32;
+                        assert((((0u64 << shift) as i64) >> shift) == 0i64) by (bit_vector) requires 1 <= shift <= 63;
+                    }
+                }
+                reader.consume_avail(1);
+                return Ok(0);
+            }
+            let raw = (acc >> 1) & low_mask_u64(k);
+            let v = sign_extend(raw, k);
+            proof {
+                lemma_peek_unary_and_suffix(bb, p0, acc, avail, max_ones, 0, k);
+                lemma_in_signed_width_widen(v, k, width);
+            }
+            reader.consume_avail(k + 1);
+            return Ok(v);
+        }
+    } else if u_fast < max_ones {
+        let d = k + u_fast;
+        if u_fast + d <= avail {
+            if d == 1 {
+                proof {
+                    lemma_peek_unary_and_suffix(bb, p0, acc, avail, max_ones, 1, 0);
+                    if width == 64 {
+                        assert((((-1i64) as u64) as i64) == -1i64) by (bit_vector);
+                    } else {
+                        let shift: u32 = (64 - width) as u32;
+                        assert((((-1i64 as u64) << shift) as i64) >> shift == -1i64) by (bit_vector) requires 1 <= shift <= 63;
+                    }
+                }
+                reader.consume_avail(2);
+                return Ok(-1);
+            }
+            let suf_bits = d - 1;
+            let suffix = (acc >> (u_fast + 1)) & low_mask_u64(suf_bits);
+            let sign_bit = ((suffix >> (d - 2)) & 1) ^ 1;
+            let full = suffix | (sign_bit << suf_bits);
+            let v = sign_extend(full, d);
+            proof {
+                lemma_peek_unary_and_suffix(bb, p0, acc, avail, max_ones, u_fast, suf_bits);
+                lemma_in_signed_width_widen(v, d, width);
+            }
+            reader.consume_avail(u_fast + d);
+            return Ok(v);
+        }
+    }
+
     let u = reader.read_unary_ones_capped(max_ones)?;
     if u == 0 {
         if k == 0 {
@@ -859,11 +1184,29 @@ pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32)
     let q = z >> k;
     if q < RICE_ESCAPE_CAP as u64 {
         let q32 = q as u32;
-        if q32 > 0 {
-            writer.write_ones(q32);
+        if q32 + 1 + k <= 64 {
+            let cw: u64 = if q32 == 0 {
+                z << 1
+            } else {
+                low_mask_u64(q32) | (z << (q32 + 1))
+            };
+            proof {
+                lemma_pack_ones_zero_suffix(q32, z, k, cw);
+            }
+            writer.write_bits(cw, q32 + 1 + k);
+        } else {
+            if q32 > 0 {
+                writer.write_ones(q32);
+            }
+            writer.write_bit(false);
+            writer.write_bits(z, k);
         }
-        writer.write_bit(false);
-        writer.write_bits(z, k);
+    } else if RICE_ESCAPE_CAP + width <= 64 {
+        let cw: u64 = low_mask_u64(RICE_ESCAPE_CAP) | (z << RICE_ESCAPE_CAP);
+        proof {
+            lemma_pack_ones_suffix(RICE_ESCAPE_CAP, z, width, cw);
+        }
+        writer.write_bits(cw, RICE_ESCAPE_CAP + width);
     } else {
         writer.write_ones(RICE_ESCAPE_CAP);
         writer.write_bits(z, width);
@@ -892,7 +1235,37 @@ pub fn read_rice_esc(
         },
 {
     let ghost bb = bytes_bits(reader.data_spec());
+    let ghost p0 = reader.pos() as int;
     proof { lemma_bytes_bits(reader.data_spec()); }
+
+    // Fused lazy-refill fast path for non-escaped Rice symbols.
+    reader.ensure_refill_min(if k < 28 { 32 } else { k + 5 });
+    let (acc, avail) = reader.peek_bits_avail();
+    let u_fast = u64_trailing_ones(acc);
+    if u_fast < RICE_ESCAPE_CAP && u_fast + 1 + k <= avail {
+        let rem = if k == 0 {
+            0u64
+        } else {
+            (acc >> (u_fast + 1)) & low_mask_u64(k)
+        };
+        let z = ((u_fast as u64) << k) | rem;
+        proof {
+            lemma_peek_unary_and_suffix(bb, p0, acc, avail, RICE_ESCAPE_CAP, u_fast, k);
+        }
+        if width < 64 && z >= (1u64 << width) {
+            return Err(LpcodecError::InvalidHeader("rice value exceeds width"));
+        }
+        reader.consume_avail(u_fast + 1 + k);
+        let v = zigzag_decode(z);
+        proof {
+            lemma_zigzag_bijection(v, z, width);
+            if width == 64 {
+                assert(((v as u64) as i64) == v) by (bit_vector);
+            }
+        }
+        return Ok(v);
+    }
+
     let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
     let z = if u < RICE_ESCAPE_CAP {
         let rem = reader.read_bits(k)?;
@@ -1412,6 +1785,23 @@ impl DualEntropyHist {
     #[inline]
     pub(crate) fn total(&self) -> u64 {
         self.total
+    }
+
+    #[inline]
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.total == 0 {
+            return;
+        }
+        let end = other.max_bin;
+        let mut i = 0;
+        while i <= end {
+            self.bins[i] += other.bins[i];
+            i += 1;
+        }
+        if end > self.max_bin {
+            self.max_bin = end;
+        }
+        self.total += other.total;
     }
 
     /// Compute exact `((subexp_k, subexp_bits), (rice_k, rice_bits))` over all `k in 0..width`

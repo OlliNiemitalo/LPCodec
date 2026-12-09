@@ -378,3 +378,22 @@ def test_zarr_v3_0d_scalar_and_multichunk_local_store(tmp_path: Any) -> None:
     am[:] = data
     reopened = zarr.open_array(store=sm, mode="r")
     assert np.array_equal(reopened[12:20, 20:30], data[12:20, 20:30])
+
+    # Runtime `num_threads` is excluded from Zarr v3 JSON metadata (preserving Rust `deny_unknown_fields`
+    # compatibility) and concurrent multi-chunk writes/reads succeed without oversubscription.
+    c_mt = LpcodecCodec(effort="default", subchunk_shape=(8, 8), num_threads=2)
+    assert "num_threads" not in c_mt.to_dict()["configuration"]  # type: ignore[index]
+    assert LpcodecCodec.from_dict(c_mt.to_dict()) == c_mt
+    s_mt = MemoryStore()
+    a_mt = zarr.create_array(
+        store=s_mt,
+        shape=(64, 64),
+        chunks=(16, 16),
+        dtype="int16",
+        fill_value=-9999,
+        serializer=LpcodecCodec(effort="default", subchunk_shape=(8, 8)),
+        compressors=None,
+    )
+    grid_data = (np.arange(64 * 64, dtype=np.int16) * 3 - 1000).reshape(64, 64)
+    a_mt[:] = grid_data
+    assert np.array_equal(zarr.open_array(store=s_mt, mode="r")[:], grid_data)

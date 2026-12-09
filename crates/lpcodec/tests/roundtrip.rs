@@ -1764,6 +1764,191 @@ fn signed_zero_exact_special_bits_inf_isolation_and_robust_ols() {
     }
 }
 
+#[test]
+fn multithreaded_encode_and_decode_are_byte_identical_across_modes() {
+    use lpcodec::{DitherMode, decode_array_with_threads};
+
+    let shape = [6, 12, 16]; // 1152 elements -> 18 subchunks at [2, 4, 8]
+    let n: usize = shape.iter().product();
+    let sc = Some(vec![2, 4, 8]);
+    let seed = [0x1234_5678, 0x9abc_def0, 0x0fed_cba9, 0x8765_4321];
+
+    // 1. I16 with nodata across Lossless, IntAbs (undithered), IntAbs (seeded dither).
+    let mut i16_bytes = Vec::with_capacity(n * 2);
+    for idx in 0..n {
+        let v: i16 = if idx % 29 == 0 {
+            -32768
+        } else {
+            ((idx as i32 * 17 - 4000) % 12000) as i16
+        };
+        i16_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (tol, dither) in [
+        (Tolerance::Lossless, DitherMode::None),
+        (Tolerance::Absolute { max_error: 3.0 }, DitherMode::None),
+        (
+            Tolerance::Absolute { max_error: 3.0 },
+            DitherMode::Seeded(seed),
+        ),
+    ] {
+        let mut ref_enc: Option<Vec<u8>> = None;
+        let mut ref_dec: Option<Vec<u8>> = None;
+        for threads in [1usize, 2, 4, 8, 0] {
+            let cfg = EncodeConfig {
+                nodata: NodataValue::Bits((-32768i16 as u16) as u64),
+                tolerance: tol,
+                dither,
+                subchunk_shape: sc.clone(),
+                num_threads: threads,
+                ..EncodeConfig::default()
+            };
+            let (enc, stats) = encode_array(&i16_bytes, Dtype::I16, &shape, &cfg).unwrap();
+            assert_eq!(stats.num_subchunks, 18);
+            if let Some(ref r) = ref_enc {
+                assert_eq!(&enc, r, "I16 encode mismatch at threads={threads}");
+            } else {
+                ref_enc = Some(enc.clone());
+            }
+            let dec = decode_array_with_threads(&enc, n, threads).unwrap();
+            assert_eq!(dec.shape, shape);
+            assert_eq!(dec.dtype, Dtype::I16);
+            if matches!(tol, Tolerance::Lossless) {
+                assert_eq!(dec.data, i16_bytes);
+            }
+            if let Some(ref rd) = ref_dec {
+                assert_eq!(&dec.data, rd, "I16 decode mismatch at threads={threads}");
+            } else {
+                ref_dec = Some(dec.data);
+            }
+        }
+    }
+
+    // 2. F32 with NaN across Lossless, Relative, Relative+Dither, FloatAbs, FloatAbs+Dither.
+    let mut f32_bytes = Vec::with_capacity(n * 4);
+    for idx in 0..n {
+        let bits: u32 = if idx % 31 == 0 {
+            f32::NAN.to_bits()
+        } else if idx % 37 == 0 {
+            (-0.0f32).to_bits()
+        } else {
+            let v = ((idx as f32) * 0.137 - 42.5) + ((idx % 16) as f32) * 0.05;
+            v.to_bits()
+        };
+        f32_bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    for (tol, dither) in [
+        (Tolerance::Lossless, DitherMode::None),
+        (Tolerance::LosslessUnsignedZero, DitherMode::None),
+        (Tolerance::Relative { keepbits: 10 }, DitherMode::None),
+        (
+            Tolerance::Relative { keepbits: 10 },
+            DitherMode::SeededWithRelative(seed),
+        ),
+        (Tolerance::Absolute { max_error: 0.02 }, DitherMode::None),
+        (
+            Tolerance::Absolute { max_error: 0.02 },
+            DitherMode::Seeded(seed),
+        ),
+    ] {
+        let mut ref_enc: Option<Vec<u8>> = None;
+        let mut ref_dec: Option<Vec<u8>> = None;
+        for threads in [1usize, 2, 4, 8, 0] {
+            let cfg = EncodeConfig {
+                nodata: NodataValue::FloatNaN,
+                tolerance: tol,
+                dither,
+                subchunk_shape: sc.clone(),
+                num_threads: threads,
+                ..EncodeConfig::default()
+            };
+            let (enc, stats) = encode_array(&f32_bytes, Dtype::F32, &shape, &cfg).unwrap();
+            assert_eq!(stats.num_subchunks, 18);
+            if let Some(ref r) = ref_enc {
+                assert_eq!(&enc, r, "F32 encode mismatch at threads={threads}");
+            } else {
+                ref_enc = Some(enc.clone());
+            }
+            let dec = decode_array_with_threads(&enc, n, threads).unwrap();
+            if matches!(tol, Tolerance::Lossless) {
+                assert_eq!(dec.data, f32_bytes);
+            }
+            if let Some(ref rd) = ref_dec {
+                assert_eq!(&dec.data, rd, "F32 decode mismatch at threads={threads}");
+            } else {
+                ref_dec = Some(dec.data);
+            }
+        }
+    }
+
+    // 3. Multi-batch parallel decode (`> MAX_PAR_DECODE_BATCH_U64 = 2_097_152` elements) +
+    //    symmetric `Channel` vs `Identity`/`Homogeneous` pass pricing on uncorrelated bands with
+    //    heterogeneous per-band variance (`SliceKMode::LastAxis` without wasted zero-gain flags).
+    let big_n = 2_162_688usize; // > 2_097_152 -> exercises multiple bounded L3 batches in `decode_subchunks_parallel`
+    let big_shape = [33, 256, 256];
+    let mut big_u8 = vec![0u8; big_n];
+    for z in 0..33usize {
+        for y in 0..256usize {
+            let row = (z * 256 + y) * 256;
+            for x in 0..256usize {
+                big_u8[row + x] = ((z * 7 + y * 3 + x) & 0xFF) as u8;
+            }
+        }
+    }
+    let cfg_big = EncodeConfig {
+        num_threads: 4,
+        ..EncodeConfig::with_effort(Effort::Fast)
+    };
+    let (enc_big, stats_big) = encode_array(&big_u8, Dtype::U8, &big_shape, &cfg_big).unwrap();
+    assert!(stats_big.num_subchunks > 64);
+    let dec_big_1 = decode_array_with_threads(&enc_big, big_n, 1).unwrap();
+    let dec_big_4 = decode_array_with_threads(&enc_big, big_n, 4).unwrap();
+    assert_eq!(dec_big_1.data, big_u8);
+    assert_eq!(dec_big_4.data, big_u8);
+
+    // 4-band `[32, 32, 4]` where bands 0..2 are quiet (`[-2, 2]`) and band 3 has wide range (`[-8000, 8000]`)
+    // with zero cross-band correlation: `enable_slice_k = true` must beat `enable_slice_k = false` cleanly
+    // without wasted channel gains, and round-trip bit-exact across 1D and 3D cascades.
+    let mb_shape = [32, 32, 4];
+    let mut mb_bytes = Vec::with_capacity(32 * 32 * 4 * 2);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let base_spatial = y * 40 + x * 15;
+            for c in 0..4usize {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let noise = ((rng & 0xFFFF) as i32) - 32768;
+                let v: i16 = if c < 3 {
+                    (base_spatial + (noise % 3)) as i16
+                } else {
+                    (noise / 4) as i16
+                };
+                mb_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let cfg_slice = EncodeConfig {
+        order_strategy: OrderStrategy::Fixed(DimPlan::identity(3)),
+        enable_slice_k: true,
+        num_threads: 1,
+        ..EncodeConfig::default()
+    };
+    let cfg_noslice = EncodeConfig {
+        enable_slice_k: false,
+        ..cfg_slice.clone()
+    };
+    let (enc_sl, _) = encode_array(&mb_bytes, Dtype::I16, &mb_shape, &cfg_slice).unwrap();
+    let (enc_ns, _) = encode_array(&mb_bytes, Dtype::I16, &mb_shape, &cfg_noslice).unwrap();
+    assert!(
+        enc_sl.len() + 200 < enc_ns.len(),
+        "expected LastAxis SliceK to save >200B on heterogeneous bands ({} vs {})",
+        enc_sl.len(),
+        enc_ns.len()
+    );
+    assert_eq!(decode_array(&enc_sl, 4096).unwrap().data, mb_bytes);
+}
+
 
 
 

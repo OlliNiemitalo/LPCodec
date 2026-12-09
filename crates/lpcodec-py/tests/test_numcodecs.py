@@ -83,3 +83,14 @@ def test_numcodecs_zarr_v2_roundtrip_and_entrypoint(tmp_path: Any) -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+    # Explicit num_threads round-trips and produces identical bytes to single-threaded encode.
+    c1 = LPCodec(effort="default", subchunk_shape=(8, 8), num_threads=1)
+    c4 = LPCodec(effort="default", subchunk_shape=(8, 8), num_threads=4)
+    assert c4.get_config()["num_threads"] == 4
+    assert numcodecs.get_codec(c4.get_config()) == c4
+    sample = (np.arange(16 * 32, dtype=np.int16) * 7 - 300).reshape(16, 32)
+    b1 = c1.encode(sample)
+    b4 = c4.encode(sample)
+    assert b1 == b4
+    assert np.array_equal(c4.decode(b4), sample)

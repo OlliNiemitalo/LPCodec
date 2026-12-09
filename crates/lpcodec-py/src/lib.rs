@@ -7,8 +7,9 @@ use std::borrow::Cow;
 use lpcodec::{
     ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, EncodeStats, LpcodecError,
     MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
-    decode_array, decode_one_subchunk, derive_chunk_key, encode_array, gather_partial_decode,
-    parse_chunk_directory, parse_chunk_directory_prefix, plan_partial_decode,
+    decode_array_with_threads, decode_one_subchunk, derive_chunk_key, encode_array,
+    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_partial_decode,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
@@ -396,6 +397,7 @@ impl PyPartialDecodePlan {
     preserve_signed_zero = true,
     preserve_zero_in_lossy = true,
     exact_special_bits = None,
+    num_threads = 0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_bytes<'py>(
@@ -418,6 +420,7 @@ fn encode_bytes<'py>(
     preserve_signed_zero: bool,
     preserve_zero_in_lossy: bool,
     exact_special_bits: Option<u64>,
+    num_threads: usize,
 ) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
     let dt = parse_dtype(dtype)?;
     let eff = parse_effort(effort)?;
@@ -465,6 +468,7 @@ fn encode_bytes<'py>(
     cfg.exact_special_bits = exact_special_bits;
     cfg.subchunk_target_elems = subchunk_target_elems;
     cfg.subchunk_shape = subchunk_shape;
+    cfg.num_threads = num_threads;
     if let Some(perm) = dim_order {
         let plan = DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
         if plan.perm().len() != shape.len() {
@@ -485,15 +489,16 @@ fn encode_bytes<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (encoded, max_elements = usize::MAX))]
+#[pyo3(signature = (encoded, max_elements = usize::MAX, num_threads = 0))]
 fn decode_bytes<'py>(
     py: Python<'py>,
     encoded: &Bound<'py, PyAny>,
     max_elements: usize,
+    num_threads: usize,
 ) -> PyResult<(String, Vec<usize>, Bound<'py, PyBytes>)> {
     let raw = extract_bytes(py, encoded)?;
     let decoded = py
-        .detach(|| decode_array(raw.as_ref(), max_elements))
+        .detach(|| decode_array_with_threads(raw.as_ref(), max_elements, num_threads))
         .map_err(map_lpcodec_err)?;
     let dtype_name = dtype_to_name(decoded.dtype).to_string();
     Ok((dtype_name, decoded.shape, PyBytes::new(py, &decoded.data)))

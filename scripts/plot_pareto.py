@@ -46,28 +46,29 @@ def style_axes(ax: plt.Axes) -> None:
 
 
 def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
-    """Plot 1: LPCodec vs External Baselines on the shared 27-dataset Pcodec-supported corpus."""
+    """Plot 1: LPCodec1 (1T & MT) vs External Baselines on the 33 shared Pcodec-supported datasets."""
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5), dpi=180)
     fig.suptitle(
-        "Compression Ratio vs. Single-Threaded Throughput (27 Shared Datasets, 150.7 MB, Bit-Exact Verified)",
-        fontsize=14,
+        "LPCodec1 vs. Baselines — Compression Ratio vs. Throughput (33 Shared Datasets, 188.9 MB, Bit-Exact Verified)",
+        fontsize=13.5,
         fontweight="bold",
         y=0.98,
     )
 
     selected = [
         # (id, short_label, color, marker, size, (dx_enc, dy_enc), (dx_dec, dy_dec))
-        ("zstd3", "Zstd-3", "#64748b", "s", 65, (7, -11), (-46, -12)),
-        ("zstd9", "Zstd-9", "#94a3b8", "s", 55, (7, -12), (8, -4)),
+        ("zstd3", "Zstd-3", "#64748b", "s", 65, (8, -11), (-48, -13)),
+        ("zstd9", "Zstd-9", "#94a3b8", "s", 55, (8, -12), (8, -4)),
         ("bitshuf_zstd3", "BitShuf+Zstd-3", "#8b5cf6", "^", 70, (-88, 6), (8, -4)),
-        ("byteshuf_zstd3", "ByteShuf+Zstd-3", "#0ea5e9", "^", 75, (8, 4), (-96, -12)),
-        ("byteshuf_zstd9", "ByteShuf+Zstd-9", "#0284c7", "^", 65, (-95, -4), (8, -4)),
+        ("byteshuf_zstd3", "ByteShuf+Zstd-3", "#0ea5e9", "^", 75, (8, 4), (-98, -12)),
+        ("byteshuf_zstd9", "ByteShuf+Zstd-9", "#0284c7", "^", 65, (-96, -4), (8, -4)),
         ("pco0", "Pcodec-0", "#f59e0b", "D", 70, (-62, 6), (-64, 6)),
-        ("pco8", "Pcodec-8", "#d97706", "D", 90, (9, 4), (-64, 9)),
-        ("ladder_0_min", "LPCodecD Minimal", "#9ca3af", "o", 65, (8, -12), (9, -4)),
-        ("effort_fast", "LPCodecD Fast (no TileK)", "#10b981", "o", 85, (10, -10), (14, -14)),
-        ("ladder_7_tilek", "LPCodecD Default (+TileK)", "#047857", "*", 190, (-12, 13), (12, 8)),
-        ("alt_kalman_ma1", "LPCodec0 Kalman MA1", "#ef4444", "X", 85, (8, -16), (-62, -18)),
+        ("pco8", "Pcodec-8", "#d97706", "D", 90, (9, -12), (-64, 9)),
+        ("ladder_0_min", "LPCodec1 Min (1T)", "#9ca3af", "o", 60, (8, -11), (8, -10)),
+        ("effort_fast", "LPCodec1 Fast (1T)", "#34d399", "o", 75, (8, -12), (9, -13)),
+        ("ladder_7_signmag", "LPCodec1 Default (1T)", "#059669", "*", 175, (-56, 12), (-62, 12)),
+        ("effort_fast_mt", "LPCodec1 Fast (MT)", "#14b8a6", "P", 95, (9, -12), (9, -12)),
+        ("default_mt", "LPCodec1 Default (MT)", "#047857", "*", 210, (-48, 13), (-44, 13)),
     ]
 
     panels = [
@@ -77,28 +78,33 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
         (axes[1, 1], "pco27_dec_mb_s", "pco27_geomean_ratio", "Decode Speed (MB/s, log scale)", "Geomean Compression Ratio (x)", "Decode Speed vs. Geomean Ratio", 1),
     ]
 
+    single_thread_ids = {
+        "zstd3", "zstd9", "bitshuf_zstd3", "byteshuf_zstd3", "byteshuf_zstd9",
+        "pco0", "pco8", "ladder_0_min", "effort_fast", "ladder_7_signmag",
+    }
+
     for ax, xk, yk, xlabel, ylabel, title, side in panels:
         style_axes(ax)
         ax.set_xscale("log")
         xs_all, ys_all = [], []
+        xs_1t, ys_1t = [], []
         for pid, lbl, color, marker, sz, off_enc, off_dec in selected:
             p = pts[pid]
             x, y = p[xk], p[yk]
             xs_all.append(x)
             ys_all.append(y)
+            if pid in single_thread_ids:
+                xs_1t.append(x)
+                ys_1t.append(y)
             ax.scatter(x, y, c=color, marker=marker, s=sz, zorder=5, edgecolors="white", linewidths=0.7)
             dx, dy = off_enc if side == 0 else off_dec
-            if "geomean" in yk and pid == "bitshuf_zstd3" and side == 0:
-                dx, dy = (-88, 7)
-            if "geomean" in yk and pid == "zstd9" and side == 0:
-                dx, dy = (7, -12)
-            weight = "bold" if pid in ("ladder_7_tilek", "pco8", "byteshuf_zstd3") else "normal"
+            weight = "bold" if pid in ("default_mt", "ladder_7_signmag", "pco8", "byteshuf_zstd3") else "normal"
             ax.annotate(
                 lbl,
                 (x, y),
                 xytext=(dx, dy),
                 textcoords="offset points",
-                fontsize=8.3,
+                fontsize=8.1,
                 fontweight=weight,
                 color="#1f2937",
                 arrowprops=dict(arrowstyle="-", color="#9ca3af", lw=0.7, shrinkA=0, shrinkB=5)
@@ -106,16 +112,18 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
                 else None,
             )
 
-        fx, fy = pareto_frontier(xs_all, ys_all)
-        ax.plot(fx, fy, linestyle="--", linewidth=1.4, color="#0f766e", alpha=0.7, zorder=3, label="Pareto frontier")
+        fx1, fy1 = pareto_frontier(xs_1t, ys_1t)
+        ax.plot(fx1, fy1, linestyle="--", linewidth=1.35, color="#0f766e", alpha=0.65, zorder=3, label="1T Pareto frontier")
+        fxm, fym = pareto_frontier(xs_all, ys_all)
+        ax.plot(fxm, fym, linestyle=":", linewidth=1.4, color="#047857", alpha=0.85, zorder=4, label="Overall frontier (+MT LPCodec1)")
 
         ax.set_title(title, fontsize=11, fontweight="bold", pad=8)
         ax.set_xlabel(xlabel, fontsize=9.5)
         ax.set_ylabel(ylabel, fontsize=9.5)
-        ax.set_xlim(min(xs_all) * 0.48, max(xs_all) * 1.95)
+        ax.set_xlim(min(xs_all) * 0.36, max(xs_all) * 1.95)
         yr = max(ys_all) - min(ys_all)
-        ax.set_ylim(min(ys_all) - 0.12 * yr, max(ys_all) + 0.16 * yr)
-        ax.legend(loc="lower left", fontsize=8.5, frameon=True, framealpha=0.88)
+        ax.set_ylim(min(ys_all) - 0.12 * yr, max(ys_all) + 0.17 * yr)
+        ax.legend(loc="lower left", fontsize=8.2, frameon=True, framealpha=0.88)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])
     out = OUT_DIR / "pareto_vs_baselines.png"
@@ -125,11 +133,13 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
 
 
 def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
-    """Plot 2: Zoomed LPCodec Feature Ladder, Effort, Sub-Chunk Sweep, and Rejected Alternatives (all 30 datasets)."""
+    """Plot 2: Zoomed LPCodec1 Feature Ladder, Effort, Sub-Chunk Sweep, and Rejected Alternatives (all 36 scalar datasets, 1T)."""
+    n_ds = pts["ladder_7_signmag"]["n_datasets"]
+    raw_mb = pts["ladder_7_signmag"]["raw_bytes"] / 1e6
     fig, axes = plt.subplots(2, 2, figsize=(16, 11), dpi=180)
     fig.suptitle(
-        "LPCodec Feature Ablation & Design-Space Pareto View (All 30 Datasets, 162.5 MB, Single-Threaded)",
-        fontsize=14,
+        f"LPCodec1 Feature Ablation & Design-Space Pareto View (All {n_ds} Scalar Datasets, {raw_mb:.1f} MB, Single-Threaded)",
+        fontsize=13.5,
         fontweight="bold",
         y=0.98,
     )
@@ -142,22 +152,18 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         ("ladder_4_corrsc", "4. +CorrSC"),
         ("ladder_5_slicek", "5. +SliceK"),
         ("ladder_6_rice", "6. +Rice16"),
-        ("ladder_7_tilek", "7. +TileK(64)"),
+        ("ladder_7_signmag", "7. +SignMag [Default]"),
     ]
     sc_ids = [
         ("sc_4096", "sc=4k"),
         ("sc_8192", "sc=8k"),
-        ("ladder_7_tilek", "sc=16k"),
+        ("ladder_7_signmag", "sc=16k"),
         ("sc_32768", "sc=32k"),
         ("sc_65536", "sc=64k"),
     ]
     effort_ids = [
-        ("effort_fast", "Fast (no TileK)"),
-        ("effort_fast_tilek", "Fast+TileK"),
-        ("effort_best", "Best (Exh.)"),
-    ]
-    loo_extra = [
-        ("loo_no_slicek", "TileK only (-SliceK)"),
+        ("effort_fast", "Fast (1T)"),
+        ("effort_best", "Best (1T)"),
     ]
     rejected_ids = [
         ("alt_q8", "LPCodec0 Q8"),
@@ -165,99 +171,90 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         ("alt_kalman_ma1", "LPCodec0 Kalman MA1"),
     ]
 
-    # Per-panel hand-tuned label offsets `(dx, dy)` in points to ensure zero text collisions.
     offsets: dict[str, dict[str, tuple[int, int]]] = {
         "enc_wgt": {
-            "ladder_0_min": (-68, 6),
+            "ladder_0_min": (-58, 7),
             "ladder_1_order": (8, -6),
             "ladder_2_dec": (8, -6),
-            "ladder_3_sparse": (-76, -3),
-            "ladder_4_corrsc": (8, -3),
-            "ladder_5_slicek": (10, -14),
-            "ladder_6_rice": (14, -14),
-            "ladder_7_tilek": (-54, 15),
-            "sc_4096": (-34, -17),
-            "sc_8192": (-46, -15),
-            "sc_32768": (-36, 13),
-            "sc_65536": (-38, 11),
-            "effort_fast": (8, -11),
-            "effort_fast_tilek": (8, 13),
-            "effort_best": (-28, -16),
-            "loo_no_slicek": (10, 10),
-            "alt_q8": (-44, -15),
-            "alt_freerun_kalman": (-106, 6),
+            "ladder_3_sparse": (-74, -4),
+            "ladder_4_corrsc": (8, -4),
+            "ladder_5_slicek": (-58, 5),
+            "ladder_6_rice": (10, -8),
+            "ladder_7_signmag": (-62, 15),
+            "sc_4096": (-14, -18),
+            "sc_8192": (4, 12),
+            "sc_32768": (-36, -15),
+            "sc_65536": (-38, 10),
+            "effort_fast": (10, 6),
+            "effort_best": (8, -12),
+            "alt_q8": (-68, -14),
+            "alt_freerun_kalman": (-108, 6),
             "alt_kalman_ma1": (8, -3),
         },
         "dec_wgt": {
-            "ladder_0_min": (-32, 9),
-            "ladder_1_order": (9, -5),
-            "ladder_2_dec": (-68, -4),
-            "ladder_3_sparse": (8, -8),
-            "ladder_4_corrsc": (8, -6),
-            "ladder_5_slicek": (-64, 5),
-            "ladder_6_rice": (-42, -26),
-            "ladder_7_tilek": (-32, 15),
-            "sc_4096": (-12, -16),
-            "sc_8192": (9, 10),
-            "sc_32768": (-40, 11),
-            "sc_65536": (-38, 10),
-            "effort_fast": (-84, -22),
-            "effort_fast_tilek": (-62, -17),
-            "effort_best": (8, 14),
-            "loo_no_slicek": (-98, -4),
-            "alt_q8": (-36, 9),
-            "alt_freerun_kalman": (-26, -16),
-            "alt_kalman_ma1": (-10, 10),
+            "ladder_0_min": (-56, 7),
+            "ladder_1_order": (-58, -10),
+            "ladder_2_dec": (-66, -4),
+            "ladder_3_sparse": (8, -6),
+            "ladder_4_corrsc": (-66, -4),
+            "ladder_5_slicek": (-58, 7),
+            "ladder_6_rice": (9, -12),
+            "ladder_7_signmag": (-38, 18),
+            "sc_4096": (12, -13),
+            "sc_8192": (12, 10),
+            "sc_32768": (-44, -15),
+            "sc_65536": (-50, -13),
+            "effort_fast": (12, -2),
+            "effort_best": (-72, 7),
+            "alt_q8": (8, -11),
+            "alt_freerun_kalman": (8, 3),
+            "alt_kalman_ma1": (8, 8),
         },
         "enc_geo": {
-            "ladder_0_min": (-68, 6),
+            "ladder_0_min": (-58, 7),
             "ladder_1_order": (8, -5),
             "ladder_2_dec": (8, -5),
-            "ladder_3_sparse": (-76, -3),
-            "ladder_4_corrsc": (8, -3),
-            "ladder_5_slicek": (10, -13),
-            "ladder_6_rice": (14, -14),
-            "ladder_7_tilek": (-72, 15),
-            "sc_4096": (-12, 17),
-            "sc_8192": (-38, -17),
-            "sc_32768": (-34, 15),
-            "sc_65536": (-40, 14),
-            "effort_fast": (8, -8),
-            "effort_fast_tilek": (14, 15),
-            "effort_best": (-28, -16),
-            "loo_no_slicek": (10, 7),
-            "alt_q8": (-46, -15),
-            "alt_freerun_kalman": (-106, 6),
+            "ladder_3_sparse": (-74, -3),
+            "ladder_4_corrsc": (8, -4),
+            "ladder_5_slicek": (-58, 4),
+            "ladder_6_rice": (10, -10),
+            "ladder_7_signmag": (-62, 15),
+            "sc_4096": (10, 6),
+            "sc_8192": (-36, -15),
+            "sc_32768": (-36, -15),
+            "sc_65536": (-42, -13),
+            "effort_fast": (10, -3),
+            "effort_best": (8, 9),
+            "alt_q8": (-68, -14),
+            "alt_freerun_kalman": (-108, 6),
             "alt_kalman_ma1": (8, -3),
         },
         "dec_geo": {
-            "ladder_0_min": (-32, 9),
-            "ladder_1_order": (9, -5),
-            "ladder_2_dec": (-68, -4),
-            "ladder_3_sparse": (8, -8),
-            "ladder_4_corrsc": (8, -6),
-            "ladder_5_slicek": (-62, -12),
-            "ladder_6_rice": (-42, -25),
-            "ladder_7_tilek": (-58, 15),
-            "sc_4096": (-8, 12),
-            "sc_8192": (-16, -17),
-            "sc_32768": (-18, 15),
-            "sc_65536": (-36, 10),
-            "effort_fast": (-82, -20),
-            "effort_fast_tilek": (-64, -19),
-            "effort_best": (10, 14),
-            "loo_no_slicek": (-98, 9),
-            "alt_q8": (-36, 9),
-            "alt_freerun_kalman": (-26, -16),
-            "alt_kalman_ma1": (-10, 10),
+            "ladder_0_min": (-56, 7),
+            "ladder_1_order": (-58, -10),
+            "ladder_2_dec": (-66, -4),
+            "ladder_3_sparse": (8, -6),
+            "ladder_4_corrsc": (-68, -6),
+            "ladder_5_slicek": (-58, 8),
+            "ladder_6_rice": (10, -13),
+            "ladder_7_signmag": (-38, 18),
+            "sc_4096": (12, 11),
+            "sc_8192": (12, -13),
+            "sc_32768": (-18, -16),
+            "sc_65536": (-56, 8),
+            "effort_fast": (12, -1),
+            "effort_best": (-72, 7),
+            "alt_q8": (8, -11),
+            "alt_freerun_kalman": (8, 3),
+            "alt_kalman_ma1": (8, 8),
         },
     }
 
     panels = [
-        (axes[0, 0], "enc_mb_s", "weighted_ratio", "enc_wgt", "Encode Speed (MB/s)", "Weighted Compression Ratio (x)", "Encode Speed vs. Weighted Ratio"),
-        (axes[0, 1], "dec_mb_s", "weighted_ratio", "dec_wgt", "Decode Speed (MB/s)", "Weighted Compression Ratio (x)", "Decode Speed vs. Weighted Ratio"),
-        (axes[1, 0], "enc_mb_s", "geomean_ratio", "enc_geo", "Encode Speed (MB/s)", "Geomean Compression Ratio (x)", "Encode Speed vs. Geomean Ratio"),
-        (axes[1, 1], "dec_mb_s", "geomean_ratio", "dec_geo", "Decode Speed (MB/s)", "Geomean Compression Ratio (x)", "Decode Speed vs. Geomean Ratio"),
+        (axes[0, 0], "enc_mb_s", "weighted_ratio", "enc_wgt", "Encode Speed (MB/s, 1T)", "Weighted Compression Ratio (x)", "Encode Speed vs. Weighted Ratio"),
+        (axes[0, 1], "dec_mb_s", "weighted_ratio", "dec_wgt", "Decode Speed (MB/s, 1T)", "Weighted Compression Ratio (x)", "Decode Speed vs. Weighted Ratio"),
+        (axes[1, 0], "enc_mb_s", "geomean_ratio", "enc_geo", "Encode Speed (MB/s, 1T)", "Geomean Compression Ratio (x)", "Encode Speed vs. Geomean Ratio"),
+        (axes[1, 1], "dec_mb_s", "geomean_ratio", "dec_geo", "Decode Speed (MB/s, 1T)", "Geomean Compression Ratio (x)", "Decode Speed vs. Geomean Ratio"),
     ]
 
     for ax, xk, yk, okey, xlabel, ylabel, title in panels:
@@ -278,7 +275,7 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
             )
         for pid, lbl in ladder_ids:
             x, y = pts[pid][xk], pts[pid][yk]
-            is_def = pid == "ladder_7_tilek"
+            is_def = pid == "ladder_7_signmag"
             ax.scatter(
                 x, y,
                 c="#047857" if is_def else "#2563eb",
@@ -303,7 +300,7 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         sy = [pts[pid][yk] for pid, _ in sc_ids]
         ax.plot(sx, sy, color="#0d9488", linestyle="--", linewidth=1.3, alpha=0.75, zorder=2, label="Sub-chunk size sweep (4k..64k)")
         for pid, lbl in sc_ids:
-            if pid == "ladder_7_tilek":
+            if pid == "ladder_7_signmag":
                 continue
             x, y = pts[pid][xk], pts[pid][yk]
             ax.scatter(x, y, c="#0d9488", marker="s", s=50, zorder=5, edgecolors="white", linewidths=0.7)
@@ -315,31 +312,17 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
                 else None,
             )
 
-        # 3. Effort presets & TileK-only point.
+        # 3. Effort presets.
         for idx, (pid, lbl) in enumerate(effort_ids):
-            x, y = pts[pid][xk], pts[pid][yk]
+            x, y = pts[pid][xk] , pts[pid][yk]
             ax.scatter(
                 x, y, c="#d97706", marker="D", s=65, zorder=5, edgecolors="white", linewidths=0.7,
-                label="Effort presets (Fast / Best)" if idx == 0 else None,
+                label="Effort presets (Fast / Best, 1T)" if idx == 0 else None,
             )
             dx, dy = off[pid]
             ax.annotate(
                 lbl, (x, y), xytext=(dx, dy), textcoords="offset points", fontsize=7.7, color="#92400e",
                 arrowprops=dict(arrowstyle="-", color="#fcd34d", lw=0.6, shrinkA=0, shrinkB=4)
-                if (abs(dx) > 16 or abs(dy) > 12)
-                else None,
-            )
-
-        for idx, (pid, lbl) in enumerate(loo_extra):
-            x, y = pts[pid][xk], pts[pid][yk]
-            ax.scatter(
-                x, y, c="#7c3aed", marker="^", s=75, zorder=5, edgecolors="white", linewidths=0.7,
-                label="TileK(64) without SliceK" if idx == 0 else None,
-            )
-            dx, dy = off[pid]
-            ax.annotate(
-                lbl, (x, y), xytext=(dx, dy), textcoords="offset points", fontsize=7.7, color="#5b21b6",
-                arrowprops=dict(arrowstyle="-", color="#c4b5fd", lw=0.6, shrinkA=0, shrinkB=4)
                 if (abs(dx) > 16 or abs(dy) > 12)
                 else None,
             )
@@ -362,11 +345,10 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         ax.set_title(title, fontsize=11, fontweight="bold", pad=8)
         ax.set_xlabel(xlabel, fontsize=9.5)
         ax.set_ylabel(ylabel, fontsize=9.5)
-        # Add generous top & horizontal headroom so top-frontier labels never clip or crowd.
         ymin, ymax = ax.get_ylim()
-        ax.set_ylim(ymin - 0.03 * (ymax - ymin), ymax + 0.13 * (ymax - ymin))
+        ax.set_ylim(ymin - 0.04 * (ymax - ymin), ymax + 0.14 * (ymax - ymin))
         xmin, xmax = ax.get_xlim()
-        ax.set_xlim(xmin - 0.03 * (xmax - xmin), xmax + 0.08 * (xmax - xmin))
+        ax.set_xlim(xmin - 0.05 * (xmax - xmin), xmax + 0.14 * (xmax - xmin))
         ax.legend(loc="lower left", fontsize=7.9, frameon=True, framealpha=0.90)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])
@@ -378,40 +360,36 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
 
 def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
     """Plot 3: Leave-One-Out marginal impact of each feature on bytes saved, encode speed, and decode speed."""
-    base = pts["ladder_7_tilek"]
+    base = pts["ladder_7_signmag"]
+    n_ds = base["n_datasets"]
+    raw_mb = base["raw_bytes"] / 1e6
 
-    # Each entry: (label, bytes_saved_wgt_pct, bytes_saved_geo_pct, enc_speed_delta_pct, dec_speed_delta_pct)
-    # For LOO features: turning feature ON moves from `loo` -> `base`.
     rows = []
     loo_specs = [
         ("DecimalScale float", "loo_no_dec"),
         ("Auto axis order\n(vs C-order)", "loo_no_order"),
+        ("SignSplitCenteredMag\n(zero-crossing floats)", "loo_no_signmag"),
+        ("SliceK (First/Last)", "loo_no_slicek"),
         ("Rice(k)+Esc16 hybrid\n(vs Subexp only)", "loo_no_rice"),
         ("SparseZero + DomBg", "loo_no_sparse"),
         ("Corr-aware sub-chunk", "loo_no_corrsc"),
-        ("TileK(64) sub-tiles", "loo_no_tilek"),
-        ("SliceK (First/Last)", "loo_no_slicek"),
     ]
     for label, loo_id in loo_specs:
         loo = pts[loo_id]
-        # Positive = feature saves bytes!
         wgt_saved = (1.0 - base["enc_bytes"] / loo["enc_bytes"]) * 100.0
         geo_saved = (1.0 - loo["geomean_ratio"] / base["geomean_ratio"]) * 100.0
         enc_delta = (base["enc_mb_s"] / loo["enc_mb_s"] - 1.0) * 100.0
         dec_delta = (base["dec_mb_s"] / loo["dec_mb_s"] - 1.0) * 100.0
         rows.append((label, wgt_saved, geo_saved, enc_delta, dec_delta))
 
-    # Also add rejected Kalman MA1 (measured relative to LPCodec0 baseline `ladder_5_slicek` equivalent or LPCodec0 Q4).
-    # Note: compare alt_kalman_ma1 vs alt_freerun_kalman/LPCodec0 baseline via ratio relative to ladder_5_slicek.
-    lpcodec0_q4 = pts["alt_q8"]  # Q8 was 2.211x vs Q4 2.212x; better: compare MA1 against LPCodec0 SliceK (2.212x)!
     ma1 = pts["alt_kalman_ma1"]
-    l5 = pts["ladder_5_slicek"]
+    q8 = pts["alt_q8"]
     rows.append((
-        "Kalman MA1 (Q4)\n[rejected vs Subexp]",
-        (1.0 - ma1["enc_bytes"] / l5["enc_bytes"]) * 100.0,
-        (1.0 - l5["geomean_ratio"] / ma1["geomean_ratio"]) * 100.0,
-        (ma1["enc_mb_s"] / l5["enc_mb_s"] - 1.0) * 100.0,
-        (ma1["dec_mb_s"] / l5["dec_mb_s"] - 1.0) * 100.0,
+        "Kalman MA1 (Q4)\n[rejected in LPCodec0]",
+        (1.0 - ma1["enc_bytes"] / q8["enc_bytes"]) * 100.0,
+        (1.0 - q8["geomean_ratio"] / ma1["geomean_ratio"]) * 100.0,
+        (ma1["enc_mb_s"] / q8["enc_mb_s"] - 1.0) * 100.0,
+        (ma1["dec_mb_s"] / q8["dec_mb_s"] - 1.0) * 100.0,
     ))
 
     y = np.arange(len(rows))[::-1]
@@ -421,10 +399,10 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
     enc_d = [r[3] for r in rows]
     dec_d = [r[4] for r in rows]
 
-    fig, axes = plt.subplots(1, 3, figsize=(16, 6.8), dpi=180, sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(16, 7.0), dpi=180, sharey=True)
     fig.suptitle(
-        "Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodecD Default, 30 Datasets, 162.5 MB)",
-        fontsize=13.5,
+        f"Marginal Feature Trade-Offs (Leave-One-Out Impact vs. LPCodec1 Default, {n_ds} Datasets, {raw_mb:.1f} MB, 1T)",
+        fontsize=13.2,
         fontweight="bold",
         y=0.98,
     )
@@ -474,7 +452,7 @@ def plot_feature_tradeoffs(pts: dict[str, dict[str, Any]]) -> Path:
                 color="#065f46" if v >= 0 else "#991b1b")
     ax.set_xlabel("Decode Speed Change (%, right = faster)", fontsize=9.2)
     ax.set_title("3. Decode Speed Impact", fontsize=11, fontweight="bold")
-    ax.set_xlim(min(dec_d) * 1.38, max(dec_d) * 1.38)
+    ax.set_xlim(min(dec_d) * 1.65, max(dec_d) * 1.38)
 
     # Subtle separator line above rejected Kalman row.
     for a in axes:

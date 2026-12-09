@@ -911,7 +911,7 @@ impl FloatTransformMeta {
         }
     }
 
-    #[cfg_attr(verus_only, verifier::rlimit(25))]
+    #[cfg_attr(verus_only, verifier::rlimit(80))]
     fn write_sign_mag(&self, writer: &mut BitWriter, dtype: Dtype, has_nodata_nan: bool)
         requires
             old(writer).wf(),

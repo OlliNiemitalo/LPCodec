@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 pub use lpcodec::{
     ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS,
-    NodataValue, OrderStrategy, Tolerance, decode_array, derive_chunk_key, derive_subchunk_key,
-    encode_array, gather_partial_decode, parse_chunk_directory_prefix, plan_partial_decode,
-    threefry4x32_12,
+    NodataValue, OrderStrategy, Tolerance, decode_array, decode_array_with_threads,
+    derive_chunk_key, derive_subchunk_key, encode_array, gather_partial_decode,
+    parse_chunk_directory_prefix, plan_partial_decode, threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
@@ -488,10 +488,26 @@ impl CodecTraits for LpcodecCodec {
 impl ArrayCodecTraits for LpcodecCodec {
     fn recommended_concurrency(
         &self,
-        _shape: &[NonZeroU64],
+        shape: &[NonZeroU64],
         _data_type: &DataType,
     ) -> Result<RecommendedConcurrency, CodecError> {
-        Ok(RecommendedConcurrency::new_maximum(1))
+        let est_sc = if let Some(ref sc) = self.config.subchunk_shape
+            && sc.len() == shape.len()
+        {
+            shape
+                .iter()
+                .zip(sc.iter())
+                .fold(1u64, |acc, (d, &t)| {
+                    let td = (t.max(1) as u64).min(d.get());
+                    acc.saturating_mul(d.get().div_ceil(td))
+                })
+                .clamp(1, usize::MAX as u64) as usize
+        } else {
+            let num_elems = shape.num_elements_u64();
+            let target = (self.config.subchunk_target_elems.max(1)) as u64;
+            num_elems.div_ceil(target).clamp(1, usize::MAX as u64) as usize
+        };
+        Ok(RecommendedConcurrency::new_maximum(est_sc))
     }
 }
 
@@ -526,7 +542,7 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         shape: &[NonZeroU64],
         data_type: &DataType,
         fill_value: &FillValue,
-        _options: &CodecOptions,
+        options: &CodecOptions,
     ) -> Result<ArrayBytesRaw<'a>, CodecError> {
         let dtype = zarrs_to_lpcodec_dtype(data_type)?;
         let raw = bytes.into_fixed()?;
@@ -536,7 +552,8 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             .map(|d| usize::try_from(d.get()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
-        let enc_cfg = self.build_encode_config(dtype, usize_shape.len(), fill_value)?;
+        let mut enc_cfg = self.build_encode_config(dtype, usize_shape.len(), fill_value)?;
+        enc_cfg.num_threads = options.concurrent_target().max(1);
         let (encoded, _stats) = encode_array(&le_bytes, dtype, &usize_shape, &enc_cfg)
             .map_err(|e| CodecError::Other(format!("lpcodec encode error: {e}")))?;
         Ok(Cow::Owned(encoded))
@@ -548,12 +565,13 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         shape: &[NonZeroU64],
         data_type: &DataType,
         _fill_value: &FillValue,
-        _options: &CodecOptions,
+        options: &CodecOptions,
     ) -> Result<ArrayBytes<'a>, CodecError> {
         let dtype = zarrs_to_lpcodec_dtype(data_type)?;
         let expected_elems = usize::try_from(shape.num_elements_u64())
             .map_err(|_| CodecError::Other("chunk element count exceeds usize".into()))?;
-        let decoded = decode_array(&bytes, expected_elems)
+        let threads = options.concurrent_target().max(1);
+        let decoded = decode_array_with_threads(&bytes, expected_elems, threads)
             .map_err(|e| CodecError::Other(format!("lpcodec decode error: {e}")))?;
         if decoded.dtype != dtype {
             return Err(CodecError::Other(format!(

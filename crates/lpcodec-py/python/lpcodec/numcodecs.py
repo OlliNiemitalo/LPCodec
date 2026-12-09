@@ -22,6 +22,7 @@ from ._types import (
     validate_dim_order,
     validate_effort,
     validate_exact_special_bits,
+    validate_num_threads,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
 )
@@ -50,6 +51,7 @@ class LPCodec(Codec):
         preserve_zero_in_lossy: bool = True,
         exact_value: Any = None,
         exact_special_bits: int | None = None,
+        num_threads: int = 0,
     ) -> None:
         self.effort = validate_effort(effort)
         self._tolerance = Tolerance.from_dict(tolerance)
@@ -68,6 +70,7 @@ class LPCodec(Codec):
             raise ValueError("Specify at most one of 'exact_value' or 'exact_special_bits'")
         self.exact_value = exact_value
         self.exact_special_bits = validate_exact_special_bits(exact_special_bits)
+        self.num_threads = validate_num_threads(num_threads)
 
     def encode(self, buf: Any) -> bytes:
         if isinstance(buf, np.ndarray):
@@ -101,12 +104,13 @@ class LPCodec(Codec):
             preserve_signed_zero=self.preserve_signed_zero,
             preserve_zero_in_lossy=self.preserve_zero_in_lossy,
             exact_special_bits=spec_bits,
+            num_threads=self.num_threads,
         )
         return encoded
 
     def decode(self, buf: Any, out: Any = None) -> Any:
         raw_encoded = ensure_bytes(buf)
-        lp_dtype, shape, raw_le = decode_bytes(raw_encoded)
+        lp_dtype, shape, raw_le = decode_bytes(raw_encoded, num_threads=self.num_threads)
         arr = le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
         if out is not None:
             return ndarray_copy(arr, out)
@@ -134,6 +138,8 @@ class LPCodec(Codec):
             cfg["exact_value"] = self.exact_value
         if self.exact_special_bits is not None:
             cfg["exact_special_bits"] = self.exact_special_bits
+        if self.num_threads != 0:
+            cfg["num_threads"] = self.num_threads
         return cfg
 
     @classmethod

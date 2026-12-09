@@ -20,9 +20,9 @@
 //!      `AllocationFailed`, and zero `external` or unauthorized `cfg(...)` / `not(verus_only)`
 //!      attributes (including `#[cfg_attr(verus_only, verifier::external)]` and `#[verifier(external)]`).
 //!    - `external_type_specification` restricted strictly to `ExTolerance` and `ExDitherMode`, and
-//!      `external_body` restricted to the 10 postcondition-free (`!ensures && !returns`) encoder
-//!      heuristic hints plus `f64_to_bits_exec` and `f64_from_bits_exec` with their exact signatures,
-//!      contracts, and 1-expression bodies pinned.
+//!      `external_body` restricted to the 11 postcondition-free (`!ensures && !returns`) encoder
+//!      heuristic / thread-count hints plus `f64_to_bits_exec`, `f64_from_bits_exec`, and safe-Rust
+//!      `par::run` (`std::thread::scope`) with their exact signatures, contracts, and bodies pinned.
 //!    - Zero `pub mod` in `lib.rs`, unattributed `pub(crate) mod theorem_audit;`, **100% of `pub fn`
 //!      and `pub const fn` items across all files in `src/` strictly inside `verus! { ... }`**, zero
 //!      `requires` on any public API function/method, and all 10 independent `audit_*` sentinels in
@@ -812,6 +812,23 @@ fn audit_single_source_file(
             if normalize_ws(body) != "f64::from_bits(bits)" {
                 return Err("`f64_from_bits_exec` body must remain exact `f64::from_bits(bits)`".into());
             }
+        } else if file_name == "par.rs" && fn_name == "run" {
+            let expected_sig = "run<T: Send, F: Fn(usize) -> T + Sync>( n: usize, threads: usize, f: &F, ) -> (out: Vec<Option<T>>) requires forall|i: usize| i < n ==> #[trigger] f.requires((i,)), ensures out@.len() == n, forall|i: int| 0 <= i < n ==> match #[trigger] out@[i] { Some(v) => f.ensures((i as usize,), v), None => true, },";
+            let expected_body = "if n == 0 { return Vec::new(); } let nw = threads.min(n); if nw <= 1 { let mut out = Vec::with_capacity(n); let mut i = 0; while i < n { out.push(Some(f(i))); i += 1; } return out; } let mut out: Vec<Option<T>> = Vec::with_capacity(n); let mut zi = 0usize; while zi < n { out.push(None); zi += 1; } let next = std::sync::atomic::AtomicUsize::new(0); let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| { let mut handles = Vec::with_capacity(nw); let mut wi = 0usize; while wi < nw { let next_ref = &next; if let Ok(h) = std::thread::Builder::new().spawn_scoped(s, move || { let mut local = Vec::new(); loop { if next_ref.load(std::sync::atomic::Ordering::Relaxed) >= n { break; } let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if i >= n { break; } local.push((i, f(i))); } local }) { handles.push(h); } wi += 1; } let mut collected = Vec::with_capacity(handles.len()); let mut iter = handles.into_iter(); while let Some(h) = iter.next() { if let Ok(local) = h.join() { collected.push(local); } } collected }); let mut p_iter = parts.into_iter(); while let Some(part) = p_iter.next() { let mut item_iter = part.into_iter(); while let Some((i, val)) = item_iter.next() { if i < n { out[i] = Some(val); } } } out";
+            if normalize_ws(sig_and_head) != normalize_ws(expected_sig) {
+                return Err(format!(
+                    "`par::run` signature or trusted `requires`/`ensures` contract changed!\nGot:      {}\nExpected: {}",
+                    normalize_ws(sig_and_head),
+                    normalize_ws(expected_sig),
+                ));
+            }
+            if normalize_ws(body) != normalize_ws(expected_body) {
+                return Err(format!(
+                    "`par::run` safe-Rust body changed!\nGot:      {}\nExpected: {}",
+                    normalize_ws(body),
+                    normalize_ws(expected_body),
+                ));
+            }
         } else if contains_ident(sig_and_head, "ensures") || contains_ident(sig_and_head, "returns")
         {
             return Err(format!(
@@ -925,6 +942,8 @@ fn tcb_and_verification_loophole_audit() {
         ("lp_encode.rs", "choose_order_plan_hint"),
         ("lp_encode.rs", "float_abs_decimal_hint"),
         ("dither.rs", "auto_dither_key_hint"),
+        ("par.rs", "effective_threads"),
+        ("par.rs", "run"),
     ]
     .into_iter()
     .collect();
@@ -1056,6 +1075,7 @@ fn tcb_and_verification_loophole_audit() {
             );
             for dec_fn in [
                 "decode_array",
+                "decode_array_with_threads",
                 "parse_chunk_directory",
                 "parse_chunk_directory_prefix",
                 "decode_one_subchunk",

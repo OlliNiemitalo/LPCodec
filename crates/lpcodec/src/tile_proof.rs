@@ -9,10 +9,11 @@ use crate::error::LpcodecError;
 use crate::framing_proof::{lemma_le_bytes_frame, lemma_tile_coord_disjoint, lemma_tile_coord_partition};
 #[cfg(verus_only)]
 use crate::order::{
-    coord_at, dot_from, lemma_dot_from_add, lemma_dot_from_term_le, lemma_dot_from_update,
-    lemma_dot_from_zeros, lemma_mixed_radix_decode, lemma_mixed_radix_reconstruct,
-    lemma_odometer_next, lemma_odometer_tail_max, lemma_shape_prod_eq_suffix_prod,
-    lemma_suffix_prod_mono_pointwise, lemma_suffix_prod_pos, shape_suffix_prod,
+    coord_at, dot_from, lemma_coord_at_row_col, lemma_dot_from_add, lemma_dot_from_term_le,
+    lemma_dot_from_update, lemma_dot_from_zeros, lemma_mixed_radix_decode,
+    lemma_mixed_radix_reconstruct, lemma_odometer_next, lemma_odometer_next_row,
+    lemma_odometer_tail_max, lemma_shape_prod_eq_suffix_prod, lemma_suffix_prod_mono_pointwise,
+    lemma_suffix_prod_pos, shape_suffix_prod,
 };
 use vstd::prelude::*;
 
@@ -588,6 +589,668 @@ fn step_tile_odometer(
     Ok(())
 }
 
+/// Advance mixed-radix `coord` and `cur_off` by one full innermost row (`sc_shape[ndim - 1]`),
+/// leaving `coord[ndim - 1] == 0` permanently and running the odometer ONLY on outer axes `0..ndim-1`.
+fn step_tile_odometer_outer(
+    coord: &mut Vec<usize>,
+    cur_off: &mut usize,
+    full_shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    sc_shape: &[usize],
+    total_elems: usize,
+    Ghost(r): Ghost<nat>,
+    Ghost(n): Ghost<nat>,
+    Ghost(base_off): Ghost<nat>,
+) -> (res: Result<(), LpcodecError>)
+    requires
+        full_shape@.len() >= 2,
+        old(coord)@.len() == full_shape@.len(),
+        old(coord)@[full_shape@.len() - 1] == 0usize,
+        full_strides@.len() == full_shape@.len(),
+        origin@.len() == full_shape@.len(),
+        sc_shape@.len() == full_shape@.len(),
+        sc_shape@[full_shape@.len() - 1] >= 1,
+        (r + 1) * (sc_shape@[full_shape@.len() - 1] as nat) < n,
+        base_off == dot_from(
+            Seq::new(origin@.len(), |i: int| origin@[i] as nat),
+            Seq::new(full_strides@.len(), |i: int| full_strides@[i] as nat),
+            0,
+        ),
+        *old(cur_off) as nat == base_off + dot_from(
+            Seq::new(old(coord)@.len(), |i: int| old(coord)@[i] as nat),
+            Seq::new(full_strides@.len(), |i: int| full_strides@[i] as nat),
+            0,
+        ),
+        (tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+            && n == shape_suffix_prod(sc_shape@, 0)) ==> (
+            forall|i: int| 0 <= i < full_shape@.len() ==> old(coord)@[i] < sc_shape@[i]
+                && old(coord)@[i] as nat == coord_at(r * (sc_shape@[full_shape@.len() - 1] as nat), sc_shape@, i)
+        ),
+    ensures
+        final(coord)@.len() == full_shape@.len(),
+        final(coord)@[full_shape@.len() - 1] == 0usize,
+        (tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+            && n == shape_suffix_prod(sc_shape@, 0)) ==> res.is_ok(),
+        match res {
+            Ok(()) => {
+                *final(cur_off) as nat == base_off + dot_from(
+                    Seq::new(final(coord)@.len(), |i: int| final(coord)@[i] as nat),
+                    Seq::new(full_strides@.len(), |i: int| full_strides@[i] as nat),
+                    0,
+                )
+                && ((tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+                    && n == shape_suffix_prod(sc_shape@, 0)) ==>
+                    forall|i: int| 0 <= i < full_shape@.len() ==> final(coord)@[i] < sc_shape@[i]
+                        && final(coord)@[i] as nat == coord_at((r + 1) * (sc_shape@[full_shape@.len() - 1] as nat), sc_shape@, i))
+            }
+            Err(_) => true,
+        },
+{
+    let ndim = full_shape.len();
+    let ghost last: nat = sc_shape@[ndim - 1] as nat;
+    let ghost row_base: nat = r * last;
+    let ghost next_base: nat = (r + 1) * last;
+    let ghost tv = tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+        && n == shape_suffix_prod(sc_shape@, 0);
+    let ghost strides_nat = Seq::new(ndim as nat, |i: int| full_strides@[i] as nat);
+    let ghost origin_nat = Seq::new(ndim as nat, |i: int| origin@[i] as nat);
+    let ghost orig_coord = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+    proof { reveal(tile_valid_spec); }
+
+    let mut dd: usize = ndim - 1;
+    let mut broke = false;
+    while dd > 0 && !broke
+        invariant
+            0 <= dd <= ndim - 1,
+            ndim >= 2,
+            ndim == full_shape@.len(),
+            origin@.len() == ndim,
+            coord@.len() == ndim,
+            coord@[ndim - 1] == 0usize,
+            orig_coord.len() == ndim,
+            orig_coord[ndim - 1] == 0nat,
+            full_strides@.len() == ndim,
+            sc_shape@.len() == ndim,
+            last == sc_shape@[ndim - 1] as nat,
+            last >= 1,
+            row_base == r * last,
+            next_base == (r + 1) * last,
+            next_base < n,
+            strides_nat =~= Seq::new(ndim as nat, |i: int| full_strides@[i] as nat),
+            origin_nat =~= Seq::new(ndim as nat, |i: int| origin@[i] as nat),
+            base_off == dot_from(origin_nat, strides_nat, 0),
+            *cur_off as nat == base_off + dot_from(Seq::new(ndim as nat, |i: int| coord@[i] as nat), strides_nat, 0),
+            tv == (tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+                && n == shape_suffix_prod(sc_shape@, 0)),
+            tv ==> (
+                n == shape_suffix_prod(sc_shape@, 0)
+                && total_elems as nat == shape_suffix_prod(full_shape@, 0)
+                && (forall|d: int| #![trigger full_strides@[d]] #![trigger shape_suffix_prod(full_shape@, d + 1)]
+                    0 <= d < ndim ==> full_strides@[d] as nat == shape_suffix_prod(full_shape@, d + 1))
+                && (forall|d: int| #![trigger sc_shape@[d]] #![trigger origin@[d]] #![trigger full_shape@[d]]
+                    0 <= d < ndim ==> sc_shape@[d] >= 1 && (origin@[d] as nat) + (sc_shape@[d] as nat) <= (full_shape@[d] as nat))
+                && (forall|i: int| 0 <= i < ndim ==> orig_coord[i] < sc_shape@[i] && orig_coord[i] == coord_at(row_base, sc_shape@, i))
+            ),
+            !broke ==> (
+                (forall|i: int| 0 <= i < dd ==> coord@[i] as nat == orig_coord[i])
+                && (forall|i: int| dd <= i < ndim ==> coord@[i] == 0usize)
+                && (tv ==> forall|i: int| dd <= i < ndim - 1 ==> orig_coord[i] == sc_shape@[i] - 1)
+            ),
+            broke ==> (tv ==> (
+                forall|i: int| 0 <= i < ndim ==> coord@[i] < sc_shape@[i] && coord@[i] as nat == coord_at(next_base, sc_shape@, i)
+            )),
+        decreases dd,
+    {
+        dd -= 1;
+        if sc_shape[dd] > 0 && coord[dd] < sc_shape[dd] - 1 {
+            let old_c = coord[dd];
+            let step = full_strides[dd];
+            let ghost c_before = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+            if *cur_off > usize::MAX - step {
+                proof {
+                    if tv {
+                        let c_after = c_before.update(dd as int, (old_c + 1) as nat);
+                        lemma_dot_from_update(c_before, strides_nat, 0, dd as int, (old_c + 1) as nat);
+                        assert(((old_c + 1) as nat) * strides_nat[dd as int]
+                            == (old_c as nat) * strides_nat[dd as int] + strides_nat[dd as int]) by (nonlinear_arith);
+                        lemma_odometer_next_row(orig_coord, sc_shape@, strides_nat, r, dd as int);
+                        let expected_c = Seq::new(ndim as nat, |d: int|
+                            if d < dd as int { orig_coord[d] } else if d == dd as int { orig_coord[dd as int] + 1 } else { 0nat });
+                        assert(c_after =~= expected_c);
+                        assert forall|i: int| 0 <= i < ndim implies c_after[i] == coord_at(next_base, sc_shape@, i) by {
+                            assert(c_after[i] == expected_c[i]);
+                        };
+                        lemma_dot_from_add(origin_nat, c_after, strides_nat, 0);
+                        assert(Seq::new(ndim as nat, |i: int| origin_nat[i] + c_after[i])
+                            =~= tile_global_coord(origin@, sc_shape@, next_base));
+                        assert(strides_nat =~= Seq::new(ndim as nat, |i: int| shape_suffix_prod(full_shape@, i + 1)));
+                        assert((*cur_off as nat) + (step as nat) == tile_global_idx(full_shape@, origin@, sc_shape@, next_base));
+                        lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, next_base);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidHeader("tile step overflow"));
+            }
+            coord.set(dd, old_c + 1);
+            *cur_off += step;
+            broke = true;
+            proof {
+                let c_after = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                assert(c_after =~= c_before.update(dd as int, (old_c + 1) as nat));
+                lemma_dot_from_update(c_before, strides_nat, 0, dd as int, (old_c + 1) as nat);
+                assert(((old_c + 1) as nat) * strides_nat[dd as int]
+                    == (old_c as nat) * strides_nat[dd as int] + strides_nat[dd as int]) by (nonlinear_arith);
+                if tv {
+                    lemma_odometer_next_row(orig_coord, sc_shape@, strides_nat, r, dd as int);
+                    let expected_c = Seq::new(ndim as nat, |d: int|
+                        if d < dd as int { orig_coord[d] } else if d == dd as int { orig_coord[dd as int] + 1 } else { 0nat });
+                    assert(c_after =~= expected_c);
+                    assert forall|i: int| 0 <= i < ndim implies coord@[i] < sc_shape@[i] && coord@[i] as nat == coord_at(next_base, sc_shape@, i) by {
+                        assert(coord@[i] as nat == expected_c[i]);
+                    };
+                }
+            }
+        } else {
+            let old_c = coord[dd];
+            let step = full_strides[dd];
+            let ghost c_before = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+            let back = if old_c == 0 || step == 0 {
+                0usize
+            } else if old_c > usize::MAX / step {
+                proof {
+                    lemma_dot_from_term_le(c_before, strides_nat, 0, dd as int);
+                    assert((old_c as nat) * (step as nat) > usize::MAX as nat) by (nonlinear_arith)
+                        requires step > 0, old_c > usize::MAX / step;
+                    assert(false);
+                }
+                return Err(LpcodecError::InvalidHeader("tile rollback overflow"));
+            } else {
+                proof {
+                    assert(old_c * step <= usize::MAX) by (nonlinear_arith)
+                        requires step > 0, old_c <= usize::MAX / step;
+                }
+                old_c * step
+            };
+            if back > *cur_off {
+                proof {
+                    lemma_dot_from_term_le(c_before, strides_nat, 0, dd as int);
+                    assert(back as nat == (old_c as nat) * (step as nat)) by (nonlinear_arith)
+                        requires (old_c == 0 || step == 0) ==> back == 0,
+                                 (old_c > 0 && step > 0) ==> back == old_c * step;
+                    assert(false);
+                }
+                return Err(LpcodecError::InvalidHeader("tile offset underflow"));
+            }
+            *cur_off -= back;
+            coord.set(dd, 0);
+            proof {
+                let c_after = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                assert(c_after =~= c_before.update(dd as int, 0nat));
+                lemma_dot_from_update(c_before, strides_nat, 0, dd as int, 0nat);
+                assert(back as nat == (old_c as nat) * strides_nat[dd as int]) by (nonlinear_arith)
+                    requires (old_c == 0 || step == 0) ==> back == 0,
+                             (old_c > 0 && step > 0) ==> back == old_c * step,
+                             strides_nat[dd as int] == step as nat;
+            }
+        }
+    }
+    proof {
+        if !broke && tv {
+            let end_idx = (row_base + last - 1) as nat;
+            assert(end_idx + 1 == next_base) by (nonlinear_arith)
+                requires row_base == r * last, next_base == (r + 1) * last, last >= 1, end_idx == (row_base + last - 1) as nat;
+            let end_coord = orig_coord.update(ndim - 1, (last - 1) as nat);
+            lemma_coord_at_row_col(sc_shape@, strides_nat, r, (last - 1) as nat);
+            assert(end_coord =~= Seq::new(ndim as nat, |i: int| coord_at(end_idx, sc_shape@, i)));
+            lemma_odometer_tail_max(end_coord, sc_shape@, 0);
+            lemma_mixed_radix_reconstruct(end_idx, sc_shape@, 0);
+            vstd::arithmetic::div_mod::lemma_small_mod(end_idx, n);
+            assert(false);
+        }
+    }
+    Ok(())
+}
+
+/// Dtype-specialized contiguous row reader: eliminates per-element `match dtype` and odometer overhead.
+fn read_contiguous_row(
+    data: &[u8],
+    dtype: Dtype,
+    start_elem: usize,
+    count: usize,
+    out: &mut Vec<u64>,
+)
+    requires
+        ((start_elem as nat) + (count as nat)) * (dtype.byte_width_spec() as nat) <= data@.len(),
+    ensures
+        final(out)@.len() == old(out)@.len() + count,
+        forall|k: int| 0 <= k < old(out)@.len() ==> final(out)@[k] == old(out)@[k],
+        forall|j: int| 0 <= j < count ==> (
+            #[trigger] final(out)@[old(out)@.len() + j]
+                == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + j) * (dtype.byte_width_spec() as int))
+            && (final(out)@[old(out)@.len() + j] & dtype.width_mask_spec()) == final(out)@[old(out)@.len() + j]
+        ),
+{
+    let dlen = data.len();
+    let ghost bw = dtype.byte_width_spec();
+    let ghost old_len = out@.len();
+    match dtype {
+        Dtype::I8 | Dtype::U8 => {
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I8 | Dtype::U8),
+                    bw == 1,
+                    dlen == data@.len(),
+                    start_elem + count <= dlen,
+                    out@.len() == old_len + j,
+                    forall|k: int| 0 <= k < old_len ==> out@[k] == old(out)@[k],
+                    forall|q: int| 0 <= q < j ==> (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, start_elem as int + q)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ),
+                decreases count - j,
+            {
+                let v = data[start_elem + j] as u64;
+                let ghost pre = out@;
+                out.push(v);
+                proof {
+                    assert((v & 0xFFu64) == v) by (bit_vector) requires v < 256u64;
+                    assert(dtype.width_mask_spec() == 0xFFu64);
+                    assert forall|q: int| 0 <= q < j + 1 implies (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, start_elem as int + q)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ) by {
+                        if q < j {
+                            assert(out@[old_len + q] == pre[old_len + q]);
+                        }
+                    };
+                }
+                j += 1;
+            }
+        }
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => {
+            let mut off: usize = start_elem * 2;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16),
+                    bw == 2,
+                    dlen == data@.len(),
+                    ((start_elem as nat) + (count as nat)) * 2 <= dlen,
+                    off == (start_elem + j) * 2,
+                    out@.len() == old_len + j,
+                    forall|k: int| 0 <= k < old_len ==> out@[k] == old(out)@[k],
+                    forall|q: int| 0 <= q < j ==> (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 2)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ),
+                decreases count - j,
+            {
+                let b0 = data[off] as u64;
+                let b1 = data[off + 1] as u64;
+                let v = b0 | (b1 << 8);
+                let ghost pre = out@;
+                out.push(v);
+                proof {
+                    assert((v & 0xFFFFu64) == v) by (bit_vector)
+                        requires b0 < 256u64, b1 < 256u64, v == (b0 | (b1 << 8u64));
+                    assert(dtype.width_mask_spec() == 0xFFFFu64);
+                    assert forall|q: int| 0 <= q < j + 1 implies (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 2)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ) by {
+                        if q < j {
+                            assert(out@[old_len + q] == pre[old_len + q]);
+                        }
+                    };
+                }
+                off += 2;
+                j += 1;
+            }
+        }
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => {
+            let mut off: usize = start_elem * 4;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I32 | Dtype::U32 | Dtype::F32),
+                    bw == 4,
+                    dlen == data@.len(),
+                    ((start_elem as nat) + (count as nat)) * 4 <= dlen,
+                    off == (start_elem + j) * 4,
+                    out@.len() == old_len + j,
+                    forall|k: int| 0 <= k < old_len ==> out@[k] == old(out)@[k],
+                    forall|q: int| 0 <= q < j ==> (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 4)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ),
+                decreases count - j,
+            {
+                let b0 = data[off] as u64;
+                let b1 = data[off + 1] as u64;
+                let b2 = data[off + 2] as u64;
+                let b3 = data[off + 3] as u64;
+                let v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                let ghost pre = out@;
+                out.push(v);
+                proof {
+                    assert((v & 0xFFFF_FFFFu64) == v) by (bit_vector)
+                        requires b0 < 256u64, b1 < 256u64, b2 < 256u64, b3 < 256u64,
+                                 v == (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64));
+                    assert(dtype.width_mask_spec() == 0xFFFF_FFFFu64);
+                    assert forall|q: int| 0 <= q < j + 1 implies (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 4)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ) by {
+                        if q < j {
+                            assert(out@[old_len + q] == pre[old_len + q]);
+                        }
+                    };
+                }
+                off += 4;
+                j += 1;
+            }
+        }
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => {
+            let mut off: usize = start_elem * 8;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I64 | Dtype::U64 | Dtype::F64),
+                    bw == 8,
+                    dlen == data@.len(),
+                    ((start_elem as nat) + (count as nat)) * 8 <= dlen,
+                    off == (start_elem + j) * 8,
+                    out@.len() == old_len + j,
+                    forall|k: int| 0 <= k < old_len ==> out@[k] == old(out)@[k],
+                    forall|q: int| 0 <= q < j ==> (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 8)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ),
+                decreases count - j,
+            {
+                let b0 = data[off] as u64;
+                let b1 = data[off + 1] as u64;
+                let b2 = data[off + 2] as u64;
+                let b3 = data[off + 3] as u64;
+                let b4 = data[off + 4] as u64;
+                let b5 = data[off + 5] as u64;
+                let b6 = data[off + 6] as u64;
+                let b7 = data[off + 7] as u64;
+                let v = b0
+                    | (b1 << 8)
+                    | (b2 << 16)
+                    | (b3 << 24)
+                    | (b4 << 32)
+                    | (b5 << 40)
+                    | (b6 << 48)
+                    | (b7 << 56);
+                let ghost pre = out@;
+                out.push(v);
+                proof {
+                    assert((v & 0xFFFF_FFFF_FFFF_FFFFu64) == v) by (bit_vector);
+                    assert(dtype.width_mask_spec() == 0xFFFF_FFFF_FFFF_FFFFu64);
+                    assert forall|q: int| 0 <= q < j + 1 implies (
+                        #[trigger] out@[old_len + q] == le_bytes_to_u64_spec(data@, dtype, (start_elem as int + q) * 8)
+                        && (out@[old_len + q] & dtype.width_mask_spec()) == out@[old_len + q]
+                    ) by {
+                        if q < j {
+                            assert(out@[old_len + q] == pre[old_len + q]);
+                        }
+                    };
+                }
+                off += 8;
+                j += 1;
+            }
+        }
+    }
+}
+
+/// Dtype-specialized contiguous row writer: eliminates per-element `match dtype` and odometer overhead.
+fn write_contiguous_row(
+    dst: &mut Vec<u8>,
+    dtype: Dtype,
+    start_elem: usize,
+    raw: &[u64],
+    raw_start: usize,
+    count: usize,
+)
+    requires
+        raw_start + count <= raw@.len(),
+        ((start_elem as nat) + (count as nat)) * (dtype.byte_width_spec() as nat) <= old(dst)@.len(),
+    ensures
+        final(dst)@.len() == old(dst)@.len(),
+        forall|j: int| 0 <= j < count ==>
+            le_bytes_to_u64_spec(final(dst)@, dtype, (start_elem as int + j) * (dtype.byte_width_spec() as int))
+                == (#[trigger] raw@[raw_start as int + j] & dtype.width_mask_spec()),
+        forall|b: int| 0 <= b < old(dst)@.len()
+            && (b < (start_elem as int) * (dtype.byte_width_spec() as int)
+                || b >= ((start_elem + count) as int) * (dtype.byte_width_spec() as int)) ==>
+            final(dst)@[b] == old(dst)@[b],
+{
+    let dst_len_u = dst.len();
+    let raw_len_u = raw.len();
+    let ghost bw = dtype.byte_width_spec();
+    let ghost dst_len = dst@.len();
+    let ghost lo_byte = (start_elem as int) * (bw as int);
+    let ghost hi_byte = ((start_elem + count) as int) * (bw as int);
+    match dtype {
+        Dtype::I8 | Dtype::U8 => {
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I8 | Dtype::U8),
+                    bw == 1,
+                    dst_len == dst_len_u as int,
+                    raw_len_u == raw@.len(),
+                    lo_byte == start_elem as int,
+                    hi_byte == (start_elem + count) as int,
+                    hi_byte <= dst_len_u,
+                    raw_start + count <= raw_len_u,
+                    dst@.len() == dst_len,
+                    forall|q: int| 0 <= q < j ==>
+                        le_bytes_to_u64_spec(dst@, dtype, start_elem as int + q)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec()),
+                    forall|b: int| 0 <= b < dst_len && (b < lo_byte || b >= hi_byte) ==>
+                        dst@[b] == old(dst)@[b],
+                decreases count - j,
+            {
+                let v = raw[raw_start + j];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b0 = v as u8;
+                dst.set(start_elem + j, b0);
+                proof {
+                    assert((b0 as u64) == (v & 0xFFu64)) by (bit_vector) requires b0 == (v as u8);
+                }
+                j += 1;
+            }
+        }
+        Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16 => {
+            let mut off: usize = start_elem * 2;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16),
+                    bw == 2,
+                    dst_len == dst_len_u as int,
+                    raw_len_u == raw@.len(),
+                    lo_byte == (start_elem as int) * 2,
+                    hi_byte == ((start_elem + count) as int) * 2,
+                    hi_byte <= dst_len_u,
+                    off == (start_elem + j) * 2,
+                    raw_start + count <= raw_len_u,
+                    dst@.len() == dst_len,
+                    forall|q: int| 0 <= q < j ==>
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 2)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec()),
+                    forall|b: int| 0 <= b < dst_len && (b < lo_byte || b >= hi_byte) ==>
+                        dst@[b] == old(dst)@[b],
+                decreases count - j,
+            {
+                let v = raw[raw_start + j];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b0 = v as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b1 = (v >> 8) as u8;
+                let ghost pre = dst@;
+                dst.set(off, b0);
+                dst.set(off + 1, b1);
+                proof {
+                    assert(((b0 as u64) | ((b1 as u64) << 8u64)) == (v & 0xFFFFu64)) by (bit_vector)
+                        requires b0 == (v as u8), b1 == ((v >> 8u64) as u8);
+                    assert forall|q: int| 0 <= q < j + 1 implies
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 2)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec())
+                    by {
+                        if q < j {
+                            lemma_le_bytes_frame(pre, dst@, dtype, start_elem as int + q, off as int, (off + 2) as int);
+                        }
+                    };
+                }
+                off += 2;
+                j += 1;
+            }
+        }
+        Dtype::I32 | Dtype::U32 | Dtype::F32 => {
+            let mut off: usize = start_elem * 4;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I32 | Dtype::U32 | Dtype::F32),
+                    bw == 4,
+                    dst_len == dst_len_u as int,
+                    raw_len_u == raw@.len(),
+                    lo_byte == (start_elem as int) * 4,
+                    hi_byte == ((start_elem + count) as int) * 4,
+                    hi_byte <= dst_len_u,
+                    off == (start_elem + j) * 4,
+                    raw_start + count <= raw_len_u,
+                    dst@.len() == dst_len,
+                    forall|q: int| 0 <= q < j ==>
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 4)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec()),
+                    forall|b: int| 0 <= b < dst_len && (b < lo_byte || b >= hi_byte) ==>
+                        dst@[b] == old(dst)@[b],
+                decreases count - j,
+            {
+                let v = raw[raw_start + j];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b0 = v as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b1 = (v >> 8) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b2 = (v >> 16) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b3 = (v >> 24) as u8;
+                let ghost pre = dst@;
+                dst.set(off, b0);
+                dst.set(off + 1, b1);
+                dst.set(off + 2, b2);
+                dst.set(off + 3, b3);
+                proof {
+                    assert(((b0 as u64) | ((b1 as u64) << 8u64) | ((b2 as u64) << 16u64) | ((b3 as u64) << 24u64))
+                        == (v & 0xFFFF_FFFFu64)) by (bit_vector)
+                        requires b0 == (v as u8), b1 == ((v >> 8u64) as u8),
+                                 b2 == ((v >> 16u64) as u8), b3 == ((v >> 24u64) as u8);
+                    assert forall|q: int| 0 <= q < j + 1 implies
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 4)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec())
+                    by {
+                        if q < j {
+                            lemma_le_bytes_frame(pre, dst@, dtype, start_elem as int + q, off as int, (off + 4) as int);
+                        }
+                    };
+                }
+                off += 4;
+                j += 1;
+            }
+        }
+        Dtype::I64 | Dtype::U64 | Dtype::F64 => {
+            let mut off: usize = start_elem * 8;
+            let mut j: usize = 0;
+            while j < count
+                invariant
+                    0 <= j <= count,
+                    matches!(dtype, Dtype::I64 | Dtype::U64 | Dtype::F64),
+                    bw == 8,
+                    dst_len == dst_len_u as int,
+                    raw_len_u == raw@.len(),
+                    lo_byte == (start_elem as int) * 8,
+                    hi_byte == ((start_elem + count) as int) * 8,
+                    hi_byte <= dst_len_u,
+                    off == (start_elem + j) * 8,
+                    raw_start + count <= raw_len_u,
+                    dst@.len() == dst_len,
+                    forall|q: int| 0 <= q < j ==>
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 8)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec()),
+                    forall|b: int| 0 <= b < dst_len && (b < lo_byte || b >= hi_byte) ==>
+                        dst@[b] == old(dst)@[b],
+                decreases count - j,
+            {
+                let v = raw[raw_start + j];
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b0 = v as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b1 = (v >> 8) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b2 = (v >> 16) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b3 = (v >> 24) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b4 = (v >> 32) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b5 = (v >> 40) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b6 = (v >> 48) as u8;
+                #[cfg_attr(verus_only, verifier::truncate)]
+                let b7 = (v >> 56) as u8;
+                let ghost pre = dst@;
+                dst.set(off, b0);
+                dst.set(off + 1, b1);
+                dst.set(off + 2, b2);
+                dst.set(off + 3, b3);
+                dst.set(off + 4, b4);
+                dst.set(off + 5, b5);
+                dst.set(off + 6, b6);
+                dst.set(off + 7, b7);
+                proof {
+                    assert(((b0 as u64)
+                        | ((b1 as u64) << 8u64)
+                        | ((b2 as u64) << 16u64)
+                        | ((b3 as u64) << 24u64)
+                        | ((b4 as u64) << 32u64)
+                        | ((b5 as u64) << 40u64)
+                        | ((b6 as u64) << 48u64)
+                        | ((b7 as u64) << 56u64)) == (v & 0xFFFF_FFFF_FFFF_FFFFu64)) by (bit_vector)
+                        requires b0 == (v as u8), b1 == ((v >> 8u64) as u8),
+                                 b2 == ((v >> 16u64) as u8), b3 == ((v >> 24u64) as u8),
+                                 b4 == ((v >> 32u64) as u8), b5 == ((v >> 40u64) as u8),
+                                 b6 == ((v >> 48u64) as u8), b7 == ((v >> 56u64) as u8);
+                    assert forall|q: int| 0 <= q < j + 1 implies
+                        le_bytes_to_u64_spec(dst@, dtype, (start_elem as int + q) * 8)
+                            == (#[trigger] raw@[raw_start as int + q] & dtype.width_mask_spec())
+                    by {
+                        if q < j {
+                            lemma_le_bytes_frame(pre, dst@, dtype, start_elem as int + q, off as int, (off + 8) as int);
+                        }
+                    };
+                }
+                off += 8;
+                j += 1;
+            }
+        }
+    }
+}
+
 /// Verified panic-free, overflow-free ND sub-chunk extractor (used directly by `encode_array`).
 pub fn extract_subchunk_raw_verified(
     data: &[u8],
@@ -674,6 +1337,168 @@ pub fn extract_subchunk_raw_verified(
     }
 
     let ghost bw = dtype.byte_width_spec();
+    if ndim >= 1 && sc_shape[ndim - 1] >= 2 && full_strides[ndim - 1] == 1 && n % sc_shape[ndim - 1] == 0 {
+        let last = sc_shape[ndim - 1];
+        let row_count = n / last;
+        proof {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int, last as int);
+            assert((row_count as nat) * (last as nat) == n as nat) by (nonlinear_arith)
+                requires n as int == (last as int) * (row_count as int) + ((n as int) % (last as int)),
+                         n % last == 0;
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+                (total_elems as int) * (bw as int), bw as int, total_elems as int, 0,
+            );
+        }
+        let mut r: usize = 0;
+        let mut row_base: usize = 0;
+        while r < row_count
+            invariant
+                0 <= r <= row_count,
+                (row_count as nat) * (last as nat) == n as nat,
+                row_base as nat == (r as nat) * (last as nat),
+                row_base <= n,
+                last >= 2,
+                ndim >= 1,
+                n as nat == shape_prod_spec(sc_shape@, sc_shape@.len() as int),
+                n as nat == shape_suffix_prod(sc_shape@, 0),
+                ndim == full_shape@.len(),
+                origin@.len() == ndim,
+                coord@.len() == ndim,
+                coord@[ndim - 1] == 0usize,
+                full_strides@.len() == ndim,
+                sc_shape@.len() == ndim,
+                last == sc_shape@[ndim - 1],
+                full_strides@[ndim - 1] == 1usize,
+                strides_nat =~= Seq::new(ndim as nat, |i: int| full_strides@[i] as nat),
+                origin_nat =~= Seq::new(ndim as nat, |i: int| origin@[i] as nat),
+                base_off == dot_from(origin_nat, strides_nat, 0),
+                cur_off as nat == base_off + dot_from(Seq::new(ndim as nat, |i: int| coord@[i] as nat), strides_nat, 0),
+                bw == dtype.byte_width_spec(),
+                data@.len() == total_elems * bw,
+                out@.len() == row_base,
+                tv == tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems),
+                forall|j: int| #![trigger out@[j]] 0 <= j < row_base ==>
+                    (out@[j] & dtype.width_mask_spec()) == out@[j],
+                tv ==> (
+                    total_elems as nat == shape_suffix_prod(full_shape@, 0)
+                    && (forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(full_shape@, d + 1))
+                    && (forall|d: int| 0 <= d < ndim ==> #[trigger] sc_shape@[d] >= 1 && (origin@[d] as nat) + (sc_shape@[d] as nat) <= (full_shape@[d] as nat))
+                    && (r < row_count ==> forall|i: int| 0 <= i < ndim ==> coord@[i] < sc_shape@[i] && coord@[i] as nat == coord_at(row_base as nat, sc_shape@, i))
+                    && (forall|j: int| #![trigger out@[j]] 0 <= j < row_base ==>
+                        out@[j] == le_bytes_to_u64_spec(
+                            data@,
+                            dtype,
+                            (tile_global_idx(full_shape@, origin@, sc_shape@, j as nat) as int) * (bw as int),
+                        ))
+                ),
+            decreases row_count - r,
+        {
+            proof {
+                assert(((r + 1) as nat) * (last as nat) == (row_base as nat) + (last as nat)
+                    && (row_base as nat) + (last as nat) <= (n as nat)
+                    && ((r + 1 < row_count) <==> ((row_base as nat) + (last as nat) < (n as nat)))) by (nonlinear_arith)
+                    requires r < row_count, (row_count as nat) * (last as nat) == n as nat,
+                             row_base as nat == (r as nat) * (last as nat), last >= 2;
+            }
+            if cur_off > total_elems || last > total_elems - cur_off {
+                proof {
+                    if tv {
+                        let end_k: nat = (row_base + last - 1) as nat;
+                        lemma_coord_at_row_col(sc_shape@, strides_nat, r as nat, (last - 1) as nat);
+                        let c0 = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                        assert(c0 =~= Seq::new(ndim as nat, |i: int| coord_at(row_base as nat, sc_shape@, i)));
+                        let ce = Seq::new(ndim as nat, |i: int| coord_at(end_k, sc_shape@, i));
+                        assert(strides_nat[ndim - 1] == 1nat && ((last - 1) as nat) * 1nat == (last - 1) as nat);
+                        assert(dot_from(ce, strides_nat, 0) == dot_from(c0, strides_nat, 0) + (last - 1) as nat);
+                        lemma_dot_from_add(origin_nat, ce, strides_nat, 0);
+                        assert(Seq::new(ndim as nat, |i: int| origin_nat[i] + ce[i])
+                            =~= tile_global_coord(origin@, sc_shape@, end_k));
+                        assert(strides_nat =~= Seq::new(ndim as nat, |i: int| shape_suffix_prod(full_shape@, i + 1)));
+                        assert((cur_off as nat) + ((last - 1) as nat) == tile_global_idx(full_shape@, origin@, sc_shape@, end_k));
+                        lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, end_k);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidConfig("extract row out of bounds"));
+            }
+            proof {
+                assert(((cur_off as nat) + (last as nat)) * (bw as nat) <= (total_elems as nat) * (bw as nat)) by (nonlinear_arith)
+                    requires (cur_off as nat) + (last as nat) <= total_elems as nat, bw >= 1;
+            }
+            let ghost pre_out = out@;
+            read_contiguous_row(data, dtype, cur_off, last, &mut out);
+            proof {
+                assert forall|j: int| #![trigger out@[j]] 0 <= j < row_base + last implies
+                    (out@[j] & dtype.width_mask_spec()) == out@[j]
+                by {
+                    if j < row_base {
+                        assert(out@[j] == pre_out[j]);
+                    } else {
+                        let col = j - row_base;
+                        assert(out@[row_base + col] == out@[j]);
+                    }
+                };
+                if tv {
+                    let c0 = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                    assert(c0 =~= Seq::new(ndim as nat, |i: int| coord_at(row_base as nat, sc_shape@, i)));
+                    assert(strides_nat =~= Seq::new(ndim as nat, |i: int| shape_suffix_prod(full_shape@, i + 1)));
+                    assert forall|j: int| #![trigger out@[j]] 0 <= j < row_base + last implies
+                        out@[j] == le_bytes_to_u64_spec(
+                            data@,
+                            dtype,
+                            (tile_global_idx(full_shape@, origin@, sc_shape@, j as nat) as int) * (bw as int),
+                        )
+                    by {
+                        if j < row_base {
+                            assert(out@[j] == pre_out[j]);
+                        } else {
+                            let col: nat = (j - row_base) as nat;
+                            lemma_coord_at_row_col(sc_shape@, strides_nat, r as nat, col);
+                            let cj = Seq::new(ndim as nat, |i: int| coord_at(j as nat, sc_shape@, i));
+                            assert(strides_nat[ndim - 1] == 1nat && col * 1nat == col);
+                            lemma_dot_from_add(origin_nat, cj, strides_nat, 0);
+                            assert(Seq::new(ndim as nat, |i: int| origin_nat[i] + cj[i])
+                                =~= tile_global_coord(origin@, sc_shape@, j as nat));
+                            assert(tile_global_idx(full_shape@, origin@, sc_shape@, j as nat) == (cur_off as nat) + col);
+                            assert(out@[row_base + (col as int)]
+                                == le_bytes_to_u64_spec(data@, dtype, ((cur_off as int) + (col as int)) * (bw as int)));
+                        }
+                    };
+                }
+            }
+            if r + 1 < row_count {
+                if ndim < 2 {
+                    proof {
+                        if tv {
+                            assert(ndim == 1);
+                            assert(shape_suffix_prod(sc_shape@, 0) == (sc_shape@[0] as nat) * 1nat);
+                            assert(n == last);
+                            assert(row_count == 1) by (nonlinear_arith)
+                                requires (row_count as nat) * (last as nat) == n as nat, n == last, last >= 2;
+                            assert(false);
+                        }
+                    }
+                    return Err(LpcodecError::InvalidConfig("extract 1d row count mismatch"));
+                }
+                step_tile_odometer_outer(
+                    &mut coord,
+                    &mut cur_off,
+                    full_shape,
+                    full_strides,
+                    origin,
+                    sc_shape,
+                    total_elems,
+                    Ghost(r as nat),
+                    Ghost(n as nat),
+                    Ghost(base_off),
+                )?;
+            }
+            row_base += last;
+            r += 1;
+        }
+        return Ok(out);
+    }
+
     let mut k: usize = 0;
     while k < n
         invariant
@@ -833,6 +1658,199 @@ pub fn scatter_subchunk_raw_verified(
     }
 
     let ghost bw = dtype.byte_width_spec();
+    if ndim >= 1 && sc_shape[ndim - 1] >= 2 && full_strides[ndim - 1] == 1 && n % sc_shape[ndim - 1] == 0 {
+        let last = sc_shape[ndim - 1];
+        let row_count = n / last;
+        proof {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int, last as int);
+            assert((row_count as nat) * (last as nat) == n as nat) by (nonlinear_arith)
+                requires n as int == (last as int) * (row_count as int) + ((n as int) % (last as int)),
+                         n % last == 0;
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+                (total_elems as int) * (bw as int), bw as int, total_elems as int, 0,
+            );
+        }
+        let mut r: usize = 0;
+        let mut row_base: usize = 0;
+        while r < row_count
+            invariant
+                0 <= r <= row_count,
+                (row_count as nat) * (last as nat) == n as nat,
+                row_base as nat == (r as nat) * (last as nat),
+                row_base <= n,
+                last >= 2,
+                ndim >= 1,
+                n == raw@.len(),
+                ndim == full_shape@.len(),
+                origin@.len() == ndim,
+                coord@.len() == ndim,
+                coord@[ndim - 1] == 0usize,
+                full_strides@.len() == ndim,
+                sc_shape@.len() == ndim,
+                last == sc_shape@[ndim - 1],
+                full_strides@[ndim - 1] == 1usize,
+                strides_nat =~= Seq::new(ndim as nat, |i: int| full_strides@[i] as nat),
+                origin_nat =~= Seq::new(ndim as nat, |i: int| origin@[i] as nat),
+                base_off == dot_from(origin_nat, strides_nat, 0),
+                cur_off as nat == base_off + dot_from(Seq::new(ndim as nat, |i: int| coord@[i] as nat), strides_nat, 0),
+                bw == dtype.byte_width_spec(),
+                dst@.len() == old(dst)@.len(),
+                dst@.len() == total_elems * bw,
+                tv_and_len == (tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems)
+                    && raw@.len() as nat == shape_suffix_prod(sc_shape@, 0)),
+                tv_and_len ==> (
+                    n as nat == shape_suffix_prod(sc_shape@, 0)
+                    && total_elems as nat == shape_suffix_prod(full_shape@, 0)
+                    && (forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(full_shape@, d + 1))
+                    && (forall|d: int| 0 <= d < ndim ==> #[trigger] sc_shape@[d] >= 1 && (origin@[d] as nat) + (sc_shape@[d] as nat) <= (full_shape@[d] as nat))
+                    && (r < row_count ==> forall|i: int| 0 <= i < ndim ==> coord@[i] < sc_shape@[i] && coord@[i] as nat == coord_at(row_base as nat, sc_shape@, i))
+                    && (forall|j: int| #![trigger raw@[j]] 0 <= j < row_base ==>
+                        le_bytes_to_u64_spec(
+                            dst@,
+                            dtype,
+                            (tile_global_idx(full_shape@, origin@, sc_shape@, j as nat) as int) * (bw as int),
+                        ) == (raw@[j] & dtype.width_mask_spec()))
+                    && (forall|g: nat| #![trigger le_bytes_to_u64_spec(dst@, dtype, (g as int) * (bw as int))]
+                        g < total_elems as nat && !in_tile_box(full_shape@, origin@, sc_shape@, g) ==>
+                        le_bytes_to_u64_spec(dst@, dtype, (g as int) * (bw as int))
+                            == le_bytes_to_u64_spec(old(dst)@, dtype, (g as int) * (bw as int)))
+                ),
+            decreases row_count - r,
+        {
+            proof {
+                assert(((r + 1) as nat) * (last as nat) == (row_base as nat) + (last as nat)
+                    && (row_base as nat) + (last as nat) <= (n as nat)
+                    && ((r + 1 < row_count) <==> ((row_base as nat) + (last as nat) < (n as nat)))) by (nonlinear_arith)
+                    requires r < row_count, (row_count as nat) * (last as nat) == n as nat,
+                             row_base as nat == (r as nat) * (last as nat), last >= 2;
+            }
+            if cur_off > total_elems || last > total_elems - cur_off {
+                proof {
+                    if tv_and_len {
+                        let end_k: nat = (row_base + last - 1) as nat;
+                        lemma_coord_at_row_col(sc_shape@, strides_nat, r as nat, (last - 1) as nat);
+                        let c0 = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                        assert(c0 =~= Seq::new(ndim as nat, |i: int| coord_at(row_base as nat, sc_shape@, i)));
+                        let ce = Seq::new(ndim as nat, |i: int| coord_at(end_k, sc_shape@, i));
+                        assert(strides_nat[ndim - 1] == 1nat && ((last - 1) as nat) * 1nat == (last - 1) as nat);
+                        assert(dot_from(ce, strides_nat, 0) == dot_from(c0, strides_nat, 0) + (last - 1) as nat);
+                        lemma_dot_from_add(origin_nat, ce, strides_nat, 0);
+                        assert(Seq::new(ndim as nat, |i: int| origin_nat[i] + ce[i])
+                            =~= tile_global_coord(origin@, sc_shape@, end_k));
+                        assert(strides_nat =~= Seq::new(ndim as nat, |i: int| shape_suffix_prod(full_shape@, i + 1)));
+                        assert((cur_off as nat) + ((last - 1) as nat) == tile_global_idx(full_shape@, origin@, sc_shape@, end_k));
+                        lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, end_k);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidHeader("scatter row out of bounds"));
+            }
+            proof {
+                assert(((cur_off as nat) + (last as nat)) * (bw as nat) <= (total_elems as nat) * (bw as nat)) by (nonlinear_arith)
+                    requires (cur_off as nat) + (last as nat) <= total_elems as nat, bw >= 1;
+            }
+            let ghost prev_dst = dst@;
+            write_contiguous_row(dst, dtype, cur_off, raw, row_base, last);
+            proof {
+                if tv_and_len {
+                    let bwi = bw as int;
+                    let mod_lo = (cur_off as int) * bwi;
+                    let mod_hi = ((cur_off + last) as int) * bwi;
+                    let c0 = Seq::new(ndim as nat, |i: int| coord@[i] as nat);
+                    assert(c0 =~= Seq::new(ndim as nat, |i: int| coord_at(row_base as nat, sc_shape@, i)));
+                    assert(strides_nat =~= Seq::new(ndim as nat, |i: int| shape_suffix_prod(full_shape@, i + 1)));
+                    assert forall|col: nat| col < last as nat implies
+                        #[trigger] tile_global_idx(full_shape@, origin@, sc_shape@, (row_base as nat) + col) == (cur_off as nat) + col
+                    by {
+                        lemma_coord_at_row_col(sc_shape@, strides_nat, r as nat, col);
+                        let cj = Seq::new(ndim as nat, |i: int| coord_at((row_base as nat) + col, sc_shape@, i));
+                        assert(strides_nat[ndim - 1] == 1nat && col * 1nat == col);
+                        lemma_dot_from_add(origin_nat, cj, strides_nat, 0);
+                        assert(Seq::new(ndim as nat, |i: int| origin_nat[i] + cj[i])
+                            =~= tile_global_coord(origin@, sc_shape@, (row_base as nat) + col));
+                    };
+                    assert forall|j: int| #![trigger raw@[j]] 0 <= j < row_base + last implies
+                        le_bytes_to_u64_spec(
+                            dst@,
+                            dtype,
+                            (tile_global_idx(full_shape@, origin@, sc_shape@, j as nat) as int) * bwi,
+                        ) == (raw@[j] & dtype.width_mask_spec())
+                    by {
+                        if j < row_base {
+                            let gj = tile_global_idx(full_shape@, origin@, sc_shape@, j as nat);
+                            lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, j as nat);
+                            if (cur_off as nat) <= gj && gj < (cur_off as nat) + (last as nat) {
+                                let col: nat = (gj - (cur_off as nat)) as nat;
+                                assert(tile_global_idx(full_shape@, origin@, sc_shape@, (row_base as nat) + col) == gj);
+                                lemma_tile_global_idx_injective(full_shape@, origin@, sc_shape@, j as nat, (row_base as nat) + col);
+                                assert(false);
+                            }
+                            assert((gj as int) * bwi + bwi <= (total_elems as int) * bwi) by (nonlinear_arith)
+                                requires gj < total_elems as nat, bwi >= 1;
+                            assert((gj as int) * bwi + bwi <= mod_lo || mod_hi <= (gj as int) * bwi) by (nonlinear_arith)
+                                requires !((cur_off as nat) <= gj && gj < (cur_off as nat) + (last as nat)),
+                                         bwi >= 1, mod_lo == (cur_off as int) * bwi, mod_hi == ((cur_off + last) as int) * bwi;
+                            lemma_le_bytes_frame(prev_dst, dst@, dtype, gj as int, mod_lo, mod_hi);
+                        } else {
+                            let col: nat = (j - row_base) as nat;
+                            assert((row_base as nat) + col == j as nat);
+                            assert(tile_global_idx(full_shape@, origin@, sc_shape@, (row_base as nat) + col) == (cur_off as nat) + col);
+                            assert(raw@[row_base as int + col as int] == raw@[j]);
+                        }
+                    };
+                    assert forall|g: nat| #![trigger le_bytes_to_u64_spec(dst@, dtype, (g as int) * bwi)]
+                        g < total_elems as nat && !in_tile_box(full_shape@, origin@, sc_shape@, g)
+                    implies le_bytes_to_u64_spec(dst@, dtype, (g as int) * bwi)
+                        == le_bytes_to_u64_spec(old(dst)@, dtype, (g as int) * bwi)
+                    by {
+                        if (cur_off as nat) <= g && g < (cur_off as nat) + (last as nat) {
+                            let col: nat = (g - (cur_off as nat)) as nat;
+                            assert(tile_global_idx(full_shape@, origin@, sc_shape@, (row_base as nat) + col) == g);
+                            lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, (row_base as nat) + col);
+                            assert(false);
+                        }
+                        assert((g as int) * bwi + bwi <= (total_elems as int) * bwi) by (nonlinear_arith)
+                            requires g < total_elems as nat, bwi >= 1;
+                        assert((g as int) * bwi + bwi <= mod_lo || mod_hi <= (g as int) * bwi) by (nonlinear_arith)
+                            requires !((cur_off as nat) <= g && g < (cur_off as nat) + (last as nat)),
+                                     bwi >= 1, mod_lo == (cur_off as int) * bwi, mod_hi == ((cur_off + last) as int) * bwi;
+                        lemma_le_bytes_frame(prev_dst, dst@, dtype, g as int, mod_lo, mod_hi);
+                    };
+                }
+            }
+            if r + 1 < row_count {
+                if ndim < 2 {
+                    proof {
+                        if tv_and_len {
+                            assert(ndim == 1);
+                            assert(shape_suffix_prod(sc_shape@, 0) == (sc_shape@[0] as nat) * 1nat);
+                            assert(n == last);
+                            assert(row_count == 1) by (nonlinear_arith)
+                                requires (row_count as nat) * (last as nat) == n as nat, n == last, last >= 2;
+                            assert(false);
+                        }
+                    }
+                    return Err(LpcodecError::InvalidHeader("scatter 1d row count mismatch"));
+                }
+                step_tile_odometer_outer(
+                    &mut coord,
+                    &mut cur_off,
+                    full_shape,
+                    full_strides,
+                    origin,
+                    sc_shape,
+                    total_elems,
+                    Ghost(r as nat),
+                    Ghost(n as nat),
+                    Ghost(base_off),
+                )?;
+            }
+            row_base += last;
+            r += 1;
+        }
+        return Ok(());
+    }
+
     let mut k: usize = 0;
     while k < n
         invariant

@@ -437,6 +437,12 @@ def validate_subchunk_shape(value: Any) -> tuple[int, ...] | None:
     return out
 
 
+def validate_num_threads(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"num_threads must be a non-negative integer, got {value!r}")
+    return value
+
+
 def u128_to_key4(seed: int) -> tuple[int, int, int, int]:
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed >= (1 << 128):
         raise ValueError(f"dither seed must be an integer in 0..2^128, got {seed!r}")

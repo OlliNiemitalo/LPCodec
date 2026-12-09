@@ -7995,6 +7995,192 @@ proof fn lemma_empty_chunk_decodes(
     };
 }
 
+fn collect_tile_coords_verified(
+    shape: &[usize],
+    sc_shape: &[usize],
+) -> (res: Result<Vec<crate::decoder::TileCoord15>, crate::error::LpcodecError>)
+    requires
+        shape@.len() <= 15,
+        sc_shape@.len() == shape@.len(),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] >= 1,
+        forall|d: int| 0 <= d < sc_shape@.len() ==> #[trigger] sc_shape@[d] >= 1,
+        shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat,
+    ensures
+        res.is_ok(),
+        match res {
+            Ok(coords) => {
+                let ndim = shape@.len() as usize;
+                let grid_seq = crate::tile_proof::grid_dims_spec(shape@, sc_shape@);
+                let csc_seq = crate::tile_proof::clamped_sc_spec(shape@, sc_shape@);
+                coords@.len() >= 1
+                && coords@.len() as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, shape@.len() as int)
+                && coords@.len() as nat == shape_suffix_prod(grid_seq, 0)
+                && forall|k: int| #![trigger coords@[k]] 0 <= k < coords@.len() ==> (
+                    coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                    && coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                    && forall|d: int| 0 <= d < shape@.len() ==> #[trigger] coords@[k].clip_seq(ndim)[d] >= 1
+                        && (coords@[k].orig_seq(ndim)[d] as nat) + (coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+                )
+            }
+            Err(_) => false,
+        },
+{
+    let ndim = shape.len();
+    proof {
+        crate::tile_proof::lemma_grid_tile_count_le_shape_prod(shape@, sc_shape@, ndim as int);
+        crate::decoder::lemma_grid_tile_count_pos_pub(shape@, sc_shape@, ndim as int);
+    }
+    let mut grid = crate::decoder::SubchunkGrid::new(shape, sc_shape)?;
+    let num_subchunks = grid.total_tiles;
+    let ghost grid_seq = crate::tile_proof::grid_dims_spec(shape@, sc_shape@);
+    let ghost csc_seq = crate::tile_proof::clamped_sc_spec(shape@, sc_shape@);
+    let mut origin: Vec<usize> = Vec::with_capacity(ndim);
+    let mut clipped: Vec<usize> = Vec::with_capacity(ndim);
+    let mut oi: usize = 0;
+    while oi < ndim
+        invariant
+            0 <= oi <= ndim,
+            origin@.len() == oi,
+            clipped@.len() == oi,
+        decreases ndim - oi,
+    {
+        origin.push(0);
+        clipped.push(0);
+        oi += 1;
+    }
+    let mut coords: Vec<crate::decoder::TileCoord15> = Vec::with_capacity(num_subchunks);
+    while grid.next_tile(&mut origin, &mut clipped)
+        invariant
+            grid.wf(),
+            grid.full_shape@ == shape@,
+            grid.grid@ == grid_seq,
+            grid.sc_shape@ == csc_seq,
+            grid.total_tiles == num_subchunks,
+            num_subchunks >= 1,
+            num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+            num_subchunks as nat == shape_suffix_prod(grid_seq, 0),
+            ndim == shape@.len(),
+            ndim <= 15,
+            origin@.len() == ndim,
+            clipped@.len() == ndim,
+            coords@.len() == grid.emitted,
+            forall|k: int| #![trigger coords@[k]] 0 <= k < coords@.len() ==> (
+                coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                && coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                && forall|d: int| 0 <= d < ndim ==> #[trigger] coords@[k].clip_seq(ndim)[d] >= 1
+                    && (coords@[k].orig_seq(ndim)[d] as nat) + (coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+            ),
+        decreases grid.total_tiles - grid.emitted,
+    {
+        let tc = crate::decoder::make_tile_coord15(origin.as_slice(), clipped.as_slice());
+        coords.push(tc);
+    }
+    Ok(coords)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_lossless_at(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    clipped: &[usize],
+    num_elems: usize,
+    chosen_plan: &DimPlan,
+    nodata: NodataValue,
+    config: &crate::nd::EncodeConfig,
+    sm_mode: u8,
+    Ghost(grid_seq): Ghost<Seq<usize>>,
+    Ghost(csc_seq): Ghost<Seq<usize>>,
+    Ghost(si_nat): Ghost<nat>,
+) -> (res: Result<(u64, Vec<u8>, Ghost<Seq<u64>>), crate::error::LpcodecError>)
+    requires
+        shape@.len() <= 15,
+        chosen_plan.wf(shape@.len()),
+        nodata.wf_for_dtype_spec(dtype),
+        num_elems > 0,
+        num_elems as nat == shape_prod_spec(shape@, shape@.len() as int),
+        num_elems as nat == shape_suffix_prod(shape@, 0),
+        data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+        data@.len() <= (usize::MAX / 16) as nat,
+        full_strides@.len() == shape@.len(),
+        origin@.len() == shape@.len(),
+        clipped@.len() == shape@.len(),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] clipped@[d] >= 1
+            && (origin@[d] as nat) + (clipped@[d] as nat) <= (shape@[d] as nat),
+        origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, si_nat),
+        clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, si_nat),
+    ensures
+        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        match res {
+            Ok((_mode, sc_bytes, raw_g)) => {
+                1 <= sc_bytes@.len() <= u32::MAX as usize
+                && raw_g@.len() == shape_suffix_prod(clipped@, 0)
+                && sc_bytes@.len() <= 1 + raw_g@.len() * (dtype.byte_width_spec() as nat)
+                && spec_decode_one_subchunk_seq(
+                    sc_bytes@,
+                    clipped@,
+                    chosen_plan.perm_spec(),
+                    chosen_plan.groups_spec(),
+                    dtype,
+                    nodata,
+                    default_nodata_bits_spec(dtype, nodata),
+                ) == Some(raw_g@)
+                && extracted_tile_ok_spec(raw_g@, data@, shape@, grid_seq, csc_seq, dtype, si_nat)
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
+    proof {
+        crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
+        lemma_shape_prod_eq_suffix_prod(clipped@);
+        crate::order::lemma_suffix_prod_pos(clipped@, 0);
+        crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
+    }
+    let raw = crate::tile_proof::extract_subchunk_raw_verified(
+        data, dtype, shape, full_strides, origin, clipped, num_elems,
+    )?;
+    proof {
+        let bw_n = dtype.byte_width_spec() as nat;
+        let rlen = raw@.len();
+        assert(rlen >= 1 && rlen <= num_elems as nat);
+        assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
+            requires rlen <= num_elems as nat, bw_n >= 1;
+        assert(rlen <= data@.len()) by (nonlinear_arith)
+            requires rlen * bw_n <= data@.len(), bw_n >= 1;
+        assert(rlen <= ((isize::MAX as usize) / 8) as nat);
+        assert(usize::MAX >= 0xffff_ffffusize);
+        assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
+        assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, si_nat)) by {
+            reveal(extracted_tile_ok_spec);
+        };
+    }
+    let (mode, sc_bytes) = encode_one_subchunk_lossless(
+        raw.as_slice(),
+        clipped,
+        chosen_plan,
+        dtype,
+        nodata,
+        config.enable_decimal_float,
+        sm_mode,
+        config.enable_rice,
+        config.enable_slice_k,
+        config.enable_sparse_bg,
+    );
+    if sc_bytes.len() > u32::MAX as usize {
+        proof {
+            assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
+            assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
+            assert(data@.len() >= u32::MAX as nat);
+        }
+        return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
+    }
+    Ok((mode, sc_bytes, Ghost(raw@)))
+}
+
 #[cfg_attr(verus_only, verifier::rlimit(25))]
 #[allow(clippy::too_many_arguments)]
 fn encode_nonempty_subchunks_lossless(
@@ -8114,6 +8300,192 @@ fn encode_nonempty_subchunks_lossless(
     } else {
         1
     };
+
+    let eff_threads = crate::par::effective_threads(config.num_threads, num_elems);
+    if eff_threads > 1 && num_subchunks > 1 {
+        let tile_coords = collect_tile_coords_verified(shape, sc_shape)?;
+        let tc_ref = tile_coords.as_slice();
+        let fs_ref = full_strides.as_slice();
+        let par_slots = crate::par::run(
+            num_subchunks,
+            eff_threads,
+            &|k: usize| -> (r: Result<(u64, Vec<u8>, Ghost<Seq<u64>>), LpcodecError>)
+                requires
+                    k < num_subchunks,
+                ensures
+                    (data@.len() < u32::MAX as nat) ==> r.is_ok(),
+                    match r {
+                        Ok((_mode, sc_bytes, raw_g)) => {
+                            1 <= sc_bytes@.len() <= u32::MAX as usize
+                            && raw_g@.len() == shape_suffix_prod(tc_ref@[k as int].clip_seq(ndim), 0)
+                            && sc_bytes@.len() <= 1 + raw_g@.len() * (dtype.byte_width_spec() as nat)
+                            && spec_decode_one_subchunk_seq(
+                                sc_bytes@,
+                                tc_ref@[k as int].clip_seq(ndim),
+                                chosen_plan.perm_spec(),
+                                chosen_plan.groups_spec(),
+                                dtype,
+                                nodata,
+                                def_nd,
+                            ) == Some(raw_g@)
+                            && extracted_tile_ok_spec(raw_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                        }
+                        Err(_) => true,
+                    },
+            {
+                let tc = &tc_ref[k];
+                let os = crate::decoder::orig_slice(tc, ndim);
+                let cs = crate::decoder::clip_slice(tc, ndim);
+                encode_tile_lossless_at(
+                    data, dtype, shape, fs_ref, os, cs,
+                    num_elems, chosen_plan, nodata, config, sm_mode,
+                    Ghost(grid_seq), Ghost(csc_seq), Ghost(k as nat),
+                )
+            },
+        );
+        let mut rev_slots = crate::decoder::reverse_vec(par_slots);
+        let mut si: usize = 0;
+        while si < num_subchunks
+            invariant
+                0 <= si <= num_subchunks,
+                num_subchunks >= 1,
+                (num_subchunks as nat) <= (num_elems as nat),
+                num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+                num_subchunks as nat == shape_suffix_prod(grid_seq, 0),
+                tile_coords@.len() == num_subchunks,
+                rev_slots@.len() == num_subchunks - si,
+                ndim == shape@.len(),
+                ndim <= 15,
+                sc_shape@.len() == ndim,
+                chosen_plan.wf(ndim as nat),
+                nodata.wf_for_dtype_spec(dtype),
+                num_elems > 0,
+                num_elems as nat == shape_prod_spec(shape@, ndim as int),
+                num_elems as nat == shape_suffix_prod(shape@, 0),
+                data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+                data@.len() <= (usize::MAX / 16) as nat,
+                full_strides@.len() == ndim,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+                grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
+                csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
+                def_nd == default_nodata_bits_spec(dtype, nodata),
+                sc_bufs@.len() == si,
+                sc_seqs_acc.len() == si,
+                raw_tiles_acc.len() == si,
+                forall|k: int| #![trigger tile_coords@[k]] 0 <= k < num_subchunks ==> (
+                    tile_coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                    && tile_coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                    && forall|d: int| 0 <= d < ndim ==> #[trigger] tile_coords@[k].clip_seq(ndim)[d] >= 1
+                        && (tile_coords@[k].orig_seq(ndim)[d] as nat) + (tile_coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+                ),
+                forall|j: int| #![trigger rev_slots@[j]] 0 <= j < rev_slots@.len() ==> ({
+                    let k: int = num_subchunks as int - 1 - j;
+                    match rev_slots@[j] {
+                        Some(r) => ((data@.len() < u32::MAX as nat) ==> r.is_ok()) && match r {
+                            Ok((_mode, sc_bytes, raw_g)) => {
+                                1 <= sc_bytes@.len() <= u32::MAX as usize
+                                && raw_g@.len() == shape_suffix_prod(tile_coords@[k].clip_seq(ndim), 0)
+                                && sc_bytes@.len() <= 1 + raw_g@.len() * (dtype.byte_width_spec() as nat)
+                                && spec_decode_one_subchunk_seq(
+                                    sc_bytes@,
+                                    tile_coords@[k].clip_seq(ndim),
+                                    chosen_plan.perm_spec(),
+                                    chosen_plan.groups_spec(),
+                                    dtype,
+                                    nodata,
+                                    def_nd,
+                                ) == Some(raw_g@)
+                                && extracted_tile_ok_spec(raw_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                            }
+                            Err(_) => true,
+                        },
+                        None => true,
+                    }
+                }),
+                crate::decoder::seq_usize_prefix_sum(
+                    Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
+                    sc_bufs@.len() as int,
+                ) <= (si as nat)
+                    + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat)
+                        * (dtype.byte_width_spec() as nat),
+                forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
+                    1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
+                    && sc_seqs_acc[k] == sc_bufs@[k]@
+                    && spec_decode_one_subchunk_seq(
+                        sc_seqs_acc[k],
+                        crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
+                        chosen_plan.perm_spec(),
+                        chosen_plan.groups_spec(),
+                        dtype,
+                        nodata,
+                        def_nd,
+                    ) == Some(raw_tiles_acc[k])
+                ),
+                forall|k: int| #![trigger raw_tiles_acc[k]] 0 <= k < raw_tiles_acc.len() ==>
+                    extracted_tile_ok_spec(raw_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
+            decreases num_subchunks - si,
+        {
+            proof {
+                assert(num_subchunks as int - 1 - (rev_slots@.len() - 1) == si as int);
+            }
+            let tc = &tile_coords[si];
+            let os = crate::decoder::orig_slice(tc, ndim);
+            let cs = crate::decoder::clip_slice(tc, ndim);
+            let slot = rev_slots.pop().unwrap();
+            let (mode, sc_bytes, Ghost(raw_seq)) = match slot {
+                Some(r) => r?,
+                None => encode_tile_lossless_at(
+                    data, dtype, shape, full_strides.as_slice(), os, cs,
+                    num_elems, chosen_plan, nodata, config, sm_mode,
+                    Ghost(grid_seq), Ghost(csc_seq), Ghost(si as nat),
+                )?,
+            };
+            let ghost sc_seq = sc_bytes@;
+            let ghost pre_bufs = sc_bufs@;
+            let ghost pre_seqs = sc_seqs_acc;
+            let ghost pre_raws = raw_tiles_acc;
+            let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
+            sc_bufs.push(sc_bytes);
+            proof {
+                assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
+                let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
+                lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
+                let bw_n = dtype.byte_width_spec() as nat;
+                let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat);
+                let t_cur = shape_suffix_prod(cs@, 0);
+                assert(t_cur == raw_seq.len());
+                assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
+                assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si + 1) as nat)
+                    == t_prev + t_cur);
+                sc_seqs_acc = pre_seqs.push(sc_seq);
+                raw_tiles_acc = pre_raws.push(raw_seq);
+            }
+            if mode == SC_MODE_ALL_NODATA {
+                cnt_all_nodata = cnt_all_nodata.saturating_add(1);
+            } else if mode == SC_MODE_CONSTANT {
+                cnt_constant = cnt_constant.saturating_add(1);
+            } else if mode == SC_MODE_RAW {
+                cnt_raw = cnt_raw.saturating_add(1);
+            } else if mode == SC_MODE_LP {
+                cnt_lp = cnt_lp.saturating_add(1);
+            }
+            si += 1;
+        }
+        proof {
+            crate::tile_proof::lemma_tile_elems_sum_eq_total(shape@, grid_seq, csc_seq);
+        }
+        return Ok((
+            sc_bufs,
+            Ghost(sc_seqs_acc),
+            Ghost(raw_tiles_acc),
+            num_subchunks,
+            cnt_all_nodata,
+            cnt_constant,
+            cnt_raw,
+            cnt_lp,
+        ));
+    }
 
     while grid.next_tile(&mut origin, &mut clipped)
         invariant
@@ -8381,6 +8753,187 @@ fn validate_encode_shape_and_len(
         }
     }
     Ok(num_elems)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_rel_dither_at(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    clipped: &[usize],
+    num_elems: usize,
+    chosen_plan: &DimPlan,
+    nodata: NodataValue,
+    keepbits: u32,
+    chunk_key: [u32; 4],
+    tile_idx: usize,
+    config: &crate::nd::EncodeConfig,
+    sm_mode: u8,
+    Ghost(grid_seq): Ghost<Seq<usize>>,
+    Ghost(csc_seq): Ghost<Seq<usize>>,
+) -> (res: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), crate::error::LpcodecError>)
+    requires
+        shape@.len() <= 15,
+        dtype.is_float_spec(),
+        chosen_plan.wf(shape@.len()),
+        nodata.wf_for_dtype_spec(dtype),
+        num_elems > 0,
+        num_elems as nat == shape_prod_spec(shape@, shape@.len() as int),
+        num_elems as nat == shape_suffix_prod(shape@, 0),
+        data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+        data@.len() <= (usize::MAX / 16) as nat,
+        full_strides@.len() == shape@.len(),
+        origin@.len() == shape@.len(),
+        clipped@.len() == shape@.len(),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] clipped@[d] >= 1
+            && (origin@[d] as nat) + (clipped@[d] as nat) <= (shape@[d] as nat),
+        origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, tile_idx as nat),
+        clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, tile_idx as nat),
+    ensures
+        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        match res {
+            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                1 <= sc_bytes@.len() <= u32::MAX as usize
+                && orig_g@.len() == shape_suffix_prod(clipped@, 0)
+                && dec_g@.len() == orig_g@.len()
+                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                && spec_decode_one_subchunk_seq(
+                    sc_bytes@,
+                    clipped@,
+                    chosen_plan.perm_spec(),
+                    chosen_plan.groups_spec(),
+                    dtype,
+                    nodata,
+                    default_nodata_bits_spec(dtype, nodata),
+                ) == Some(dec_g@)
+                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)
+                && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                    crate::quant::float_rel_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], keepbits)
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
+    proof {
+        crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
+        lemma_shape_prod_eq_suffix_prod(clipped@);
+        crate::order::lemma_suffix_prod_pos(clipped@, 0);
+        crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
+    }
+    let raw = crate::tile_proof::extract_subchunk_raw_verified(
+        data, dtype, shape, full_strides, origin, clipped, num_elems,
+    )?;
+    proof {
+        let bw_n = dtype.byte_width_spec() as nat;
+        let rlen = raw@.len();
+        assert(rlen >= 1 && rlen <= num_elems as nat);
+        assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
+            requires rlen <= num_elems as nat, bw_n >= 1;
+        assert(rlen <= data@.len()) by (nonlinear_arith)
+            requires rlen * bw_n <= data@.len(), bw_n >= 1;
+        assert(rlen <= ((isize::MAX as usize) / 8) as nat);
+        assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
+        assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)) by {
+            reveal(extracted_tile_ok_spec);
+        };
+    }
+    let sc_key = crate::dither::derive_subchunk_key(chunk_key, tile_idx as u64);
+    let (mode, sc_bytes, Ghost(dec_tile)) = match crate::dither::encode_one_subchunk_float_rel_dither_verified(
+        raw.as_slice(),
+        clipped,
+        chosen_plan,
+        dtype,
+        nodata,
+        keepbits,
+        sc_key,
+        config.exact_special_bits,
+        config.enable_decimal_float,
+        sm_mode,
+        config.enable_rice,
+        config.enable_slice_k,
+        config.enable_sparse_bg,
+    ) {
+        Some(dres) => dres,
+        None => {
+            let wm = dtype.width_mask();
+            let mut r_tile: Vec<u64> = Vec::with_capacity(raw.len());
+            let mut ri: usize = 0;
+            while ri < raw.len()
+                invariant
+                    0 <= ri <= raw@.len(),
+                    dtype.is_float_spec(),
+                    wm == dtype.width_mask_spec(),
+                    r_tile@.len() == ri,
+                    forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() ==> (raw@[k] & wm) == raw@[k],
+                    forall|k: int| #![trigger raw@[k]] #![trigger r_tile@[k]] 0 <= k < ri ==> (
+                        (r_tile@[k] & wm) == r_tile@[k]
+                        && crate::quant::float_rel_elem_ok(dtype, nodata, raw@[k], r_tile@[k], keepbits)
+                    ),
+                decreases raw@.len() - ri,
+            {
+                let r0 = raw[ri];
+                let is_sp = match config.exact_special_bits {
+                    Some(sb) => r0 == (sb & wm),
+                    None => false,
+                };
+                let rv: u64 = if nodata.is_nodata_raw(dtype, r0) || is_sp {
+                    r0
+                } else {
+                    crate::quant::bitround_raw(dtype, r0, keepbits)
+                };
+                let rv_m = rv & wm;
+                proof {
+                    assert(((rv & wm) & wm) == (rv & wm)) by (bit_vector);
+                }
+                let final_rv = if !nodata.is_nodata_raw(dtype, r0)
+                    && !is_sp
+                    && crate::quant::float_rel_bound_check_exec(dtype, r0, rv_m, keepbits)
+                {
+                    rv_m
+                } else {
+                    proof {
+                        if !nodata.is_nodata_raw_spec(dtype, r0)
+                            && crate::quant::float_is_finite_spec(dtype, r0)
+                            && !crate::quant::float_is_zero_spec(dtype, r0)
+                        {
+                            let s0 = crate::quant::float_sig_spec(dtype, r0);
+                            assert(0nat * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1nat) == 0nat)
+                                by (nonlinear_arith);
+                            assert(0nat <= s0);
+                        }
+                    }
+                    r0
+                };
+                r_tile.push(final_rv);
+                ri += 1;
+            }
+            let (lm, lb) = encode_one_subchunk_lossless(
+                r_tile.as_slice(),
+                clipped,
+                chosen_plan,
+                dtype,
+                nodata,
+                config.enable_decimal_float,
+                sm_mode,
+                config.enable_rice,
+                config.enable_slice_k,
+                config.enable_sparse_bg,
+            );
+            (lm, lb, Ghost(r_tile@))
+        }
+    };
+    if sc_bytes.len() > u32::MAX as usize {
+        proof {
+            assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
+            assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
+            assert(data@.len() >= u32::MAX as nat);
+        }
+        return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
+    }
+    Ok((mode, sc_bytes, Ghost(raw@), Ghost(dec_tile)))
 }
 
 #[cfg_attr(verus_only, verifier::rlimit(50))]
@@ -10449,7 +11002,7 @@ pub(crate) fn encode_array_relative_verified(
     Ok((encoded, stats))
 }
 
-#[cfg_attr(verus_only, verifier::rlimit(35))]
+#[cfg_attr(verus_only, verifier::rlimit(80))]
 #[allow(clippy::too_many_arguments)]
 fn encode_array_relative_dither_verified(
     data: &[u8],
@@ -10573,213 +11126,284 @@ fn encode_array_relative_dither_verified(
         1
     };
 
-    while grid.next_tile(&mut origin, &mut clipped)
-        invariant
-            grid.wf(),
-            grid.full_shape@ == shape@,
-            grid.grid@ == grid_seq,
-            grid.sc_shape@ == csc_seq,
-            grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
-            csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
-            grid.total_tiles == num_subchunks,
-            num_subchunks >= 1,
-            (num_subchunks as nat) <= (num_elems as nat),
-            num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
-            ndim == shape@.len(),
-            ndim <= 15,
-            sc_shape@.len() == ndim,
-            chosen_plan.wf(ndim as nat),
-            nodata.wf_for_dtype_spec(dtype),
-            dtype.is_float_spec(),
-            num_elems > 0,
-            num_elems as nat == shape_prod_spec(shape@, ndim as int),
-            num_elems as nat == shape_suffix_prod(shape@, 0),
-            data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
-            data@.len() <= (usize::MAX / 16) as nat,
-            full_strides@.len() == ndim,
-            forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
-            forall|d: int| 0 <= d < ndim ==> #[trigger] shape@[d] >= 1 && shape@[d] <= u32::MAX as usize,
-            forall|d: int| 0 <= d < ndim ==> #[trigger] sc_shape@[d] >= 1 && sc_shape@[d] <= u32::MAX as usize,
-            origin@.len() == ndim,
-            clipped@.len() == ndim,
-            def_nd == default_nodata_bits_spec(dtype, nodata),
-            sc_bufs@.len() == grid.emitted,
-            sc_seqs_acc.len() == grid.emitted,
-            orig_tiles_acc.len() == grid.emitted,
-            dec_tiles_acc.len() == grid.emitted,
-            crate::decoder::seq_usize_prefix_sum(
-                Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
-                sc_bufs@.len() as int,
-            ) <= (grid.emitted as nat)
-                + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, grid.emitted as nat)
-                    * (dtype.byte_width_spec() as nat),
-            forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
-                1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
-                && sc_seqs_acc[k] == sc_bufs@[k]@
-                && dec_tiles_acc[k].len() == orig_tiles_acc[k].len()
-                && spec_decode_one_subchunk_seq(
-                    sc_seqs_acc[k],
-                    crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
-                    chosen_plan.perm_spec(),
-                    chosen_plan.groups_spec(),
-                    dtype,
-                    nodata,
-                    def_nd,
-                ) == Some(dec_tiles_acc[k])
-                && forall|j: int| #![trigger dec_tiles_acc[k][j]] 0 <= j < dec_tiles_acc[k].len() ==>
-                    crate::quant::float_rel_elem_ok(dtype, nodata, orig_tiles_acc[k][j], dec_tiles_acc[k][j], keepbits)
-            ),
-            forall|k: int| #![trigger orig_tiles_acc[k]] 0 <= k < orig_tiles_acc.len() ==>
-                extracted_tile_ok_spec(orig_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
-        decreases grid.total_tiles - grid.emitted,
-    {
-        let ghost si_nat: nat = (grid.emitted - 1) as nat;
-        proof {
-            crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
-            lemma_shape_prod_eq_suffix_prod(clipped@);
-            crate::order::lemma_suffix_prod_pos(clipped@, 0);
-            crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
-        }
-        let raw = crate::tile_proof::extract_subchunk_raw_verified(
-            data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(), num_elems,
-        )?;
-        proof {
-            let bw_n = dtype.byte_width_spec() as nat;
-            let rlen = raw@.len();
-            assert(rlen >= 1 && rlen <= num_elems as nat);
-            assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
-                requires rlen <= num_elems as nat, bw_n >= 1;
-            assert(rlen <= data@.len()) by (nonlinear_arith)
-                requires rlen * bw_n <= data@.len(), bw_n >= 1;
-            assert(rlen <= ((isize::MAX as usize) / 8) as nat);
-            assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
-            assert(origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, si_nat));
-            assert(clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, si_nat));
-            assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, si_nat)) by {
-                reveal(extracted_tile_ok_spec);
-            };
-        }
-        let sc_key = crate::dither::derive_subchunk_key(chunk_key, (grid.emitted - 1) as u64);
-        let (mode, sc_bytes, Ghost(dec_tile)) = match crate::dither::encode_one_subchunk_float_rel_dither_verified(
-            raw.as_slice(),
-            clipped.as_slice(),
-            &chosen_plan,
-            dtype,
-            nodata,
-            keepbits,
-            sc_key,
-            config.exact_special_bits,
-            config.enable_decimal_float,
-            sm_mode,
-            config.enable_rice,
-            config.enable_slice_k,
-            config.enable_sparse_bg,
-        ) {
-            Some(dres) => dres,
-            None => {
-                let wm = dtype.width_mask();
-                let mut r_tile: Vec<u64> = Vec::with_capacity(raw.len());
-                let mut ri: usize = 0;
-                while ri < raw.len()
-                    invariant
-                        0 <= ri <= raw@.len(),
-                        dtype.is_float_spec(),
-                        wm == dtype.width_mask_spec(),
-                        r_tile@.len() == ri,
-                        forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() ==> (raw@[k] & wm) == raw@[k],
-                        forall|k: int| #![trigger raw@[k]] #![trigger r_tile@[k]] 0 <= k < ri ==> (
-                            (r_tile@[k] & wm) == r_tile@[k]
-                            && crate::quant::float_rel_elem_ok(dtype, nodata, raw@[k], r_tile@[k], keepbits)
-                        ),
-                    decreases raw@.len() - ri,
-                {
-                    let r0 = raw[ri];
-                    let is_sp = match config.exact_special_bits {
-                        Some(sb) => r0 == (sb & wm),
-                        None => false,
-                    };
-                    let rv: u64 = if nodata.is_nodata_raw(dtype, r0) || is_sp {
-                        r0
-                    } else {
-                        crate::quant::bitround_raw(dtype, r0, keepbits)
-                    };
-                    let rv_m = rv & wm;
-                    proof {
-                        assert(((rv & wm) & wm) == (rv & wm)) by (bit_vector);
-                    }
-                    let final_rv = if !nodata.is_nodata_raw(dtype, r0)
-                        && !is_sp
-                        && crate::quant::float_rel_bound_check_exec(dtype, r0, rv_m, keepbits)
-                    {
-                        rv_m
-                    } else {
-                        proof {
-                            if !nodata.is_nodata_raw_spec(dtype, r0)
-                                && crate::quant::float_is_finite_spec(dtype, r0)
-                                && !crate::quant::float_is_zero_spec(dtype, r0)
-                            {
-                                let s0 = crate::quant::float_sig_spec(dtype, r0);
-                                assert(0nat * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1nat) == 0nat)
-                                    by (nonlinear_arith);
-                                assert(0nat <= s0);
-                            }
+    let eff_threads = crate::par::effective_threads(config.num_threads, num_elems);
+    if eff_threads > 1 && num_subchunks > 1 {
+        let tile_coords = collect_tile_coords_verified(shape, sc_shape)?;
+        let tc_ref = tile_coords.as_slice();
+        let fs_ref = full_strides.as_slice();
+        let plan_ref = &chosen_plan;
+        let par_slots = crate::par::run(
+            num_subchunks,
+            eff_threads,
+            &|k: usize| -> (r: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), LpcodecError>)
+                requires
+                    k < num_subchunks,
+                ensures
+                    (data@.len() < u32::MAX as nat) ==> r.is_ok(),
+                    match r {
+                        Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                            1 <= sc_bytes@.len() <= u32::MAX as usize
+                            && orig_g@.len() == shape_suffix_prod(tc_ref@[k as int].clip_seq(ndim), 0)
+                            && dec_g@.len() == orig_g@.len()
+                            && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                            && spec_decode_one_subchunk_seq(
+                                sc_bytes@,
+                                tc_ref@[k as int].clip_seq(ndim),
+                                plan_ref.perm_spec(),
+                                plan_ref.groups_spec(),
+                                dtype,
+                                nodata,
+                                def_nd,
+                            ) == Some(dec_g@)
+                            && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                            && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                                crate::quant::float_rel_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], keepbits)
                         }
-                        r0
-                    };
-                    r_tile.push(final_rv);
-                    ri += 1;
-                }
-                let (lm, lb) = encode_one_subchunk_lossless(
-                    r_tile.as_slice(),
-                    clipped.as_slice(),
-                    &chosen_plan,
-                    dtype,
-                    nodata,
-                    config.enable_decimal_float,
-                    sm_mode,
-                    config.enable_rice,
-                    config.enable_slice_k,
-                    config.enable_sparse_bg,
-                );
-                (lm, lb, Ghost(r_tile@))
-            }
-        };
-        if sc_bytes.len() > u32::MAX as usize {
+                        Err(_) => true,
+                    },
+            {
+                let tc = &tc_ref[k];
+                let os = crate::decoder::orig_slice(tc, ndim);
+                let cs = crate::decoder::clip_slice(tc, ndim);
+                encode_tile_rel_dither_at(
+                    data, dtype, shape, fs_ref, os, cs,
+                    num_elems, plan_ref, nodata, keepbits, chunk_key, k, config, sm_mode,
+                    Ghost(grid_seq), Ghost(csc_seq),
+                )
+            },
+        );
+        let mut rev_slots = crate::decoder::reverse_vec(par_slots);
+        let mut si: usize = 0;
+        while si < num_subchunks
+            invariant
+                0 <= si <= num_subchunks,
+                num_subchunks >= 1,
+                (num_subchunks as nat) <= (num_elems as nat),
+                num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+                num_subchunks as nat == shape_suffix_prod(grid_seq, 0),
+                tile_coords@.len() == num_subchunks,
+                rev_slots@.len() == num_subchunks - si,
+                ndim == shape@.len(),
+                ndim <= 15,
+                sc_shape@.len() == ndim,
+                chosen_plan.wf(ndim as nat),
+                nodata.wf_for_dtype_spec(dtype),
+                dtype.is_float_spec(),
+                num_elems > 0,
+                num_elems as nat == shape_prod_spec(shape@, ndim as int),
+                num_elems as nat == shape_suffix_prod(shape@, 0),
+                data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+                data@.len() <= (usize::MAX / 16) as nat,
+                full_strides@.len() == ndim,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+                grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
+                csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
+                def_nd == default_nodata_bits_spec(dtype, nodata),
+                sc_bufs@.len() == si,
+                sc_seqs_acc.len() == si,
+                orig_tiles_acc.len() == si,
+                dec_tiles_acc.len() == si,
+                forall|k: int| #![trigger tile_coords@[k]] 0 <= k < num_subchunks ==> (
+                    tile_coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                    && tile_coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                    && forall|d: int| 0 <= d < ndim ==> #[trigger] tile_coords@[k].clip_seq(ndim)[d] >= 1
+                        && (tile_coords@[k].orig_seq(ndim)[d] as nat) + (tile_coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+                ),
+                forall|j: int| #![trigger rev_slots@[j]] 0 <= j < rev_slots@.len() ==> ({
+                    let k: int = num_subchunks as int - 1 - j;
+                    match rev_slots@[j] {
+                        Some(r) => ((data@.len() < u32::MAX as nat) ==> r.is_ok()) && match r {
+                            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                                1 <= sc_bytes@.len() <= u32::MAX as usize
+                                && orig_g@.len() == shape_suffix_prod(tile_coords@[k].clip_seq(ndim), 0)
+                                && dec_g@.len() == orig_g@.len()
+                                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                                && spec_decode_one_subchunk_seq(
+                                    sc_bytes@,
+                                    tile_coords@[k].clip_seq(ndim),
+                                    chosen_plan.perm_spec(),
+                                    chosen_plan.groups_spec(),
+                                    dtype,
+                                    nodata,
+                                    def_nd,
+                                ) == Some(dec_g@)
+                                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                                && forall|jj: int| #![trigger dec_g@[jj]] 0 <= jj < dec_g@.len() ==>
+                                    crate::quant::float_rel_elem_ok(dtype, nodata, orig_g@[jj], dec_g@[jj], keepbits)
+                            }
+                            Err(_) => true,
+                        },
+                        None => true,
+                    }
+                }),
+                crate::decoder::seq_usize_prefix_sum(
+                    Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
+                    sc_bufs@.len() as int,
+                ) <= (si as nat)
+                    + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat)
+                        * (dtype.byte_width_spec() as nat),
+                forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
+                    1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
+                    && sc_seqs_acc[k] == sc_bufs@[k]@
+                    && dec_tiles_acc[k].len() == orig_tiles_acc[k].len()
+                    && spec_decode_one_subchunk_seq(
+                        sc_seqs_acc[k],
+                        crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
+                        chosen_plan.perm_spec(),
+                        chosen_plan.groups_spec(),
+                        dtype,
+                        nodata,
+                        def_nd,
+                    ) == Some(dec_tiles_acc[k])
+                    && forall|j: int| #![trigger dec_tiles_acc[k][j]] 0 <= j < dec_tiles_acc[k].len() ==>
+                        crate::quant::float_rel_elem_ok(dtype, nodata, orig_tiles_acc[k][j], dec_tiles_acc[k][j], keepbits)
+                ),
+                forall|k: int| #![trigger orig_tiles_acc[k]] 0 <= k < orig_tiles_acc.len() ==>
+                    extracted_tile_ok_spec(orig_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
+            decreases num_subchunks - si,
+        {
             proof {
-                assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
-                assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
-                assert(data@.len() >= u32::MAX as nat);
+                assert(num_subchunks as int - 1 - (rev_slots@.len() - 1) == si as int);
             }
-            return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
+            let tc = &tile_coords[si];
+            let os = crate::decoder::orig_slice(tc, ndim);
+            let cs = crate::decoder::clip_slice(tc, ndim);
+            let slot = rev_slots.pop().unwrap();
+            let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = match slot {
+                Some(r) => r?,
+                None => encode_tile_rel_dither_at(
+                    data, dtype, shape, full_strides.as_slice(), os, cs,
+                    num_elems, &chosen_plan, nodata, keepbits, chunk_key, si, config, sm_mode,
+                    Ghost(grid_seq), Ghost(csc_seq),
+                )?,
+            };
+            let ghost sc_seq = sc_bytes@;
+            let ghost pre_bufs = sc_bufs@;
+            let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
+            sc_bufs.push(sc_bytes);
+            proof {
+                assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
+                let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
+                lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
+                let bw_n = dtype.byte_width_spec() as nat;
+                let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat);
+                let t_cur = shape_suffix_prod(cs@, 0);
+                assert(t_cur == orig_seq.len());
+                assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
+                assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si + 1) as nat)
+                    == t_prev + t_cur);
+                sc_seqs_acc = sc_seqs_acc.push(sc_seq);
+                orig_tiles_acc = orig_tiles_acc.push(orig_seq);
+                dec_tiles_acc = dec_tiles_acc.push(dec_tile);
+            }
+            if mode == SC_MODE_ALL_NODATA {
+                cnt_all_nodata = cnt_all_nodata.saturating_add(1);
+            } else if mode == SC_MODE_CONSTANT {
+                cnt_constant = cnt_constant.saturating_add(1);
+            } else if mode == SC_MODE_RAW {
+                cnt_raw = cnt_raw.saturating_add(1);
+            } else if mode == SC_MODE_LP {
+                cnt_lp = cnt_lp.saturating_add(1);
+            }
+            si += 1;
         }
-        let ghost sc_seq = sc_bytes@;
-        let ghost pre_bufs = sc_bufs@;
-        let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
-        sc_bufs.push(sc_bytes);
-        proof {
-            assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
-            let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
-            assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
-            lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
-            let bw_n = dtype.byte_width_spec() as nat;
-            let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si_nat);
-            let t_cur = shape_suffix_prod(clipped@, 0);
-            assert(t_cur == raw@.len());
-            assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
-            assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si_nat + 1) as nat)
-                == t_prev + t_cur);
-            sc_seqs_acc = sc_seqs_acc.push(sc_seq);
-            orig_tiles_acc = orig_tiles_acc.push(raw@);
-            dec_tiles_acc = dec_tiles_acc.push(dec_tile);
-        }
-        if mode == SC_MODE_ALL_NODATA {
-            cnt_all_nodata = cnt_all_nodata.saturating_add(1);
-        } else if mode == SC_MODE_CONSTANT {
-            cnt_constant = cnt_constant.saturating_add(1);
-        } else if mode == SC_MODE_RAW {
-            cnt_raw = cnt_raw.saturating_add(1);
-        } else if mode == SC_MODE_LP {
-            cnt_lp = cnt_lp.saturating_add(1);
+    } else {
+        while grid.next_tile(&mut origin, &mut clipped)
+            invariant
+                grid.wf(),
+                grid.full_shape@ == shape@,
+                grid.grid@ == grid_seq,
+                grid.sc_shape@ == csc_seq,
+                grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
+                csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
+                grid.total_tiles == num_subchunks,
+                num_subchunks >= 1,
+                (num_subchunks as nat) <= (num_elems as nat),
+                num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+                ndim == shape@.len(),
+                ndim <= 15,
+                sc_shape@.len() == ndim,
+                chosen_plan.wf(ndim as nat),
+                nodata.wf_for_dtype_spec(dtype),
+                dtype.is_float_spec(),
+                num_elems > 0,
+                num_elems as nat == shape_prod_spec(shape@, ndim as int),
+                num_elems as nat == shape_suffix_prod(shape@, 0),
+                data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+                data@.len() <= (usize::MAX / 16) as nat,
+                full_strides@.len() == ndim,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+                forall|d: int| 0 <= d < ndim ==> #[trigger] shape@[d] >= 1 && shape@[d] <= u32::MAX as usize,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] sc_shape@[d] >= 1 && sc_shape@[d] <= u32::MAX as usize,
+                origin@.len() == ndim,
+                clipped@.len() == ndim,
+                def_nd == default_nodata_bits_spec(dtype, nodata),
+                sc_bufs@.len() == grid.emitted,
+                sc_seqs_acc.len() == grid.emitted,
+                orig_tiles_acc.len() == grid.emitted,
+                dec_tiles_acc.len() == grid.emitted,
+                crate::decoder::seq_usize_prefix_sum(
+                    Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
+                    sc_bufs@.len() as int,
+                ) <= (grid.emitted as nat)
+                    + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, grid.emitted as nat)
+                        * (dtype.byte_width_spec() as nat),
+                forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
+                    1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
+                    && sc_seqs_acc[k] == sc_bufs@[k]@
+                    && dec_tiles_acc[k].len() == orig_tiles_acc[k].len()
+                    && spec_decode_one_subchunk_seq(
+                        sc_seqs_acc[k],
+                        crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
+                        chosen_plan.perm_spec(),
+                        chosen_plan.groups_spec(),
+                        dtype,
+                        nodata,
+                        def_nd,
+                    ) == Some(dec_tiles_acc[k])
+                    && forall|j: int| #![trigger dec_tiles_acc[k][j]] 0 <= j < dec_tiles_acc[k].len() ==>
+                        crate::quant::float_rel_elem_ok(dtype, nodata, orig_tiles_acc[k][j], dec_tiles_acc[k][j], keepbits)
+                ),
+                forall|k: int| #![trigger orig_tiles_acc[k]] 0 <= k < orig_tiles_acc.len() ==>
+                    extracted_tile_ok_spec(orig_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
+            decreases grid.total_tiles - grid.emitted,
+        {
+            let ghost si_nat: nat = (grid.emitted - 1) as nat;
+            let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = encode_tile_rel_dither_at(
+                data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(),
+                num_elems, &chosen_plan, nodata, keepbits, chunk_key, grid.emitted - 1, config, sm_mode,
+                Ghost(grid_seq), Ghost(csc_seq),
+            )?;
+            let ghost sc_seq = sc_bytes@;
+            let ghost pre_bufs = sc_bufs@;
+            let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
+            sc_bufs.push(sc_bytes);
+            proof {
+                assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
+                let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
+                lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
+                let bw_n = dtype.byte_width_spec() as nat;
+                let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si_nat);
+                let t_cur = shape_suffix_prod(clipped@, 0);
+                assert(t_cur == orig_seq.len());
+                assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
+                assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si_nat + 1) as nat)
+                    == t_prev + t_cur);
+                sc_seqs_acc = sc_seqs_acc.push(sc_seq);
+                orig_tiles_acc = orig_tiles_acc.push(orig_seq);
+                dec_tiles_acc = dec_tiles_acc.push(dec_tile);
+            }
+            if mode == SC_MODE_ALL_NODATA {
+                cnt_all_nodata = cnt_all_nodata.saturating_add(1);
+            } else if mode == SC_MODE_CONSTANT {
+                cnt_constant = cnt_constant.saturating_add(1);
+            } else if mode == SC_MODE_RAW {
+                cnt_raw = cnt_raw.saturating_add(1);
+            } else if mode == SC_MODE_LP {
+                cnt_lp = cnt_lp.saturating_add(1);
+            }
         }
     }
     proof {
@@ -11059,7 +11683,200 @@ fn clone_config_lossless(config: &crate::nd::EncodeConfig) -> (res: crate::nd::E
         preserve_signed_zero: None,
         preserve_zero_in_lossy: true,
         exact_special_bits: None,
+        num_threads: config.num_threads,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_int_abs_at(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    clipped: &[usize],
+    num_elems: usize,
+    chosen_plan: &DimPlan,
+    nodata: NodataValue,
+    int_step: u64,
+    dither_key_opt: Option<[u32; 4]>,
+    tile_idx: usize,
+    config: &crate::nd::EncodeConfig,
+    Ghost(grid_seq): Ghost<Seq<usize>>,
+    Ghost(csc_seq): Ghost<Seq<usize>>,
+) -> (res: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), crate::error::LpcodecError>)
+    requires
+        shape@.len() <= 15,
+        !dtype.is_float_spec(),
+        crate::quant::int_step_valid_for_dtype_spec(dtype, int_step),
+        1u64 <= int_step && int_step <= dtype.width_mask_spec(),
+        chosen_plan.wf(shape@.len()),
+        nodata.wf_for_dtype_spec(dtype),
+        num_elems > 0,
+        num_elems as nat == shape_prod_spec(shape@, shape@.len() as int),
+        num_elems as nat == shape_suffix_prod(shape@, 0),
+        data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+        data@.len() <= (usize::MAX / 16) as nat,
+        full_strides@.len() == shape@.len(),
+        origin@.len() == shape@.len(),
+        clipped@.len() == shape@.len(),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] clipped@[d] >= 1
+            && (origin@[d] as nat) + (clipped@[d] as nat) <= (shape@[d] as nat),
+        origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, tile_idx as nat),
+        clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, tile_idx as nat),
+    ensures
+        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        match res {
+            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                1 <= sc_bytes@.len() <= u32::MAX as usize
+                && orig_g@.len() == shape_suffix_prod(clipped@, 0)
+                && dec_g@.len() == orig_g@.len()
+                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                && spec_decode_one_subchunk_seq(
+                    sc_bytes@,
+                    clipped@,
+                    chosen_plan.perm_spec(),
+                    chosen_plan.groups_spec(),
+                    dtype,
+                    nodata,
+                    default_nodata_bits_spec(dtype, nodata),
+                ) == Some(dec_g@)
+                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)
+                && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                    crate::quant::int_abs_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], int_step)
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
+    proof {
+        crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
+        lemma_shape_prod_eq_suffix_prod(clipped@);
+        crate::order::lemma_suffix_prod_pos(clipped@, 0);
+        crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
+    }
+    let raw = crate::tile_proof::extract_subchunk_raw_verified(
+        data, dtype, shape, full_strides, origin, clipped, num_elems,
+    )?;
+    proof {
+        let bw_n = dtype.byte_width_spec() as nat;
+        let rlen = raw@.len();
+        assert(rlen >= 1 && rlen <= num_elems as nat);
+        assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
+            requires rlen <= num_elems as nat, bw_n >= 1;
+        assert(rlen <= data@.len()) by (nonlinear_arith)
+            requires rlen * bw_n <= data@.len(), bw_n >= 1;
+        assert(rlen <= ((isize::MAX as usize) / 8) as nat);
+        assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
+        assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)) by {
+            reveal(extracted_tile_ok_spec);
+        };
+    }
+    let (mode, sc_bytes, Ghost(dec_tile)) = match dither_key_opt {
+        Some(ck) if int_step >= 3 && (int_step & 1) == 1 => {
+            let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx as u64);
+            crate::dither::encode_one_subchunk_int_dither_verified(
+                raw.as_slice(),
+                clipped,
+                chosen_plan,
+                dtype,
+                nodata,
+                int_step,
+                sc_key,
+                config.exact_special_bits,
+                config.enable_rice,
+                config.enable_slice_k,
+                config.enable_sparse_bg,
+            )
+        }
+        _ => {
+            let mut has_exact_spec = false;
+            if int_step >= 2 {
+                if let Some(sb) = config.exact_special_bits {
+                    let sb_m = sb & dtype.width_mask();
+                    let mut si = 0usize;
+                    while si < raw.len()
+                        invariant
+                            0 <= si <= raw@.len(),
+                        decreases raw@.len() - si,
+                    {
+                        if raw[si] == sb_m && !nodata.is_nodata_raw(dtype, raw[si]) {
+                            has_exact_spec = true;
+                        }
+                        si += 1;
+                    }
+                }
+            }
+            if has_exact_spec {
+                let sb_m = config.exact_special_bits.unwrap_or(0) & dtype.width_mask();
+                let mut mixed: Vec<u64> = Vec::with_capacity(raw.len());
+                let mut mi: usize = 0;
+                while mi < raw.len()
+                    invariant
+                        0 <= mi <= raw@.len(),
+                        !dtype.is_float_spec(),
+                        crate::quant::int_step_valid_for_dtype_spec(dtype, int_step),
+                        2u64 <= int_step && int_step <= dtype.width_mask_spec(),
+                        mixed@.len() == mi,
+                        forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() ==>
+                            (raw@[k] & dtype.width_mask_spec()) == raw@[k],
+                        forall|k: int| #![trigger raw@[k]] #![trigger mixed@[k]] 0 <= k < mi ==> (
+                            (mixed@[k] & dtype.width_mask_spec()) == mixed@[k]
+                            && crate::quant::int_abs_elem_ok(dtype, nodata, raw@[k], mixed@[k], int_step)
+                        ),
+                    decreases raw@.len() - mi,
+                {
+                    let r = raw[mi];
+                    if nodata.is_nodata_raw(dtype, r) || r == sb_m {
+                        mixed.push(r);
+                    } else {
+                        let q = crate::quant::int_quant_forward(dtype, r, int_step);
+                        let rh = crate::quant::int_quant_inverse(dtype, q, int_step);
+                        proof {
+                            crate::quant::lemma_int_quant_props(dtype, r, int_step);
+                        }
+                        mixed.push(rh);
+                    }
+                    mi += 1;
+                }
+                let (lm, lb) = encode_one_subchunk_lossless(
+                    mixed.as_slice(),
+                    clipped,
+                    chosen_plan,
+                    dtype,
+                    nodata,
+                    false,
+                    0,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                    config.enable_sparse_bg,
+                );
+                (lm, lb, Ghost(mixed@))
+            } else {
+                encode_one_subchunk_int_step_verified(
+                    raw.as_slice(),
+                    clipped,
+                    chosen_plan,
+                    dtype,
+                    nodata,
+                    int_step,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                    config.enable_sparse_bg,
+                )
+            }
+        }
+    };
+    if sc_bytes.len() > u32::MAX as usize {
+        proof {
+            assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
+            assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
+            assert(data@.len() >= u32::MAX as nat);
+        }
+        return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
+    }
+    Ok((mode, sc_bytes, Ghost(raw@), Ghost(dec_tile)))
 }
 
 #[cfg_attr(verus_only, verifier::rlimit(25))]
@@ -11191,6 +12008,205 @@ fn encode_nonempty_subchunks_int_abs(
             Some(k)
         }
     };
+
+    let eff_threads = crate::par::effective_threads(config.num_threads, num_elems);
+    if eff_threads > 1 && num_subchunks > 1 {
+        let tile_coords = collect_tile_coords_verified(shape, sc_shape)?;
+        let tc_ref = tile_coords.as_slice();
+        let fs_ref = full_strides.as_slice();
+        let par_slots = crate::par::run(
+            num_subchunks,
+            eff_threads,
+            &|k: usize| -> (r: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), LpcodecError>)
+                requires
+                    k < num_subchunks,
+                ensures
+                    (data@.len() < u32::MAX as nat) ==> r.is_ok(),
+                    match r {
+                        Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                            1 <= sc_bytes@.len() <= u32::MAX as usize
+                            && orig_g@.len() == shape_suffix_prod(tc_ref@[k as int].clip_seq(ndim), 0)
+                            && dec_g@.len() == orig_g@.len()
+                            && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                            && spec_decode_one_subchunk_seq(
+                                sc_bytes@,
+                                tc_ref@[k as int].clip_seq(ndim),
+                                chosen_plan.perm_spec(),
+                                chosen_plan.groups_spec(),
+                                dtype,
+                                nodata,
+                                def_nd,
+                            ) == Some(dec_g@)
+                            && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                            && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                                crate::quant::int_abs_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], int_step)
+                        }
+                        Err(_) => true,
+                    },
+            {
+                let tc = &tc_ref[k];
+                let os = crate::decoder::orig_slice(tc, ndim);
+                let cs = crate::decoder::clip_slice(tc, ndim);
+                encode_tile_int_abs_at(
+                    data, dtype, shape, fs_ref, os, cs,
+                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, k, config,
+                    Ghost(grid_seq), Ghost(csc_seq),
+                )
+            },
+        );
+        let mut rev_slots = crate::decoder::reverse_vec(par_slots);
+        let mut si: usize = 0;
+        while si < num_subchunks
+            invariant
+                0 <= si <= num_subchunks,
+                num_subchunks >= 1,
+                (num_subchunks as nat) <= (num_elems as nat),
+                num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+                num_subchunks as nat == shape_suffix_prod(grid_seq, 0),
+                tile_coords@.len() == num_subchunks,
+                rev_slots@.len() == num_subchunks - si,
+                ndim == shape@.len(),
+                ndim <= 15,
+                sc_shape@.len() == ndim,
+                chosen_plan.wf(ndim as nat),
+                nodata.wf_for_dtype_spec(dtype),
+                !dtype.is_float_spec(),
+                crate::quant::int_step_valid_for_dtype_spec(dtype, int_step),
+                1u64 <= int_step && int_step <= dtype.width_mask_spec(),
+                num_elems > 0,
+                num_elems as nat == shape_prod_spec(shape@, ndim as int),
+                num_elems as nat == shape_suffix_prod(shape@, 0),
+                data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+                data@.len() <= (usize::MAX / 16) as nat,
+                full_strides@.len() == ndim,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+                grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
+                csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
+                def_nd == default_nodata_bits_spec(dtype, nodata),
+                sc_bufs@.len() == si,
+                sc_seqs_acc.len() == si,
+                orig_tiles_acc.len() == si,
+                dec_tiles_acc.len() == si,
+                forall|k: int| #![trigger tile_coords@[k]] 0 <= k < num_subchunks ==> (
+                    tile_coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                    && tile_coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                    && forall|d: int| 0 <= d < ndim ==> #[trigger] tile_coords@[k].clip_seq(ndim)[d] >= 1
+                        && (tile_coords@[k].orig_seq(ndim)[d] as nat) + (tile_coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+                ),
+                forall|j: int| #![trigger rev_slots@[j]] 0 <= j < rev_slots@.len() ==> ({
+                    let k: int = num_subchunks as int - 1 - j;
+                    match rev_slots@[j] {
+                        Some(r) => ((data@.len() < u32::MAX as nat) ==> r.is_ok()) && match r {
+                            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                                1 <= sc_bytes@.len() <= u32::MAX as usize
+                                && orig_g@.len() == shape_suffix_prod(tile_coords@[k].clip_seq(ndim), 0)
+                                && dec_g@.len() == orig_g@.len()
+                                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                                && spec_decode_one_subchunk_seq(
+                                    sc_bytes@,
+                                    tile_coords@[k].clip_seq(ndim),
+                                    chosen_plan.perm_spec(),
+                                    chosen_plan.groups_spec(),
+                                    dtype,
+                                    nodata,
+                                    def_nd,
+                                ) == Some(dec_g@)
+                                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                                && forall|jj: int| #![trigger dec_g@[jj]] 0 <= jj < dec_g@.len() ==>
+                                    crate::quant::int_abs_elem_ok(dtype, nodata, orig_g@[jj], dec_g@[jj], int_step)
+                            }
+                            Err(_) => true,
+                        },
+                        None => true,
+                    }
+                }),
+                crate::decoder::seq_usize_prefix_sum(
+                    Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
+                    sc_bufs@.len() as int,
+                ) <= (si as nat)
+                    + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat)
+                        * (dtype.byte_width_spec() as nat),
+                forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
+                    1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
+                    && sc_seqs_acc[k] == sc_bufs@[k]@
+                    && dec_tiles_acc[k].len() == orig_tiles_acc[k].len()
+                    && spec_decode_one_subchunk_seq(
+                        sc_seqs_acc[k],
+                        crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
+                        chosen_plan.perm_spec(),
+                        chosen_plan.groups_spec(),
+                        dtype,
+                        nodata,
+                        def_nd,
+                    ) == Some(dec_tiles_acc[k])
+                    && forall|j: int| #![trigger dec_tiles_acc[k][j]] 0 <= j < dec_tiles_acc[k].len() ==>
+                        crate::quant::int_abs_elem_ok(dtype, nodata, orig_tiles_acc[k][j], dec_tiles_acc[k][j], int_step)
+                ),
+                forall|k: int| #![trigger orig_tiles_acc[k]] 0 <= k < orig_tiles_acc.len() ==>
+                    extracted_tile_ok_spec(orig_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
+            decreases num_subchunks - si,
+        {
+            proof {
+                assert(num_subchunks as int - 1 - (rev_slots@.len() - 1) == si as int);
+            }
+            let tc = &tile_coords[si];
+            let os = crate::decoder::orig_slice(tc, ndim);
+            let cs = crate::decoder::clip_slice(tc, ndim);
+            let slot = rev_slots.pop().unwrap();
+            let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = match slot {
+                Some(r) => r?,
+                None => encode_tile_int_abs_at(
+                    data, dtype, shape, full_strides.as_slice(), os, cs,
+                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, si, config,
+                    Ghost(grid_seq), Ghost(csc_seq),
+                )?,
+            };
+            let ghost sc_seq = sc_bytes@;
+            let ghost pre_bufs = sc_bufs@;
+            let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
+            sc_bufs.push(sc_bytes);
+            proof {
+                assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
+                let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
+                lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
+                let bw_n = dtype.byte_width_spec() as nat;
+                let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat);
+                let t_cur = shape_suffix_prod(cs@, 0);
+                assert(t_cur == orig_seq.len());
+                assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
+                assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si + 1) as nat)
+                    == t_prev + t_cur);
+                sc_seqs_acc = sc_seqs_acc.push(sc_seq);
+                orig_tiles_acc = orig_tiles_acc.push(orig_seq);
+                dec_tiles_acc = dec_tiles_acc.push(dec_tile);
+            }
+            if mode == SC_MODE_ALL_NODATA {
+                cnt_all_nodata = cnt_all_nodata.saturating_add(1);
+            } else if mode == SC_MODE_CONSTANT {
+                cnt_constant = cnt_constant.saturating_add(1);
+            } else if mode == SC_MODE_RAW {
+                cnt_raw = cnt_raw.saturating_add(1);
+            } else if mode == SC_MODE_LP {
+                cnt_lp = cnt_lp.saturating_add(1);
+            }
+            si += 1;
+        }
+        proof {
+            crate::tile_proof::lemma_tile_elems_sum_eq_total(shape@, grid_seq, csc_seq);
+        }
+        return Ok((
+            sc_bufs,
+            Ghost(sc_seqs_acc),
+            Ghost(orig_tiles_acc),
+            Ghost(dec_tiles_acc),
+            num_subchunks,
+            cnt_all_nodata,
+            cnt_constant,
+            cnt_raw,
+            cnt_lp,
+        ));
+    }
 
     while grid.next_tile(&mut origin, &mut clipped)
         invariant
@@ -11430,6 +12446,158 @@ fn encode_nonempty_subchunks_int_abs(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_float_abs_at(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    clipped: &[usize],
+    num_elems: usize,
+    chosen_plan: &DimPlan,
+    nodata: NodataValue,
+    max_err_f64_bits: u64,
+    keep_signed_zero: bool,
+    dither_key_opt: Option<[u32; 4]>,
+    tile_idx: usize,
+    config: &crate::nd::EncodeConfig,
+    sm_mode: u8,
+    Ghost(grid_seq): Ghost<Seq<usize>>,
+    Ghost(csc_seq): Ghost<Seq<usize>>,
+) -> (res: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), crate::error::LpcodecError>)
+    requires
+        shape@.len() <= 15,
+        dtype.is_float_spec(),
+        crate::quant::float_is_finite_spec(Dtype::F64, max_err_f64_bits),
+        !crate::quant::float_sign_bit_spec(Dtype::F64, max_err_f64_bits),
+        chosen_plan.wf(shape@.len()),
+        nodata.wf_for_dtype_spec(dtype),
+        num_elems > 0,
+        num_elems as nat == shape_prod_spec(shape@, shape@.len() as int),
+        num_elems as nat == shape_suffix_prod(shape@, 0),
+        data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+        data@.len() <= (usize::MAX / 16) as nat,
+        full_strides@.len() == shape@.len(),
+        origin@.len() == shape@.len(),
+        clipped@.len() == shape@.len(),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+        forall|d: int| 0 <= d < shape@.len() ==> #[trigger] clipped@[d] >= 1
+            && (origin@[d] as nat) + (clipped@[d] as nat) <= (shape@[d] as nat),
+        origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, tile_idx as nat),
+        clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, tile_idx as nat),
+    ensures
+        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        match res {
+            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                1 <= sc_bytes@.len() <= u32::MAX as usize
+                && orig_g@.len() == shape_suffix_prod(clipped@, 0)
+                && dec_g@.len() == orig_g@.len()
+                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                && spec_decode_one_subchunk_seq(
+                    sc_bytes@,
+                    clipped@,
+                    chosen_plan.perm_spec(),
+                    chosen_plan.groups_spec(),
+                    dtype,
+                    nodata,
+                    default_nodata_bits_spec(dtype, nodata),
+                ) == Some(dec_g@)
+                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)
+                && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                    crate::quant::float_abs_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], max_err_f64_bits)
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
+    proof {
+        crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
+        lemma_shape_prod_eq_suffix_prod(clipped@);
+        crate::order::lemma_suffix_prod_pos(clipped@, 0);
+        crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
+    }
+    let raw = crate::tile_proof::extract_subchunk_raw_verified(
+        data, dtype, shape, full_strides, origin, clipped, num_elems,
+    )?;
+    proof {
+        let bw_n = dtype.byte_width_spec() as nat;
+        let rlen = raw@.len();
+        assert(rlen >= 1 && rlen <= num_elems as nat);
+        assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
+            requires rlen <= num_elems as nat, bw_n >= 1;
+        assert(rlen <= data@.len()) by (nonlinear_arith)
+            requires rlen * bw_n <= data@.len(), bw_n >= 1;
+        assert(rlen <= ((isize::MAX as usize) / 8) as nat);
+        assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
+        assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, tile_idx as nat)) by {
+            reveal(extracted_tile_ok_spec);
+        };
+    }
+    let mut dither_sc_opt: Option<(u64, Vec<u8>, Ghost<Seq<u64>>)> = None;
+    if let Some(ck) = dither_key_opt {
+        let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx as u64);
+        let empty_perm: [u64; 0] = [];
+        let empty_nv: [bool; 0] = [];
+        if let (_, Some((ssb, bb, qid, qcands))) = float_abs_decimal_hint(
+            raw.as_slice(),
+            &empty_perm,
+            &empty_nv,
+            dtype,
+            nodata,
+            max_err_f64_bits,
+            Some(sc_key),
+        ) {
+            dither_sc_opt = crate::dither::encode_one_subchunk_float_abs_dither_verified(
+                raw.as_slice(),
+                clipped,
+                chosen_plan,
+                dtype,
+                nodata,
+                max_err_f64_bits,
+                sc_key,
+                ssb,
+                bb,
+                qid,
+                qcands.as_slice(),
+                keep_signed_zero,
+                config.preserve_zero_in_lossy,
+                config.exact_special_bits,
+                config.enable_rice,
+                config.enable_slice_k,
+                config.enable_sparse_bg,
+            );
+        }
+    }
+    let (mode, sc_bytes, Ghost(dec_tile)) = match dither_sc_opt {
+        Some(dres) => dres,
+        None => encode_one_subchunk_float_abs_verified(
+            raw.as_slice(),
+            clipped,
+            chosen_plan,
+            dtype,
+            nodata,
+            max_err_f64_bits,
+            keep_signed_zero,
+            config.exact_special_bits,
+            config.enable_decimal_float,
+            sm_mode,
+            config.enable_rice,
+            config.enable_slice_k,
+            config.enable_sparse_bg,
+        ),
+    };
+    if sc_bytes.len() > u32::MAX as usize {
+        proof {
+            assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
+            assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
+            assert(data@.len() >= u32::MAX as nat);
+        }
+        return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
+    }
+    Ok((mode, sc_bytes, Ghost(raw@), Ghost(dec_tile)))
+}
+
 #[cfg_attr(verus_only, verifier::rlimit(25))]
 #[allow(clippy::too_many_arguments)]
 fn encode_nonempty_subchunks_float_abs(
@@ -11570,6 +12738,205 @@ fn encode_nonempty_subchunks_float_abs(
             Some(k)
         }
     };
+
+    let eff_threads = crate::par::effective_threads(config.num_threads, num_elems);
+    if eff_threads > 1 && num_subchunks > 1 {
+        let tile_coords = collect_tile_coords_verified(shape, sc_shape)?;
+        let tc_ref = tile_coords.as_slice();
+        let fs_ref = full_strides.as_slice();
+        let par_slots = crate::par::run(
+            num_subchunks,
+            eff_threads,
+            &|k: usize| -> (r: Result<(u64, Vec<u8>, Ghost<Seq<u64>>, Ghost<Seq<u64>>), LpcodecError>)
+                requires
+                    k < num_subchunks,
+                ensures
+                    (data@.len() < u32::MAX as nat) ==> r.is_ok(),
+                    match r {
+                        Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                            1 <= sc_bytes@.len() <= u32::MAX as usize
+                            && orig_g@.len() == shape_suffix_prod(tc_ref@[k as int].clip_seq(ndim), 0)
+                            && dec_g@.len() == orig_g@.len()
+                            && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                            && spec_decode_one_subchunk_seq(
+                                sc_bytes@,
+                                tc_ref@[k as int].clip_seq(ndim),
+                                chosen_plan.perm_spec(),
+                                chosen_plan.groups_spec(),
+                                dtype,
+                                nodata,
+                                def_nd,
+                            ) == Some(dec_g@)
+                            && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                            && forall|j: int| #![trigger dec_g@[j]] 0 <= j < dec_g@.len() ==>
+                                crate::quant::float_abs_elem_ok(dtype, nodata, orig_g@[j], dec_g@[j], max_err_f64_bits)
+                        }
+                        Err(_) => true,
+                    },
+            {
+                let tc = &tc_ref[k];
+                let os = crate::decoder::orig_slice(tc, ndim);
+                let cs = crate::decoder::clip_slice(tc, ndim);
+                encode_tile_float_abs_at(
+                    data, dtype, shape, fs_ref, os, cs,
+                    num_elems, chosen_plan, nodata, max_err_f64_bits, keep_signed_zero,
+                    dither_key_opt, k, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
+                )
+            },
+        );
+        let mut rev_slots = crate::decoder::reverse_vec(par_slots);
+        let mut si: usize = 0;
+        while si < num_subchunks
+            invariant
+                0 <= si <= num_subchunks,
+                num_subchunks >= 1,
+                (num_subchunks as nat) <= (num_elems as nat),
+                num_subchunks as nat == crate::decoder::grid_tile_count_spec(shape@, sc_shape@, ndim as int),
+                num_subchunks as nat == shape_suffix_prod(grid_seq, 0),
+                tile_coords@.len() == num_subchunks,
+                rev_slots@.len() == num_subchunks - si,
+                ndim == shape@.len(),
+                ndim <= 15,
+                sc_shape@.len() == ndim,
+                chosen_plan.wf(ndim as nat),
+                nodata.wf_for_dtype_spec(dtype),
+                dtype.is_float_spec(),
+                crate::quant::float_is_finite_spec(Dtype::F64, max_err_f64_bits),
+                !crate::quant::float_sign_bit_spec(Dtype::F64, max_err_f64_bits),
+                num_elems > 0,
+                num_elems as nat == shape_prod_spec(shape@, ndim as int),
+                num_elems as nat == shape_suffix_prod(shape@, 0),
+                data@.len() == (num_elems as nat) * (dtype.byte_width_spec() as nat),
+                data@.len() <= (usize::MAX / 16) as nat,
+                full_strides@.len() == ndim,
+                forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(shape@, d + 1),
+                grid_seq == crate::tile_proof::grid_dims_spec(shape@, sc_shape@),
+                csc_seq == crate::tile_proof::clamped_sc_spec(shape@, sc_shape@),
+                def_nd == default_nodata_bits_spec(dtype, nodata),
+                sc_bufs@.len() == si,
+                sc_seqs_acc.len() == si,
+                orig_tiles_acc.len() == si,
+                dec_tiles_acc.len() == si,
+                forall|k: int| #![trigger tile_coords@[k]] 0 <= k < num_subchunks ==> (
+                    tile_coords@[k].orig_seq(ndim) == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, k as nat)
+                    && tile_coords@[k].clip_seq(ndim) == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat)
+                    && forall|d: int| 0 <= d < ndim ==> #[trigger] tile_coords@[k].clip_seq(ndim)[d] >= 1
+                        && (tile_coords@[k].orig_seq(ndim)[d] as nat) + (tile_coords@[k].clip_seq(ndim)[d] as nat) <= (shape@[d] as nat)
+                ),
+                forall|j: int| #![trigger rev_slots@[j]] 0 <= j < rev_slots@.len() ==> ({
+                    let k: int = num_subchunks as int - 1 - j;
+                    match rev_slots@[j] {
+                        Some(r) => ((data@.len() < u32::MAX as nat) ==> r.is_ok()) && match r {
+                            Ok((_mode, sc_bytes, orig_g, dec_g)) => {
+                                1 <= sc_bytes@.len() <= u32::MAX as usize
+                                && orig_g@.len() == shape_suffix_prod(tile_coords@[k].clip_seq(ndim), 0)
+                                && dec_g@.len() == orig_g@.len()
+                                && sc_bytes@.len() <= 1 + orig_g@.len() * (dtype.byte_width_spec() as nat)
+                                && spec_decode_one_subchunk_seq(
+                                    sc_bytes@,
+                                    tile_coords@[k].clip_seq(ndim),
+                                    chosen_plan.perm_spec(),
+                                    chosen_plan.groups_spec(),
+                                    dtype,
+                                    nodata,
+                                    def_nd,
+                                ) == Some(dec_g@)
+                                && extracted_tile_ok_spec(orig_g@, data@, shape@, grid_seq, csc_seq, dtype, k as nat)
+                                && forall|jj: int| #![trigger dec_g@[jj]] 0 <= jj < dec_g@.len() ==>
+                                    crate::quant::float_abs_elem_ok(dtype, nodata, orig_g@[jj], dec_g@[jj], max_err_f64_bits)
+                            }
+                            Err(_) => true,
+                        },
+                        None => true,
+                    }
+                }),
+                crate::decoder::seq_usize_prefix_sum(
+                    Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize),
+                    sc_bufs@.len() as int,
+                ) <= (si as nat)
+                    + crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat)
+                        * (dtype.byte_width_spec() as nat),
+                forall|k: int| #![trigger sc_bufs@[k]] 0 <= k < sc_bufs@.len() ==> (
+                    1 <= sc_bufs@[k]@.len() <= u32::MAX as usize
+                    && sc_seqs_acc[k] == sc_bufs@[k]@
+                    && dec_tiles_acc[k].len() == orig_tiles_acc[k].len()
+                    && spec_decode_one_subchunk_seq(
+                        sc_seqs_acc[k],
+                        crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, k as nat),
+                        chosen_plan.perm_spec(),
+                        chosen_plan.groups_spec(),
+                        dtype,
+                        nodata,
+                        def_nd,
+                    ) == Some(dec_tiles_acc[k])
+                    && forall|j: int| #![trigger dec_tiles_acc[k][j]] 0 <= j < dec_tiles_acc[k].len() ==>
+                        crate::quant::float_abs_elem_ok(dtype, nodata, orig_tiles_acc[k][j], dec_tiles_acc[k][j], max_err_f64_bits)
+                ),
+                forall|k: int| #![trigger orig_tiles_acc[k]] 0 <= k < orig_tiles_acc.len() ==>
+                    extracted_tile_ok_spec(orig_tiles_acc[k], data@, shape@, grid_seq, csc_seq, dtype, k as nat),
+            decreases num_subchunks - si,
+        {
+            proof {
+                assert(num_subchunks as int - 1 - (rev_slots@.len() - 1) == si as int);
+            }
+            let tc = &tile_coords[si];
+            let os = crate::decoder::orig_slice(tc, ndim);
+            let cs = crate::decoder::clip_slice(tc, ndim);
+            let slot = rev_slots.pop().unwrap();
+            let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = match slot {
+                Some(r) => r?,
+                None => encode_tile_float_abs_at(
+                    data, dtype, shape, full_strides.as_slice(), os, cs,
+                    num_elems, chosen_plan, nodata, max_err_f64_bits, keep_signed_zero,
+                    dither_key_opt, si, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
+                )?,
+            };
+            let ghost sc_seq = sc_bytes@;
+            let ghost pre_bufs = sc_bufs@;
+            let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
+            sc_bufs.push(sc_bytes);
+            proof {
+                assert(sc_bufs@ =~= pre_bufs.push(sc_bufs@[pre_bufs.len() as int]));
+                let new_lens = Seq::new(sc_bufs@.len(), |i: int| sc_bufs@[i]@.len() as usize);
+                assert(new_lens =~= pre_lens.push(sc_seq.len() as usize));
+                lemma_prefix_sum_push_local(pre_lens, sc_seq.len() as usize);
+                let bw_n = dtype.byte_width_spec() as nat;
+                let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si as nat);
+                let t_cur = shape_suffix_prod(cs@, 0);
+                assert(t_cur == orig_seq.len());
+                assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
+                assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si + 1) as nat)
+                    == t_prev + t_cur);
+                sc_seqs_acc = sc_seqs_acc.push(sc_seq);
+                orig_tiles_acc = orig_tiles_acc.push(orig_seq);
+                dec_tiles_acc = dec_tiles_acc.push(dec_tile);
+            }
+            if mode == SC_MODE_ALL_NODATA {
+                cnt_all_nodata = cnt_all_nodata.saturating_add(1);
+            } else if mode == SC_MODE_CONSTANT {
+                cnt_constant = cnt_constant.saturating_add(1);
+            } else if mode == SC_MODE_RAW {
+                cnt_raw = cnt_raw.saturating_add(1);
+            } else if mode == SC_MODE_LP {
+                cnt_lp = cnt_lp.saturating_add(1);
+            }
+            si += 1;
+        }
+        proof {
+            crate::tile_proof::lemma_tile_elems_sum_eq_total(shape@, grid_seq, csc_seq);
+        }
+        return Ok((
+            sc_bufs,
+            Ghost(sc_seqs_acc),
+            Ghost(orig_tiles_acc),
+            Ghost(dec_tiles_acc),
+            num_subchunks,
+            cnt_all_nodata,
+            cnt_constant,
+            cnt_raw,
+            cnt_lp,
+        ));
+    }
 
     while grid.next_tile(&mut origin, &mut clipped)
         invariant
@@ -11768,7 +13135,7 @@ fn encode_nonempty_subchunks_float_abs(
 }
 
 /// Verified integer `Tolerance::Absolute` encoder (`int_step_valid_for_dtype_spec`).
-#[cfg_attr(verus_only, verifier::rlimit(40))]
+#[cfg_attr(verus_only, verifier::rlimit(80))]
 pub(crate) fn encode_array_int_abs_verified(
     data: &[u8],
     dtype: Dtype,

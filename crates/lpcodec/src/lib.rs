@@ -20,6 +20,7 @@ pub(crate) mod mask;
 pub(crate) mod nd;
 pub(crate) mod ols;
 pub(crate) mod order;
+pub(crate) mod par;
 pub(crate) mod predictor;
 pub(crate) mod quant;
 pub(crate) mod subexp;
@@ -31,7 +32,7 @@ mod unit_tests;
 
 pub use decoder::{
     ChunkDirectory, DecodedArray, MAGIC, MAX_PARTIAL_DECODE_REQS, PartialDecodePlan, decode_array,
-    decode_one_subchunk, gather_partial_decode, parse_chunk_directory,
+    decode_array_with_threads, decode_one_subchunk, gather_partial_decode, parse_chunk_directory,
     parse_chunk_directory_prefix, plan_partial_decode,
 };
 pub use dither::{DitherMode, derive_chunk_key, derive_subchunk_key, threefry4x32_12};

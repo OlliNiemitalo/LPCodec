@@ -804,17 +804,20 @@ fn run_prod_verified(
     shape: &[usize],
     nodata: NodataValue,
     effort: lpcodec::Effort,
+    num_threads: usize,
 ) -> (usize, f64, f64, lpcodec::EncodeStats) {
     let pd = to_prod_dtype(dtype);
     let mut cfg = lpcodec::EncodeConfig::with_effort(effort);
     cfg.nodata = to_prod_nodata(nodata);
+    cfg.num_threads = num_threads;
     let t0 = Instant::now();
     let (enc, stats) = lpcodec::encode_array(data, pd, shape, &cfg).expect("LPCodec1 encode failed");
     let enc_s = t0.elapsed().as_secs_f64();
 
     let n_elems: usize = shape.iter().product();
     let t1 = Instant::now();
-    let dec = lpcodec::decode_array(&enc, n_elems).expect("LPCodec1 decode failed");
+    let dec = lpcodec::decode_array_with_threads(&enc, n_elems, num_threads)
+        .expect("LPCodec1 decode failed");
     let dec_s = t1.elapsed().as_secs_f64();
 
     assert_eq!(dec.dtype, pd);
@@ -823,7 +826,7 @@ fn run_prod_verified(
     (enc.len(), enc_s, dec_s, stats)
 }
 
-fn run_prod(datasets: &[LoadedDataset]) {
+fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     println!(
         "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
         "Dataset",
@@ -875,6 +878,7 @@ fn run_prod(datasets: &[LoadedDataset]) {
             &ds.arr.shape,
             ds.nodata,
             lpcodec::Effort::Default,
+            num_threads,
         );
 
         let rz = ratio(raw_len, r_zstd.bytes);
@@ -1630,6 +1634,7 @@ fn eval_pareto_lpcodec1(
     label: &str,
     group: &str,
     datasets: &[LoadedDataset],
+    num_threads: usize,
     configure: impl Fn(&mut lpcodec::EncodeConfig, usize),
 ) -> ParetoPoint {
     let mut tot_raw = 0usize;
@@ -1650,6 +1655,7 @@ fn eval_pareto_lpcodec1(
     for ds in datasets {
         let mut cfg = lpcodec::EncodeConfig {
             nodata: to_prod_nodata(ds.nodata),
+            num_threads,
             ..lpcodec::EncodeConfig::default()
         };
         configure(&mut cfg, ds.arr.shape.len());
@@ -1661,7 +1667,8 @@ fn eval_pareto_lpcodec1(
         let es = t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let dec = lpcodec::decode_array(&enc, 100_000_000).expect("lpcodec1 dec");
+        let dec = lpcodec::decode_array_with_threads(&enc, 100_000_000, cfg.num_threads)
+            .expect("lpcodec1 dec");
         let ds_t = t1.elapsed().as_secs_f64();
         assert_eq!(dec.data, ds.arr.data, "LPCodec1 mismatch on {}", ds.meta.name);
 
@@ -1888,7 +1895,7 @@ fn eval_pareto_baseline(
         datasets: per_ds,
     };
     println!(
-        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (27-ds: {:>5.3}x / {:>5.3}x)",
+        "{:30} {:10} | {:>6.3}x {:>6.3}x | {:>6.1} {:>6.1} | (Pco-shared: {:>5.3}x / {:>5.3}x)",
         pt.label,
         pt.group,
         pt.weighted_ratio,
@@ -1902,10 +1909,15 @@ fn eval_pareto_baseline(
 }
 
 fn run_pareto_sweep(datasets: &[LoadedDataset]) {
-    println!("\n=== FULL PARETO SWEEP (Ratio vs Encode/Decode MB/s, 30 datasets, 162.5 MB) ===");
+    let raw_mb: f64 = datasets.iter().map(|d| d.arr.data.len() as f64).sum::<f64>() / 1e6;
+    println!(
+        "\n=== FULL PARETO SWEEP (Ratio vs Encode/Decode MB/s, {} datasets, {:.1} MB) ===",
+        datasets.len(),
+        raw_mb
+    );
     println!(
         "{:30} {:10} | {:>7} {:>7} | {:>6} {:>6} | {}",
-        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "27-ds Pco-shared"
+        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "Pco-shared"
     );
     println!("{}", "-".repeat(100));
 
@@ -1943,16 +1955,18 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         bench_pco(&ds.arr.data, ds.arr.dtype, 8)
     }));
 
-    // 2. Cumulative LPCodec1 feature ladder (all emitting valid LPCodec1 decoded by the same decoder!).
+    // 2. Cumulative LPCodec1 single-threaded feature ladder (all emitting valid LPCodec1!).
     points.push(eval_pareto_lpcodec1(
         "ladder_0_min",
         "0. Minimal (C-ord, Subexp)",
         "ladder",
         datasets,
+        1,
         |c, nd| {
             c.order_strategy = lpcodec::OrderStrategy::Fixed(lpcodec::DimPlan::identity(nd));
             c.enable_corr_aware_subchunk = false;
             c.enable_decimal_float = false;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = false;
             c.enable_slice_k = false;
             c.enable_rice = false;
@@ -1963,10 +1977,12 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "1. + Auto axis order",
         "ladder",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
             c.enable_corr_aware_subchunk = false;
             c.enable_decimal_float = false;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = false;
             c.enable_slice_k = false;
             c.enable_rice = false;
@@ -1977,10 +1993,12 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "2. + DecimalScale float",
         "ladder",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
             c.enable_corr_aware_subchunk = false;
             c.enable_decimal_float = true;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = false;
             c.enable_slice_k = false;
             c.enable_rice = false;
@@ -1991,10 +2009,12 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "3. + SparseZero & DomBg",
         "ladder",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
             c.enable_corr_aware_subchunk = false;
             c.enable_decimal_float = true;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = true;
             c.enable_slice_k = false;
             c.enable_rice = false;
@@ -2005,10 +2025,12 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "4. + Corr-aware subchunk",
         "ladder",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
             c.enable_corr_aware_subchunk = true;
             c.enable_decimal_float = true;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = true;
             c.enable_slice_k = false;
             c.enable_rice = false;
@@ -2019,10 +2041,12 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "5. + SliceK (First/Last)",
         "ladder",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
             c.enable_corr_aware_subchunk = true;
             c.enable_decimal_float = true;
+            c.enable_sign_mag_float = false;
             c.enable_sparse_bg = true;
             c.enable_slice_k = true;
             c.enable_rice = false;
@@ -2030,38 +2054,80 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     ));
     points.push(eval_pareto_lpcodec1(
         "ladder_6_rice",
-        "6. + Rice16 [Default]",
+        "6. + Rice16 hybrid",
         "ladder",
         datasets,
+        1,
+        |c, _| {
+            c.enable_sign_mag_float = false;
+        },
+    ));
+    points.push(eval_pareto_lpcodec1(
+        "ladder_7_signmag",
+        "7. + SignMag [LPCodec1 1T]",
+        "ladder",
+        datasets,
+        1,
         |_, _| {},
     ));
 
-    // 3. Effort presets.
+    // 3. Effort presets (single-threaded 1T + multi-threaded MT).
     points.push(eval_pareto_lpcodec1(
         "effort_fast",
-        "LPCodec1 Fast (GreedyCorr)",
+        "LPCodec1 Fast (1T)",
         "effort",
         datasets,
+        1,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::GreedyCorr;
         },
     ));
     points.push(eval_pareto_lpcodec1(
         "effort_best",
-        "LPCodec1 Best (Exhaustive)",
+        "LPCodec1 Best (1T)",
         "effort",
         datasets,
+        1,
+        |c, _| {
+            c.order_strategy = lpcodec::OrderStrategy::Exhaustive;
+        },
+    ));
+    points.push(eval_pareto_lpcodec1(
+        "effort_fast_mt",
+        "LPCodec1 Fast (MT)",
+        "effort_mt",
+        datasets,
+        0,
+        |c, _| {
+            c.order_strategy = lpcodec::OrderStrategy::GreedyCorr;
+        },
+    ));
+    points.push(eval_pareto_lpcodec1(
+        "default_mt",
+        "LPCodec1 Default (MT)",
+        "effort_mt",
+        datasets,
+        0,
+        |_, _| {},
+    ));
+    points.push(eval_pareto_lpcodec1(
+        "effort_best_mt",
+        "LPCodec1 Best (MT)",
+        "effort_mt",
+        datasets,
+        0,
         |c, _| {
             c.order_strategy = lpcodec::OrderStrategy::Exhaustive;
         },
     ));
 
-    // 4. Leave-one-out feature ablations from LPCodec1 Default.
+    // 4. Leave-one-out feature ablations from LPCodec1 Default (1T).
     points.push(eval_pareto_lpcodec1(
         "loo_no_order",
         "LOO: -AutoOrder (C-order)",
         "loo",
         datasets,
+        1,
         |c, nd| c.order_strategy = lpcodec::OrderStrategy::Fixed(lpcodec::DimPlan::identity(nd)),
     ));
     points.push(eval_pareto_lpcodec1(
@@ -2069,13 +2135,23 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "LOO: -DecimalScale",
         "loo",
         datasets,
+        1,
         |c, _| c.enable_decimal_float = false,
+    ));
+    points.push(eval_pareto_lpcodec1(
+        "loo_no_signmag",
+        "LOO: -SignSplitCenteredMag",
+        "loo",
+        datasets,
+        1,
+        |c, _| c.enable_sign_mag_float = false,
     ));
     points.push(eval_pareto_lpcodec1(
         "loo_no_sparse",
         "LOO: -SparseZero/DomBg",
         "loo",
         datasets,
+        1,
         |c, _| c.enable_sparse_bg = false,
     ));
     points.push(eval_pareto_lpcodec1(
@@ -2083,6 +2159,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "LOO: -CorrAwareSC",
         "loo",
         datasets,
+        1,
         |c, _| c.enable_corr_aware_subchunk = false,
     ));
     points.push(eval_pareto_lpcodec1(
@@ -2090,6 +2167,7 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "LOO: -SliceK",
         "loo",
         datasets,
+        1,
         |c, _| c.enable_slice_k = false,
     ));
     points.push(eval_pareto_lpcodec1(
@@ -2097,16 +2175,18 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
         "LOO: -Rice16 (Subexp only)",
         "loo",
         datasets,
+        1,
         |c, _| c.enable_rice = false,
     ));
 
-    // 5. Sub-chunk size sweep.
+    // 5. Sub-chunk size sweep (1T).
     for &sc in &[4096usize, 8192, 32768, 65536] {
         points.push(eval_pareto_lpcodec1(
             &format!("sc_{sc}"),
             &format!("LPCodec1 sc={sc}"),
             "subchunk",
             datasets,
+            1,
             move |c, _| c.subchunk_target_elems = sc,
         ));
     }
@@ -2143,20 +2223,32 @@ fn run_pareto_sweep(datasets: &[LoadedDataset]) {
     println!("\nSaved {} Pareto points to {}", points.len(), out_path.display());
 }
 
-fn run_efforts_matrix(datasets: &[LoadedDataset]) {
-    println!("\n=== ORDER STRATEGY / EFFORT COMPARISON (30 datasets, 162.5 MB, bit-exact verified) ===");
+fn run_efforts_matrix(datasets: &[LoadedDataset], num_threads: usize) {
+    println!(
+        "\n=== ORDER STRATEGY / EFFORT COMPARISON ({} datasets, {:.1} MB, threads={}, bit-exact verified) ===",
+        datasets.len(),
+        datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6,
+        num_threads
+    );
     println!(
         "{:30} {:10} | {:>7} {:>7} | {:>6} {:>6} | {}",
-        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "27-ds Pco-shared"
+        "Configuration", "Group", "WgtRat", "GeoRat", "EncMBs", "DecMBs", "Pco-shared"
     );
     println!("{}", "-".repeat(100));
-    eval_pareto_lpcodec1("fast", "Fast (GreedyCorr)", "effort", datasets, |c, _| {
+    eval_pareto_lpcodec1("fast", "Fast (GreedyCorr)", "effort", datasets, num_threads, |c, _| {
         c.order_strategy = lpcodec::OrderStrategy::GreedyCorr;
     });
-    eval_pareto_lpcodec1("default", "Default (GreedyForward)", "effort", datasets, |c, _| {
-        c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
-    });
-    eval_pareto_lpcodec1("best", "Best (Exhaustive)", "effort", datasets, |c, _| {
+    eval_pareto_lpcodec1(
+        "default",
+        "Default (GreedyForward)",
+        "effort",
+        datasets,
+        num_threads,
+        |c, _| {
+            c.order_strategy = lpcodec::OrderStrategy::GreedyForward;
+        },
+    );
+    eval_pareto_lpcodec1("best", "Best (Exhaustive)", "effort", datasets, num_threads, |c, _| {
         c.order_strategy = lpcodec::OrderStrategy::Exhaustive;
     });
 }
@@ -3181,6 +3273,7 @@ fn main() {
     let mut only: Vec<String> = Vec::new();
     let mut domains: Vec<String> = Vec::new();
     let mut ndims: Vec<usize> = Vec::new();
+    let mut num_threads: usize = 0;
 
     let mut i = 0;
     while i < args.len() {
@@ -3192,6 +3285,10 @@ fn main() {
             "--mode" => {
                 i += 1;
                 mode = args[i].clone();
+            }
+            "--threads" => {
+                i += 1;
+                num_threads = args[i].parse::<usize>().unwrap_or(0);
             }
             "--only" => {
                 i += 1;
@@ -3249,7 +3346,7 @@ fn main() {
     }
 
     match mode.as_str() {
-        "prod" => run_prod(&datasets),
+        "prod" => run_prod(&datasets, num_threads),
         "baselines" => run_baselines(&datasets),
         "order" => run_order_ablation(&datasets),
         "flatten" => run_flatten_ablation(&datasets),
@@ -3260,7 +3357,7 @@ fn main() {
         "pairs" => run_pair_ablation(&datasets),
         "partition" => run_partition_ablation(&datasets),
         "pareto" => run_pareto_sweep(&datasets),
-        "efforts" => run_efforts_matrix(&datasets),
+        "efforts" => run_efforts_matrix(&datasets, num_threads),
         "tolerance" => run_tolerance_benchmark(&datasets),
         "dither" => dither::run_dither_benchmark(&datasets),
         "dither-rng" => dither_rng_boundary::run_dither_rng_and_boundary_study(&datasets),

@@ -8,7 +8,7 @@ Checks that:
 2. Every function recorded across all modules in `smt-run-module-times` succeeded (`success == true`).
 3. Module `theorem_audit` ran in Verus SMT verification with all 10 independent public-API sentinels
    succeeded (`success == true`).
-4. All 21 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
+4. All 22 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
    appear in `smt-run-module-times` with `success == true`.
 """
 
@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 1963
+EXPECTED_VERIFIED_COUNT = 2232
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -38,6 +38,7 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::nd::encode_then_decode_lossless_verified",
     "lpcodec::nd::EncodeConfig::with_effort",
     "lpcodec::decoder::decode_array",
+    "lpcodec::decoder::decode_array_with_threads",
     "lpcodec::decoder::parse_chunk_directory",
     "lpcodec::decoder::parse_chunk_directory_prefix",
     "lpcodec::decoder::decode_one_subchunk",

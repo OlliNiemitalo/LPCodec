@@ -166,6 +166,7 @@ pub open spec fn predict_ar2_spec(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32)
 }
 
 /// Fixed-point Q4 AR(2) prediction (rounding half-up, zero divisions).
+/// Uses pure 64-bit arithmetic whenever `width <= 53` and lags fit in 54 signed bits.
 #[inline]
 pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> (res: i64)
     requires
@@ -176,6 +177,57 @@ pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, width: u32) -> (res: i64)
         in_signed_width(res, width),
         res == predict_ar2_spec(d1, d2, coefs, width),
 {
+    if width <= 52 {
+        if -0x0010_0000_0000_0000i64 <= d1
+            && d1 < 0x0010_0000_0000_0000i64
+            && -0x0010_0000_0000_0000i64 <= d2
+            && d2 < 0x0010_0000_0000_0000i64
+        {
+            proof {
+                assert(
+                    -0x0800_0000_0000_0000i64 <= (coefs.c1 as int) * (d1 as int)
+                    && (coefs.c1 as int) * (d1 as int) <= 0x0800_0000_0000_0000i64
+                    && -0x0800_0000_0000_0000i64 <= (coefs.c2 as int) * (d2 as int)
+                    && (coefs.c2 as int) * (d2 as int) <= 0x0800_0000_0000_0000i64
+                ) by (nonlinear_arith)
+                    requires
+                        -128 <= coefs.c1 <= 128,
+                        -128 <= coefs.c2 <= 128,
+                        -0x0010_0000_0000_0000i64 <= d1 && d1 < 0x0010_0000_0000_0000i64,
+                        -0x0010_0000_0000_0000i64 <= d2 && d2 < 0x0010_0000_0000_0000i64;
+            }
+            let num64: i64 = (coefs.c1 as i64) * d1 + (coefs.c2 as i64) * d2 + 8i64;
+            let shifted64: i64 = num64 >> 4;
+            let shift: u32 = width - 1;
+            let half64: i64 = 1i64 << shift;
+            proof {
+                assert(1i64 <= (1i64 << shift) && (1i64 << shift) <= 0x0008_0000_0000_0000i64
+                    && ((1i64 << shift) as i128) == (1i128 << shift))
+                    by (bit_vector)
+                    requires 0 <= shift <= 51;
+                assert((num64 >> 4u32) as i128 == ((num64 as i128) >> 4i128))
+                    by (bit_vector);
+            }
+            let lo64: i64 = -half64;
+            let hi64: i64 = half64 - 1;
+            let res: i64 = if shifted64 < lo64 {
+                lo64
+            } else if shifted64 > hi64 {
+                hi64
+            } else {
+                shifted64
+            };
+            proof {
+                let wshift: u32 = (64 - width) as u32;
+                assert(
+                    (-(1i64 << shift) <= res && res <= (1i64 << shift) - 1)
+                    ==> ((((res as u64) << wshift) as i64) >> wshift) == res
+                ) by (bit_vector)
+                    requires 0 <= shift <= 51, 12 <= wshift <= 63, shift + wshift == 63;
+            }
+            return res;
+        }
+    }
     proof {
         assert(
             -0x1_0000_0000_0000_0000_0000i128 <= (coefs.c1 as i128) * (d1 as i128)
@@ -207,6 +259,49 @@ pub fn predict_gain(prev: i64, d0: i32, width: u32) -> (res: i64)
         in_signed_width(res, width),
         res == predict_gain_spec(prev, d0, width),
 {
+    if width <= 50 {
+        if -0x0004_0000_0000_0000i64 <= prev && prev < 0x0004_0000_0000_0000i64 {
+            proof {
+                assert(
+                    -0x4000_0000_0000_0000i64 <= (d0 as int) * (prev as int)
+                    && (d0 as int) * (prev as int) <= 0x4000_0000_0000_0000i64
+                ) by (nonlinear_arith)
+                    requires
+                        -1024 <= d0 <= 1024,
+                        -0x0004_0000_0000_0000i64 <= prev && prev < 0x0004_0000_0000_0000i64;
+            }
+            let num64: i64 = (d0 as i64) * prev + 8i64;
+            let shifted64: i64 = num64 >> 4;
+            let shift: u32 = width - 1;
+            let half64: i64 = 1i64 << shift;
+            proof {
+                assert(1i64 <= (1i64 << shift) && (1i64 << shift) <= 0x0002_0000_0000_0000i64
+                    && ((1i64 << shift) as i128) == (1i128 << shift))
+                    by (bit_vector)
+                    requires 0 <= shift <= 49;
+                assert((num64 >> 4u32) as i128 == ((num64 as i128) >> 4i128))
+                    by (bit_vector);
+            }
+            let lo64: i64 = -half64;
+            let hi64: i64 = half64 - 1;
+            let res: i64 = if shifted64 < lo64 {
+                lo64
+            } else if shifted64 > hi64 {
+                hi64
+            } else {
+                shifted64
+            };
+            proof {
+                let wshift: u32 = (64 - width) as u32;
+                assert(
+                    (-(1i64 << shift) <= res && res <= (1i64 << shift) - 1)
+                    ==> ((((res as u64) << wshift) as i64) >> wshift) == res
+                ) by (bit_vector)
+                    requires 0 <= shift <= 49, 14 <= wshift <= 63, shift + wshift == 63;
+            }
+            return res;
+        }
+    }
     proof {
         assert(
             -0x1_0000_0000_0000_0000_0000i128 <= (d0 as i128) * (prev as i128)
@@ -216,6 +311,58 @@ pub fn predict_gain(prev: i64, d0: i32, width: u32) -> (res: i64)
     }
     let num: i128 = (d0 as i128) * (prev as i128) + COEF_HALF;
     sat_signed(num >> COEF_SHIFT, width)
+}
+
+/// Pure mod-`2^width` identity for unit-stride `DeltaAr2State` reconstruction:
+/// `wrap_sub(wrap_add(wrap_add(level, pred_delta), residual), level) == wrap_add(pred_delta, residual)`.
+pub proof fn lemma_delta_ar2_d1_eq_wrap_sub(
+    level: i64,
+    pred_delta: i64,
+    residual: i64,
+    width: u32,
+)
+    requires
+        1 <= width <= 64,
+    ensures
+        wrap_sub_spec(
+            wrap_add_spec(wrap_add_spec(level, pred_delta, width), residual, width),
+            level,
+            width,
+        ) == wrap_add_spec(pred_delta, residual, width),
+{
+    if width == 64 {
+        let l = level as u64;
+        let pd = pred_delta as u64;
+        let r = residual as u64;
+        assert(
+            (sub((((add((((add(l, pd) as i64) as u64)), r) as i64) as u64)), l) as i64)
+            == (add(pd, r) as i64)
+        ) by (bit_vector);
+    } else {
+        let shift: u32 = (64 - width) as u32;
+        let l = level as u64;
+        let pd = pred_delta as u64;
+        let r = residual as u64;
+        let s1 = (((add(l, pd) << shift) as i64) >> shift) as u64;
+        let s2 = (((add(s1, r) << shift) as i64) >> shift) as u64;
+        let t1 = add(l, pd);
+        let t2 = add(t1, r);
+        assert((s1 << shift) == (t1 << shift)) by (bit_vector)
+            requires 1 <= shift <= 63, s1 == ((((t1 << shift) as i64) >> shift) as u64);
+        assert((add(s1, r) << shift) == (add(t1, r) << shift)) by (bit_vector)
+            requires 1 <= shift <= 63, (s1 << shift) == (t1 << shift);
+        assert((s2 << shift) == (t2 << shift)) by (bit_vector)
+            requires 1 <= shift <= 63, s2 == ((((add(s1, r) << shift) as i64) >> shift) as u64),
+                     (add(s1, r) << shift) == (t2 << shift);
+        assert((sub(s2, l) << shift) == (sub(t2, l) << shift)) by (bit_vector)
+            requires 1 <= shift <= 63, (s2 << shift) == (t2 << shift);
+        assert(sub(t2, l) == add(pd, r)) by (bit_vector) requires t1 == add(l, pd), t2 == add(t1, r);
+        assert(wrap_add_spec(level, pred_delta, width) as u64 == s1);
+        assert(wrap_add_spec(wrap_add_spec(level, pred_delta, width), residual, width) as u64 == s2);
+        assert(wrap_sub_spec(wrap_add_spec(wrap_add_spec(level, pred_delta, width), residual, width), level, width)
+            == (((sub(s2, l) << shift) as i64) >> shift));
+        assert(wrap_add_spec(pred_delta, residual, width) == (((add(pd, r) << shift) as i64) >> shift));
+    }
 }
 
 /// Shared deterministic state for Anchor + Delta + Q4 AR(2) (`ZeroReset` across `nodata` gaps).

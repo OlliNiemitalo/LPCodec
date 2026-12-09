@@ -17,8 +17,11 @@ with Zarr's default Zstd compressor (which also disables sub-chunk partial decod
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
-from dataclasses import dataclass
+import contextlib
+import os
+import threading
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Self
 
 import numpy as np
@@ -56,6 +59,7 @@ from ._types import (
     validate_effort,
     validate_exact_special_bits,
     validate_nodata_mode,
+    validate_num_threads,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
 )
@@ -77,6 +81,32 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
 
 _INITIAL_PREFIX_BYTES: int = 16_384
 _MAX_PREFIX_BYTES: int = 64 * 1024 * 1024
+
+_THREAD_BUDGET_LOCK = threading.Lock()
+_RESERVED_WORKER_THREADS: int = 0
+
+
+@contextlib.contextmanager
+def _claim_zarr_threads(explicit_num_threads: int | None) -> Iterator[int]:
+    """Bound concurrent inner `par::run` worker threads across parallel Zarr chunk tasks.
+
+    Single-chunk calls claim up to `os.cpu_count()` threads; concurrent `asyncio.to_thread`
+    chunk tasks share the remaining core budget (`>= 1`) without O(P^2) oversubscription.
+    """
+    global _RESERVED_WORKER_THREADS
+    if explicit_num_threads is not None:
+        yield explicit_num_threads
+        return
+    cpus = max(1, os.cpu_count() or 1)
+    with _THREAD_BUDGET_LOCK:
+        avail = cpus - _RESERVED_WORKER_THREADS
+        claimed = avail if avail >= 1 else 1
+        _RESERVED_WORKER_THREADS += claimed
+    try:
+        yield claimed
+    finally:
+        with _THREAD_BUDGET_LOCK:
+            _RESERVED_WORKER_THREADS -= claimed
 
 
 def _zdtype_to_lpcodec(zdtype: ZDType[Any, Any]) -> str:
@@ -217,6 +247,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
     preserve_signed_zero: bool = True
     preserve_zero_in_lossy: bool = True
     exact_special_bits: int | None = None
+    num_threads: int | None = field(default=None, compare=False)
 
     def __init__(
         self,
@@ -231,6 +262,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         preserve_signed_zero: bool = True,
         preserve_zero_in_lossy: bool = True,
         exact_special_bits: int | None = None,
+        num_threads: int | None = None,
     ) -> None:
         eff = validate_effort(effort)
         tol = Tolerance.from_dict(tolerance)
@@ -242,6 +274,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
         pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
         esb = validate_exact_special_bits(exact_special_bits)
+        nth = None if num_threads is None else validate_num_threads(num_threads)
         object.__setattr__(self, "effort", eff)
         object.__setattr__(self, "tolerance", tol)
         object.__setattr__(self, "nodata_mode", nm)
@@ -252,6 +285,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         object.__setattr__(self, "preserve_signed_zero", psz)
         object.__setattr__(self, "preserve_zero_in_lossy", pzl)
         object.__setattr__(self, "exact_special_bits", esb)
+        object.__setattr__(self, "num_threads", nth)
 
     @classmethod
     def from_dict(cls, data: dict[str, JSON]) -> Self:
@@ -354,26 +388,28 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         )
         tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
         dith_mode, dith_key = self.dither.to_rust_args()
-        encoded, _stats = encode_bytes(
-            le_raw,
-            lp_dtype,
-            list(shape),
-            effort=self.effort,
-            tolerance_mode=tol_mode,
-            tolerance_param_a=tol_a,
-            tolerance_param_b=tol_b,
-            tolerance_keepbits=tol_kb,
-            nodata_kind=nodata_kind,
-            nodata_bits=nodata_bits,
-            subchunk_target_elems=self.subchunk_target_elems,
-            subchunk_shape=list(self.subchunk_shape) if self.subchunk_shape is not None else None,
-            dim_order=list(self.dim_order) if self.dim_order is not None else None,
-            dither_mode=dith_mode,
-            dither_key=dith_key,
-            preserve_signed_zero=self.preserve_signed_zero,
-            preserve_zero_in_lossy=self.preserve_zero_in_lossy,
-            exact_special_bits=self.exact_special_bits,
-        )
+        with _claim_zarr_threads(self.num_threads) as threads:
+            encoded, _stats = encode_bytes(
+                le_raw,
+                lp_dtype,
+                list(shape),
+                effort=self.effort,
+                tolerance_mode=tol_mode,
+                tolerance_param_a=tol_a,
+                tolerance_param_b=tol_b,
+                tolerance_keepbits=tol_kb,
+                nodata_kind=nodata_kind,
+                nodata_bits=nodata_bits,
+                subchunk_target_elems=self.subchunk_target_elems,
+                subchunk_shape=list(self.subchunk_shape) if self.subchunk_shape is not None else None,
+                dim_order=list(self.dim_order) if self.dim_order is not None else None,
+                dither_mode=dith_mode,
+                dither_key=dith_key,
+                preserve_signed_zero=self.preserve_signed_zero,
+                preserve_zero_in_lossy=self.preserve_zero_in_lossy,
+                exact_special_bits=self.exact_special_bits,
+                num_threads=threads,
+            )
         return chunk_spec.prototype.buffer.from_bytes(encoded)
 
     def _decode_sync(self, chunk_bytes: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
@@ -381,7 +417,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         expected_shape = tuple(int(s) for s in chunk_spec.shape)
         expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
         raw_encoded = chunk_bytes.to_bytes()
-        decoded_dtype, decoded_shape, raw_le = decode_bytes(raw_encoded, expected_elems)
+        with _claim_zarr_threads(self.num_threads) as threads:
+            decoded_dtype, decoded_shape, raw_le = decode_bytes(
+                raw_encoded, expected_elems, num_threads=threads
+            )
         if decoded_dtype != expected_dtype:
             raise ValueError(
                 f"lpcodec dtype mismatch: chunk has {decoded_dtype!r}, "

@@ -57,6 +57,300 @@ impl Ar2Gram {
         self.count += 1;
     }
 
+    /// Unit-stride, 4-wide SIMD-vectorizable Gram accumulation for an `all_valid` block
+    /// (`vals[base .. base + axis_len * inner]`), zero temporary allocations.
+    pub(crate) fn push_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+    ) {
+        if axis_len < 3 || inner == 0 {
+            return;
+        }
+        if inner == 1 {
+            let slice = &vals[base..base + axis_len];
+            let n = axis_len - 2;
+            let mut g11 = [0.0f64; 4];
+            let mut g12 = [0.0f64; 4];
+            let mut g22 = [0.0f64; 4];
+            let mut b1 = [0.0f64; 4];
+            let mut b2 = [0.0f64; 4];
+            let mut rg11 = [0.0f64; 4];
+            let mut rg12 = [0.0f64; 4];
+            let mut rg22 = [0.0f64; 4];
+            let mut rb1 = [0.0f64; 4];
+            let mut rb2 = [0.0f64; 4];
+            let mut t = 0usize;
+            while t + 4 <= n {
+                for l in 0..4 {
+                    let x2 = slice[t + l] as f64;
+                    let x1 = slice[t + l + 1] as f64;
+                    let y = slice[t + l + 2] as f64;
+                    let x1_sq = x1 * x1;
+                    let x2_sq = x2 * x2;
+                    let y_sq = y * y;
+                    let x1x2 = x1 * x2;
+                    let x1y = x1 * y;
+                    let x2y = x2 * y;
+                    g11[l] += x1_sq;
+                    g12[l] += x1x2;
+                    g22[l] += x2_sq;
+                    b1[l] += x1y;
+                    b2[l] += x2y;
+                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
+                    rg11[l] += w * x1_sq;
+                    rg12[l] += w * x1x2;
+                    rg22[l] += w * x2_sq;
+                    rb1[l] += w * x1y;
+                    rb2[l] += w * x2y;
+                }
+                t += 4;
+            }
+            for l in 0..4 {
+                self.g11 += g11[l];
+                self.g12 += g12[l];
+                self.g22 += g22[l];
+                self.b1 += b1[l];
+                self.b2 += b2[l];
+                if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
+                    && rb1[l].is_finite() && rb2[l].is_finite()
+                {
+                    self.rg11 += rg11[l];
+                    self.rg12 += rg12[l];
+                    self.rg22 += rg22[l];
+                    self.rb1 += rb1[l];
+                    self.rb2 += rb2[l];
+                }
+            }
+            self.count += t as u64;
+            while t < n {
+                self.push(slice[t], slice[t + 1], slice[t + 2]);
+                t += 1;
+            }
+            return;
+        }
+
+        let mut g11 = [0.0f64; 4];
+        let mut g12 = [0.0f64; 4];
+        let mut g22 = [0.0f64; 4];
+        let mut b1 = [0.0f64; 4];
+        let mut b2 = [0.0f64; 4];
+        let mut rg11 = [0.0f64; 4];
+        let mut rg12 = [0.0f64; 4];
+        let mut rg22 = [0.0f64; 4];
+        let mut rb1 = [0.0f64; 4];
+        let mut rb2 = [0.0f64; 4];
+        let mut vec_cnt = 0u64;
+
+        let mut t = 2usize;
+        while t < axis_len {
+            let r2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+            let r1 = &vals[base + (t - 1) * inner..base + t * inner];
+            let r0 = &vals[base + t * inner..base + (t + 1) * inner];
+            let mut i = 0usize;
+            while i + 4 <= inner {
+                for l in 0..4 {
+                    let x2 = r2[i + l] as f64;
+                    let x1 = r1[i + l] as f64;
+                    let y = r0[i + l] as f64;
+                    let x1_sq = x1 * x1;
+                    let x2_sq = x2 * x2;
+                    let y_sq = y * y;
+                    let x1x2 = x1 * x2;
+                    let x1y = x1 * y;
+                    let x2y = x2 * y;
+                    g11[l] += x1_sq;
+                    g12[l] += x1x2;
+                    g22[l] += x2_sq;
+                    b1[l] += x1y;
+                    b2[l] += x2y;
+                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
+                    rg11[l] += w * x1_sq;
+                    rg12[l] += w * x1x2;
+                    rg22[l] += w * x2_sq;
+                    rb1[l] += w * x1y;
+                    rb2[l] += w * x2y;
+                }
+                i += 4;
+                vec_cnt += 4;
+            }
+            while i < inner {
+                self.push(r2[i], r1[i], r0[i]);
+                i += 1;
+            }
+            t += 1;
+        }
+        for l in 0..4 {
+            self.g11 += g11[l];
+            self.g12 += g12[l];
+            self.g22 += g22[l];
+            self.b1 += b1[l];
+            self.b2 += b2[l];
+            if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
+                && rb1[l].is_finite() && rb2[l].is_finite()
+            {
+                self.rg11 += rg11[l];
+                self.rg12 += rg12[l];
+                self.rg22 += rg22[l];
+                self.rb1 += rb1[l];
+                self.rb2 += rb2[l];
+            }
+        }
+        self.count += vec_cnt;
+    }
+
+    /// Unit-stride, 4-wide SIMD-vectorizable delta Gram accumulation for an `all_valid` undiff layer.
+    pub(crate) fn push_delta_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        axis_len: usize,
+        tail_len: usize,
+        width: u32,
+    ) {
+        if axis_len < 4 || tail_len == 0 {
+            return;
+        }
+        let mut g11 = [0.0f64; 4];
+        let mut g12 = [0.0f64; 4];
+        let mut g22 = [0.0f64; 4];
+        let mut b1 = [0.0f64; 4];
+        let mut b2 = [0.0f64; 4];
+        let mut rg11 = [0.0f64; 4];
+        let mut rg12 = [0.0f64; 4];
+        let mut rg22 = [0.0f64; 4];
+        let mut rb1 = [0.0f64; 4];
+        let mut rb2 = [0.0f64; 4];
+        let mut vec_cnt = 0u64;
+
+        if tail_len == 1 {
+            let n = axis_len - 3;
+            let mut t = 0usize;
+            while t + 4 <= n {
+                for l in 0..4 {
+                    let v3 = vals[t + l];
+                    let v2 = vals[t + l + 1];
+                    let v1 = vals[t + l + 2];
+                    let v0 = vals[t + l + 3];
+                    let x2 = crate::subexp::wrap_sub(v2, v3, width) as f64;
+                    let x1 = crate::subexp::wrap_sub(v1, v2, width) as f64;
+                    let y = crate::subexp::wrap_sub(v0, v1, width) as f64;
+                    let x1_sq = x1 * x1;
+                    let x2_sq = x2 * x2;
+                    let y_sq = y * y;
+                    let x1x2 = x1 * x2;
+                    let x1y = x1 * y;
+                    let x2y = x2 * y;
+                    g11[l] += x1_sq;
+                    g12[l] += x1x2;
+                    g22[l] += x2_sq;
+                    b1[l] += x1y;
+                    b2[l] += x2y;
+                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
+                    rg11[l] += w * x1_sq;
+                    rg12[l] += w * x1x2;
+                    rg22[l] += w * x2_sq;
+                    rb1[l] += w * x1y;
+                    rb2[l] += w * x2y;
+                }
+                t += 4;
+            }
+            for l in 0..4 {
+                self.g11 += g11[l];
+                self.g12 += g12[l];
+                self.g22 += g22[l];
+                self.b1 += b1[l];
+                self.b2 += b2[l];
+                if rg11[l].is_finite()
+                    && rg12[l].is_finite()
+                    && rg22[l].is_finite()
+                    && rb1[l].is_finite()
+                    && rb2[l].is_finite()
+                {
+                    self.rg11 += rg11[l];
+                    self.rg12 += rg12[l];
+                    self.rg22 += rg22[l];
+                    self.rb1 += rb1[l];
+                    self.rb2 += rb2[l];
+                }
+            }
+            self.count += t as u64;
+            while t < n {
+                let d2 = crate::subexp::wrap_sub(vals[t + 1], vals[t], width);
+                let d1 = crate::subexp::wrap_sub(vals[t + 2], vals[t + 1], width);
+                let d0 = crate::subexp::wrap_sub(vals[t + 3], vals[t + 2], width);
+                self.push(d2, d1, d0);
+                t += 1;
+            }
+            return;
+        }
+
+        let mut t = 3usize;
+        while t < axis_len {
+            let r3 = &vals[(t - 3) * tail_len..(t - 2) * tail_len];
+            let r2 = &vals[(t - 2) * tail_len..(t - 1) * tail_len];
+            let r1 = &vals[(t - 1) * tail_len..t * tail_len];
+            let r0 = &vals[t * tail_len..(t + 1) * tail_len];
+            let mut i = 0usize;
+            while i + 4 <= tail_len {
+                for l in 0..4 {
+                    let v3 = r3[i + l];
+                    let v2 = r2[i + l];
+                    let v1 = r1[i + l];
+                    let v0 = r0[i + l];
+                    let x2 = crate::subexp::wrap_sub(v2, v3, width) as f64;
+                    let x1 = crate::subexp::wrap_sub(v1, v2, width) as f64;
+                    let y = crate::subexp::wrap_sub(v0, v1, width) as f64;
+                    let x1_sq = x1 * x1;
+                    let x2_sq = x2 * x2;
+                    let y_sq = y * y;
+                    let x1x2 = x1 * x2;
+                    let x1y = x1 * y;
+                    let x2y = x2 * y;
+                    g11[l] += x1_sq;
+                    g12[l] += x1x2;
+                    g22[l] += x2_sq;
+                    b1[l] += x1y;
+                    b2[l] += x2y;
+                    let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
+                    rg11[l] += w * x1_sq;
+                    rg12[l] += w * x1x2;
+                    rg22[l] += w * x2_sq;
+                    rb1[l] += w * x1y;
+                    rb2[l] += w * x2y;
+                }
+                i += 4;
+                vec_cnt += 4;
+            }
+            while i < tail_len {
+                let d2 = crate::subexp::wrap_sub(r2[i], r3[i], width);
+                let d1 = crate::subexp::wrap_sub(r1[i], r2[i], width);
+                let d0 = crate::subexp::wrap_sub(r0[i], r1[i], width);
+                self.push(d2, d1, d0);
+                i += 1;
+            }
+            t += 1;
+        }
+        for l in 0..4 {
+            self.g11 += g11[l];
+            self.g12 += g12[l];
+            self.g22 += g22[l];
+            self.b1 += b1[l];
+            self.b2 += b2[l];
+            if rg11[l].is_finite() && rg12[l].is_finite() && rg22[l].is_finite()
+                && rb1[l].is_finite() && rb2[l].is_finite()
+            {
+                self.rg11 += rg11[l];
+                self.rg12 += rg12[l];
+                self.rg22 += rg22[l];
+                self.rb1 += rb1[l];
+                self.rb2 += rb2[l];
+            }
+        }
+        self.count += vec_cnt;
+    }
+
     /// Accumulate valid triples from a 1D fiber with validity mask.
     ///
     /// When `interp_1gap` is true and a single isolated invalid sample sits between two valid
