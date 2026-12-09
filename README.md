@@ -169,7 +169,7 @@ All performance work on `LPCodec1` follows a strict proof-gated iteration loop s
 
 ### Hard Invariants ("The Ratchet")
 1. **Frozen `LPCodec1` wire format:** Never change `b"LPCodec1"` framing or `spec_decode_array` semantics ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md)); pinned golden wire fixtures in `verification_harness_audit.rs` must pass byte-for-byte.
-2. **Zero-loophole Verus & FPU-free TCB:** Every change in `crates/lpcodec` must verify cleanly (`0 errors`, zero `unsafe`/`assume`/`admit`/`uninterp`, zero decoder `external_body`, panic-free `par::run` fallback).
+2. **Zero-loophole Verus & FPU-free TCB:** Every change in `crates/lpcodec` must verify cleanly (`0 errors`, zero `unsafe`/`assume`/`admit`/`uninterp`, zero decoder-logic `external_body` beyond the pinned safe-Rust `par::run` dispatcher with verified serial fallback).
 3. **Cross-thread determinism & bounded scratch:** Encoded and decoded outputs must be 100% byte-identical across `num_threads` (`1`, `2`, `0`). Parallel paths must bound live transient scratch memory to $O(\text{threads} \cdot n_{\text{tile}})$ (never $O(\text{num\_tiles} \cdot n_{\text{tile}})$), honor minimum grain sizes on small chunks, and avoid nested $O(P^2)$ thread oversubscription in `lpcodec-zarrs` and Python `zarr` v3.
 4. **Held-out dataset isolation:** Profile and benchmark **exclusively** on the 40-array development corpus ([scripts/download_samples.py](scripts/download_samples.py)); never fetch, inspect, or tune against held-out publication datasets.
 

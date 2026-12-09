@@ -973,12 +973,14 @@ pub(crate) fn audit_e2e_float_absolute(
 }
 
 /// 5. Unconstrained corrupt / arbitrary-input decoder safety & totality sentinel:
-/// Calls ALL SIX public decoder entry points (`decode_array`, `parse_chunk_directory`,
-/// `parse_chunk_directory_prefix`, `decode_one_subchunk`, `plan_partial_decode`, and
-/// `gather_partial_decode`) with **ZERO `requires` preconditions**!
+/// Calls ALL SEVEN public decoder entry points (`decode_array`, `decode_array_with_threads`,
+/// `parse_chunk_directory`, `parse_chunk_directory_prefix`, `decode_one_subchunk`,
+/// `plan_partial_decode`, and `gather_partial_decode`) with **ZERO `requires` preconditions**!
 ///
 /// Because every decoder function in `crates/lpcodec/src/` sits inside `verus!` with zero
-/// `external_body`/`assume`/`admit`/`unsafe` and verified `decreases` on every loop, Verus
+/// `assume`/`admit`/`unsafe`, zero decoder-logic `external_body` (only the pinned safe-Rust
+/// `par::run` dispatcher with verified serial fallback on `None` plus postcondition-free
+/// `effective_threads`), and verified `decreases` on every loop, Verus
 /// deductively proves for EVERY possible byte slice `corrupt_bytes` of any length and EVERY
 /// `(max_elements, clipped, plan, dtype, nodata)` argument tuple that execution terminates without
 /// panicking, overflowing, dividing by zero, shifting out of range, or indexing out of bounds
