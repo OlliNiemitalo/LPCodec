@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+__version__ = "0.1.0"
+
 from ._lpcodec import (
     LPCODEC_V3_NAME,
     LPCODEC_V3_URI,
@@ -252,6 +254,7 @@ def decode_one_subchunk(
 
 
 __all__ = [
+    "__version__",
     "BoxPartialDecodePlan",
     "ChunkDirectory",
     "Dither",

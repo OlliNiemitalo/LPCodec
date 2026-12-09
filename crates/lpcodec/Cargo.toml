@@ -2,8 +2,16 @@
 name = "lpcodec"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.85"
 license.workspace = true
-description = "Lossless and accuracy-bounded multi-dimensional linear-predictive array chunk codec (LPCodec1)"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/lpcodec"
+readme = "README.md"
+description = "Formally verified, FPU-free multi-dimensional linear-predictive array chunk codec (LPCodec1)"
+keywords = ["compression", "codec", "zarr", "scientific", "verus"]
+categories = ["compression", "encoding", "science"]
 
 [package.metadata.verus]
 verify = true

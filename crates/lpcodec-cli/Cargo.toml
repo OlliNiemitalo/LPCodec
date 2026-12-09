@@ -1,0 +1,21 @@
+[package]
+name = "lpcodec-cli"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/lpcodec-cli"
+readme = "README.md"
+description = "Command-line encoder, decoder, partial-slice extractor, and chunk inspector for LPCodec1"
+keywords = ["compression", "codec", "cli", "scientific", "numpy"]
+categories = ["command-line-utilities", "compression", "science"]
+
+[[bin]]
+name = "lpcodec"
+path = "src/main.rs"
+
+[dependencies]
+lpcodec = { version = "0.1.0", path = "../lpcodec" }

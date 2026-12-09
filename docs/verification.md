@@ -62,7 +62,7 @@ The verified core's TCB consists solely of:
 - The minimal safe-Rust (`zero unsafe`) `std::thread::scope` parallel map `par::run` (using non-panicking `Builder::new().spawn_scoped` and returning `Vec<Option<T>>` with verified serial fallback on `None`, guaranteeing byte-identical output across thread counts; its exact signature, contract, and body are pinned verbatim in `verification_harness_audit.rs`);
 - The pure specification `spec_decode_array` (audited 1-to-1 against [docs/lpcodec1_spec.md](./lpcodec1_spec.md)).
 
-Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates/lpcodec-py` zero-`unsafe` PyO3 bindings) sit outside Verus and delegate chunk encoding, directory parsing, tile planning, sub-chunk decoding, and partial-decode gathering to `crates/lpcodec`.
+Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates/lpcodec-py` zero-`unsafe` PyO3 bindings, `crates/lpcodec-cli` zero-`unsafe` standalone CLI, and `crates/lpcodec-capi` panic-guarded C99/C++11 FFI) sit outside Verus and delegate chunk encoding, directory parsing, tile planning, sub-chunk decoding, and partial-decode gathering to `crates/lpcodec`.
 
 CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) enforces three independent regression layers:
 

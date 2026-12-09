@@ -2,18 +2,23 @@
 resolver = "2"
 members = [
     "crates/lpcodec",
+    "crates/lpcodec-zarrs",
+    "crates/lpcodec-cli",
+    "crates/lpcodec-capi",
     "crates/lpcodec-lab",
     "crates/lpcodec-bench",
-    "crates/lpcodec-zarrs",
 ]
 exclude = [
     "crates/lpcodec-py",
 ]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 license = "CC0-1.0"
-version = "0.1.0"
+authors = ["Olli Niemitalo"]
+repository = "https://github.com/OlliNiemitalo/LPCodec"
+homepage = "https://github.com/OlliNiemitalo/LPCodec"
 
 [profile.release]
 opt-level = 3

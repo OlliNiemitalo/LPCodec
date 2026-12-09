@@ -272,3 +272,12 @@ def test_box_partial_decode_and_memoryview_encode() -> None:
     assert np.array_equal(got_pts, np.array([vol[0, 0, 0], vol[4, 8, 9], vol[16, 28, 30]]))
 
 
+def test_package_version_and_py_typed_marker() -> None:
+    from pathlib import Path
+
+    assert isinstance(lpcodec.__version__, str) and lpcodec.__version__ == "0.1.0"
+    pkg_dir = Path(lpcodec.__file__).resolve().parent
+    assert (pkg_dir / "py.typed").is_file()
+
+
+

@@ -2,7 +2,7 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, and native Zarr v3 & Python/`numcodecs` integration.
 
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`). While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) alongside release packaging and the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), and Verus-gated GitHub Releases in place. While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) ahead of the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
 
 ---
 
@@ -117,6 +117,18 @@ array.store_metadata()?;
 // Auto-discovered on reopen via `"lpcodec"` plugin registration (`Array::open(store, "/temperature")`).
 ```
 
+### Command-Line (`lpcodec-cli`) & C / C++ (`lpcodec-capi`)
+
+```sh
+# Encode, inspect, slice a partial sub-chunk box, and verify from the command line
+lpcodec encode temperature.npy -o temperature.lpc --nodata nan --stats
+lpcodec inspect temperature.lpc --json
+lpcodec decode temperature.lpc -o subset.npy --box 4:8,16:32,16:32
+lpcodec verify temperature.lpc --expected temperature.npy
+```
+
+For C99 / C++11 applications and native filter plugins, link against `liblpcodec` and include [`crates/lpcodec-capi/include/lpcodec.h`](crates/lpcodec-capi/include/lpcodec.h) (see [crates/lpcodec-capi/README.md](crates/lpcodec-capi/README.md)).
+
 ---
 
 ## Supported Data Types, Modes & Guarantees
@@ -217,8 +229,6 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 
 ## Remaining TODOs
 
-- [ ] **Packaging & releases:**
-  - Polish crates.io / PyPI package metadata, add optional `lpcodec-cli` / `lpcodec-capi` crates, and set up Verus-gated GitHub Releases (`.github/workflows/release.yml` with checksums and benchmark summaries).
 - [ ] **Final held-out evaluation & report:**
   - Benchmark frozen `LPCodec1` against **Zstd**, **Blosc-Zstd (byte/bit shuffle)**, **PCodec**, **FLAC**, and the **CCSDS 123.0-B-2 Hybrid Entropy Coder** on held-out publication datasets (kept strictly unseen during development), then update the benchmark section above.
 
@@ -231,10 +241,12 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 | [crates/lpcodec](crates/lpcodec) | Formally verified, zero-dependency Rust core implementing frozen `LPCodec1`. |
 | [crates/lpcodec-zarrs](crates/lpcodec-zarrs) | Zarr v3 (`zarrs`) `ArrayToBytes` + sub-chunk `ArrayPartialDecoderTraits` plugin (`"lpcodec"`). |
 | [crates/lpcodec-py](crates/lpcodec-py) | Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs`, and Zarr-Python v3. |
+| [crates/lpcodec-cli](crates/lpcodec-cli) | Zero-`unsafe`, zero-dependency `lpcodec` CLI (`encode`, `decode --box`, `inspect`, `verify`). |
+| [crates/lpcodec-capi](crates/lpcodec-capi) | Panic-safe C99 / C++11 C-ABI library (`liblpcodec` + [`include/lpcodec.h`](crates/lpcodec-capi/include/lpcodec.h)). |
 | [crates/lpcodec-lab](crates/lpcodec-lab) | `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine. |
 | [crates/lpcodec-bench](crates/lpcodec-bench) | Benchmark & ablation CLI across the 40-dataset development corpus. |
 | [docs/](docs) | Wire spec ([lpcodec1_spec.md](docs/lpcodec1_spec.md)), design ([design.md](docs/design.md)), verification ([verification.md](docs/verification.md)), corpus tour ([sample_datasets.md](docs/sample_datasets.md)), and experiment archives. |
-| [scripts/](scripts) | Corpus downloader/verifier ([download_samples.py](scripts/download_samples.py)), Verus report auditor ([verify_verus_report.py](scripts/verify_verus_report.py)), and plotting scripts. |
+| [scripts/](scripts) | Corpus downloader/verifier ([download_samples.py](scripts/download_samples.py)), Verus report auditor ([verify_verus_report.py](scripts/verify_verus_report.py)), version sync checker ([check_release_versions.py](scripts/check_release_versions.py)), and plotting scripts. |
 
 ```sh
 # Run Rust workspace tests (includes TCB loophole audit & pinned LPCodec1 golden wire fixtures)

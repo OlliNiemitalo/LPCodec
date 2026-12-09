@@ -1014,6 +1014,250 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     println!("LPCodec1 encoded bytes: {sum_lpcodec1}");
 }
 
+fn run_release_summary(
+    scalar_datasets: &[LoadedDataset],
+    complex_datasets: &[LoadedDataset],
+    markdown_out: Option<&Path>,
+) {
+    use std::fmt::Write as _;
+
+    let mut md = String::new();
+    let scalar_raw: usize = scalar_datasets.iter().map(|d| d.arr.data.len()).sum();
+    let complex_raw: usize = complex_datasets.iter().map(|d| d.arr.data.len()).sum();
+
+    let mut zstd_bytes = 0usize;
+    let mut zstd_enc_s = 0.0f64;
+    let mut zstd_dec_s = 0.0f64;
+    let mut zstd_geo = 0.0f64;
+
+    let mut bshf_bytes = 0usize;
+    let mut bshf_enc_s = 0.0f64;
+    let mut bshf_dec_s = 0.0f64;
+    let mut bshf_geo = 0.0f64;
+
+    let mut pco_raw_sum = 0usize;
+    let mut pco_bytes = 0usize;
+    let mut pco_enc_s = 0.0f64;
+    let mut pco_dec_s = 0.0f64;
+    let mut pco_geo = 0.0f64;
+    let mut pco_cnt = 0usize;
+
+    for ds in scalar_datasets {
+        let raw_len = ds.arr.data.len();
+        let bw = ds.arr.dtype.byte_width();
+
+        let rz = bench_zstd_raw(&ds.arr.data, 3);
+        zstd_bytes += rz.bytes;
+        zstd_enc_s += rz.encode_secs;
+        zstd_dec_s += rz.decode_secs;
+        zstd_geo += ratio(raw_len, rz.bytes).ln();
+
+        let rb = bench_zstd_byte_shuffle(&ds.arr.data, bw, 3);
+        bshf_bytes += rb.bytes;
+        bshf_enc_s += rb.encode_secs;
+        bshf_dec_s += rb.decode_secs;
+        bshf_geo += ratio(raw_len, rb.bytes).ln();
+
+        if let Some(rp) = bench_pco(&ds.arr.data, ds.arr.dtype, 8) {
+            pco_raw_sum += raw_len;
+            pco_bytes += rp.bytes;
+            pco_enc_s += rp.encode_secs;
+            pco_dec_s += rp.decode_secs;
+            pco_geo += ratio(raw_len, rp.bytes).ln();
+            pco_cnt += 1;
+        }
+    }
+
+    let efforts = [
+        ("Fast", lpcodec::Effort::Fast),
+        ("Default", lpcodec::Effort::Default),
+        ("Best", lpcodec::Effort::Best),
+    ];
+
+    let _ = writeln!(
+        md,
+        "### Pinned Corpus Benchmark Summary (`LPCodec1` Lossless, 100% Bit-Exact Verified)\n"
+    );
+    let _ = writeln!(md, "- **Runner / Host:** {}", host_specs_summary());
+    let _ = writeln!(
+        md,
+        "- **Scalar suite:** {} arrays (`{:.1} MB` uncompressed) | **Complex suite:** {} arrays (`{:.1} MB` uncompressed)\n",
+        scalar_datasets.len(),
+        scalar_raw as f64 / 1e6,
+        complex_datasets.len(),
+        complex_raw as f64 / 1e6,
+    );
+
+    if !scalar_datasets.is_empty() {
+        let n_sc = scalar_datasets.len() as f64;
+        let _ = writeln!(
+            md,
+            "| Codec / Preset ({} scalar arrays) | Weighted Ratio | Geomean Ratio | 1T Enc / Dec (MB/s) | Auto-MT Enc / Dec (MB/s) | Encoded Bytes |",
+            scalar_datasets.len()
+        );
+        let _ = writeln!(
+            md,
+            "| :--- | :---: | :---: | :---: | :---: | ---: |"
+        );
+        let _ = writeln!(
+            md,
+            "| Zstd-3 | `{:.2}x` | `{:.2}x` | {:.1} / {:.1} | — | {} |",
+            ratio(scalar_raw, zstd_bytes),
+            (zstd_geo / n_sc).exp(),
+            (scalar_raw as f64 / 1e6) / zstd_enc_s.max(1e-9),
+            (scalar_raw as f64 / 1e6) / zstd_dec_s.max(1e-9),
+            zstd_bytes,
+        );
+        let _ = writeln!(
+            md,
+            "| ByteShuffle + Zstd-3 | `{:.2}x` | `{:.2}x` | {:.1} / {:.1} | — | {} |",
+            ratio(scalar_raw, bshf_bytes),
+            (bshf_geo / n_sc).exp(),
+            (scalar_raw as f64 / 1e6) / bshf_enc_s.max(1e-9),
+            (scalar_raw as f64 / 1e6) / bshf_dec_s.max(1e-9),
+            bshf_bytes,
+        );
+        if pco_cnt > 0 {
+            let pco_label = if pco_cnt == scalar_datasets.len() {
+                "PCodec-8".to_string()
+            } else {
+                format!("PCodec-8 ({pco_cnt}/{} supported)", scalar_datasets.len())
+            };
+            let _ = writeln!(
+                md,
+                "| {} | `{:.2}x` | `{:.2}x` | {:.1} / {:.1} | — | {} |",
+                pco_label,
+                ratio(pco_raw_sum, pco_bytes),
+                (pco_geo / pco_cnt as f64).exp(),
+                (pco_raw_sum as f64 / 1e6) / pco_enc_s.max(1e-9),
+                (pco_raw_sum as f64 / 1e6) / pco_dec_s.max(1e-9),
+                pco_bytes,
+            );
+        }
+
+        for (ename, eff) in efforts {
+            let mut b_sum = 0usize;
+            let mut geo = 0.0f64;
+            let mut e1_s = 0.0f64;
+            let mut d1_s = 0.0f64;
+            let mut em_s = 0.0f64;
+            let mut dm_s = 0.0f64;
+            for ds in scalar_datasets {
+                let raw_len = ds.arr.data.len();
+                let (b1, e1, d1, _) =
+                    run_prod_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, ds.nodata, eff, 1);
+                let (bm, em, dm, _) =
+                    run_prod_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, ds.nodata, eff, 0);
+                assert_eq!(b1, bm, "thread-count byte mismatch on {}", ds.meta.name);
+                b_sum += b1;
+                geo += ratio(raw_len, b1).ln();
+                e1_s += e1;
+                d1_s += d1;
+                em_s += em;
+                dm_s += dm;
+            }
+            let bold = if ename == "Default" { "**" } else { "" };
+            let _ = writeln!(
+                md,
+                "| {bold}LPCodec1 ({ename}){bold} | {bold}`{:.2}x`{bold} | {bold}`{:.2}x`{bold} | {bold}{:.1} / {:.1}{bold} | {bold}{:.1} / {:.1}{bold} | {} |",
+                ratio(scalar_raw, b_sum),
+                (geo / n_sc).exp(),
+                (scalar_raw as f64 / 1e6) / e1_s.max(1e-9),
+                (scalar_raw as f64 / 1e6) / d1_s.max(1e-9),
+                (scalar_raw as f64 / 1e6) / em_s.max(1e-9),
+                (scalar_raw as f64 / 1e6) / dm_s.max(1e-9),
+                b_sum,
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    if !complex_datasets.is_empty() {
+        let mut cz_bytes = 0usize;
+        let mut cb_bytes = 0usize;
+        let mut cp_bytes = 0usize;
+        let mut cp_raw = 0usize;
+        let mut cl_bytes = 0usize;
+        let mut ce1_s = 0.0f64;
+        let mut cd1_s = 0.0f64;
+        let mut cem_s = 0.0f64;
+        let mut cdm_s = 0.0f64;
+
+        for ds in complex_datasets {
+            let raw_len = ds.arr.data.len();
+            let bw = ds.arr.dtype.byte_width();
+            cz_bytes += bench_zstd_raw(&ds.arr.data, 3).bytes;
+            cb_bytes += bench_zstd_byte_shuffle(&ds.arr.data, bw, 3).bytes;
+            if let Some(rp) = bench_pco(&ds.arr.data, ds.arr.dtype, 8) {
+                cp_raw += raw_len;
+                cp_bytes += rp.bytes;
+            }
+            let mut c_shape = ds.arr.shape.clone();
+            c_shape.push(2);
+            let (b1, e1, d1, _) = run_prod_verified(
+                &ds.arr.data,
+                ds.arr.dtype,
+                &c_shape,
+                ds.nodata,
+                lpcodec::Effort::Default,
+                1,
+            );
+            let (bm, em, dm, _) = run_prod_verified(
+                &ds.arr.data,
+                ds.arr.dtype,
+                &c_shape,
+                ds.nodata,
+                lpcodec::Effort::Default,
+                0,
+            );
+            assert_eq!(b1, bm);
+            cl_bytes += b1;
+            ce1_s += e1;
+            cd1_s += d1;
+            cem_s += em;
+            cdm_s += dm;
+        }
+
+        let _ = writeln!(
+            md,
+            "| Complex Suite ({} arrays, `{:.1} MB`) | Zstd-3 | ByteShf + Zstd-3 | PCodec-8 (Int) | **LPCodec1 (Default)** | **1T Enc / Dec (MB/s)** | **Auto-MT Enc / Dec (MB/s)** |",
+            complex_datasets.len(),
+            complex_raw as f64 / 1e6,
+        );
+        let _ = writeln!(
+            md,
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
+        );
+        let pco_c_str = if cp_raw > 0 {
+            format!("`{:.2}x`", ratio(cp_raw, cp_bytes))
+        } else {
+            "—".to_string()
+        };
+        let _ = writeln!(
+            md,
+            "| Weighted Ratio / Throughput | `{:.2}x` | `{:.2}x` | {} | **`{:.2}x`** | **{:.1} / {:.1}** | **{:.1} / {:.1}** |",
+            ratio(complex_raw, cz_bytes),
+            ratio(complex_raw, cb_bytes),
+            pco_c_str,
+            ratio(complex_raw, cl_bytes),
+            (complex_raw as f64 / 1e6) / ce1_s.max(1e-9),
+            (complex_raw as f64 / 1e6) / cd1_s.max(1e-9),
+            (complex_raw as f64 / 1e6) / cem_s.max(1e-9),
+            (complex_raw as f64 / 1e6) / cdm_s.max(1e-9),
+        );
+    }
+
+    print!("{md}");
+    if let Some(out_path) = markdown_out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).expect("create markdown output parent dir");
+        }
+        fs::write(out_path, &md).expect("write release benchmark markdown summary");
+    }
+}
+
 fn run_profile(datasets: &[LoadedDataset], num_threads: usize) {
     println!(
         "\n=== LPCODEC1 PROFILE (Effort::Default, threads={}, {} datasets) ===",
@@ -3395,6 +3639,7 @@ fn main() {
     let mut domains: Vec<String> = Vec::new();
     let mut ndims: Vec<usize> = Vec::new();
     let mut num_threads: usize = 0;
+    let mut markdown_out: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -3406,6 +3651,10 @@ fn main() {
             "--mode" => {
                 i += 1;
                 mode = args[i].clone();
+            }
+            "--markdown-out" => {
+                i += 1;
+                markdown_out = Some(PathBuf::from(&args[i]));
             }
             "--threads" => {
                 i += 1;
@@ -3429,7 +3678,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcodec-bench [--mode prod|profile|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--threads N] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcodec-bench [--mode prod|release-summary|profile|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--markdown-out FILE] [--threads N] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -3469,6 +3718,11 @@ fn main() {
 
     match mode.as_str() {
         "prod" => run_prod(&datasets, num_threads),
+        "release-summary" => {
+            let complex_datasets =
+                load_datasets(&data_dir, &only, &domains, &ndims, true).unwrap_or_default();
+            run_release_summary(&datasets, &complex_datasets, markdown_out.as_deref());
+        }
         "profile" => run_profile(&datasets, num_threads),
         "baselines" => run_baselines(&datasets),
         "order" => run_order_ablation(&datasets),

@@ -2,12 +2,20 @@
 name = "lpcodec-zarrs"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.91"
 license.workspace = true
-description = "Zarr v3 (zarrs) ArrayToBytes codec adapter for LPCodec1"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/lpcodec-zarrs"
+readme = "README.md"
+description = "Zarr v3 (zarrs) ArrayToBytes and sub-chunk partial-decode codec adapter for LPCodec1"
+keywords = ["zarr", "compression", "codec", "zarrs", "scientific"]
+categories = ["compression", "encoding", "science"]
 
 [dependencies]
 inventory = "0.3"
-lpcodec = { path = "../lpcodec" }
+lpcodec = { version = "0.1.0", path = "../lpcodec" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zarrs = "0.23"

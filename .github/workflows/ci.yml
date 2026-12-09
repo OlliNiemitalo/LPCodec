@@ -41,11 +41,21 @@ jobs:
               -- --triggers-mode silent --time --output-json | tee /tmp/verus-report.json
           python3 scripts/verify_verus_report.py /tmp/verus-report.json
 
-      - name: Run Rust workspace tests (includes TCB loophole audit & golden wire fixtures)
-        run: cargo test --workspace
+      - name: Check version synchronization across manifests and C header
+        run: python3 scripts/check_release_versions.py
 
-      - name: Run Clippy on Zarr v3 adapter
-        run: cargo clippy -p lpcodec-zarrs --no-deps --all-targets -- -D warnings
+      - name: Run Rust workspace tests (includes TCB loophole audit, C99 ABI test & golden wire fixtures)
+        run: cargo test --workspace --locked
+
+      - name: Run Clippy on production Rust adapters, CLI, and C-ABI
+        run: cargo clippy -p lpcodec-zarrs -p lpcodec-cli -p lpcodec-capi --no-deps --all-targets -- -D warnings
+
+      - name: Verify crates.io packaging metadata and tarballs
+        run: |
+          cargo package --locked -p lpcodec
+          cargo package --list --locked -p lpcodec-zarrs
+          cargo package --list --locked -p lpcodec-cli
+          cargo package --list --locked -p lpcodec-capi
 
   python-zarr-interop:
     name: Python, numcodecs, Zarr v3 & Rust zarrs Interop
@@ -73,7 +83,9 @@ jobs:
         run: cargo clippy --manifest-path crates/lpcodec-py/Cargo.toml --no-deps -- -D warnings
 
       - name: Build and install lpcodec Python package
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path crates/lpcodec-py/Cargo.toml
+        run: |
+          .venv/bin/maturin sdist --manifest-path crates/lpcodec-py/Cargo.toml --out /tmp/lpcodec-sdist
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path crates/lpcodec-py/Cargo.toml
 
       - name: Run Python, Zarr v3, numcodecs, and Rust zarrs interop tests
         run: .venv/bin/pytest -v crates/lpcodec-py/tests

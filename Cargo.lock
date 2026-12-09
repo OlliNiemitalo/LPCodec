@@ -594,6 +594,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpcodec-capi"
+version = "0.1.0"
+dependencies = [
+ "lpcodec",
+]
+
+[[package]]
+name = "lpcodec-cli"
+version = "0.1.0"
+dependencies = [
+ "lpcodec",
+]
+
+[[package]]
 name = "lpcodec-lab"
 version = "0.1.0"
 

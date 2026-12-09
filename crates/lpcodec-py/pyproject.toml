@@ -5,12 +5,48 @@ build-backend = "maturin"
 [project]
 name = "lpcodec"
 version = "0.1.0"
-description = "Python, numcodecs, and Zarr v3 bindings for LPCodec1"
+description = "Formally verified multi-dimensional linear-predictive array codec (LPCodec1) for NumPy, numcodecs, and Zarr v3"
+readme = "README.md"
 license = "CC0-1.0"
+authors = [{ name = "Olli Niemitalo" }]
 requires-python = ">=3.11"
+keywords = [
+    "compression",
+    "codec",
+    "zarr",
+    "numcodecs",
+    "numpy",
+    "scientific",
+    "lossless",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Archiving :: Compression",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=1.26",
 ]
+
+[project.urls]
+Homepage = "https://github.com/OlliNiemitalo/LPCodec"
+Repository = "https://github.com/OlliNiemitalo/LPCodec"
+Documentation = "https://github.com/OlliNiemitalo/LPCodec/blob/main/docs/lpcodec1_spec.md"
+Issues = "https://github.com/OlliNiemitalo/LPCodec/issues"
 
 [project.optional-dependencies]
 zarr = ["zarr>=3.0"]
@@ -29,3 +65,11 @@ dev = ["zarr>=3.0", "numcodecs>=0.13", "ml-dtypes>=0.4", "pytest>=8.0"]
 python-source = "python"
 module-name = "lpcodec._lpcodec"
 features = ["pyo3/extension-module"]
+exclude = [
+    ".pytest_cache/**",
+    "target/**",
+    "**/__pycache__/**",
+    "python/lpcodec/*.so",
+    "python/lpcodec/*.pyd",
+    "python/lpcodec/*.dylib",
+]

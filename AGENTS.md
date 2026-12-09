@@ -264,20 +264,20 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 - `crates/lpcodec-zarrs` (`publish = true`): Thin Zarr v3 / `zarrs` `ArrayToBytes` + `ArrayPartialDecoderTraits` adapter (`"lpcodec"`).
 - `crates/lpcodec-py` (`publish = false` in Cargo / Python wheel via `maturin`): Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs` (`"lpcodec"`), and Zarr-Python v3.
 - `crates/lpcodec-lab` (`publish = false`): Snapshot of the parameterized `LPCodec0` research engine preserving every historical ablation knob (`coef_shift`, `k_min`, `ShadowMode`, `MaskCoding`, `DeltaPolicy`, `ChannelMode`, experimental float/flattening modes) and serving as the sandbox for future v2 research without touching `lpcodec`'s TCB.
-- `crates/lpcodec-bench` (`publish = false`): Depends on both `lpcodec` and `lpcodec-lab` plus external baselines (`zstd`, `pco`), supporting `--mode prod` (verified `LPCodec1` ratio & throughput), `--mode profile` (fast `LPCodec1`-only Default encode/decode for Callgrind/disassembly), and `--mode efforts|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|tolerance|dither|dither-rng|complex|signmag`.
-- Optional `crates/lpcodec-cli` / `crates/lpcodec-capi` (planned): Standalone CLI and C-ABI (`liblpcodec` + `lpcodec.h`) backed by the verified Rust core.
+- `crates/lpcodec-bench` (`publish = false`): Depends on both `lpcodec` and `lpcodec-lab` plus external baselines (`zstd`, `pco`), supporting `--mode prod` (verified `LPCodec1` ratio & throughput), `--mode release-summary` (Markdown table for GitHub Releases), `--mode profile` (fast `LPCodec1`-only Default encode/decode for Callgrind/disassembly), and `--mode efforts|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|tolerance|dither|dither-rng|complex|signmag`.
+- `crates/lpcodec-cli` & `crates/lpcodec-capi`: Zero-`unsafe`, zero-dependency standalone `lpcodec` CLI and panic-safe C99/C++11 C-ABI (`liblpcodec` + `include/lpcodec.h`) backed by the verified Rust core.
 - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
 
 See the [development benchmark snapshot](./README.md#benchmarks-development-corpus-snapshot) for current throughput and byte-for-byte comparisons across efforts and thread counts.
 
 ### 7.2 CI & GitHub Releases
 
-- **PR CI:** Run `cargo test --workspace`, `cargo verus verify` (on `crates/lpcodec`), `cargo clippy` (`lpcodec-zarrs` & `lpcodec-py`), and Python/Zarr v3 interop `pytest`.
-- **Tagged GitHub Releases (`v*`, `.github/workflows/release.yml`):**
-  1. Gate release builds on the full test suite and `cargo verus verify`.
-  2. Cross-compile and attach prebuilt release artifacts (CLI binary and/or C-ABI library + header for Linux/macOS/Windows) with `SHA256SUMS.txt`.
-  3. Attach a generated benchmark table (LPCodec v1 vs. Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes.
-  4. Publish only production crates (`lpcodec`, `lpcodec-zarrs`) to crates.io; keep `lpcodec-lab` and `lpcodec-bench` as `publish = false`.
+- **PR CI ([.github/workflows/ci.yml](./.github/workflows/ci.yml)):** Run `scripts/check_release_versions.py`, `cargo verus verify` (on `crates/lpcodec`), `cargo test --workspace --locked`, `cargo clippy` (`lpcodec-zarrs`, `lpcodec-cli`, `lpcodec-capi`, & `lpcodec-py`), `cargo package` verification, and Python/Zarr v3 interop `pytest`.
+- **Tagged GitHub Releases (`v*`, [.github/workflows/release.yml](./.github/workflows/release.yml)):**
+  1. Gate release builds on version synchronization (`scripts/check_release_versions.py`), the full test suite, and `cargo verus verify`.
+  2. Cross-compile and attach prebuilt release artifacts (`lpcodec` CLI binary + `liblpcodec` C-ABI library & `lpcodec.h` for Linux/macOS/Windows, plus `cp311-abi3` Python wheels & `sdist`) with `SHA256SUMS.txt`.
+  3. Attach a generated benchmark table (`lpcodec-bench --mode release-summary`: `LPCodec1` vs. Zstd/ByteShuffle+Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes and `BENCHMARKS.md`.
+  4. Publish only production crates (`lpcodec`, `lpcodec-zarrs`) to crates.io (and wheels/`sdist` to PyPI when Trusted Publishing is enabled); keep `lpcodec-lab` and `lpcodec-bench` as `publish = false`.
 
 ---
 
