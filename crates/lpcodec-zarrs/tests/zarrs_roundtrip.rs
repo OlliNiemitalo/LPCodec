@@ -822,3 +822,57 @@ fn zarrs_v3_dither_signed_zero_exact_special_and_inf_metadata_roundtrip() {
         .unwrap();
     assert_eq!((rc_full.min(), rc_full.max()), (1, 1));
 }
+
+#[test]
+fn zarrs_v3_box_partial_decode_respects_concurrent_target_options() {
+    use zarrs_codec::CodecOptions;
+
+    let cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Default,
+        subchunk_shape: Some(vec![8, 12, 16]),
+        ..Default::default()
+    };
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let array = ArrayBuilder::new(
+        vec![25, 37, 41],
+        vec![25, 37, 41],
+        data_type::int32(),
+        FillValue::from(-1i32),
+    )
+    .array_to_bytes_codec(codec)
+    .build(store.clone(), "/box_conc")
+    .unwrap();
+    array.store_metadata().unwrap();
+
+    let mut vol = Vec::with_capacity(25 * 37 * 41);
+    for z in 0..25i32 {
+        for y in 0..37i32 {
+            for x in 0..41i32 {
+                vol.push(if (z + y + x) % 23 == 0 {
+                    -1
+                } else {
+                    z * 900 - y * 31 + x * 5
+                });
+            }
+        }
+    }
+    array.store_chunk(&[0, 0, 0], &vol).unwrap();
+
+    let reopened = Array::open(store, "/box_conc").unwrap();
+    let sub = ArraySubset::new_with_ranges(&[6..19, 10..29, 13..35]);
+    let mut expected = Vec::new();
+    for z in 6..19usize {
+        for y in 10..29usize {
+            for x in 13..35usize {
+                expected.push(vol[(z * 37 + y) * 41 + x]);
+            }
+        }
+    }
+    for target in [1usize, 4] {
+        let opts = CodecOptions::default().with_concurrent_target(target);
+        let got: Vec<i32> = reopened.retrieve_array_subset_opt(&sub, &opts).unwrap();
+        assert_eq!(got, expected, "mismatch at concurrent_target={target}");
+    }
+}
+

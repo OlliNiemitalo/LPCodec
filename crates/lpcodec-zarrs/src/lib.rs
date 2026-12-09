@@ -19,10 +19,12 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 pub use lpcodec::{
-    ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS,
-    NodataValue, OrderStrategy, Tolerance, decode_array, decode_array_with_threads,
-    derive_chunk_key, derive_subchunk_key, encode_array, gather_partial_decode,
-    parse_chunk_directory_prefix, plan_partial_decode, threefry4x32_12,
+    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
+    MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
+    decode_array, decode_array_with_threads, derive_chunk_key, derive_subchunk_key, encode_array,
+    gather_box_partial_decode, gather_box_partial_decode_with_threads, gather_partial_decode,
+    gather_partial_decode_with_threads, parse_chunk_directory_prefix, plan_box_partial_decode,
+    plan_partial_decode, threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
@@ -737,6 +739,58 @@ pub struct LpcodecPartialDecoder {
     cached_full: Option<Vec<u8>>,
 }
 
+impl LpcodecPartialDecoder {
+    fn fetch_and_gather<F>(
+        &self,
+        ranges: &[(u64, Option<u64>)],
+        options: &CodecOptions,
+        gather: F,
+    ) -> Result<Vec<u8>, CodecError>
+    where
+        F: FnOnce(&[&[u8]]) -> Result<Vec<u8>, lpcodec::LpcodecError>,
+    {
+        if let Some(ref full) = self.cached_full {
+            let mut fetched_slices: Vec<&[u8]> = Vec::with_capacity(ranges.len());
+            for &(off, len_opt) in ranges {
+                let start = usize::try_from(off)
+                    .map_err(|_| CodecError::Other("tile offset exceeds usize".into()))?;
+                let slice = match len_opt {
+                    Some(len) => {
+                        let len_usize = usize::try_from(len)
+                            .map_err(|_| CodecError::Other("tile length exceeds usize".into()))?;
+                        let end = start
+                            .checked_add(len_usize)
+                            .ok_or_else(|| CodecError::Other("tile range overflow".into()))?;
+                        full.get(start..end).ok_or_else(|| {
+                            CodecError::Other("lpcodec tile byte range past EOF".into())
+                        })?
+                    }
+                    None => full.get(start..).ok_or_else(|| {
+                        CodecError::Other("lpcodec tile offset past EOF".into())
+                    })?,
+                };
+                fetched_slices.push(slice);
+            }
+            gather(&fetched_slices)
+                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))
+        } else {
+            let byte_ranges: Vec<ByteRange> = ranges
+                .iter()
+                .map(|&(off, len)| ByteRange::FromStart(off, len))
+                .collect();
+
+            let fetched = self
+                .input_handle
+                .partial_decode_many(Box::new(byte_ranges.into_iter()), options)?
+                .ok_or_else(|| CodecError::Other("chunk vanished during partial decode".into()))?;
+
+            let fetched_slices: Vec<&[u8]> = fetched.iter().map(|b| b.as_ref()).collect();
+            gather(&fetched_slices)
+                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))
+        }
+    }
+}
+
 impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
     fn data_type(&self) -> &DataType {
         &self.data_type
@@ -800,7 +854,37 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
             ));
         }
 
+        let threads = options.concurrent_target().max(1);
         let ndim = dir.shape().len();
+
+        // Fast path for contiguous axis-aligned `ArraySubset` slices (`O(num_intersecting_tiles)`
+        // planning + contiguous row-segment gathering, zero per-element coordinate allocation/sorting).
+        if let Some(subset) = indexer.as_array_subset() {
+            let start_cow = subset.start();
+            let shape_cow = subset.shape();
+            if start_cow.len() != ndim || shape_cow.len() != ndim {
+                return Err(CodecError::Other(
+                    "array subset dimensionality mismatch".into(),
+                ));
+            }
+            let mut box_start = Vec::with_capacity(ndim);
+            let mut box_shape = Vec::with_capacity(ndim);
+            for (&s_u64, &len_u64) in start_cow.iter().zip(shape_cow.iter()) {
+                let s = usize::try_from(s_u64)
+                    .map_err(|_| CodecError::Other(format!("subset start {s_u64} exceeds usize")))?;
+                let len = usize::try_from(len_u64)
+                    .map_err(|_| CodecError::Other(format!("subset len {len_u64} exceeds usize")))?;
+                box_start.push(s);
+                box_shape.push(len);
+            }
+            let plan = plan_box_partial_decode(dir, &box_start, &box_shape)
+                .map_err(|e| CodecError::Other(format!("lpcodec box partial decode plan error: {e}")))?;
+            let out_le = self.fetch_and_gather(plan.tile_byte_ranges(), options, |slices| {
+                gather_box_partial_decode_with_threads(dir, &plan, slices, threads)
+            })?;
+            return Ok(ArrayBytes::from(le_to_ne_vec(out_le, bw)));
+        }
+
         let coords_cap = out_elems
             .checked_mul(ndim)
             .ok_or_else(|| CodecError::Other("coordinate buffer length overflow".into()))?;
@@ -832,47 +916,9 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
 
         let plan = plan_partial_decode(dir, out_elems, &coords_flat)
             .map_err(|e| CodecError::Other(format!("lpcodec partial decode plan error: {e}")))?;
-
-        let out_le = if let Some(ref full) = self.cached_full {
-            let mut fetched_slices: Vec<&[u8]> = Vec::with_capacity(plan.tile_byte_ranges().len());
-            for &(off, len_opt) in plan.tile_byte_ranges() {
-                let start = usize::try_from(off)
-                    .map_err(|_| CodecError::Other("tile offset exceeds usize".into()))?;
-                let slice = match len_opt {
-                    Some(len) => {
-                        let len_usize = usize::try_from(len)
-                            .map_err(|_| CodecError::Other("tile length exceeds usize".into()))?;
-                        let end = start
-                            .checked_add(len_usize)
-                            .ok_or_else(|| CodecError::Other("tile range overflow".into()))?;
-                        full.get(start..end).ok_or_else(|| {
-                            CodecError::Other("lpcodec tile byte range past EOF".into())
-                        })?
-                    }
-                    None => full.get(start..).ok_or_else(|| {
-                        CodecError::Other("lpcodec tile offset past EOF".into())
-                    })?,
-                };
-                fetched_slices.push(slice);
-            }
-            gather_partial_decode(dir, &plan, &fetched_slices)
-                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?
-        } else {
-            let byte_ranges: Vec<ByteRange> = plan
-                .tile_byte_ranges()
-                .iter()
-                .map(|&(off, len)| ByteRange::FromStart(off, len))
-                .collect();
-
-            let fetched = self
-                .input_handle
-                .partial_decode_many(Box::new(byte_ranges.into_iter()), options)?
-                .ok_or_else(|| CodecError::Other("chunk vanished during partial decode".into()))?;
-
-            let fetched_slices: Vec<&[u8]> = fetched.iter().map(|b| b.as_ref()).collect();
-            gather_partial_decode(dir, &plan, &fetched_slices)
-                .map_err(|e| CodecError::Other(format!("lpcodec partial decode gather error: {e}")))?
-        };
+        let out_le = self.fetch_and_gather(plan.tile_byte_ranges(), options, |slices| {
+            gather_partial_decode_with_threads(dir, &plan, slices, threads)
+        })?;
 
         Ok(ArrayBytes::from(le_to_ne_vec(out_le, bw)))
     }

@@ -2714,6 +2714,140 @@ pub(crate) fn screen_sign_mag_gate(raw_vals: &[u64], valid: &[bool], dtype: Dtyp
     SignMagGate::TryBoth
 }
 
+/// Single-pass metadata + gate probe for lossless float hints (computes `tz`, `e_min`,
+/// `SignMagGate`, and optional `DecimalScale` without allocating discarded `mapped: Vec<i64>`).
+pub(crate) fn probe_float_lossless_meta(
+    raw_vals: &[u64],
+    valid: &[bool],
+    dtype: Dtype,
+    enable_decimal: bool,
+    need_gate: bool,
+) -> (
+    u32,
+    u32,
+    SignMagGate,
+    Option<(u64, Vec<i64>, u32)>,
+) {
+    let w = dtype.bit_width();
+    let m = mantissa_bits(dtype);
+    let e_bits = exp_bits(dtype);
+    let mag_mask = (1u64 << (w - 1)) - 1;
+    let exp_mask = (1u64 << e_bits) - 1;
+
+    let mut or_mag = 0u64;
+    let mut min_nz_exp = u32::MAX;
+    let mut max_nz_exp = 0u32;
+    let mut has_subnormal = false;
+    let mut n_valid = 0usize;
+    let mut n_neg = 0usize;
+    let mut n_adj = 0usize;
+    let mut n_flips = 0usize;
+    let mut prev_sign: u64 = 2; // 2 = None
+
+    let mut i = 0;
+    while i < raw_vals.len() {
+        if valid[i] {
+            let raw = raw_vals[i];
+            n_valid += 1;
+            let mag = raw & mag_mask;
+            or_mag |= mag;
+            if mag != 0 {
+                let e = ((mag >> m) & exp_mask) as u32;
+                if e == 0 {
+                    has_subnormal = true;
+                } else {
+                    if e < min_nz_exp {
+                        min_nz_exp = e;
+                    }
+                    if e > max_nz_exp {
+                        max_nz_exp = e;
+                    }
+                }
+            }
+            if need_gate {
+                let sign = (raw >> (w - 1)) & 1;
+                n_neg += sign as usize;
+                if prev_sign != 2 {
+                    n_adj += 1;
+                    n_flips += (prev_sign != sign) as usize;
+                }
+                prev_sign = sign;
+            }
+        } else if need_gate {
+            prev_sign = 2;
+        }
+        i += 1;
+    }
+
+    let tz = if or_mag == 0 {
+        m
+    } else {
+        or_mag.trailing_zeros().min(m)
+    };
+    let tz_eff_w = w - tz;
+
+    if enable_decimal
+        && let Some((scale_bits, qvals, _ulp_errs, q_width, _all_ulp_zero)) =
+            detect_decimal_scale(raw_vals, valid, dtype, tz_eff_w)
+    {
+        return (tz, 0, SignMagGate::OnlyTotalOrder, Some((scale_bits, qvals, q_width)));
+    }
+
+    let e_min = if has_subnormal || min_nz_exp == u32::MAX || min_nz_exp == 0 {
+        0
+    } else {
+        min_nz_exp
+    };
+
+    let gate = if !need_gate || n_valid < 8 {
+        SignMagGate::OnlyTotalOrder
+    } else {
+        let n_pos = n_valid - n_neg;
+        if n_neg == 0 || n_pos == 0 {
+            if min_nz_exp < u32::MAX && max_nz_exp.saturating_sub(min_nz_exp) >= 10 {
+                SignMagGate::TryBoth
+            } else {
+                SignMagGate::OnlyTotalOrder
+            }
+        } else {
+            let min_side = n_neg.min(n_pos);
+            if min_side * 8 >= n_valid && n_adj >= 16 && n_flips * 5 > n_adj {
+                SignMagGate::OnlySignMag
+            } else {
+                SignMagGate::TryBoth
+            }
+        }
+    };
+
+    (tz, e_min, gate, None)
+}
+
+/// Compute only the median shifted magnitude `mag_ref` for `SignSplitCenteredMag` given known `tz`.
+pub(crate) fn compute_sign_mag_ref_only(
+    raw_vals: &[u64],
+    valid: &[bool],
+    dtype: Dtype,
+    tz: u32,
+) -> u64 {
+    let w = dtype.bit_width();
+    let mag_mask = (1u64 << (w - 1)) - 1;
+    let mut mags_s = Vec::with_capacity(raw_vals.len());
+    let mut j = 0;
+    while j < raw_vals.len() {
+        if valid[j] {
+            mags_s.push((raw_vals[j] & mag_mask) >> tz);
+        }
+        j += 1;
+    }
+    if mags_s.is_empty() {
+        0u64
+    } else {
+        let mid = mags_s.len() / 2;
+        let (_, &mut med, _) = mags_s.select_nth_unstable(mid);
+        med
+    }
+}
+
 /// Compute untrusted `(tz, mag_ref)` hint and mapped values for `SignSplitCenteredMag` (encoder-only).
 pub(crate) fn compute_sign_mag_hint_and_vals(
     raw_vals: &[u64],

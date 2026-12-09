@@ -1949,7 +1949,139 @@ fn multithreaded_encode_and_decode_are_byte_identical_across_modes() {
     assert_eq!(decode_array(&enc_sl, 4096).unwrap().data, mb_bytes);
 }
 
+#[test]
+fn box_partial_decode_and_parallel_assemble_match_full_decode() {
+    use lpcodec::{
+        decode_array_with_threads, gather_box_partial_decode,
+        gather_box_partial_decode_with_threads, gather_partial_decode_with_threads,
+        parse_chunk_directory_prefix, plan_box_partial_decode, plan_partial_decode,
+    };
 
+    // 1. 3D chunk with non-divisible remainder sub-chunks `[19, 35, 37]` and `sc_shape = [6, 11, 13]`.
+    let shape = [19usize, 35, 37];
+    let n: usize = shape.iter().product();
+    let mut raw = Vec::with_capacity(n * 4);
+    for z in 0..shape[0] {
+        for y in 0..shape[1] {
+            for x in 0..shape[2] {
+                let idx = (z * shape[1] + y) * shape[2] + x;
+                let v: i32 = if idx % 41 == 0 {
+                    -999_999
+                } else {
+                    (z as i32) * 500 - (y as i32) * 19 + (x as i32) * 7 + ((idx % 13) as i32)
+                };
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let cfg = EncodeConfig {
+        nodata: NodataValue::Bits((-999_999i32 as u32) as u64),
+        subchunk_shape: Some(vec![6, 11, 13]),
+        ..EncodeConfig::default()
+    };
+    let (enc, _) = encode_array(&raw, Dtype::I32, &shape, &cfg).unwrap();
+    for th in [1usize, 2, 4, 0] {
+        assert_eq!(decode_array_with_threads(&enc, n, th).unwrap().data, raw);
+    }
 
+    let dir = parse_chunk_directory_prefix(&enc[..enc.len().min(4096)], n).unwrap();
+    for (b_start, b_shape) in [
+        ([0usize, 0, 0], [1usize, 1, 1]),
+        ([4, 9, 10], [9, 16, 20]),   // crosses multiple tile boundaries in all 3 dims
+        ([18, 33, 34], [1, 2, 3]),   // hits clipped remainder corner tile
+        ([5, 10, 12], [0, 4, 5]),    // empty box
+        ([19, 35, 37], [0, 0, 0]),   // empty box at upper bound
+    ] {
+        let bplan = plan_box_partial_decode(&dir, &b_start, &b_shape).unwrap();
+        let fetched: Vec<&[u8]> = bplan
+            .tile_byte_ranges()
+            .iter()
+            .map(|&(off, len_opt)| match len_opt {
+                Some(l) => &enc[off as usize..(off + l) as usize],
+                None => &enc[off as usize..],
+            })
+            .collect();
 
+        // Build matching coordinate list for cross-check against `plan_partial_decode`.
+        let mut coords = Vec::new();
+        let mut expected = Vec::new();
+        for z in b_start[0]..b_start[0] + b_shape[0] {
+            for y in b_start[1]..b_start[1] + b_shape[1] {
+                for x in b_start[2]..b_start[2] + b_shape[2] {
+                    coords.extend_from_slice(&[z, y, x]);
+                    let flat = ((z * shape[1] + y) * shape[2] + x) * 4;
+                    expected.extend_from_slice(&raw[flat..flat + 4]);
+                }
+            }
+        }
+        let got_auto = gather_box_partial_decode(&dir, &bplan, &fetched).unwrap();
+        assert_eq!(got_auto, expected);
+        for th in [1usize, 2, 4, 0] {
+            let got_th =
+                gather_box_partial_decode_with_threads(&dir, &bplan, &fetched, th).unwrap();
+            assert_eq!(got_th, expected);
+        }
 
+        let cplan = plan_partial_decode(&dir, bplan.num_elems(), &coords).unwrap();
+        let cfetched: Vec<&[u8]> = cplan
+            .tile_byte_ranges()
+            .iter()
+            .map(|&(off, len_opt)| match len_opt {
+                Some(l) => &enc[off as usize..(off + l) as usize],
+                None => &enc[off as usize..],
+            })
+            .collect();
+        for th in [1usize, 2, 0] {
+            let got_c = gather_partial_decode_with_threads(&dir, &cplan, &cfetched, th).unwrap();
+            assert_eq!(got_c, expected);
+        }
+    }
+
+    // Out-of-bounds box slices must fail cleanly.
+    assert!(plan_box_partial_decode(&dir, &[0, 0, 37], &[1, 1, 1]).is_err());
+    assert!(plan_box_partial_decode(&dir, &[0, 0], &[1, 1]).is_err());
+
+    // 2. 0D scalar box partial decode.
+    let (enc_0d, _) =
+        encode_array(&4242i16.to_le_bytes(), Dtype::I16, &[], &EncodeConfig::default()).unwrap();
+    let dir_0d = parse_chunk_directory_prefix(&enc_0d, 1).unwrap();
+    let bp_0d = plan_box_partial_decode(&dir_0d, &[], &[]).unwrap();
+    assert_eq!(bp_0d.num_elems(), 1);
+    let (off0, len0) = bp_0d.tile_byte_ranges()[0];
+    assert!(len0.is_none());
+    let got_0d =
+        gather_box_partial_decode_with_threads(&dir_0d, &bp_0d, &[&enc_0d[off0 as usize..]], 2)
+            .unwrap();
+    assert_eq!(got_0d, 4242i16.to_le_bytes());
+
+    // 3. Axis-0-only tiling (`grid[1..] == 1` -> `concat_axis0_packed_tiles`) AND high-segment 4D
+    //    tiling (`num_segs >= 131_072` -> parallel `assemble_packed_tiles_parallel`).
+    let s_ax0 = [257usize, 256]; // 65,792 elems; sc_shape [32, 256] -> grid [9, 1]
+    let ax0_u16: Vec<u8> = (0..(s_ax0[0] * s_ax0[1]))
+        .flat_map(|i| ((i * 13 + (i >> 5)) as u16).to_le_bytes())
+        .collect();
+    let cfg_ax0 = EncodeConfig {
+        subchunk_shape: Some(vec![32, 256]),
+        ..EncodeConfig::with_effort(Effort::Fast)
+    };
+    let (enc_ax0, _) = encode_array(&ax0_u16, Dtype::U16, &s_ax0, &cfg_ax0).unwrap();
+    assert_eq!(
+        decode_array_with_threads(&enc_ax0, s_ax0[0] * s_ax0[1], 4).unwrap().data,
+        ax0_u16
+    );
+
+    let s_4d = [16usize, 64, 64, 8]; // 524,288 elems; num_rows = 65,536, grid[3] = 2 -> num_segs = 131,072
+    let raw_4d: Vec<u8> = (0..s_4d.iter().product::<usize>())
+        .map(|i| ((i * 7 + (i >> 6)) & 0xFF) as u8)
+        .collect();
+    let cfg_4d = EncodeConfig {
+        subchunk_shape: Some(vec![8, 32, 32, 4]),
+        num_threads: 4,
+        ..EncodeConfig::with_effort(Effort::Fast)
+    };
+    let (enc_4d, _) = encode_array(&raw_4d, Dtype::U8, &s_4d, &cfg_4d).unwrap();
+    assert_eq!(
+        decode_array_with_threads(&enc_4d, raw_4d.len(), 4).unwrap().data,
+        raw_4d
+    );
+}

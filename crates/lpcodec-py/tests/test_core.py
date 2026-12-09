@@ -219,3 +219,56 @@ def test_python_dither_signed_zero_exact_value_and_inf() -> None:
     assert np.isnan(got_abs[1, 0])
     assert got_abs[1, 1] == np.float32(-999.0)
 
+
+def test_box_partial_decode_and_memoryview_encode() -> None:
+    from lpcodec import (
+        gather_box_partial_decode,
+        gather_partial_decode,
+        parse_chunk_directory_prefix,
+        plan_box_partial_decode,
+        plan_partial_decode,
+    )
+
+    # 1. 0D scalar, non-contiguous view, and bfloat16 zero-`tobytes()` memoryview encode.
+    s0 = np.array(12345, dtype=np.int32)
+    assert np.array_equal(decode(encode(s0)), s0)
+
+    strided = np.arange(300, dtype=np.int16).reshape(15, 20)[:, ::2]
+    assert not strided.flags.c_contiguous
+    assert np.array_equal(decode(encode(strided)), strided)
+
+    bf16 = pytest.importorskip("ml_dtypes").bfloat16
+    bf_arr = np.array([[1.0, -2.5, 0.0], [3.25, -0.0, 64.0]], dtype=bf16)
+    got_bf = decode(encode(bf_arr))
+    assert got_bf.dtype == bf_arr.dtype
+    assert np.array_equal(got_bf.view(np.uint16), bf_arr.view(np.uint16))
+
+    # 2. Box partial decode + threaded partial decode across multi-subchunk 3D array.
+    vol = (np.arange(17 * 29 * 31, dtype=np.int32).reshape(17, 29, 31) * 7 - 5000)
+    enc = encode(vol, subchunk_shape=(6, 10, 11))
+    directory = parse_chunk_directory_prefix(enc[:4096], max_elements=vol.size)
+
+    bplan = plan_box_partial_decode(directory, [4, 8, 9], [9, 15, 17])
+    assert bplan.num_elems == 9 * 15 * 17
+    assert bplan.box_start == [4, 8, 9]
+    assert bplan.box_shape == [9, 15, 17]
+    tiles = [
+        enc[off:] if length is None else enc[off : off + length]
+        for off, length in bplan.tile_byte_ranges
+    ]
+    for nth in (0, 1, 2):
+        got_box = gather_box_partial_decode(directory, bplan, tiles, num_threads=nth)
+        assert got_box.flags.writeable
+        assert np.array_equal(got_box, vol[4:13, 8:23, 9:26])
+
+    coords = np.array([[0, 0, 0], [4, 8, 9], [16, 28, 30]], dtype=np.uint64)
+    cplan = plan_partial_decode(directory, coords)
+    ctiles = [
+        enc[off:] if length is None else enc[off : off + length]
+        for off, length in cplan.tile_byte_ranges
+    ]
+    got_pts = gather_partial_decode(directory, cplan, ctiles, num_threads=2)
+    assert got_pts.flags.writeable
+    assert np.array_equal(got_pts, np.array([vol[0, 0, 0], vol[4, 8, 9], vol[16, 28, 30]]))
+
+

@@ -38,12 +38,16 @@ from ._lpcodec import (
     LPCODEC_V3_NAME,
     LPCODEC_V3_URI,
     MAX_PARTIAL_DECODE_REQS,
+    BoxPartialDecodePlan,
     ChunkDirectory,
+    PartialDecodePlan,
     TruncatedInputError,
     decode_bytes,
     encode_bytes,
+    py_gather_box_partial_decode,
     py_gather_partial_decode,
     py_parse_chunk_directory_prefix,
+    py_plan_box_partial_decode,
     py_plan_partial_decode,
 )
 from ._types import (
@@ -136,19 +140,13 @@ def _is_full_chunk_selection(selection: Any, chunk_shape: tuple[int, ...]) -> bo
     return True
 
 
-def _selection_to_coords_and_shape(
-    selection: Any, chunk_shape: tuple[int, ...]
-) -> tuple[np.ndarray[Any, Any], tuple[int, ...]] | None:
-    """Convert a Zarr chunk `selection` into `(coords_u64_2d, out_shape)`.
-
-    Returns `None` if `selection` uses an exotic mix not handled directly (caller falls back to
-    full-chunk decode + NumPy indexing). Never allocates a full `chunk_shape` array.
-    """
-    ndim = len(chunk_shape)
+def _normalize_selection_tuple(
+    selection: Any, ndim: int
+) -> tuple[Any, ...] | None:
+    """Normalize a Zarr selection into an `ndim`-element tuple (expanding `...` and trailing `:`s)."""
     if not isinstance(selection, tuple):
         selection = (selection,)
 
-    # Expand Ellipsis if present.
     if any(s is Ellipsis for s in selection):
         ellipsis_count = sum(1 for s in selection if s is Ellipsis)
         if ellipsis_count > 1:
@@ -163,8 +161,65 @@ def _selection_to_coords_and_shape(
         selection = selection + (slice(None),) * (ndim - len(selection))
     elif len(selection) > ndim:
         return None
+    return selection
 
-    # Case 1: Basic indexing (only slices and ints) — covers 99% of reads without intermediate grids.
+
+def _selection_to_box_and_shape(
+    selection: Any, chunk_shape: tuple[int, ...]
+) -> tuple[list[int], list[int], tuple[int, ...], int] | None:
+    """Fast path for unit-step slice / integer selections: return `(box_start, box_shape, out_shape, total)`.
+
+    Returns `None` when `selection` contains non-unit slice steps (`[::2]`, `[::-1]`) or array/mask
+    indexers, allowing the caller to fall back to `_selection_to_coords_and_shape`.
+    """
+    ndim = len(chunk_shape)
+    norm = _normalize_selection_tuple(selection, ndim)
+    if norm is None:
+        return None
+    if not all(isinstance(s, (slice, int, np.integer)) and not isinstance(s, bool) for s in norm):
+        return None
+
+    box_start: list[int] = []
+    box_shape: list[int] = []
+    out_shape_list: list[int] = []
+    total = 1
+    for sel, dim_len in zip(norm, chunk_shape, strict=True):
+        if isinstance(sel, slice):
+            start, stop, step = sel.indices(dim_len)
+            if step != 1:
+                return None
+            length = stop - start if stop > start else 0
+            box_start.append(start if length > 0 else 0)
+            box_shape.append(length)
+            out_shape_list.append(length)
+            total *= length
+        else:
+            iv = int(sel)
+            if iv < 0:
+                iv += dim_len
+            if iv < 0 or iv >= dim_len:
+                raise IndexError(f"index {sel} out of bounds for axis with size {dim_len}")
+            box_start.append(iv)
+            box_shape.append(1)
+
+    return box_start, box_shape, tuple(out_shape_list), total
+
+
+def _selection_to_coords_and_shape(
+    selection: Any, chunk_shape: tuple[int, ...]
+) -> tuple[np.ndarray[Any, Any], tuple[int, ...]] | None:
+    """Convert a Zarr chunk `selection` into `(coords_u64_2d, out_shape)`.
+
+    Returns `None` if `selection` uses an exotic mix not handled directly (caller falls back to
+    full-chunk decode + NumPy indexing). Never allocates a full `chunk_shape` array.
+    """
+    ndim = len(chunk_shape)
+    norm = _normalize_selection_tuple(selection, ndim)
+    if norm is None:
+        return None
+    selection = norm
+
+    # Case 1: Basic indexing (only slices and ints) — covers strided / negative-step slices.
     if all(isinstance(s, (slice, int, np.integer)) and not isinstance(s, bool) for s in selection):
         axis_coords: list[np.ndarray[Any, Any]] = []
         out_shape_list: list[int] = []
@@ -480,6 +535,28 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             )
         return directory, prefix, prefix_len
 
+    def _gather_box_sync(
+        self,
+        directory: ChunkDirectory,
+        plan: BoxPartialDecodePlan,
+        tile_bytes_list: list[bytes],
+    ) -> bytearray:
+        with _claim_zarr_threads(self.num_threads) as threads:
+            return py_gather_box_partial_decode(
+                directory, plan, tile_bytes_list, num_threads=threads
+            )
+
+    def _gather_coords_sync(
+        self,
+        directory: ChunkDirectory,
+        plan: PartialDecodePlan,
+        tile_bytes_list: list[bytes],
+    ) -> bytearray:
+        with _claim_zarr_threads(self.num_threads) as threads:
+            return py_gather_partial_decode(
+                directory, plan, tile_bytes_list, num_threads=threads
+            )
+
     async def _decode_partial_single(
         self,
         byte_getter: ByteGetter,
@@ -498,18 +575,26 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                 return None
             return await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
 
-        coords_and_shape = _selection_to_coords_and_shape(selection, expected_shape)
-        if coords_and_shape is None:
-            # Exotic selection fallback: decode full chunk and apply NumPy indexing.
-            buf = await byte_getter.get(chunk_spec.prototype)
-            if buf is None:
-                return None
-            full = await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
-            sliced = np.asarray(full.as_ndarray_like())[selection]
-            return chunk_spec.prototype.nd_buffer.from_ndarray_like(np.ascontiguousarray(sliced))
-
-        coords, out_shape = coords_and_shape
-        num_reqs = int(coords.shape[0])
+        # Fast path: unit-step slice / scalar box selection (`O(num_intersecting_tiles)` planning
+        # + contiguous row-segment gathering, zero per-element coordinate allocation or sorting).
+        box_info = _selection_to_box_and_shape(selection, expected_shape)
+        coords_and_shape: tuple[np.ndarray[Any, Any], tuple[int, ...]] | None = None
+        if box_info is not None:
+            box_start, box_shape, out_shape, num_reqs = box_info
+        else:
+            coords_and_shape = _selection_to_coords_and_shape(selection, expected_shape)
+            if coords_and_shape is None:
+                # Exotic selection fallback: decode full chunk and apply NumPy indexing.
+                buf = await byte_getter.get(chunk_spec.prototype)
+                if buf is None:
+                    return None
+                full = await asyncio.to_thread(self._decode_sync, buf, chunk_spec)
+                sliced = np.asarray(full.as_ndarray_like())[selection]
+                return chunk_spec.prototype.nd_buffer.from_ndarray_like(
+                    np.ascontiguousarray(sliced)
+                )
+            coords, out_shape = coords_and_shape
+            num_reqs = int(coords.shape[0])
 
         # Fall back to full decode if request exceeds planner cap (still preserves exact semantics).
         if num_reqs > MAX_PARTIAL_DECODE_REQS:
@@ -531,11 +616,23 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             empty = np.empty(out_shape, dtype=target_dt)
             return chunk_spec.prototype.nd_buffer.from_ndarray_like(empty)
 
-        coords_le = np.ascontiguousarray(coords, dtype="<u8")
-        plan = await asyncio.to_thread(
-            py_plan_partial_decode, directory, num_reqs, coords_le.tobytes()
-        )
-        ranges = plan.tile_byte_ranges
+        box_plan: BoxPartialDecodePlan | None = None
+        coord_plan: PartialDecodePlan | None = None
+        if box_info is not None:
+            box_plan = await asyncio.to_thread(
+                py_plan_box_partial_decode, directory, box_start, box_shape
+            )
+            ranges = box_plan.tile_byte_ranges
+        else:
+            assert coords_and_shape is not None
+            coords_le = np.ascontiguousarray(coords_and_shape[0], dtype="<u8")
+            coord_plan = await asyncio.to_thread(
+                py_plan_partial_decode,
+                directory,
+                num_reqs,
+                coords_le.reshape(-1).view(np.uint8).data,
+            )
+            ranges = coord_plan.tile_byte_ranges
 
         # Satisfy any sub-chunks already captured inside the initial prefix window directly,
         # and fetch only the remaining intersecting sub-chunks from storage!
@@ -601,9 +698,15 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             return None
         tile_bytes_list: list[bytes] = [t for t in fetched_tiles if t is not None]
 
-        out_le = await asyncio.to_thread(
-            py_gather_partial_decode, directory, plan, tile_bytes_list
-        )
+        if box_plan is not None:
+            out_le = await asyncio.to_thread(
+                self._gather_box_sync, directory, box_plan, tile_bytes_list
+            )
+        else:
+            assert coord_plan is not None
+            out_le = await asyncio.to_thread(
+                self._gather_coords_sync, directory, coord_plan, tile_bytes_list
+            )
         arr = le_bytes_to_array(out_le, expected_dtype, out_shape, target_dtype=target_dt)
         return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
 

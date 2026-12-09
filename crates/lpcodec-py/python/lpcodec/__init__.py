@@ -12,6 +12,7 @@ from ._lpcodec import (
     LPCODEC_V3_URI,
     MAGIC,
     MAX_PARTIAL_DECODE_REQS,
+    BoxPartialDecodePlan,
     ChunkDirectory,
     EncodeStats,
     PartialDecodePlan,
@@ -20,9 +21,11 @@ from ._lpcodec import (
     encode_bytes,
     py_decode_one_subchunk,
     py_derive_chunk_key,
+    py_gather_box_partial_decode,
     py_gather_partial_decode,
     py_parse_chunk_directory,
     py_parse_chunk_directory_prefix,
+    py_plan_box_partial_decode,
     py_plan_partial_decode,
 )
 from ._types import (
@@ -189,17 +192,52 @@ def plan_partial_decode(
     if arr.ndim != 2 or arr.shape[1] != ndim:
         raise ValueError(f"coords must have shape (num_reqs, {ndim}), got {arr.shape}")
     arr = np.ascontiguousarray(arr, dtype="<u8")
-    return py_plan_partial_decode(directory, int(arr.shape[0]), arr.tobytes())
+    return py_plan_partial_decode(directory, int(arr.shape[0]), arr.reshape(-1).view(np.uint8).data)
 
 
 def gather_partial_decode(
     directory: ChunkDirectory,
     plan: PartialDecodePlan,
     fetched_tiles: Sequence[bytes | bytearray | memoryview],
+    *,
+    num_threads: int = 0,
 ) -> np.ndarray[Any, Any]:
     """Decode fetched sub-chunks and gather the 1D array of requested elements."""
-    raw_le = py_gather_partial_decode(directory, plan, list(fetched_tiles))
+    threads = validate_num_threads(num_threads)
+    raw_le = py_gather_partial_decode(
+        directory, plan, list(fetched_tiles), num_threads=threads
+    )
     return le_bytes_to_array(raw_le, directory.dtype, (plan.num_reqs,))
+
+
+def plan_box_partial_decode(
+    directory: ChunkDirectory,
+    box_start: Sequence[int],
+    box_shape: Sequence[int],
+) -> BoxPartialDecodePlan:
+    """Plan minimal intersecting sub-chunk byte ranges for an axis-aligned `[box_start..+box_shape)` slice."""
+    start = [int(s) for s in box_start]
+    shape = [int(s) for s in box_shape]
+    if any(isinstance(s, bool) or s < 0 for s in box_start):
+        raise ValueError(f"box_start entries must be non-negative integers, got {box_start!r}")
+    if any(isinstance(s, bool) or s < 0 for s in box_shape):
+        raise ValueError(f"box_shape entries must be non-negative integers, got {box_shape!r}")
+    return py_plan_box_partial_decode(directory, start, shape)
+
+
+def gather_box_partial_decode(
+    directory: ChunkDirectory,
+    plan: BoxPartialDecodePlan,
+    fetched_tiles: Sequence[bytes | bytearray | memoryview],
+    *,
+    num_threads: int = 0,
+) -> np.ndarray[Any, Any]:
+    """Decode fetched sub-chunks and gather the ND array of `[box_start..+box_shape)`."""
+    threads = validate_num_threads(num_threads)
+    raw_le = py_gather_box_partial_decode(
+        directory, plan, list(fetched_tiles), num_threads=threads
+    )
+    return le_bytes_to_array(raw_le, directory.dtype, tuple(plan.box_shape))
 
 
 def decode_one_subchunk(
@@ -214,6 +252,7 @@ def decode_one_subchunk(
 
 
 __all__ = [
+    "BoxPartialDecodePlan",
     "ChunkDirectory",
     "Dither",
     "EncodeStats",
@@ -230,9 +269,11 @@ __all__ = [
     "derive_chunk_key",
     "encode",
     "encode_with_stats",
+    "gather_box_partial_decode",
     "gather_partial_decode",
     "parse_chunk_directory",
     "parse_chunk_directory_prefix",
+    "plan_box_partial_decode",
     "plan_partial_decode",
 ]
 

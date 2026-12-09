@@ -34,7 +34,7 @@ use crate::layer_entropy::decode_layer_residuals_spec;
 use crate::mask::decode_mask;
 #[cfg(verus_only)]
 use crate::mask::decode_mask_spec;
-use crate::order::{DimPlan, unpermute_u64_checked};
+use crate::order::{DimPlan, unpermute_u64_owned};
 #[cfg(verus_only)]
 use crate::order::{
     effective_shape_checked_spec, lemma_shape_prod_eq_suffix_prod, shape_suffix_prod,
@@ -2030,7 +2030,7 @@ fn invert_one_pass_exec(
                 return Err(LpcodecError::InvalidHeader("unpeel layer shape mismatch"));
             }
             Some(peel_undiff_inverse(
-                &next_u, &body_p, prev_valid, p_inv, axis_len, tail_len, coefs, eff_width,
+                &next_u, body_p, prev_valid, p_inv, axis_len, tail_len, coefs, eff_width,
             ))
         } else {
             let mut u = body_p;
@@ -3077,7 +3077,7 @@ pub open spec fn spec_decode_one_subchunk(
 }
 
 fn unpermute_subchunk_exec(
-    perm_raw: &[u64],
+    perm_raw: Vec<u64>,
     clipped: &[usize],
     plan: &DimPlan,
     n: usize,
@@ -3101,7 +3101,7 @@ fn unpermute_subchunk_exec(
             lemma_shape_prod_eq_suffix_prod(clipped@);
         }
     }
-    let out = unpermute_u64_checked(perm_raw, clipped, plan.perm.as_slice())?;
+    let out = unpermute_u64_owned(perm_raw, clipped, plan.perm.as_slice())?;
     proof {
         if n == 0 {
             assert(out@ =~= Seq::empty());
@@ -3414,7 +3414,7 @@ pub(crate) fn decode_core_subchunk_verified(
                     let w = dtype.bit_width();
                     let perm_raw = read_n_words_exec(&mut reader, n, w)?;
                     reader.finish_exact()?;
-                    unpermute_subchunk_exec(perm_raw.as_slice(), clipped, plan, n)
+                    unpermute_subchunk_exec(perm_raw, clipped, plan, n)
                 }
             } else {
                 reader.finish_exact()?;
@@ -3425,7 +3425,7 @@ pub(crate) fn decode_core_subchunk_verified(
             let perm_raw = decode_subchunk_constant_body(
                 &mut reader, eff_shape.as_slice(), n, dtype, nodata, default_nodata_bits,
             )?;
-            unpermute_subchunk_exec(perm_raw.as_slice(), clipped, plan, n)
+            unpermute_subchunk_exec(perm_raw, clipped, plan, n)
         }
         SC_MODE_RAW => {
             let bw = dtype.byte_width();
@@ -3469,7 +3469,7 @@ pub(crate) fn decode_core_subchunk_verified(
             let perm_raw =
                 decode_subchunk_lp_body_verified(&mut reader, eff_shape.as_slice(), n, dtype, nodata)?;
             reader.finish_exact()?;
-            unpermute_subchunk_exec(perm_raw.as_slice(), clipped, plan, n)
+            unpermute_subchunk_exec(perm_raw, clipped, plan, n)
         }
         _ => Err(LpcodecError::InvalidHeader("invalid subchunk mode")),
     }
@@ -3491,6 +3491,7 @@ pub(crate) fn decode_one_subchunk_verified(
         match res {
             Ok(out) => {
                 out@.len() as nat == shape_prod_spec(clipped@, clipped@.len() as int)
+                && out@.len() <= (isize::MAX as usize) / 8
                 && spec_decode_one_subchunk(
                     sc_bytes@, clipped@, *plan, dtype, nodata, default_nodata_bits,
                 ) == Some(out@)

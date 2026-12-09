@@ -5,17 +5,18 @@
 use std::borrow::Cow;
 
 use lpcodec::{
-    ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, EncodeStats, LpcodecError,
-    MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
-    decode_array_with_threads, decode_one_subchunk, derive_chunk_key, encode_array,
-    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
+    EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
+    PartialDecodePlan, Tolerance, decode_array_with_threads, decode_one_subchunk, derive_chunk_key,
+    encode_array, gather_box_partial_decode_with_threads, gather_partial_decode_with_threads,
+    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
     plan_partial_decode,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PySequence};
+use pyo3::types::{PyByteArray, PyBytes, PySequence};
 
 /// Zarr v3 codec identifier for the frozen `LPCodec1` bitstream (matches `crates/lpcodec-zarrs`).
 pub const LPCODEC_V3_NAME: &str = "lpcodec";
@@ -376,6 +377,49 @@ impl PyPartialDecodePlan {
     }
 }
 
+#[pyclass(name = "BoxPartialDecodePlan", frozen)]
+struct PyBoxPartialDecodePlan {
+    inner: BoxPartialDecodePlan,
+}
+
+#[pymethods]
+impl PyBoxPartialDecodePlan {
+    #[getter]
+    fn num_elems(&self) -> usize {
+        self.inner.num_elems()
+    }
+
+    #[getter]
+    fn box_start(&self) -> Vec<usize> {
+        self.inner.box_start().to_vec()
+    }
+
+    #[getter]
+    fn box_shape(&self) -> Vec<usize> {
+        self.inner.box_shape().to_vec()
+    }
+
+    #[getter]
+    fn tile_ids(&self) -> Vec<usize> {
+        self.inner.tile_ids().to_vec()
+    }
+
+    #[getter]
+    fn tile_byte_ranges(&self) -> Vec<(u64, Option<u64>)> {
+        self.inner.tile_byte_ranges().to_vec()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BoxPartialDecodePlan(num_elems={}, num_tiles={}, box_start={:?}, box_shape={:?})",
+            self.inner.num_elems(),
+            self.inner.tile_ids().len(),
+            self.inner.box_start(),
+            self.inner.box_shape(),
+        )
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     data,
@@ -495,13 +539,17 @@ fn decode_bytes<'py>(
     encoded: &Bound<'py, PyAny>,
     max_elements: usize,
     num_threads: usize,
-) -> PyResult<(String, Vec<usize>, Bound<'py, PyBytes>)> {
+) -> PyResult<(String, Vec<usize>, Bound<'py, PyByteArray>)> {
     let raw = extract_bytes(py, encoded)?;
     let decoded = py
         .detach(|| decode_array_with_threads(raw.as_ref(), max_elements, num_threads))
         .map_err(map_lpcodec_err)?;
     let dtype_name = dtype_to_name(decoded.dtype).to_string();
-    Ok((dtype_name, decoded.shape, PyBytes::new(py, &decoded.data)))
+    Ok((
+        dtype_name,
+        decoded.shape,
+        PyByteArray::new(py, &decoded.data),
+    ))
 }
 
 #[pyfunction]
@@ -574,12 +622,14 @@ fn py_plan_partial_decode<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (dir, plan, fetched_tiles, *, num_threads = 0))]
 fn py_gather_partial_decode<'py>(
     py: Python<'py>,
     dir: &PyChunkDirectory,
     plan: &PyPartialDecodePlan,
     fetched_tiles: &Bound<'py, PySequence>,
-) -> PyResult<Bound<'py, PyBytes>> {
+    num_threads: usize,
+) -> PyResult<Bound<'py, PyByteArray>> {
     let n = fetched_tiles.len()?;
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -593,9 +643,50 @@ fn py_gather_partial_decode<'py>(
     let dir_ref = &dir.inner;
     let plan_ref = &plan.inner;
     let out = py
-        .detach(|| gather_partial_decode(dir_ref, plan_ref, &slices))
+        .detach(|| gather_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads))
         .map_err(map_lpcodec_err)?;
-    Ok(PyBytes::new(py, &out))
+    Ok(PyByteArray::new(py, &out))
+}
+
+#[pyfunction]
+fn py_plan_box_partial_decode(
+    py: Python<'_>,
+    dir: &PyChunkDirectory,
+    box_start: Vec<usize>,
+    box_shape: Vec<usize>,
+) -> PyResult<PyBoxPartialDecodePlan> {
+    let dir_ref = &dir.inner;
+    let plan = py
+        .detach(|| plan_box_partial_decode(dir_ref, &box_start, &box_shape))
+        .map_err(map_lpcodec_err)?;
+    Ok(PyBoxPartialDecodePlan { inner: plan })
+}
+
+#[pyfunction]
+#[pyo3(signature = (dir, plan, fetched_tiles, *, num_threads = 0))]
+fn py_gather_box_partial_decode<'py>(
+    py: Python<'py>,
+    dir: &PyChunkDirectory,
+    plan: &PyBoxPartialDecodePlan,
+    fetched_tiles: &Bound<'py, PySequence>,
+    num_threads: usize,
+) -> PyResult<Bound<'py, PyByteArray>> {
+    let n = fetched_tiles.len()?;
+    let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
+    for i in 0..n {
+        items.push(fetched_tiles.get_item(i)?);
+    }
+    let mut cows: Vec<Cow<'_, [u8]>> = Vec::with_capacity(n);
+    for item in &items {
+        cows.push(extract_bytes(py, item)?);
+    }
+    let slices: Vec<&[u8]> = cows.iter().map(|c| c.as_ref()).collect();
+    let dir_ref = &dir.inner;
+    let plan_ref = &plan.inner;
+    let out = py
+        .detach(|| gather_box_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads))
+        .map_err(map_lpcodec_err)?;
+    Ok(PyByteArray::new(py, &out))
 }
 
 #[pyfunction]
@@ -604,7 +695,7 @@ fn py_decode_one_subchunk<'py>(
     sc_bytes: &Bound<'py, PyAny>,
     clipped: Vec<usize>,
     dir: &PyChunkDirectory,
-) -> PyResult<Bound<'py, PyBytes>> {
+) -> PyResult<Bound<'py, PyByteArray>> {
     let raw = extract_bytes(py, sc_bytes)?;
     let dtype = dir.inner.dtype();
     let nodata = dir.inner.nodata();
@@ -621,7 +712,7 @@ fn py_decode_one_subchunk<'py>(
             Ok(bytes)
         })
         .map_err(map_lpcodec_err)?;
-    Ok(PyBytes::new(py, &out))
+    Ok(PyByteArray::new(py, &out))
 }
 
 #[pyfunction]
@@ -645,12 +736,15 @@ fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEncodeStats>()?;
     m.add_class::<PyChunkDirectory>()?;
     m.add_class::<PyPartialDecodePlan>()?;
+    m.add_class::<PyBoxPartialDecodePlan>()?;
     m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(decode_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_chunk_directory, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_chunk_directory_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(py_plan_partial_decode, m)?)?;
     m.add_function(wrap_pyfunction!(py_gather_partial_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_plan_box_partial_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gather_box_partial_decode, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_one_subchunk, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_chunk_key, m)?)?;

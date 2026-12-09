@@ -546,8 +546,6 @@ fn fit_body_ar2_pair(
     let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
     let mut gram = Ar2Gram::new();
-    let mut fvals = Vec::new();
-    let mut fvalid = Vec::new();
     let mut li = 0;
     while li < layers.len() {
         let layer = &layers[li];
@@ -555,28 +553,43 @@ fn fit_body_ar2_pair(
         if let Some(k0) = valid_true_suffix_start(&layer.valid) {
             let mut o = k0 / block;
             if k0 % block != 0 && o < outer {
-                if fvals.len() < axis_len {
-                    fvals.resize(axis_len, 0);
-                    fvalid.resize(axis_len, false);
-                }
-                let base = o * block;
-                let mut i = 0;
-                while i < inner {
-                    let mut t = 0;
-                    while t < axis_len {
-                        let idx = base + t * inner + i;
-                        fvals[t] = layer.vals[idx];
-                        fvalid[t] = layer.valid[idx];
-                        t += 1;
-                    }
-                    gram.push_fiber(&fvals[..axis_len], &fvalid[..axis_len], true);
-                    i += 1;
-                }
+                gram.push_masked_block(&layer.vals, &layer.valid, o * block, axis_len, inner, true);
                 o += 1;
             }
+            if inner == 1 {
+                if o < outer {
+                    gram.push_trailing_rows_all_valid(&layer.vals, o, outer, axis_len, eff_width);
+                }
+            } else {
+                while o < outer {
+                    gram.push_block_all_valid(&layer.vals, o * block, axis_len, inner, eff_width);
+                    o += 1;
+                }
+            }
+        } else if inner == 1 {
+            let mut o = 0;
             while o < outer {
-                gram.push_block_all_valid(&layer.vals, o * block, axis_len, inner, eff_width);
-                o += 1;
+                let run_start = o;
+                while o < outer && all_true(&layer.valid[o * axis_len..(o + 1) * axis_len]) {
+                    o += 1;
+                }
+                if o > run_start {
+                    gram.push_trailing_rows_all_valid(
+                        &layer.vals,
+                        run_start,
+                        o,
+                        axis_len,
+                        eff_width,
+                    );
+                }
+                if o < outer {
+                    let base = o * axis_len;
+                    let rvalid = &layer.valid[base..base + axis_len];
+                    if !all_false(rvalid) {
+                        gram.push_fiber(&layer.vals[base..base + axis_len], rvalid, true);
+                    }
+                    o += 1;
+                }
             }
         } else {
             let mut o = 0;
@@ -586,22 +599,7 @@ fn fit_body_ar2_pair(
                 if all_true(bvalid) {
                     gram.push_block_all_valid(&layer.vals, base, axis_len, inner, eff_width);
                 } else if !all_false(bvalid) {
-                    if fvals.len() < axis_len {
-                        fvals.resize(axis_len, 0);
-                        fvalid.resize(axis_len, false);
-                    }
-                    let mut i = 0;
-                    while i < inner {
-                        let mut t = 0;
-                        while t < axis_len {
-                            let idx = base + t * inner + i;
-                            fvals[t] = layer.vals[idx];
-                            fvalid[t] = layer.valid[idx];
-                            t += 1;
-                        }
-                        gram.push_fiber(&fvals[..axis_len], &fvalid[..axis_len], true);
-                        i += 1;
-                    }
+                    gram.push_masked_block(&layer.vals, &layer.valid, base, axis_len, inner, true);
                 }
                 o += 1;
             }
@@ -615,14 +613,169 @@ fn fit_body_ar2(layers: &[Layer], eff_shape: &[usize], p: usize, eff_width: u32)
     fit_body_ar2_pair(layers, eff_shape, p, eff_width).0
 }
 
-fn fit_channel_gains_pair(layers: &[Layer], c_len: usize) -> (Vec<i32>, Vec<i32>) {
+/// Fused single-pass trailing-axis OLS: accumulates BOTH `Ar2Gram` (if `c_len >= 3`) AND
+/// per-slice channel gains `(gains_ols, gains_rob)` over `layers` with 2-wide SIMD across rows.
+fn fit_trailing_ar2_and_channel_gains(
+    layers: &[Layer],
+    c_len: usize,
+    eff_width: u32,
+) -> (Ar2Coefs, Ar2Coefs, Vec<i32>, Vec<i32>) {
     let g_len = c_len - 1;
+    let mut gram = Ar2Gram::new();
     let mut xx = [0.0f64; MAX_CHANNEL_SLICES];
     let mut xy = [0.0f64; MAX_CHANNEL_SLICES];
     let mut cnt = [0u64; MAX_CHANNEL_SLICES];
     let mut rxx = [0.0f64; MAX_CHANNEL_SLICES];
     let mut rxy = [0.0f64; MAX_CHANNEL_SLICES];
     let mut rcnt = [0u64; MAX_CHANNEL_SLICES];
+
+    let push_chan_rows_all_valid = |vals: &[i64],
+                                    o_start: usize,
+                                    o_end: usize,
+                                    xx: &mut [f64; MAX_CHANNEL_SLICES],
+                                    xy: &mut [f64; MAX_CHANNEL_SLICES],
+                                    cnt: &mut [u64; MAX_CHANNEL_SLICES],
+                                    rxx: &mut [f64; MAX_CHANNEL_SLICES],
+                                    rxy: &mut [f64; MAX_CHANNEL_SLICES],
+                                    rcnt: &mut [u64; MAX_CHANNEL_SLICES]| {
+        if o_start >= o_end {
+            return;
+        }
+        let n_rows = (o_end - o_start) as u64;
+        let mut o = o_start;
+        if eff_width <= 32 {
+            while o + 2 <= o_end {
+                let r0 = &vals[o * c_len..(o + 1) * c_len];
+                let r1 = &vals[(o + 1) * c_len..(o + 2) * c_len];
+                let mut x = [(r0[0] as i32) as f64, (r1[0] as i32) as f64];
+                let mut c = 0;
+                while c < g_len {
+                    let y = [(r0[c + 1] as i32) as f64, (r1[c + 1] as i32) as f64];
+                    let x2 = [x[0] * x[0], x[1] * x[1]];
+                    let x_y = [x[0] * y[0], x[1] * y[1]];
+                    let y2 = [y[0] * y[0], y[1] * y[1]];
+                    let w = [1.0 / (1.0 + x2[0] + y2[0]), 1.0 / (1.0 + x2[1] + y2[1])];
+                    xx[c] += x2[0] + x2[1];
+                    xy[c] += x_y[0] + x_y[1];
+                    rxx[c] += w[0] * x2[0] + w[1] * x2[1];
+                    rxy[c] += w[0] * x_y[0] + w[1] * x_y[1];
+                    x = y;
+                    c += 1;
+                }
+                o += 2;
+            }
+        } else {
+            while o + 2 <= o_end {
+                let r0 = &vals[o * c_len..(o + 1) * c_len];
+                let r1 = &vals[(o + 1) * c_len..(o + 2) * c_len];
+                let mut x = [r0[0] as f64, r1[0] as f64];
+                let mut c = 0;
+                while c < g_len {
+                    let y = [r0[c + 1] as f64, r1[c + 1] as f64];
+                    let x2 = [x[0] * x[0], x[1] * x[1]];
+                    let x_y = [x[0] * y[0], x[1] * y[1]];
+                    let y2 = [y[0] * y[0], y[1] * y[1]];
+                    let w = [1.0 / (1.0 + x2[0] + y2[0]), 1.0 / (1.0 + x2[1] + y2[1])];
+                    xx[c] += x2[0] + x2[1];
+                    xy[c] += x_y[0] + x_y[1];
+                    if w[0].is_finite() {
+                        rxx[c] += w[0] * x2[0];
+                        rxy[c] += w[0] * x_y[0];
+                        rcnt[c] += 1;
+                    }
+                    if w[1].is_finite() {
+                        rxx[c] += w[1] * x2[1];
+                        rxy[c] += w[1] * x_y[1];
+                        rcnt[c] += 1;
+                    }
+                    x = y;
+                    c += 1;
+                }
+                o += 2;
+            }
+        }
+        if eff_width <= 32 {
+            let mut c = 0;
+            while c < g_len {
+                cnt[c] += n_rows;
+                rcnt[c] += n_rows;
+                c += 1;
+            }
+            if o < o_end {
+                let row = &vals[o * c_len..(o + 1) * c_len];
+                let mut x = (row[0] as i32) as f64;
+                let mut c = 0;
+                while c < g_len {
+                    let y = (row[c + 1] as i32) as f64;
+                    let x2 = x * x;
+                    let x_y = x * y;
+                    let w = 1.0 / (1.0 + x2 + y * y);
+                    xx[c] += x2;
+                    xy[c] += x_y;
+                    rxx[c] += w * x2;
+                    rxy[c] += w * x_y;
+                    x = y;
+                    c += 1;
+                }
+            }
+        } else {
+            let mut c = 0;
+            while c < g_len {
+                cnt[c] += n_rows;
+                c += 1;
+            }
+            if o < o_end {
+                let row = &vals[o * c_len..(o + 1) * c_len];
+                let mut x = row[0] as f64;
+                let mut c = 0;
+                while c < g_len {
+                    let y = row[c + 1] as f64;
+                    let x2 = x * x;
+                    let x_y = x * y;
+                    xx[c] += x2;
+                    xy[c] += x_y;
+                    let w = 1.0 / (1.0 + x2 + y * y);
+                    if w.is_finite() {
+                        rxx[c] += w * x2;
+                        rxy[c] += w * x_y;
+                        rcnt[c] += 1;
+                    }
+                    x = y;
+                    c += 1;
+                }
+            }
+        }
+    };
+
+    let push_chan_row_masked = |vals: &[i64],
+                                valid: &[bool],
+                                base: usize,
+                                xx: &mut [f64; MAX_CHANNEL_SLICES],
+                                xy: &mut [f64; MAX_CHANNEL_SLICES],
+                                cnt: &mut [u64; MAX_CHANNEL_SLICES],
+                                rxx: &mut [f64; MAX_CHANNEL_SLICES],
+                                rxy: &mut [f64; MAX_CHANNEL_SLICES],
+                                rcnt: &mut [u64; MAX_CHANNEL_SLICES]| {
+        let mut c = 0;
+        while c < g_len {
+            if valid[base + c] && valid[base + c + 1] {
+                let x = vals[base + c] as f64;
+                let y = vals[base + c + 1] as f64;
+                let x2 = x * x;
+                let x_y = x * y;
+                xx[c] += x2;
+                xy[c] += x_y;
+                cnt[c] += 1;
+                let w = 1.0 / (1.0 + x2 + y * y);
+                if w.is_finite() {
+                    rxx[c] += w * x2;
+                    rxy[c] += w * x_y;
+                    rcnt[c] += 1;
+                }
+            }
+            c += 1;
+        }
+    };
 
     let mut li = 0;
     while li < layers.len() {
@@ -632,72 +785,92 @@ fn fit_channel_gains_pair(layers: &[Layer], c_len: usize) -> (Vec<i32>, Vec<i32>
             let mut o = k0 / c_len;
             if k0 % c_len != 0 && o < outer {
                 let base = o * c_len;
-                let mut c = 0;
-                while c < g_len {
-                    if layer.valid[base + c] && layer.valid[base + c + 1] {
-                        let x = layer.vals[base + c] as f64;
-                        let y = layer.vals[base + c + 1] as f64;
-                        let x2 = x * x;
-                        let x_y = x * y;
-                        xx[c] += x2;
-                        xy[c] += x_y;
-                        cnt[c] += 1;
-                        let w = 1.0 / (1.0 + x2 + y * y);
-                        if w.is_finite() {
-                            rxx[c] += w * x2;
-                            rxy[c] += w * x_y;
-                            rcnt[c] += 1;
-                        }
-                    }
-                    c += 1;
+                if c_len >= 3 {
+                    gram.push_fiber(
+                        &layer.vals[base..base + c_len],
+                        &layer.valid[base..base + c_len],
+                        true,
+                    );
                 }
+                push_chan_row_masked(
+                    &layer.vals,
+                    &layer.valid,
+                    base,
+                    &mut xx,
+                    &mut xy,
+                    &mut cnt,
+                    &mut rxx,
+                    &mut rxy,
+                    &mut rcnt,
+                );
                 o += 1;
             }
-            while o < outer {
-                let row = &layer.vals[o * c_len..o * c_len + c_len];
-                let mut c = 0;
-                while c < g_len {
-                    let x = row[c] as f64;
-                    let y = row[c + 1] as f64;
-                    let x2 = x * x;
-                    let x_y = x * y;
-                    xx[c] += x2;
-                    xy[c] += x_y;
-                    cnt[c] += 1;
-                    let w = 1.0 / (1.0 + x2 + y * y);
-                    if w.is_finite() {
-                        rxx[c] += w * x2;
-                        rxy[c] += w * x_y;
-                        rcnt[c] += 1;
-                    }
-                    c += 1;
+            if o < outer {
+                if c_len >= 3 {
+                    gram.push_trailing_rows_all_valid(&layer.vals, o, outer, c_len, eff_width);
                 }
-                o += 1;
+                push_chan_rows_all_valid(
+                    &layer.vals,
+                    o,
+                    outer,
+                    &mut xx,
+                    &mut xy,
+                    &mut cnt,
+                    &mut rxx,
+                    &mut rxy,
+                    &mut rcnt,
+                );
             }
         } else {
             let mut o = 0;
             while o < outer {
-                let base = o * c_len;
-                let mut c = 0;
-                while c < g_len {
-                    if layer.valid[base + c] && layer.valid[base + c + 1] {
-                        let x = layer.vals[base + c] as f64;
-                        let y = layer.vals[base + c + 1] as f64;
-                        let x2 = x * x;
-                        let x_y = x * y;
-                        xx[c] += x2;
-                        xy[c] += x_y;
-                        cnt[c] += 1;
-                        let w = 1.0 / (1.0 + x2 + y * y);
-                        if w.is_finite() {
-                            rxx[c] += w * x2;
-                            rxy[c] += w * x_y;
-                            rcnt[c] += 1;
-                        }
-                    }
-                    c += 1;
+                let run_start = o;
+                while o < outer && all_true(&layer.valid[o * c_len..(o + 1) * c_len]) {
+                    o += 1;
                 }
-                o += 1;
+                if o > run_start {
+                    if c_len >= 3 {
+                        gram.push_trailing_rows_all_valid(
+                            &layer.vals,
+                            run_start,
+                            o,
+                            c_len,
+                            eff_width,
+                        );
+                    }
+                    push_chan_rows_all_valid(
+                        &layer.vals,
+                        run_start,
+                        o,
+                        &mut xx,
+                        &mut xy,
+                        &mut cnt,
+                        &mut rxx,
+                        &mut rxy,
+                        &mut rcnt,
+                    );
+                }
+                if o < outer {
+                    let base = o * c_len;
+                    let rvalid = &layer.valid[base..base + c_len];
+                    if !all_false(rvalid) {
+                        if c_len >= 3 {
+                            gram.push_fiber(&layer.vals[base..base + c_len], rvalid, true);
+                        }
+                        push_chan_row_masked(
+                            &layer.vals,
+                            &layer.valid,
+                            base,
+                            &mut xx,
+                            &mut xy,
+                            &mut cnt,
+                            &mut rxx,
+                            &mut rxy,
+                            &mut rcnt,
+                        );
+                    }
+                    o += 1;
+                }
             }
         }
         li += 1;
@@ -724,7 +897,13 @@ fn fit_channel_gains_pair(layers: &[Layer], c_len: usize) -> (Vec<i32>, Vec<i32>
         gains_rob[c] = quant(rxx[c], rxy[c], rcnt[c]);
         c += 1;
     }
-    (gains, gains_rob)
+    let (c_ols, c_rob) = if c_len >= 3 {
+        (gram.solve(), gram.solve_robust())
+    } else {
+        let z = Ar2Coefs::default();
+        (z, z)
+    };
+    (c_ols, c_rob, gains, gains_rob)
 }
 
 fn fit_undiff_delta_ar2_pair(
@@ -741,20 +920,15 @@ fn fit_undiff_delta_ar2_pair(
     if all_true(&undiff.valid) {
         gram.push_delta_block_all_valid(&undiff.vals, axis_len, tail_len, eff_width);
     } else {
-        let mut fvals = vec![0i64; axis_len];
-        let mut fvalid = vec![false; axis_len];
-        let mut i = 0;
-        while i < tail_len {
-            let mut t = 0;
-            while t < axis_len {
-                let idx = t * tail_len + i;
-                fvals[t] = undiff.vals[idx];
-                fvalid[t] = undiff.valid[idx];
-                t += 1;
-            }
-            gram.push_delta_fiber(&fvals, &fvalid, eff_width, true);
-            i += 1;
-        }
+        gram.push_delta_masked_block(
+            &undiff.vals,
+            &undiff.valid,
+            0,
+            axis_len,
+            tail_len,
+            eff_width,
+            true,
+        );
     }
     (gram.solve(), gram.solve_robust())
 }
@@ -1100,17 +1274,53 @@ fn choose_layer_entropy(
 }
 
 pub(crate) fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u64, usize)> {
+    let n = raw.len();
+    if n < 32 {
+        return None;
+    }
+    if all_true(valid) {
+        let mut cand = 0u64;
+        let mut vote = 0usize;
+        let mut i = 0;
+        while i < n {
+            let v = raw[i];
+            if vote == 0 {
+                cand = v;
+                vote = 1;
+            } else if v == cand {
+                vote += 1;
+            } else {
+                vote -= 1;
+            }
+            i += 1;
+        }
+        if vote == 0 {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut j = 0;
+        while j < n {
+            count += (raw[j] == cand) as usize;
+            j += 1;
+        }
+        return if count * 2 > n && count < n {
+            Some((cand, count))
+        } else {
+            None
+        };
+    }
     let mut cand = 0u64;
     let mut vote = 0usize;
     let mut n_valid = 0usize;
     let mut i = 0;
-    while i < raw.len() {
+    while i < n {
         if valid[i] {
             n_valid += 1;
+            let v = raw[i];
             if vote == 0 {
-                cand = raw[i];
+                cand = v;
                 vote = 1;
-            } else if raw[i] == cand {
+            } else if v == cand {
                 vote += 1;
             } else {
                 vote -= 1;
@@ -1123,7 +1333,7 @@ pub(crate) fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u
     }
     let mut count = 0usize;
     let mut j = 0;
-    while j < raw.len() {
+    while j < n {
         if valid[j] && raw[j] == cand {
             count += 1;
         }
@@ -1139,41 +1349,75 @@ pub(crate) fn find_dominant_background(raw: &[u64], valid: &[bool]) -> Option<(u
 #[inline(always)]
 fn signed_depth_i32(r: i32) -> usize {
     let z = (((r << 1) ^ (r >> 31)) as u32) | 1u32;
-    (32u32 - z.leading_zeros() - (r == 0) as u32) as usize
+    (1u32 + z.ilog2() - (r == 0) as u32) as usize
 }
 
 #[inline(always)]
 fn signed_depth_i64(r: i64) -> usize {
     let z = (((r << 1) ^ (r >> 63)) as u64) | 1u64;
-    (64u32 - z.leading_zeros() - (r == 0) as u32) as usize
+    (1u32 + z.ilog2() - (r == 0) as u32) as usize
+}
+
+/// Fast shifted depth histogramming: increments `counts[1 + ilog2(z | 1)]` (collapsing `r == 0`
+/// and `r == -1` into `counts[1]`) and returns the number of exact zeros in the 8-lane chunk so
+/// the caller can transfer `n_zeros` from `counts[1]` to `counts[0]` once after the loop.
+#[inline(always)]
+fn push_depths_i32_4_nz(r: [i32; 4], counts: &mut [u64; 65]) -> u64 {
+    let mut z = [0u32; 4];
+    let mut nz = 0u32;
+    for l in 0..4 {
+        z[l] = (((r[l] << 1) ^ (r[l] >> 31)) as u32) | 1u32;
+        nz += (r[l] == 0) as u32;
+    }
+    let c1 = &mut counts[1..];
+    for l in 0..4 {
+        c1[z[l].ilog2() as usize] += 1;
+    }
+    nz as u64
+}
+
+#[inline(always)]
+fn push_depths_i32_8_nz(r: [i32; 8], counts: &mut [u64; 65]) -> u64 {
+    let mut z = [0u32; 8];
+    let mut nz = 0u32;
+    for l in 0..8 {
+        z[l] = (((r[l] << 1) ^ (r[l] >> 31)) as u32) | 1u32;
+        nz += (r[l] == 0) as u32;
+    }
+    let c1 = &mut counts[1..];
+    for l in 0..8 {
+        c1[z[l].ilog2() as usize] += 1;
+    }
+    nz as u64
+}
+
+#[inline(always)]
+fn push_depths_i64_4_nz(r: [i64; 4], counts: &mut [u64; 65]) -> u64 {
+    let mut z = [0u64; 4];
+    let mut nz = 0u32;
+    for l in 0..4 {
+        z[l] = (((r[l] << 1) ^ (r[l] >> 63)) as u64) | 1u64;
+        nz += (r[l] == 0) as u32;
+    }
+    let c1 = &mut counts[1..];
+    for l in 0..4 {
+        c1[z[l].ilog2() as usize] += 1;
+    }
+    nz as u64
 }
 
 #[inline(always)]
 fn push_depths_i32_8(r: [i32; 8], counts: &mut [u64; 65]) {
-    let mut z = [0u32; 8];
-    let mut is_z = [0u32; 8];
-    for l in 0..8 {
-        z[l] = (((r[l] << 1) ^ (r[l] >> 31)) as u32) | 1u32;
-        is_z[l] = (r[l] == 0) as u32;
-    }
-    for l in 0..8 {
-        let d = (32u32 - z[l].leading_zeros() - is_z[l]) as usize;
-        counts[d] += 1;
-    }
+    let nz = push_depths_i32_8_nz(r, counts);
+    counts[0] += nz;
+    counts[1] -= nz;
 }
 
 #[inline(always)]
 fn push_depths_i64_4(r: [i64; 4], counts: &mut [u64; 65]) {
-    let mut z = [0u64; 4];
-    let mut is_z = [0u32; 4];
-    for l in 0..4 {
-        z[l] = (((r[l] << 1) ^ (r[l] >> 63)) as u64) | 1u64;
-        is_z[l] = (r[l] == 0) as u32;
-    }
-    for l in 0..4 {
-        let d = (64u32 - z[l].leading_zeros() - is_z[l]) as usize;
-        counts[d] += 1;
-    }
+    let nz = push_depths_i64_4_nz(r, counts);
+    counts[0] += nz;
+    counts[1] -= nz;
 }
 
 #[inline(always)]
@@ -1218,11 +1462,14 @@ fn ar2_resids_i64_4(
     r
 }
 
-/// Helper: stream one valid-only `o`-block (`vals[base .. base + block]`) into 1 or 2 `counts`
-/// histograms simultaneously using SIMD-vectorizable 8-wide `i32` (`w <= 25`) or 4-wide `i64` (`w <= 57`).
-fn push_ar2_block_all_valid_counts_multi(
+/// Helper: stream contiguous all-valid `o`-blocks (`o_start..o_end`, each of size `axis_len * inner`)
+/// into 1 or 2 `counts` histograms simultaneously using specialized SIMD-vectorizable 8-wide `i32`
+/// (`w <= 25`) or 4-wide `i64` (`w <= 57`) loops with zero-hoisted `(z | 1).ilog2()` histogramming.
+#[allow(clippy::too_many_arguments)]
+fn push_ar2_blocks_all_valid_counts_multi(
     vals: &[i64],
-    base: usize,
+    o_start: usize,
+    o_end: usize,
     axis_len: usize,
     inner: usize,
     cands: &[Ar2Coefs],
@@ -1230,133 +1477,285 @@ fn push_ar2_block_all_valid_counts_multi(
     base_counts: &mut [u64; 65],
     counts: &mut [[u64; 65]],
 ) {
+    if o_start >= o_end {
+        return;
+    }
     let nc = cands.len();
+    debug_assert!(nc == 1 || nc == 2);
+    let block = axis_len * inner;
+
     if eff_width <= 25 {
         let sh32 = 32 - eff_width;
         let half32 = 1i32 << (eff_width - 1);
         let lo32 = -half32;
         let hi32 = half32 - 1;
+        let c0 = cands[0];
+        let mut nz_base = 0u64;
+        let mut nz0 = 0u64;
+        let mut nz1 = 0u64;
 
         if inner == 1 {
-            let slice = &vals[base..base + axis_len];
-            let v0 = ((slice[0] as i32) << sh32) >> sh32;
-            base_counts[signed_depth_i32(v0)] += 1;
-            if axis_len >= 2 {
-                let x1 = slice[0] as i32;
-                let v1 = slice[1] as i32;
-                for ci in 0..nc {
-                    let c = cands[ci];
-                    let p = (c.c1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
-                    let r = (v1.wrapping_sub(p) << sh32) >> sh32;
-                    counts[ci][signed_depth_i32(r)] += 1;
-                }
-            }
-            if axis_len >= 3 {
-                let n = axis_len - 2;
-                let n8 = n & !7;
-                let s2 = &slice[..n8];
-                let s1 = &slice[1..1 + n8];
-                let s0 = &slice[2..2 + n8];
-                for ((a2, a1), a0) in s2
-                    .chunks_exact(8)
-                    .zip(s1.chunks_exact(8))
-                    .zip(s0.chunks_exact(8))
-                {
-                    for ci in 0..nc {
-                        let c = cands[ci];
-                        let r = ar2_resids_i32_8(a0, a1, a2, c.c1, c.c2, lo32, hi32, sh32);
-                        push_depths_i32_8(r, &mut counts[ci]);
+            let n = axis_len.saturating_sub(2);
+            let n8 = n & !7;
+            if nc == 1 {
+                let c1 = c0.c1;
+                let c2 = c0.c2;
+                let cnt0 = &mut counts[0];
+                let mut o = o_start;
+                while o < o_end {
+                    let base = o * axis_len;
+                    let slice = &vals[base..base + axis_len];
+                    let v0 = ((slice[0] as i32) << sh32) >> sh32;
+                    base_counts[signed_depth_i32(v0)] += 1;
+                    if axis_len >= 2 {
+                        let p = (c1.wrapping_mul(slice[0] as i32).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        let r = ((slice[1] as i32).wrapping_sub(p) << sh32) >> sh32;
+                        cnt0[signed_depth_i32(r)] += 1;
                     }
-                }
-                let mut t = n8;
-                while t < n {
-                    let x2 = slice[t] as i32;
-                    let x1 = slice[t + 1] as i32;
-                    let vt = slice[t + 2] as i32;
-                    for ci in 0..nc {
-                        let c = cands[ci];
-                        let p = (c.c1.wrapping_mul(x1).wrapping_add(c.c2.wrapping_mul(x2)).wrapping_add(8) >> 4)
+                    if n8 > 0 {
+                        let s2 = &slice[..n8];
+                        let s1 = &slice[1..1 + n8];
+                        let s0 = &slice[2..2 + n8];
+                        for ((a2, a1), a0) in s2
+                            .chunks_exact(8)
+                            .zip(s1.chunks_exact(8))
+                            .zip(s0.chunks_exact(8))
+                        {
+                            let r = ar2_resids_i32_8(a0, a1, a2, c1, c2, lo32, hi32, sh32);
+                            nz0 += push_depths_i32_8_nz(r, cnt0);
+                        }
+                    }
+                    let mut t = n8;
+                    while t < n {
+                        let p = (c1
+                            .wrapping_mul(slice[t + 1] as i32)
+                            .wrapping_add(c2.wrapping_mul(slice[t] as i32))
+                            .wrapping_add(8)
+                            >> 4)
                             .clamp(lo32, hi32);
-                        let r = (vt.wrapping_sub(p) << sh32) >> sh32;
-                        counts[ci][signed_depth_i32(r)] += 1;
+                        let r = ((slice[t + 2] as i32).wrapping_sub(p) << sh32) >> sh32;
+                        cnt0[signed_depth_i32(r)] += 1;
+                        t += 1;
                     }
-                    t += 1;
+                    o += 1;
                 }
+                cnt0[0] += nz0;
+                cnt0[1] -= nz0;
+            } else {
+                let c0_1 = c0.c1;
+                let c0_2 = c0.c2;
+                let c1_1 = cands[1].c1;
+                let c1_2 = cands[1].c2;
+                let (head, tail) = counts.split_at_mut(1);
+                let cnt0 = &mut head[0];
+                let cnt1 = &mut tail[0];
+                let mut o = o_start;
+                while o < o_end {
+                    let base = o * axis_len;
+                    let slice = &vals[base..base + axis_len];
+                    let v0 = ((slice[0] as i32) << sh32) >> sh32;
+                    base_counts[signed_depth_i32(v0)] += 1;
+                    if axis_len >= 2 {
+                        let x1 = slice[0] as i32;
+                        let v1 = slice[1] as i32;
+                        let p0 = (c0_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        cnt0[signed_depth_i32((v1.wrapping_sub(p0) << sh32) >> sh32)] += 1;
+                        let p1 = (c1_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        cnt1[signed_depth_i32((v1.wrapping_sub(p1) << sh32) >> sh32)] += 1;
+                    }
+                    if n8 > 0 {
+                        let s2 = &slice[..n8];
+                        let s1 = &slice[1..1 + n8];
+                        let s0 = &slice[2..2 + n8];
+                        for ((a2, a1), a0) in s2
+                            .chunks_exact(8)
+                            .zip(s1.chunks_exact(8))
+                            .zip(s0.chunks_exact(8))
+                        {
+                            let r0 = ar2_resids_i32_8(a0, a1, a2, c0_1, c0_2, lo32, hi32, sh32);
+                            nz0 += push_depths_i32_8_nz(r0, cnt0);
+                            let r1 = ar2_resids_i32_8(a0, a1, a2, c1_1, c1_2, lo32, hi32, sh32);
+                            nz1 += push_depths_i32_8_nz(r1, cnt1);
+                        }
+                    }
+                    let mut t = n8;
+                    while t < n {
+                        let x2 = slice[t] as i32;
+                        let x1 = slice[t + 1] as i32;
+                        let vt = slice[t + 2] as i32;
+                        let p0 = (c0_1.wrapping_mul(x1).wrapping_add(c0_2.wrapping_mul(x2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32);
+                        cnt0[signed_depth_i32((vt.wrapping_sub(p0) << sh32) >> sh32)] += 1;
+                        let p1 = (c1_1.wrapping_mul(x1).wrapping_add(c1_2.wrapping_mul(x2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32);
+                        cnt1[signed_depth_i32((vt.wrapping_sub(p1) << sh32) >> sh32)] += 1;
+                        t += 1;
+                    }
+                    o += 1;
+                }
+                cnt0[0] += nz0;
+                cnt0[1] -= nz0;
+                cnt1[0] += nz1;
+                cnt1[1] -= nz1;
             }
             return;
         }
 
-        // Row t = 0: shared across all candidates.
-        let r0 = &vals[base..base + inner];
         let n8 = inner & !7;
-        for chunk in r0[..n8].chunks_exact(8) {
-            let mut rv = [0i32; 8];
-            for l in 0..8 {
-                rv[l] = ((chunk[l] as i32) << sh32) >> sh32;
-            }
-            push_depths_i32_8(rv, base_counts);
-        }
-        for &v in &r0[n8..] {
-            base_counts[signed_depth_i32(((v as i32) << sh32) >> sh32)] += 1;
-        }
-
-        if axis_len >= 2 {
-            let r1 = &vals[base + inner..base + 2 * inner];
-            for (a1, a0) in r1[..n8].chunks_exact(8).zip(r0[..n8].chunks_exact(8)) {
-                for ci in 0..nc {
-                    let c1 = cands[ci].c1;
-                    let mut r = [0i32; 8];
+        if nc == 1 {
+            let c1 = c0.c1;
+            let c2 = c0.c2;
+            let cnt0 = &mut counts[0];
+            let mut o = o_start;
+            while o < o_end {
+                let base = o * block;
+                let r0 = &vals[base..base + inner];
+                for chunk in r0[..n8].chunks_exact(8) {
+                    let mut rv = [0i32; 8];
                     for l in 0..8 {
-                        let p = (c1.wrapping_mul(a0[l] as i32).wrapping_add(8) >> 4).clamp(lo32, hi32);
-                        r[l] = ((a1[l] as i32).wrapping_sub(p) << sh32) >> sh32;
+                        rv[l] = ((chunk[l] as i32) << sh32) >> sh32;
                     }
-                    push_depths_i32_8(r, &mut counts[ci]);
+                    nz_base += push_depths_i32_8_nz(rv, base_counts);
                 }
-            }
-            let mut i = n8;
-            while i < inner {
-                let x1 = r0[i] as i32;
-                let vt = r1[i] as i32;
-                for ci in 0..nc {
-                    let p = (cands[ci].c1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
-                    let r = (vt.wrapping_sub(p) << sh32) >> sh32;
-                    counts[ci][signed_depth_i32(r)] += 1;
+                for &v in &r0[n8..] {
+                    base_counts[signed_depth_i32(((v as i32) << sh32) >> sh32)] += 1;
                 }
-                i += 1;
-            }
-        }
-
-        let mut t = 2;
-        while t < axis_len {
-            let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
-            let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
-            let rt = &vals[base + t * inner..base + (t + 1) * inner];
-            for ((a2, a1), a0) in rm2[..n8]
-                .chunks_exact(8)
-                .zip(rm1[..n8].chunks_exact(8))
-                .zip(rt[..n8].chunks_exact(8))
-            {
-                for ci in 0..nc {
-                    let c = cands[ci];
-                    let r = ar2_resids_i32_8(a0, a1, a2, c.c1, c.c2, lo32, hi32, sh32);
-                    push_depths_i32_8(r, &mut counts[ci]);
+                if axis_len >= 2 {
+                    let r1 = &vals[base + inner..base + 2 * inner];
+                    for (a1, a0) in r1[..n8].chunks_exact(8).zip(r0[..n8].chunks_exact(8)) {
+                        let mut r = [0i32; 8];
+                        for l in 0..8 {
+                            let p = (c1.wrapping_mul(a0[l] as i32).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                            r[l] = ((a1[l] as i32).wrapping_sub(p) << sh32) >> sh32;
+                        }
+                        nz0 += push_depths_i32_8_nz(r, cnt0);
+                    }
+                    let mut i = n8;
+                    while i < inner {
+                        let p = (c1.wrapping_mul(r0[i] as i32).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        cnt0[signed_depth_i32(((r1[i] as i32).wrapping_sub(p) << sh32) >> sh32)] += 1;
+                        i += 1;
+                    }
                 }
-            }
-            let mut i = n8;
-            while i < inner {
-                let x2 = rm2[i] as i32;
-                let x1 = rm1[i] as i32;
-                let vt = rt[i] as i32;
-                for ci in 0..nc {
-                    let c = cands[ci];
-                    let p = (c.c1.wrapping_mul(x1).wrapping_add(c.c2.wrapping_mul(x2)).wrapping_add(8) >> 4)
-                        .clamp(lo32, hi32);
-                    let r = (vt.wrapping_sub(p) << sh32) >> sh32;
-                    counts[ci][signed_depth_i32(r)] += 1;
+                let mut t = 2;
+                while t < axis_len {
+                    let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                    let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
+                    let rt = &vals[base + t * inner..base + (t + 1) * inner];
+                    for ((a2, a1), a0) in rm2[..n8]
+                        .chunks_exact(8)
+                        .zip(rm1[..n8].chunks_exact(8))
+                        .zip(rt[..n8].chunks_exact(8))
+                    {
+                        let r = ar2_resids_i32_8(a0, a1, a2, c1, c2, lo32, hi32, sh32);
+                        nz0 += push_depths_i32_8_nz(r, cnt0);
+                    }
+                    let mut i = n8;
+                    while i < inner {
+                        let p = (c1
+                            .wrapping_mul(rm1[i] as i32)
+                            .wrapping_add(c2.wrapping_mul(rm2[i] as i32))
+                            .wrapping_add(8)
+                            >> 4)
+                            .clamp(lo32, hi32);
+                        cnt0[signed_depth_i32(((rt[i] as i32).wrapping_sub(p) << sh32) >> sh32)] += 1;
+                        i += 1;
+                    }
+                    t += 1;
                 }
-                i += 1;
+                o += 1;
             }
-            t += 1;
+            base_counts[0] += nz_base;
+            base_counts[1] -= nz_base;
+            cnt0[0] += nz0;
+            cnt0[1] -= nz0;
+        } else {
+            let c0_1 = c0.c1;
+            let c0_2 = c0.c2;
+            let c1_1 = cands[1].c1;
+            let c1_2 = cands[1].c2;
+            let (head, tail) = counts.split_at_mut(1);
+            let cnt0 = &mut head[0];
+            let cnt1 = &mut tail[0];
+            let mut o = o_start;
+            while o < o_end {
+                let base = o * block;
+                let r0 = &vals[base..base + inner];
+                for chunk in r0[..n8].chunks_exact(8) {
+                    let mut rv = [0i32; 8];
+                    for l in 0..8 {
+                        rv[l] = ((chunk[l] as i32) << sh32) >> sh32;
+                    }
+                    nz_base += push_depths_i32_8_nz(rv, base_counts);
+                }
+                for &v in &r0[n8..] {
+                    base_counts[signed_depth_i32(((v as i32) << sh32) >> sh32)] += 1;
+                }
+                if axis_len >= 2 {
+                    let r1 = &vals[base + inner..base + 2 * inner];
+                    for (a1, a0) in r1[..n8].chunks_exact(8).zip(r0[..n8].chunks_exact(8)) {
+                        let mut rr0 = [0i32; 8];
+                        let mut rr1 = [0i32; 8];
+                        for l in 0..8 {
+                            let x1 = a0[l] as i32;
+                            let vt = a1[l] as i32;
+                            let p0 = (c0_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                            rr0[l] = (vt.wrapping_sub(p0) << sh32) >> sh32;
+                            let p1 = (c1_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                            rr1[l] = (vt.wrapping_sub(p1) << sh32) >> sh32;
+                        }
+                        nz0 += push_depths_i32_8_nz(rr0, cnt0);
+                        nz1 += push_depths_i32_8_nz(rr1, cnt1);
+                    }
+                    let mut i = n8;
+                    while i < inner {
+                        let x1 = r0[i] as i32;
+                        let vt = r1[i] as i32;
+                        let p0 = (c0_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        cnt0[signed_depth_i32((vt.wrapping_sub(p0) << sh32) >> sh32)] += 1;
+                        let p1 = (c1_1.wrapping_mul(x1).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                        cnt1[signed_depth_i32((vt.wrapping_sub(p1) << sh32) >> sh32)] += 1;
+                        i += 1;
+                    }
+                }
+                let mut t = 2;
+                while t < axis_len {
+                    let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                    let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
+                    let rt = &vals[base + t * inner..base + (t + 1) * inner];
+                    for ((a2, a1), a0) in rm2[..n8]
+                        .chunks_exact(8)
+                        .zip(rm1[..n8].chunks_exact(8))
+                        .zip(rt[..n8].chunks_exact(8))
+                    {
+                        let r0 = ar2_resids_i32_8(a0, a1, a2, c0_1, c0_2, lo32, hi32, sh32);
+                        nz0 += push_depths_i32_8_nz(r0, cnt0);
+                        let r1 = ar2_resids_i32_8(a0, a1, a2, c1_1, c1_2, lo32, hi32, sh32);
+                        nz1 += push_depths_i32_8_nz(r1, cnt1);
+                    }
+                    let mut i = n8;
+                    while i < inner {
+                        let x2 = rm2[i] as i32;
+                        let x1 = rm1[i] as i32;
+                        let vt = rt[i] as i32;
+                        let p0 = (c0_1.wrapping_mul(x1).wrapping_add(c0_2.wrapping_mul(x2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32);
+                        cnt0[signed_depth_i32((vt.wrapping_sub(p0) << sh32) >> sh32)] += 1;
+                        let p1 = (c1_1.wrapping_mul(x1).wrapping_add(c1_2.wrapping_mul(x2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32);
+                        cnt1[signed_depth_i32((vt.wrapping_sub(p1) << sh32) >> sh32)] += 1;
+                        i += 1;
+                    }
+                    t += 1;
+                }
+                o += 1;
+            }
+            base_counts[0] += nz_base;
+            base_counts[1] -= nz_base;
+            cnt0[0] += nz0;
+            cnt0[1] -= nz0;
+            cnt1[0] += nz1;
+            cnt1[1] -= nz1;
         }
         return;
     }
@@ -1366,200 +1765,215 @@ fn push_ar2_block_all_valid_counts_multi(
         let half64 = 1i64 << (eff_width - 1);
         let lo64 = -half64;
         let hi64 = half64 - 1;
+        let mut nz_base = 0u64;
+        let mut nz = [0u64; 2];
 
-        if inner == 1 {
-            let slice = &vals[base..base + axis_len];
-            base_counts[signed_depth_i64((slice[0] << sh64) >> sh64)] += 1;
-            if axis_len >= 2 {
-                let x1 = slice[0];
-                let v1 = slice[1];
-                for ci in 0..nc {
-                    let p = ((cands[ci].c1 as i64).wrapping_mul(x1).wrapping_add(8) >> 4)
-                        .clamp(lo64, hi64);
-                    let r = (v1.wrapping_sub(p) << sh64) >> sh64;
-                    counts[ci][signed_depth_i64(r)] += 1;
-                }
-            }
-            if axis_len >= 3 {
-                let n = axis_len - 2;
-                let n4 = n & !3;
-                let s2 = &slice[..n4];
-                let s1 = &slice[1..1 + n4];
-                let s0 = &slice[2..2 + n4];
-                for ((a2, a1), a0) in s2
-                    .chunks_exact(4)
-                    .zip(s1.chunks_exact(4))
-                    .zip(s0.chunks_exact(4))
-                {
+        let mut o = o_start;
+        while o < o_end {
+            let base = o * block;
+            if inner == 1 {
+                let slice = &vals[base..base + axis_len];
+                base_counts[signed_depth_i64((slice[0] << sh64) >> sh64)] += 1;
+                if axis_len >= 2 {
+                    let x1 = slice[0];
+                    let v1 = slice[1];
                     for ci in 0..nc {
-                        let c = cands[ci];
-                        let r = ar2_resids_i64_4(
-                            a0, a1, a2, c.c1 as i64, c.c2 as i64, lo64, hi64, sh64,
-                        );
-                        push_depths_i64_4(r, &mut counts[ci]);
+                        let p = ((cands[ci].c1 as i64).wrapping_mul(x1).wrapping_add(8) >> 4)
+                            .clamp(lo64, hi64);
+                        let r = (v1.wrapping_sub(p) << sh64) >> sh64;
+                        counts[ci][signed_depth_i64(r)] += 1;
                     }
                 }
-                let mut t = n4;
-                while t < n {
-                    let x2 = slice[t];
-                    let x1 = slice[t + 1];
-                    let vt = slice[t + 2];
-                    for ci in 0..nc {
-                        let c = cands[ci];
-                        let p = ((c.c1 as i64)
-                            .wrapping_mul(x1)
-                            .wrapping_add((c.c2 as i64).wrapping_mul(x2))
-                            .wrapping_add(8)
-                            >> 4)
-                            .clamp(lo64, hi64);
-                        let r = (vt.wrapping_sub(p) << sh64) >> sh64;
-                        counts[ci][signed_depth_i64(r)] += 1;
+                if axis_len >= 3 {
+                    let n = axis_len - 2;
+                    let n4 = n & !3;
+                    let s2 = &slice[..n4];
+                    let s1 = &slice[1..1 + n4];
+                    let s0 = &slice[2..2 + n4];
+                    for ((a2, a1), a0) in s2
+                        .chunks_exact(4)
+                        .zip(s1.chunks_exact(4))
+                        .zip(s0.chunks_exact(4))
+                    {
+                        for ci in 0..nc {
+                            let c = cands[ci];
+                            let r = ar2_resids_i64_4(
+                                a0, a1, a2, c.c1 as i64, c.c2 as i64, lo64, hi64, sh64,
+                            );
+                            nz[ci] += push_depths_i64_4_nz(r, &mut counts[ci]);
+                        }
+                    }
+                    let mut t = n4;
+                    while t < n {
+                        let x2 = slice[t];
+                        let x1 = slice[t + 1];
+                        let vt = slice[t + 2];
+                        for ci in 0..nc {
+                            let c = cands[ci];
+                            let p = ((c.c1 as i64)
+                                .wrapping_mul(x1)
+                                .wrapping_add((c.c2 as i64).wrapping_mul(x2))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo64, hi64);
+                            let r = (vt.wrapping_sub(p) << sh64) >> sh64;
+                            counts[ci][signed_depth_i64(r)] += 1;
+                        }
+                        t += 1;
+                    }
+                }
+            } else {
+                let r0 = &vals[base..base + inner];
+                let n4 = inner & !3;
+                for chunk in r0[..n4].chunks_exact(4) {
+                    let rv = [
+                        (chunk[0] << sh64) >> sh64,
+                        (chunk[1] << sh64) >> sh64,
+                        (chunk[2] << sh64) >> sh64,
+                        (chunk[3] << sh64) >> sh64,
+                    ];
+                    nz_base += push_depths_i64_4_nz(rv, base_counts);
+                }
+                for &v in &r0[n4..] {
+                    base_counts[signed_depth_i64((v << sh64) >> sh64)] += 1;
+                }
+                if axis_len >= 2 {
+                    let r1 = &vals[base + inner..base + 2 * inner];
+                    for (a1, a0) in r1[..n4].chunks_exact(4).zip(r0[..n4].chunks_exact(4)) {
+                        for ci in 0..nc {
+                            let c1 = cands[ci].c1 as i64;
+                            let mut r = [0i64; 4];
+                            for l in 0..4 {
+                                let p = (c1.wrapping_mul(a0[l]).wrapping_add(8) >> 4).clamp(lo64, hi64);
+                                r[l] = (a1[l].wrapping_sub(p) << sh64) >> sh64;
+                            }
+                            nz[ci] += push_depths_i64_4_nz(r, &mut counts[ci]);
+                        }
+                    }
+                    let mut i = n4;
+                    while i < inner {
+                        let x1 = r0[i];
+                        let vt = r1[i];
+                        for ci in 0..nc {
+                            let p = ((cands[ci].c1 as i64).wrapping_mul(x1).wrapping_add(8) >> 4)
+                                .clamp(lo64, hi64);
+                            let r = (vt.wrapping_sub(p) << sh64) >> sh64;
+                            counts[ci][signed_depth_i64(r)] += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                let mut t = 2;
+                while t < axis_len {
+                    let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                    let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
+                    let rt = &vals[base + t * inner..base + (t + 1) * inner];
+                    for ((a2, a1), a0) in rm2[..n4]
+                        .chunks_exact(4)
+                        .zip(rm1[..n4].chunks_exact(4))
+                        .zip(rt[..n4].chunks_exact(4))
+                    {
+                        for ci in 0..nc {
+                            let c = cands[ci];
+                            let r = ar2_resids_i64_4(
+                                a0, a1, a2, c.c1 as i64, c.c2 as i64, lo64, hi64, sh64,
+                            );
+                            nz[ci] += push_depths_i64_4_nz(r, &mut counts[ci]);
+                        }
+                    }
+                    let mut i = n4;
+                    while i < inner {
+                        let x2 = rm2[i];
+                        let x1 = rm1[i];
+                        let vt = rt[i];
+                        for ci in 0..nc {
+                            let c = cands[ci];
+                            let p = ((c.c1 as i64)
+                                .wrapping_mul(x1)
+                                .wrapping_add((c.c2 as i64).wrapping_mul(x2))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo64, hi64);
+                            let r = (vt.wrapping_sub(p) << sh64) >> sh64;
+                            counts[ci][signed_depth_i64(r)] += 1;
+                        }
+                        i += 1;
                     }
                     t += 1;
                 }
             }
-            return;
+            o += 1;
         }
-
-        let r0 = &vals[base..base + inner];
-        let n4 = inner & !3;
-        for chunk in r0[..n4].chunks_exact(4) {
-            let rv = [
-                (chunk[0] << sh64) >> sh64,
-                (chunk[1] << sh64) >> sh64,
-                (chunk[2] << sh64) >> sh64,
-                (chunk[3] << sh64) >> sh64,
-            ];
-            push_depths_i64_4(rv, base_counts);
-        }
-        for &v in &r0[n4..] {
-            base_counts[signed_depth_i64((v << sh64) >> sh64)] += 1;
-        }
-
-        if axis_len >= 2 {
-            let r1 = &vals[base + inner..base + 2 * inner];
-            for (a1, a0) in r1[..n4].chunks_exact(4).zip(r0[..n4].chunks_exact(4)) {
-                for ci in 0..nc {
-                    let c1 = cands[ci].c1 as i64;
-                    let mut r = [0i64; 4];
-                    for l in 0..4 {
-                        let p = (c1.wrapping_mul(a0[l]).wrapping_add(8) >> 4).clamp(lo64, hi64);
-                        r[l] = (a1[l].wrapping_sub(p) << sh64) >> sh64;
-                    }
-                    push_depths_i64_4(r, &mut counts[ci]);
-                }
-            }
-            let mut i = n4;
-            while i < inner {
-                let x1 = r0[i];
-                let vt = r1[i];
-                for ci in 0..nc {
-                    let p = ((cands[ci].c1 as i64).wrapping_mul(x1).wrapping_add(8) >> 4)
-                        .clamp(lo64, hi64);
-                    let r = (vt.wrapping_sub(p) << sh64) >> sh64;
-                    counts[ci][signed_depth_i64(r)] += 1;
-                }
-                i += 1;
-            }
-        }
-
-        let mut t = 2;
-        while t < axis_len {
-            let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
-            let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
-            let rt = &vals[base + t * inner..base + (t + 1) * inner];
-            for ((a2, a1), a0) in rm2[..n4]
-                .chunks_exact(4)
-                .zip(rm1[..n4].chunks_exact(4))
-                .zip(rt[..n4].chunks_exact(4))
-            {
-                for ci in 0..nc {
-                    let c = cands[ci];
-                    let r = ar2_resids_i64_4(
-                        a0, a1, a2, c.c1 as i64, c.c2 as i64, lo64, hi64, sh64,
-                    );
-                    push_depths_i64_4(r, &mut counts[ci]);
-                }
-            }
-            let mut i = n4;
-            while i < inner {
-                let x2 = rm2[i];
-                let x1 = rm1[i];
-                let vt = rt[i];
-                for ci in 0..nc {
-                    let c = cands[ci];
-                    let p = ((c.c1 as i64)
-                        .wrapping_mul(x1)
-                        .wrapping_add((c.c2 as i64).wrapping_mul(x2))
-                        .wrapping_add(8)
-                        >> 4)
-                        .clamp(lo64, hi64);
-                    let r = (vt.wrapping_sub(p) << sh64) >> sh64;
-                    counts[ci][signed_depth_i64(r)] += 1;
-                }
-                i += 1;
-            }
-            t += 1;
+        base_counts[0] += nz_base;
+        base_counts[1] -= nz_base;
+        for ci in 0..nc {
+            counts[ci][0] += nz[ci];
+            counts[ci][1] -= nz[ci];
         }
         return;
     }
 
     // Wide fallback (`eff_width > 57`): exact `i128` predictor.
-    if inner == 1 {
-        let slice = &vals[base..base + axis_len];
-        base_counts[signed_bit_depth(slice[0]).min(eff_width) as usize] += 1;
-        if axis_len >= 2 {
-            for ci in 0..nc {
-                let pred = crate::predictor::predict_ar2(slice[0], 0, cands[ci], eff_width);
-                let r = wrap_sub(slice[1], pred, eff_width);
-                counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
-            }
-        }
-        let mut t = 2;
-        while t < axis_len {
-            let x2 = slice[t - 2];
-            let x1 = slice[t - 1];
-            let vt = slice[t];
-            for ci in 0..nc {
-                let pred = crate::predictor::predict_ar2(x1, x2, cands[ci], eff_width);
-                let r = wrap_sub(vt, pred, eff_width);
-                counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
-            }
-            t += 1;
-        }
-    } else {
-        for &v in &vals[base..base + inner] {
-            base_counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
-        }
-        if axis_len >= 2 {
-            let r0 = &vals[base..base + inner];
-            let r1 = &vals[base + inner..base + 2 * inner];
-            let mut i = 0;
-            while i < inner {
+    let mut o = o_start;
+    while o < o_end {
+        let base = o * block;
+        if inner == 1 {
+            let slice = &vals[base..base + axis_len];
+            base_counts[signed_bit_depth(slice[0]).min(eff_width) as usize] += 1;
+            if axis_len >= 2 {
                 for ci in 0..nc {
-                    let pred = crate::predictor::predict_ar2(r0[i], 0, cands[ci], eff_width);
-                    let r = wrap_sub(r1[i], pred, eff_width);
+                    let pred = crate::predictor::predict_ar2(slice[0], 0, cands[ci], eff_width);
+                    let r = wrap_sub(slice[1], pred, eff_width);
                     counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
                 }
-                i += 1;
             }
-        }
-        let mut t = 2;
-        while t < axis_len {
-            let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
-            let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
-            let rt = &vals[base + t * inner..base + (t + 1) * inner];
-            let mut i = 0;
-            while i < inner {
+            let mut t = 2;
+            while t < axis_len {
+                let x2 = slice[t - 2];
+                let x1 = slice[t - 1];
+                let vt = slice[t];
                 for ci in 0..nc {
-                    let pred = crate::predictor::predict_ar2(rm1[i], rm2[i], cands[ci], eff_width);
-                    let r = wrap_sub(rt[i], pred, eff_width);
+                    let pred = crate::predictor::predict_ar2(x1, x2, cands[ci], eff_width);
+                    let r = wrap_sub(vt, pred, eff_width);
                     counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
                 }
-                i += 1;
+                t += 1;
             }
-            t += 1;
+        } else {
+            for &v in &vals[base..base + inner] {
+                base_counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
+            }
+            if axis_len >= 2 {
+                let r0 = &vals[base..base + inner];
+                let r1 = &vals[base + inner..base + 2 * inner];
+                let mut i = 0;
+                while i < inner {
+                    for ci in 0..nc {
+                        let pred = crate::predictor::predict_ar2(r0[i], 0, cands[ci], eff_width);
+                        let r = wrap_sub(r1[i], pred, eff_width);
+                        counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    }
+                    i += 1;
+                }
+            }
+            let mut t = 2;
+            while t < axis_len {
+                let rm2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+                let rm1 = &vals[base + (t - 1) * inner..base + t * inner];
+                let rt = &vals[base + t * inner..base + (t + 1) * inner];
+                let mut i = 0;
+                while i < inner {
+                    for ci in 0..nc {
+                        let pred = crate::predictor::predict_ar2(rm1[i], rm2[i], cands[ci], eff_width);
+                        let r = wrap_sub(rt[i], pred, eff_width);
+                        counts[ci][signed_bit_depth(r).min(eff_width) as usize] += 1;
+                    }
+                    i += 1;
+                }
+                t += 1;
+            }
         }
+        o += 1;
     }
 }
 
@@ -1651,10 +2065,11 @@ fn eval_ar2_layers_bits_multi(
                 }
                 o += 1;
             }
-            while o < outer {
-                push_ar2_block_all_valid_counts_multi(
+            if o < outer {
+                push_ar2_blocks_all_valid_counts_multi(
                     &layer.vals,
-                    o * block,
+                    o,
+                    outer,
                     axis_len,
                     inner,
                     cands,
@@ -1662,17 +2077,19 @@ fn eval_ar2_layers_bits_multi(
                     &mut base_counts,
                     &mut counts[..nc],
                 );
-                o += 1;
             }
         } else {
             let mut o = 0;
             while o < outer {
-                let base = o * block;
-                let bvalid = &layer.valid[base..base + block];
-                if all_true(bvalid) {
-                    push_ar2_block_all_valid_counts_multi(
+                let run_start = o;
+                while o < outer && all_true(&layer.valid[o * block..(o + 1) * block]) {
+                    o += 1;
+                }
+                if o > run_start {
+                    push_ar2_blocks_all_valid_counts_multi(
                         &layer.vals,
-                        base,
+                        run_start,
+                        o,
                         axis_len,
                         inner,
                         cands,
@@ -1680,21 +2097,25 @@ fn eval_ar2_layers_bits_multi(
                         &mut base_counts,
                         &mut counts[..nc],
                     );
-                } else if !all_false(bvalid) {
-                    for ci in 0..nc {
-                        push_ar2_block_masked_counts(
-                            &layer.vals,
-                            &layer.valid,
-                            base,
-                            axis_len,
-                            inner,
-                            cands[ci],
-                            eff_width,
-                            &mut counts[ci],
-                        );
-                    }
                 }
-                o += 1;
+                if o < outer {
+                    let base = o * block;
+                    if !all_false(&layer.valid[base..base + block]) {
+                        for ci in 0..nc {
+                            push_ar2_block_masked_counts(
+                                &layer.vals,
+                                &layer.valid,
+                                base,
+                                axis_len,
+                                inner,
+                                cands[ci],
+                                eff_width,
+                                &mut counts[ci],
+                            );
+                        }
+                    }
+                    o += 1;
+                }
             }
         }
         for ci in 0..nc {
@@ -1893,77 +2314,226 @@ fn eval_peel_delta_bits_multi(
                         i += 1;
                     }
                 }
-                // t >= 3: compute (d2, d1, d0) once per 8-element SIMD chunk!
+                // t >= 3: compute (d2, d1, d0) once per 8-element SIMD chunk with hoisted candidate dispatch!
+                let mut nz_c = [0u64; 3];
                 let mut t = 3;
-                while t < axis_len {
-                    let rm3 = &u.vals[(t - 3) * tail_len..(t - 2) * tail_len];
-                    let rm2 = &u.vals[(t - 2) * tail_len..(t - 1) * tail_len];
-                    let rm1 = &u.vals[(t - 1) * tail_len..t * tail_len];
-                    let rt = &u.vals[t * tail_len..(t + 1) * tail_len];
-                    for (((a3, a2), a1), a0) in rm3[..n8]
-                        .chunks_exact(8)
-                        .zip(rm2[..n8].chunks_exact(8))
-                        .zip(rm1[..n8].chunks_exact(8))
-                        .zip(rt[..n8].chunks_exact(8))
-                    {
-                        let mut d2 = [0i32; 8];
-                        let mut d1 = [0i32; 8];
-                        let mut d0 = [0i32; 8];
-                        for l in 0..8 {
-                            let v3 = a3[l] as i32;
-                            let v2 = a2[l] as i32;
-                            let v1 = a1[l] as i32;
-                            let v0 = a0[l] as i32;
-                            d2[l] = (v2.wrapping_sub(v3) << sh32) >> sh32;
-                            d1[l] = (v1.wrapping_sub(v2) << sh32) >> sh32;
-                            d0[l] = v0.wrapping_sub(v1);
-                        }
-                        for ci in 0..nc {
-                            let c = cands[ci];
-                            let mut r = [0i32; 8];
-                            if c.c1 == COEF_DIVISOR && c.c2 == 0 {
-                                for l in 0..8 {
-                                    r[l] = (d0[l].wrapping_sub(d1[l]) << sh32) >> sh32;
-                                }
-                            } else {
-                                let c1 = c.c1;
-                                let c2 = c.c2;
-                                for l in 0..8 {
-                                    let pd = (c1
-                                        .wrapping_mul(d1[l])
-                                        .wrapping_add(c2.wrapping_mul(d2[l]))
-                                        .wrapping_add(8)
-                                        >> 4)
-                                        .clamp(lo32, hi32);
-                                    r[l] = (d0[l].wrapping_sub(pd) << sh32) >> sh32;
-                                }
+                if nc == 2 && cands[1].c1 == COEF_DIVISOR && cands[1].c2 == 0 {
+                    let c0_1 = cands[0].c1;
+                    let c0_2 = cands[0].c2;
+                    let (head, tail) = counts.split_at_mut(1);
+                    let cnt0 = &mut head[0];
+                    let cnt1 = &mut tail[0];
+                    while t < axis_len {
+                        let rm3 = &u.vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                        let rm2 = &u.vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                        let rm1 = &u.vals[(t - 1) * tail_len..t * tail_len];
+                        let rt = &u.vals[t * tail_len..(t + 1) * tail_len];
+                        for (((a3, a2), a1), a0) in rm3[..n8]
+                            .chunks_exact(8)
+                            .zip(rm2[..n8].chunks_exact(8))
+                            .zip(rm1[..n8].chunks_exact(8))
+                            .zip(rt[..n8].chunks_exact(8))
+                        {
+                            let mut r0 = [0i32; 8];
+                            let mut r1 = [0i32; 8];
+                            for l in 0..8 {
+                                let v3 = a3[l] as i32;
+                                let v2 = a2[l] as i32;
+                                let v1 = a1[l] as i32;
+                                let v0 = a0[l] as i32;
+                                let d2 = (v2.wrapping_sub(v3) << sh32) >> sh32;
+                                let d1 = (v1.wrapping_sub(v2) << sh32) >> sh32;
+                                let d0 = v0.wrapping_sub(v1);
+                                let pd0 = (c0_1
+                                    .wrapping_mul(d1)
+                                    .wrapping_add(c0_2.wrapping_mul(d2))
+                                    .wrapping_add(8)
+                                    >> 4)
+                                    .clamp(lo32, hi32);
+                                r0[l] = (d0.wrapping_sub(pd0) << sh32) >> sh32;
+                                r1[l] = (d0.wrapping_sub(d1) << sh32) >> sh32;
                             }
-                            push_depths_i32_8(r, &mut counts[ci]);
+                            nz_c[0] += push_depths_i32_8_nz(r0, cnt0);
+                            nz_c[1] += push_depths_i32_8_nz(r1, cnt1);
                         }
-                    }
-                    let mut i = n8;
-                    while i < tail_len {
-                        let v3 = rm3[i] as i32;
-                        let v2 = rm2[i] as i32;
-                        let v1 = rm1[i] as i32;
-                        let v0 = rt[i] as i32;
-                        let d2 = (v2.wrapping_sub(v3) << sh32) >> sh32;
-                        let d1 = (v1.wrapping_sub(v2) << sh32) >> sh32;
-                        let d0 = v0.wrapping_sub(v1);
-                        for ci in 0..nc {
-                            let c = cands[ci];
-                            let pd = if c.c1 == COEF_DIVISOR && c.c2 == 0 {
-                                d1
-                            } else {
-                                (c.c1.wrapping_mul(d1).wrapping_add(c.c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
-                                    .clamp(lo32, hi32)
-                            };
-                            let r = (d0.wrapping_sub(pd) << sh32) >> sh32;
-                            counts[ci][signed_depth_i32(r)] += 1;
+                        let mut i = n8;
+                        while i < tail_len {
+                            let d2 = ((rm2[i] as i32).wrapping_sub(rm3[i] as i32) << sh32) >> sh32;
+                            let d1 = ((rm1[i] as i32).wrapping_sub(rm2[i] as i32) << sh32) >> sh32;
+                            let d0 = (rt[i] as i32).wrapping_sub(rm1[i] as i32);
+                            let pd0 = (c0_1
+                                .wrapping_mul(d1)
+                                .wrapping_add(c0_2.wrapping_mul(d2))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            cnt0[signed_depth_i32((d0.wrapping_sub(pd0) << sh32) >> sh32)] += 1;
+                            cnt1[signed_depth_i32((d0.wrapping_sub(d1) << sh32) >> sh32)] += 1;
+                            i += 1;
                         }
-                        i += 1;
+                        t += 1;
                     }
-                    t += 1;
+                    cnt0[0] += nz_c[0];
+                    cnt0[1] -= nz_c[0];
+                    cnt1[0] += nz_c[1];
+                    cnt1[1] -= nz_c[1];
+                } else if nc == 3 && cands[2].c1 == COEF_DIVISOR && cands[2].c2 == 0 {
+                    let c0_1 = cands[0].c1;
+                    let c0_2 = cands[0].c2;
+                    let c1_1 = cands[1].c1;
+                    let c1_2 = cands[1].c2;
+                    let (s0, rest) = counts.split_at_mut(1);
+                    let (s1, s2) = rest.split_at_mut(1);
+                    let cnt0 = &mut s0[0];
+                    let cnt1 = &mut s1[0];
+                    let cnt2 = &mut s2[0];
+                    while t < axis_len {
+                        let rm3 = &u.vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                        let rm2 = &u.vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                        let rm1 = &u.vals[(t - 1) * tail_len..t * tail_len];
+                        let rt = &u.vals[t * tail_len..(t + 1) * tail_len];
+                        for (((a3, a2), a1), a0) in rm3[..n8]
+                            .chunks_exact(8)
+                            .zip(rm2[..n8].chunks_exact(8))
+                            .zip(rm1[..n8].chunks_exact(8))
+                            .zip(rt[..n8].chunks_exact(8))
+                        {
+                            let mut r0 = [0i32; 8];
+                            let mut r1 = [0i32; 8];
+                            let mut r2 = [0i32; 8];
+                            for l in 0..8 {
+                                let v3 = a3[l] as i32;
+                                let v2 = a2[l] as i32;
+                                let v1 = a1[l] as i32;
+                                let v0 = a0[l] as i32;
+                                let d2 = (v2.wrapping_sub(v3) << sh32) >> sh32;
+                                let d1 = (v1.wrapping_sub(v2) << sh32) >> sh32;
+                                let d0 = v0.wrapping_sub(v1);
+                                let pd0 = (c0_1
+                                    .wrapping_mul(d1)
+                                    .wrapping_add(c0_2.wrapping_mul(d2))
+                                    .wrapping_add(8)
+                                    >> 4)
+                                    .clamp(lo32, hi32);
+                                r0[l] = (d0.wrapping_sub(pd0) << sh32) >> sh32;
+                                let pd1 = (c1_1
+                                    .wrapping_mul(d1)
+                                    .wrapping_add(c1_2.wrapping_mul(d2))
+                                    .wrapping_add(8)
+                                    >> 4)
+                                    .clamp(lo32, hi32);
+                                r1[l] = (d0.wrapping_sub(pd1) << sh32) >> sh32;
+                                r2[l] = (d0.wrapping_sub(d1) << sh32) >> sh32;
+                            }
+                            nz_c[0] += push_depths_i32_8_nz(r0, cnt0);
+                            nz_c[1] += push_depths_i32_8_nz(r1, cnt1);
+                            nz_c[2] += push_depths_i32_8_nz(r2, cnt2);
+                        }
+                        let mut i = n8;
+                        while i < tail_len {
+                            let d2 = ((rm2[i] as i32).wrapping_sub(rm3[i] as i32) << sh32) >> sh32;
+                            let d1 = ((rm1[i] as i32).wrapping_sub(rm2[i] as i32) << sh32) >> sh32;
+                            let d0 = (rt[i] as i32).wrapping_sub(rm1[i] as i32);
+                            let pd0 = (c0_1
+                                .wrapping_mul(d1)
+                                .wrapping_add(c0_2.wrapping_mul(d2))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            cnt0[signed_depth_i32((d0.wrapping_sub(pd0) << sh32) >> sh32)] += 1;
+                            let pd1 = (c1_1
+                                .wrapping_mul(d1)
+                                .wrapping_add(c1_2.wrapping_mul(d2))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            cnt1[signed_depth_i32((d0.wrapping_sub(pd1) << sh32) >> sh32)] += 1;
+                            cnt2[signed_depth_i32((d0.wrapping_sub(d1) << sh32) >> sh32)] += 1;
+                            i += 1;
+                        }
+                        t += 1;
+                    }
+                    cnt0[0] += nz_c[0];
+                    cnt0[1] -= nz_c[0];
+                    cnt1[0] += nz_c[1];
+                    cnt1[1] -= nz_c[1];
+                    cnt2[0] += nz_c[2];
+                    cnt2[1] -= nz_c[2];
+                } else {
+                    while t < axis_len {
+                        let rm3 = &u.vals[(t - 3) * tail_len..(t - 2) * tail_len];
+                        let rm2 = &u.vals[(t - 2) * tail_len..(t - 1) * tail_len];
+                        let rm1 = &u.vals[(t - 1) * tail_len..t * tail_len];
+                        let rt = &u.vals[t * tail_len..(t + 1) * tail_len];
+                        for (((a3, a2), a1), a0) in rm3[..n8]
+                            .chunks_exact(8)
+                            .zip(rm2[..n8].chunks_exact(8))
+                            .zip(rm1[..n8].chunks_exact(8))
+                            .zip(rt[..n8].chunks_exact(8))
+                        {
+                            let mut d2 = [0i32; 8];
+                            let mut d1 = [0i32; 8];
+                            let mut d0 = [0i32; 8];
+                            for l in 0..8 {
+                                let v3 = a3[l] as i32;
+                                let v2 = a2[l] as i32;
+                                let v1 = a1[l] as i32;
+                                let v0 = a0[l] as i32;
+                                d2[l] = (v2.wrapping_sub(v3) << sh32) >> sh32;
+                                d1[l] = (v1.wrapping_sub(v2) << sh32) >> sh32;
+                                d0[l] = v0.wrapping_sub(v1);
+                            }
+                            for ci in 0..nc {
+                                let c = cands[ci];
+                                let mut r = [0i32; 8];
+                                if c.c1 == COEF_DIVISOR && c.c2 == 0 {
+                                    for l in 0..8 {
+                                        r[l] = (d0[l].wrapping_sub(d1[l]) << sh32) >> sh32;
+                                    }
+                                } else {
+                                    let c1 = c.c1;
+                                    let c2 = c.c2;
+                                    for l in 0..8 {
+                                        let pd = (c1
+                                            .wrapping_mul(d1[l])
+                                            .wrapping_add(c2.wrapping_mul(d2[l]))
+                                            .wrapping_add(8)
+                                            >> 4)
+                                            .clamp(lo32, hi32);
+                                        r[l] = (d0[l].wrapping_sub(pd) << sh32) >> sh32;
+                                    }
+                                }
+                                nz_c[ci] += push_depths_i32_8_nz(r, &mut counts[ci]);
+                            }
+                        }
+                        let mut i = n8;
+                        while i < tail_len {
+                            let v3 = rm3[i] as i32;
+                            let v2 = rm2[i] as i32;
+                            let v1 = rm1[i] as i32;
+                            let v0 = rt[i] as i32;
+                            let d2 = (v2.wrapping_sub(v3) << sh32) >> sh32;
+                            let d1 = (v1.wrapping_sub(v2) << sh32) >> sh32;
+                            let d0 = v0.wrapping_sub(v1);
+                            for ci in 0..nc {
+                                let c = cands[ci];
+                                let pd = if c.c1 == COEF_DIVISOR && c.c2 == 0 {
+                                    d1
+                                } else {
+                                    (c.c1.wrapping_mul(d1).wrapping_add(c.c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
+                                        .clamp(lo32, hi32)
+                                };
+                                let r = (d0.wrapping_sub(pd) << sh32) >> sh32;
+                                counts[ci][signed_depth_i32(r)] += 1;
+                            }
+                            i += 1;
+                        }
+                        t += 1;
+                    }
+                    for ci in 0..nc {
+                        counts[ci][0] += nz_c[ci];
+                        counts[ci][1] -= nz_c[ci];
+                    }
                 }
             }
         } else if eff_width <= 57 {
@@ -2482,55 +3052,197 @@ fn eval_trailing_ar2_layers_bits_multi(
             let lo32 = -half32;
             let hi32 = half32 - 1;
             let mut o = o_start;
-            while o + 4 <= o_end {
-                let r0 = &vals[o * axis_len..(o + 1) * axis_len];
-                let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
-                let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
-                let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
-                let mut x1 = [0i32; 4];
-                let mut x2 = [0i32; 4];
-                for c in 0..axis_len {
-                    let v = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
-                    if c == 0 {
-                        let mut d = [0usize; 4];
+            let mut nz_col = [[0u64; MAX_CHANNEL_SLICES]; 3];
+            if nc == 2 && cands[1].is_zero() {
+                let c0_1 = cands[0].c1;
+                let c0_2 = cands[0].c2;
+                let (h0, h1) = col_counts.split_at_mut(1);
+                let cc0 = &mut h0[0];
+                let cc1 = &mut h1[0];
+                while o + 4 <= o_end {
+                    let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                    let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                    let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
+                    let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
+                    let mut x1 = [r0[0] as i32, r1[0] as i32, r2[0] as i32, r3[0] as i32];
+                    let mut x2 = [0i32; 4];
+                    {
+                        let mut v0 = [0i32; 4];
                         for l in 0..4 {
-                            d[l] = signed_depth_i32((v[l] << sh32) >> sh32);
+                            v0[l] = (x1[l] << sh32) >> sh32;
                         }
-                        for ci in 0..nc {
-                            for l in 0..4 {
-                                col_counts[ci][0][d[l]] += 1;
-                            }
+                        let mut z = [0u32; 4];
+                        let mut nz = 0u32;
+                        for l in 0..4 {
+                            z[l] = (((v0[l] << 1) ^ (v0[l] >> 31)) as u32) | 1u32;
+                            nz += (v0[l] == 0) as u32;
                         }
-                    } else {
-                        for ci in 0..nc {
-                            let coef = cands[ci];
-                            let mut res = [0i32; 4];
-                            if coef.is_zero() {
-                                for l in 0..4 {
-                                    res[l] = (v[l] << sh32) >> sh32;
-                                }
-                            } else {
-                                let c1 = coef.c1;
-                                let c2 = coef.c2;
-                                for l in 0..4 {
-                                    let p = (c1
-                                        .wrapping_mul(x1[l])
-                                        .wrapping_add(c2.wrapping_mul(x2[l]))
-                                        .wrapping_add(8)
-                                        >> 4)
-                                        .clamp(lo32, hi32);
-                                    res[l] = (v[l].wrapping_sub(p) << sh32) >> sh32;
-                                }
-                            }
-                            for l in 0..4 {
-                                col_counts[ci][c][signed_depth_i32(res[l])] += 1;
-                            }
+                        for l in 0..4 {
+                            let idx = z[l].ilog2() as usize + 1;
+                            cc0[0][idx] += 1;
+                            cc1[0][idx] += 1;
                         }
+                        nz_col[0][0] += nz as u64;
+                        nz_col[1][0] += nz as u64;
                     }
-                    x2 = x1;
-                    x1 = v;
+                    for c in 1..axis_len {
+                        let v = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
+                        let mut res0 = [0i32; 4];
+                        let mut res1 = [0i32; 4];
+                        for l in 0..4 {
+                            let p = (c0_1
+                                .wrapping_mul(x1[l])
+                                .wrapping_add(c0_2.wrapping_mul(x2[l]))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            res0[l] = (v[l].wrapping_sub(p) << sh32) >> sh32;
+                            res1[l] = (v[l] << sh32) >> sh32;
+                        }
+                        nz_col[0][c] += push_depths_i32_4_nz(res0, &mut cc0[c]);
+                        nz_col[1][c] += push_depths_i32_4_nz(res1, &mut cc1[c]);
+                        x2 = x1;
+                        x1 = v;
+                    }
+                    o += 4;
                 }
-                o += 4;
+                for c in 0..axis_len {
+                    cc0[c][0] += nz_col[0][c];
+                    cc0[c][1] -= nz_col[0][c];
+                    cc1[c][0] += nz_col[1][c];
+                    cc1[c][1] -= nz_col[1][c];
+                }
+            } else if nc == 3 && cands[2].is_zero() {
+                let c0_1 = cands[0].c1;
+                let c0_2 = cands[0].c2;
+                let c1_1 = cands[1].c1;
+                let c1_2 = cands[1].c2;
+                let (h0, rest) = col_counts.split_at_mut(1);
+                let (h1, h2) = rest.split_at_mut(1);
+                let cc0 = &mut h0[0];
+                let cc1 = &mut h1[0];
+                let cc2 = &mut h2[0];
+                while o + 4 <= o_end {
+                    let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                    let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                    let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
+                    let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
+                    let mut x1 = [r0[0] as i32, r1[0] as i32, r2[0] as i32, r3[0] as i32];
+                    let mut x2 = [0i32; 4];
+                    {
+                        let mut v0 = [0i32; 4];
+                        for l in 0..4 {
+                            v0[l] = (x1[l] << sh32) >> sh32;
+                        }
+                        let mut z = [0u32; 4];
+                        let mut nz = 0u32;
+                        for l in 0..4 {
+                            z[l] = (((v0[l] << 1) ^ (v0[l] >> 31)) as u32) | 1u32;
+                            nz += (v0[l] == 0) as u32;
+                        }
+                        for l in 0..4 {
+                            let idx = z[l].ilog2() as usize + 1;
+                            cc0[0][idx] += 1;
+                            cc1[0][idx] += 1;
+                            cc2[0][idx] += 1;
+                        }
+                        nz_col[0][0] += nz as u64;
+                        nz_col[1][0] += nz as u64;
+                        nz_col[2][0] += nz as u64;
+                    }
+                    for c in 1..axis_len {
+                        let v = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
+                        let mut res0 = [0i32; 4];
+                        let mut res1 = [0i32; 4];
+                        let mut res2 = [0i32; 4];
+                        for l in 0..4 {
+                            let p0 = (c0_1
+                                .wrapping_mul(x1[l])
+                                .wrapping_add(c0_2.wrapping_mul(x2[l]))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            res0[l] = (v[l].wrapping_sub(p0) << sh32) >> sh32;
+                            let p1 = (c1_1
+                                .wrapping_mul(x1[l])
+                                .wrapping_add(c1_2.wrapping_mul(x2[l]))
+                                .wrapping_add(8)
+                                >> 4)
+                                .clamp(lo32, hi32);
+                            res1[l] = (v[l].wrapping_sub(p1) << sh32) >> sh32;
+                            res2[l] = (v[l] << sh32) >> sh32;
+                        }
+                        nz_col[0][c] += push_depths_i32_4_nz(res0, &mut cc0[c]);
+                        nz_col[1][c] += push_depths_i32_4_nz(res1, &mut cc1[c]);
+                        nz_col[2][c] += push_depths_i32_4_nz(res2, &mut cc2[c]);
+                        x2 = x1;
+                        x1 = v;
+                    }
+                    o += 4;
+                }
+                for c in 0..axis_len {
+                    cc0[c][0] += nz_col[0][c];
+                    cc0[c][1] -= nz_col[0][c];
+                    cc1[c][0] += nz_col[1][c];
+                    cc1[c][1] -= nz_col[1][c];
+                    cc2[c][0] += nz_col[2][c];
+                    cc2[c][1] -= nz_col[2][c];
+                }
+            } else {
+                while o + 4 <= o_end {
+                    let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                    let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                    let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
+                    let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
+                    let mut x1 = [0i32; 4];
+                    let mut x2 = [0i32; 4];
+                    for c in 0..axis_len {
+                        let v = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
+                        if c == 0 {
+                            let mut d = [0usize; 4];
+                            for l in 0..4 {
+                                d[l] = signed_depth_i32((v[l] << sh32) >> sh32);
+                            }
+                            for ci in 0..nc {
+                                for l in 0..4 {
+                                    col_counts[ci][0][d[l]] += 1;
+                                }
+                            }
+                        } else {
+                            for ci in 0..nc {
+                                let coef = cands[ci];
+                                let mut res = [0i32; 4];
+                                if coef.is_zero() {
+                                    for l in 0..4 {
+                                        res[l] = (v[l] << sh32) >> sh32;
+                                    }
+                                } else {
+                                    let c1 = coef.c1;
+                                    let c2 = coef.c2;
+                                    for l in 0..4 {
+                                        let p = (c1
+                                            .wrapping_mul(x1[l])
+                                            .wrapping_add(c2.wrapping_mul(x2[l]))
+                                            .wrapping_add(8)
+                                            >> 4)
+                                            .clamp(lo32, hi32);
+                                        res[l] = (v[l].wrapping_sub(p) << sh32) >> sh32;
+                                    }
+                                }
+                                nz_col[ci][c] += push_depths_i32_4_nz(res, &mut col_counts[ci][c]);
+                            }
+                        }
+                        x2 = x1;
+                        x1 = v;
+                    }
+                    o += 4;
+                }
+                for ci in 0..nc {
+                    for c in 1..axis_len {
+                        col_counts[ci][c][0] += nz_col[ci][c];
+                        col_counts[ci][c][1] -= nz_col[ci][c];
+                    }
+                }
             }
             while o < o_end {
                 let row = &vals[o * axis_len..(o + 1) * axis_len];
@@ -2709,14 +3421,20 @@ fn eval_trailing_ar2_layers_bits_multi(
         } else {
             let mut o = 0;
             while o < outer {
-                let base = o * axis_len;
-                let rvalid = &layer.valid[base..base + axis_len];
-                if all_true(rvalid) {
-                    push_rows_valid_fast(&layer.vals, o, o + 1, &mut col_counts);
-                } else if !all_false(rvalid) {
-                    push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                let run_start = o;
+                while o < outer && all_true(&layer.valid[o * axis_len..(o + 1) * axis_len]) {
+                    o += 1;
                 }
-                o += 1;
+                if o > run_start {
+                    push_rows_valid_fast(&layer.vals, run_start, o, &mut col_counts);
+                }
+                if o < outer {
+                    let base = o * axis_len;
+                    if !all_false(&layer.valid[base..base + axis_len]) {
+                        push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                    }
+                    o += 1;
+                }
             }
         }
         for ci in 0..nc {
@@ -2776,27 +3494,24 @@ fn eval_channel_layers_bits_multi(
             let lo32 = -half32;
             let hi32 = half32 - 1;
             let mut o = o_start;
-            while o + 4 <= o_end {
-                let r0 = &vals[o * axis_len..(o + 1) * axis_len];
-                let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
-                let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
-                let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
-                let mut prev = [r0[0] as i32, r1[0] as i32, r2[0] as i32, r3[0] as i32];
-                {
-                    let mut d = [0usize; 4];
+            let mut nz_col = [[0u64; MAX_CHANNEL_SLICES]; 2];
+            if nc == 1 {
+                let gs0 = gain_cands[0];
+                let cc0 = &mut col_counts[0];
+                while o + 4 <= o_end {
+                    let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                    let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                    let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
+                    let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
+                    let mut prev = [r0[0] as i32, r1[0] as i32, r2[0] as i32, r3[0] as i32];
+                    let mut v0 = [0i32; 4];
                     for l in 0..4 {
-                        d[l] = signed_depth_i32((prev[l] << sh32) >> sh32);
+                        v0[l] = (prev[l] << sh32) >> sh32;
                     }
-                    for ci in 0..nc {
-                        for l in 0..4 {
-                            col_counts[ci][0][d[l]] += 1;
-                        }
-                    }
-                }
-                for c in 1..axis_len {
-                    let cur = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
-                    for ci in 0..nc {
-                        let g = gain_cands[ci][c - 1];
+                    nz_col[0][0] += push_depths_i32_4_nz(v0, &mut cc0[0]);
+                    for c in 1..axis_len {
+                        let cur = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
+                        let g = gs0[c - 1];
                         let mut res = [0i32; 4];
                         if g != 0 {
                             for l in 0..4 {
@@ -2809,13 +3524,86 @@ fn eval_channel_layers_bits_multi(
                                 res[l] = (cur[l] << sh32) >> sh32;
                             }
                         }
-                        for l in 0..4 {
-                            col_counts[ci][c][signed_depth_i32(res[l])] += 1;
-                        }
+                        nz_col[0][c] += push_depths_i32_4_nz(res, &mut cc0[c]);
+                        prev = cur;
                     }
-                    prev = cur;
+                    o += 4;
                 }
-                o += 4;
+                for c in 0..axis_len {
+                    cc0[c][0] += nz_col[0][c];
+                    cc0[c][1] -= nz_col[0][c];
+                }
+            } else {
+                let gs0 = gain_cands[0];
+                let gs1 = gain_cands[1];
+                let (h0, h1) = col_counts.split_at_mut(1);
+                let cc0 = &mut h0[0];
+                let cc1 = &mut h1[0];
+                while o + 4 <= o_end {
+                    let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                    let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                    let r2 = &vals[(o + 2) * axis_len..(o + 3) * axis_len];
+                    let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
+                    let mut prev = [r0[0] as i32, r1[0] as i32, r2[0] as i32, r3[0] as i32];
+                    {
+                        let mut v0 = [0i32; 4];
+                        for l in 0..4 {
+                            v0[l] = (prev[l] << sh32) >> sh32;
+                        }
+                        let mut z = [0u32; 4];
+                        let mut nz = 0u32;
+                        for l in 0..4 {
+                            z[l] = (((v0[l] << 1) ^ (v0[l] >> 31)) as u32) | 1u32;
+                            nz += (v0[l] == 0) as u32;
+                        }
+                        for l in 0..4 {
+                            let idx = z[l].ilog2() as usize + 1;
+                            cc0[0][idx] += 1;
+                            cc1[0][idx] += 1;
+                        }
+                        nz_col[0][0] += nz as u64;
+                        nz_col[1][0] += nz as u64;
+                    }
+                    for c in 1..axis_len {
+                        let cur = [r0[c] as i32, r1[c] as i32, r2[c] as i32, r3[c] as i32];
+                        let g0 = gs0[c - 1];
+                        let g1 = gs1[c - 1];
+                        let mut res0 = [0i32; 4];
+                        let mut res1 = [0i32; 4];
+                        if g0 != 0 {
+                            for l in 0..4 {
+                                let pred =
+                                    (g0.wrapping_mul(prev[l]).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                                res0[l] = (cur[l].wrapping_sub(pred) << sh32) >> sh32;
+                            }
+                        } else {
+                            for l in 0..4 {
+                                res0[l] = (cur[l] << sh32) >> sh32;
+                            }
+                        }
+                        if g1 != 0 {
+                            for l in 0..4 {
+                                let pred =
+                                    (g1.wrapping_mul(prev[l]).wrapping_add(8) >> 4).clamp(lo32, hi32);
+                                res1[l] = (cur[l].wrapping_sub(pred) << sh32) >> sh32;
+                            }
+                        } else {
+                            for l in 0..4 {
+                                res1[l] = (cur[l] << sh32) >> sh32;
+                            }
+                        }
+                        nz_col[0][c] += push_depths_i32_4_nz(res0, &mut cc0[c]);
+                        nz_col[1][c] += push_depths_i32_4_nz(res1, &mut cc1[c]);
+                        prev = cur;
+                    }
+                    o += 4;
+                }
+                for c in 0..axis_len {
+                    cc0[c][0] += nz_col[0][c];
+                    cc0[c][1] -= nz_col[0][c];
+                    cc1[c][0] += nz_col[1][c];
+                    cc1[c][1] -= nz_col[1][c];
+                }
             }
             while o < o_end {
                 let row = &vals[o * axis_len..(o + 1) * axis_len];
@@ -2846,6 +3634,7 @@ fn eval_channel_layers_bits_multi(
             let lo64 = -half64;
             let hi64 = half64 - 1;
             let mut o = o_start;
+            let mut nz_col = [[0u64; MAX_CHANNEL_SLICES]; 2];
             while o + 4 <= o_end {
                 let r0 = &vals[o * axis_len..(o + 1) * axis_len];
                 let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
@@ -2853,14 +3642,12 @@ fn eval_channel_layers_bits_multi(
                 let r3 = &vals[(o + 3) * axis_len..(o + 4) * axis_len];
                 let mut prev = [r0[0], r1[0], r2[0], r3[0]];
                 {
-                    let mut d = [0usize; 4];
+                    let mut v0 = [0i64; 4];
                     for l in 0..4 {
-                        d[l] = signed_depth_i64((prev[l] << sh64) >> sh64);
+                        v0[l] = (prev[l] << sh64) >> sh64;
                     }
                     for ci in 0..nc {
-                        for l in 0..4 {
-                            col_counts[ci][0][d[l]] += 1;
-                        }
+                        nz_col[ci][0] += push_depths_i64_4_nz(v0, &mut col_counts[ci][0]);
                     }
                 }
                 for c in 1..axis_len {
@@ -2879,13 +3666,17 @@ fn eval_channel_layers_bits_multi(
                                 res[l] = (cur[l] << sh64) >> sh64;
                             }
                         }
-                        for l in 0..4 {
-                            col_counts[ci][c][signed_depth_i64(res[l])] += 1;
-                        }
+                        nz_col[ci][c] += push_depths_i64_4_nz(res, &mut col_counts[ci][c]);
                     }
                     prev = cur;
                 }
                 o += 4;
+            }
+            for ci in 0..nc {
+                for c in 0..axis_len {
+                    col_counts[ci][c][0] += nz_col[ci][c];
+                    col_counts[ci][c][1] -= nz_col[ci][c];
+                }
             }
             while o < o_end {
                 let row = &vals[o * axis_len..(o + 1) * axis_len];
@@ -2984,14 +3775,20 @@ fn eval_channel_layers_bits_multi(
         } else {
             let mut o = 0;
             while o < outer {
-                let base = o * axis_len;
-                let rvalid = &layer.valid[base..base + axis_len];
-                if all_true(rvalid) {
-                    push_rows_valid_fast(&layer.vals, o, o + 1, &mut col_counts);
-                } else if !all_false(rvalid) {
-                    push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                let run_start = o;
+                while o < outer && all_true(&layer.valid[o * axis_len..(o + 1) * axis_len]) {
+                    o += 1;
                 }
-                o += 1;
+                if o > run_start {
+                    push_rows_valid_fast(&layer.vals, run_start, o, &mut col_counts);
+                }
+                if o < outer {
+                    let base = o * axis_len;
+                    if !all_false(&layer.valid[base..base + axis_len]) {
+                        push_row_masked(&layer.vals, &layer.valid, base, &mut col_counts);
+                    }
+                    o += 1;
+                }
             }
         }
         for ci in 0..nc {
@@ -3049,7 +3846,8 @@ pub(crate) fn choose_pass_hint_outside(
             BodyPass::Homogeneous(coefs)
         }
     } else {
-        let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p, eff_width);
+        let (c_ols, c_rob, gains_ols, gains_rob) =
+            fit_trailing_ar2_and_channel_gains(diff_layers, axis_len, eff_width);
         let z_coefs = Ar2Coefs::default();
         let mut h_cands = [c_ols; 3];
         let mut n_h = 1usize;
@@ -3061,63 +3859,125 @@ pub(crate) fn choose_pass_hint_outside(
             h_cands[n_h] = z_coefs;
             n_h += 1;
         }
-        let h_costs = eval_trailing_ar2_layers_bits_multi(
-            diff_layers,
-            eff_shape,
-            axis_len,
-            &h_cands[..n_h],
-            eff_width,
-            enable_slice_k,
-        );
-        let mut coefs_h = h_cands[0];
-        let mut cost_h = h_costs[0];
-        let mut hi = 1;
-        while hi < n_h {
-            if h_cands[hi].is_zero() {
-                if h_costs[hi] <= cost_h {
+        let any_gain_ols = gains_ols.iter().any(|&g| g != 0);
+        let any_gain_rob = gains_rob.iter().any(|&g| g != 0);
+
+        if !any_gain_ols && !any_gain_rob {
+            // All-zero `BodyPass::Channel` produces identical residuals to `Identity` with strictly
+            // more header bits (`1 + (axis_len - 1)` vs `1 + 1` when `axis_len >= 2`), so it can
+            // never beat `Identity`. Only evaluate homogeneous candidates if any is non-zero.
+            if n_h == 1 && h_cands[0].is_zero() {
+                BodyPass::Identity
+            } else {
+                let h_costs = eval_trailing_ar2_layers_bits_multi(
+                    diff_layers,
+                    eff_shape,
+                    axis_len,
+                    &h_cands[..n_h],
+                    eff_width,
+                    enable_slice_k,
+                );
+                let mut coefs_h = h_cands[0];
+                let mut cost_h = h_costs[0];
+                let mut hi = 1;
+                while hi < n_h {
+                    if h_cands[hi].is_zero() {
+                        if h_costs[hi] <= cost_h {
+                            coefs_h = h_cands[hi];
+                            cost_h = h_costs[hi];
+                        }
+                    } else if h_costs[hi] < cost_h {
+                        coefs_h = h_cands[hi];
+                        cost_h = h_costs[hi];
+                    }
+                    hi += 1;
+                }
+                if coefs_h.is_zero() {
+                    BodyPass::Identity
+                } else {
+                    BodyPass::Homogeneous(coefs_h)
+                }
+            }
+        } else {
+            let h_costs = eval_trailing_ar2_layers_bits_multi(
+                diff_layers,
+                eff_shape,
+                axis_len,
+                &h_cands[..n_h],
+                eff_width,
+                enable_slice_k,
+            );
+            let mut coefs_h = h_cands[0];
+            let mut cost_h = h_costs[0];
+            let mut hi = 1;
+            while hi < n_h {
+                if h_cands[hi].is_zero() {
+                    if h_costs[hi] <= cost_h {
+                        coefs_h = h_cands[hi];
+                        cost_h = h_costs[hi];
+                    }
+                } else if h_costs[hi] < cost_h {
                     coefs_h = h_cands[hi];
                     cost_h = h_costs[hi];
                 }
-            } else if h_costs[hi] < cost_h {
-                coefs_h = h_cands[hi];
-                cost_h = h_costs[hi];
+                hi += 1;
             }
-            hi += 1;
-        }
 
-        let (gains_ols, gains_rob) = fit_channel_gains_pair(diff_layers, axis_len);
-        let (gains, cost_c) = if gains_rob != gains_ols {
-            let g_costs = eval_channel_layers_bits_multi(
-                diff_layers,
-                eff_shape,
-                axis_len,
-                &[&gains_ols, &gains_rob],
-                eff_width,
-                enable_slice_k,
-            );
-            if g_costs[1] < g_costs[0] {
-                (gains_rob, g_costs[1])
+            let (gains, cost_c) = if gains_rob != gains_ols {
+                if !any_gain_ols {
+                    let g_costs = eval_channel_layers_bits_multi(
+                        diff_layers,
+                        eff_shape,
+                        axis_len,
+                        &[&gains_rob],
+                        eff_width,
+                        enable_slice_k,
+                    );
+                    (gains_rob, g_costs[0])
+                } else if !any_gain_rob {
+                    let g_costs = eval_channel_layers_bits_multi(
+                        diff_layers,
+                        eff_shape,
+                        axis_len,
+                        &[&gains_ols],
+                        eff_width,
+                        enable_slice_k,
+                    );
+                    (gains_ols, g_costs[0])
+                } else {
+                    let g_costs = eval_channel_layers_bits_multi(
+                        diff_layers,
+                        eff_shape,
+                        axis_len,
+                        &[&gains_ols, &gains_rob],
+                        eff_width,
+                        enable_slice_k,
+                    );
+                    if g_costs[1] < g_costs[0] {
+                        (gains_rob, g_costs[1])
+                    } else {
+                        (gains_ols, g_costs[0])
+                    }
+                }
             } else {
+                let g_costs = eval_channel_layers_bits_multi(
+                    diff_layers,
+                    eff_shape,
+                    axis_len,
+                    &[&gains_ols],
+                    eff_width,
+                    enable_slice_k,
+                );
                 (gains_ols, g_costs[0])
-            }
-        } else {
-            let g_costs = eval_channel_layers_bits_multi(
-                diff_layers,
-                eff_shape,
-                axis_len,
-                &[&gains_ols],
-                eff_width,
-                enable_slice_k,
-            );
-            (gains_ols, g_costs[0])
-        };
+            };
 
-        if cost_c < cost_h {
-            BodyPass::Channel(gains)
-        } else if coefs_h.is_zero() {
-            BodyPass::Identity
-        } else {
-            BodyPass::Homogeneous(coefs_h)
+            if cost_c < cost_h {
+                BodyPass::Channel(gains)
+            } else if coefs_h.is_zero() {
+                BodyPass::Identity
+            } else {
+                BodyPass::Homogeneous(coefs_h)
+            }
         }
     };
 
@@ -3253,9 +4113,8 @@ pub(crate) fn choose_layer_entropy_choice(
             }
         }
         let (k_nz, nz_body_bits) = best_signed_subexp_k(&nz_counts, eff_width, 0);
-        let mut mask_trial = BitWriter::new();
-        encode_mask(&mut mask_trial, &nz_mask, layer_shape);
-        let sparse_bits = 2u64 + mask_trial.bit_len() as u64 + k_hdr_bits as u64 + nz_body_bits;
+        let mask_bits = crate::mask::estimate_mask_bits(&nz_mask, layer_shape);
+        let sparse_bits = 2u64 + mask_bits + k_hdr_bits as u64 + nz_body_bits;
         if sparse_bits < 1u64 + dense_bits {
             return crate::layer_entropy::LayerEntropyChoice::Sparse { k_nz };
         }
@@ -3499,6 +4358,444 @@ fn apply_ar2_forward_slice(
     }
 }
 
+/// Fit `fit_undiff_delta_ar2` directly along axis `rem_axis_idx` (`axis_len`, `inner`, `outer`)
+/// without physically transposing `u_vals` / `u_valid`, preserving exact IEEE-754 pair order.
+fn fit_undiff_delta_ar2_strided(
+    u_vals: &[i64],
+    u_valid: &[bool],
+    axis_len: usize,
+    inner: usize,
+    outer: usize,
+    eff_width: u32,
+) -> Ar2Coefs {
+    let tail_len = outer * inner;
+    if axis_len < 4 || axis_len * tail_len < 16 || tail_len == 0 {
+        return Ar2Coefs::default();
+    }
+    let block = axis_len * inner;
+    let mut gram = Ar2Gram::new();
+    if all_true(u_valid) {
+        for o in 0..outer {
+            gram.push_delta_block_all_valid(
+                &u_vals[o * block..(o + 1) * block],
+                axis_len,
+                inner,
+                eff_width,
+            );
+        }
+    } else {
+        for o in 0..outer {
+            gram.push_delta_masked_block(
+                u_vals,
+                u_valid,
+                o * block,
+                axis_len,
+                inner,
+                eff_width,
+                true,
+            );
+        }
+    }
+    gram.solve()
+}
+
+/// Stream delta-AR(2) residual bit-depths of one all-valid `axis_len x inner` block into `counts`
+/// without allocating `Layer` vectors.
+fn push_peel_delta_block_valid_counts_single(
+    bvals: &[i64],
+    axis_len: usize,
+    inner: usize,
+    coefs: Ar2Coefs,
+    eff_width: u32,
+    counts: &mut [u64; 65],
+) {
+    if axis_len < 2 || inner == 0 {
+        return;
+    }
+    if eff_width <= 25 {
+        let sh32 = 32 - eff_width;
+        let half32 = 1i32 << (eff_width - 1);
+        let lo32 = -half32;
+        let hi32 = half32 - 1;
+        let c1 = coefs.c1;
+        let c2 = coefs.c2;
+        let is_d2 = c1 == COEF_DIVISOR && c2 == 0;
+        let mut nz = 0u64;
+        if inner == 1 {
+            let d1_init = ((bvals[1] as i32).wrapping_sub(bvals[0] as i32) << sh32) >> sh32;
+            counts[signed_depth_i32(d1_init)] += 1;
+            if axis_len >= 3 {
+                let d0 = ((bvals[2] as i32).wrapping_sub(bvals[1] as i32) << sh32) >> sh32;
+                let pd = if is_d2 {
+                    d1_init
+                } else {
+                    (c1.wrapping_mul(d1_init).wrapping_add(8) >> 4).clamp(lo32, hi32)
+                };
+                counts[signed_depth_i32((d0.wrapping_sub(pd) << sh32) >> sh32)] += 1;
+            }
+            if axis_len >= 4 {
+                let n = axis_len - 3;
+                let n8 = n & !7;
+                for (((a3, a2), a1), a0) in bvals[..n8]
+                    .chunks_exact(8)
+                    .zip(bvals[1..1 + n8].chunks_exact(8))
+                    .zip(bvals[2..2 + n8].chunks_exact(8))
+                    .zip(bvals[3..3 + n8].chunks_exact(8))
+                {
+                    let mut r = [0i32; 8];
+                    for l in 0..8 {
+                        let d2 = ((a2[l] as i32).wrapping_sub(a3[l] as i32) << sh32) >> sh32;
+                        let d1 = ((a1[l] as i32).wrapping_sub(a2[l] as i32) << sh32) >> sh32;
+                        let d0 = (a0[l] as i32).wrapping_sub(a1[l] as i32);
+                        let pd = if is_d2 {
+                            d1
+                        } else {
+                            (c1.wrapping_mul(d1).wrapping_add(c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
+                                .clamp(lo32, hi32)
+                        };
+                        r[l] = (d0.wrapping_sub(pd) << sh32) >> sh32;
+                    }
+                    nz += push_depths_i32_8_nz(r, counts);
+                }
+                for t in n8..n {
+                    let d2 = ((bvals[t + 1] as i32).wrapping_sub(bvals[t] as i32) << sh32) >> sh32;
+                    let d1 = ((bvals[t + 2] as i32).wrapping_sub(bvals[t + 1] as i32) << sh32) >> sh32;
+                    let d0 = (bvals[t + 3] as i32).wrapping_sub(bvals[t + 2] as i32);
+                    let pd = if is_d2 {
+                        d1
+                    } else {
+                        (c1.wrapping_mul(d1).wrapping_add(c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32)
+                    };
+                    counts[signed_depth_i32((d0.wrapping_sub(pd) << sh32) >> sh32)] += 1;
+                }
+            }
+            counts[0] += nz;
+            counts[1] -= nz;
+            return;
+        }
+        let n8 = inner & !7;
+        let r0 = &bvals[0..inner];
+        let r1 = &bvals[inner..2 * inner];
+        for (a1, a0) in r1[..n8].chunks_exact(8).zip(r0[..n8].chunks_exact(8)) {
+            let mut r = [0i32; 8];
+            for l in 0..8 {
+                r[l] = ((a1[l] as i32).wrapping_sub(a0[l] as i32) << sh32) >> sh32;
+            }
+            nz += push_depths_i32_8_nz(r, counts);
+        }
+        for i in n8..inner {
+            let r = ((r1[i] as i32).wrapping_sub(r0[i] as i32) << sh32) >> sh32;
+            counts[signed_depth_i32(r)] += 1;
+        }
+        if axis_len >= 3 {
+            let r2 = &bvals[2 * inner..3 * inner];
+            for ((a2, a1), a0) in r2[..n8]
+                .chunks_exact(8)
+                .zip(r1[..n8].chunks_exact(8))
+                .zip(r0[..n8].chunks_exact(8))
+            {
+                let mut r = [0i32; 8];
+                for l in 0..8 {
+                    let d1 = ((a1[l] as i32).wrapping_sub(a0[l] as i32) << sh32) >> sh32;
+                    let d0 = (a2[l] as i32).wrapping_sub(a1[l] as i32);
+                    let pd = if is_d2 {
+                        d1
+                    } else {
+                        (c1.wrapping_mul(d1).wrapping_add(8) >> 4).clamp(lo32, hi32)
+                    };
+                    r[l] = (d0.wrapping_sub(pd) << sh32) >> sh32;
+                }
+                nz += push_depths_i32_8_nz(r, counts);
+            }
+            for i in n8..inner {
+                let d1 = ((r1[i] as i32).wrapping_sub(r0[i] as i32) << sh32) >> sh32;
+                let d0 = (r2[i] as i32).wrapping_sub(r1[i] as i32);
+                let pd = if is_d2 {
+                    d1
+                } else {
+                    (c1.wrapping_mul(d1).wrapping_add(8) >> 4).clamp(lo32, hi32)
+                };
+                counts[signed_depth_i32((d0.wrapping_sub(pd) << sh32) >> sh32)] += 1;
+            }
+        }
+        for t in 3..axis_len {
+            let rm3 = &bvals[(t - 3) * inner..(t - 2) * inner];
+            let rm2 = &bvals[(t - 2) * inner..(t - 1) * inner];
+            let rm1 = &bvals[(t - 1) * inner..t * inner];
+            let rt = &bvals[t * inner..(t + 1) * inner];
+            for (((a3, a2), a1), a0) in rm3[..n8]
+                .chunks_exact(8)
+                .zip(rm2[..n8].chunks_exact(8))
+                .zip(rm1[..n8].chunks_exact(8))
+                .zip(rt[..n8].chunks_exact(8))
+            {
+                let mut r = [0i32; 8];
+                for l in 0..8 {
+                    let d2 = ((a2[l] as i32).wrapping_sub(a3[l] as i32) << sh32) >> sh32;
+                    let d1 = ((a1[l] as i32).wrapping_sub(a2[l] as i32) << sh32) >> sh32;
+                    let d0 = (a0[l] as i32).wrapping_sub(a1[l] as i32);
+                    let pd = if is_d2 {
+                        d1
+                    } else {
+                        (c1.wrapping_mul(d1).wrapping_add(c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
+                            .clamp(lo32, hi32)
+                    };
+                    r[l] = (d0.wrapping_sub(pd) << sh32) >> sh32;
+                }
+                nz += push_depths_i32_8_nz(r, counts);
+            }
+            for i in n8..inner {
+                let d2 = ((rm2[i] as i32).wrapping_sub(rm3[i] as i32) << sh32) >> sh32;
+                let d1 = ((rm1[i] as i32).wrapping_sub(rm2[i] as i32) << sh32) >> sh32;
+                let d0 = (rt[i] as i32).wrapping_sub(rm1[i] as i32);
+                let pd = if is_d2 {
+                    d1
+                } else {
+                    (c1.wrapping_mul(d1).wrapping_add(c2.wrapping_mul(d2)).wrapping_add(8) >> 4)
+                        .clamp(lo32, hi32)
+                };
+                counts[signed_depth_i32((d0.wrapping_sub(pd) << sh32) >> sh32)] += 1;
+            }
+        }
+        counts[0] += nz;
+        counts[1] -= nz;
+    } else {
+        for i in 0..inner {
+            let mut st = crate::predictor::DeltaAr2State::new(bvals[i], coefs, eff_width);
+            for t in 1..axis_len {
+                let sv = crate::subexp::sign_extend(bvals[t * inner + i] as u64, eff_width);
+                let r = st.encode_valid(sv);
+                counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+            }
+        }
+    }
+}
+
+/// Zero-allocation, zero-transpose bit-cost evaluator matching `greedy_step_pass.2` exactly.
+fn greedy_step_score_only(
+    undiff: &Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
+    diff_layers: &[(Vec<i64>, Vec<bool>, Vec<usize>)],
+    chosen_so_far: usize,
+    rem_axis_idx: usize,
+    eff_width: u32,
+) -> u64 {
+    let mut est_bits = 0u64;
+    let ew_u = eff_width as usize;
+    let axis_in_diff = chosen_so_far + rem_axis_idx;
+
+    if !diff_layers.is_empty() {
+        let mut gram = Ar2Gram::new();
+        for (vals, valid, shape) in diff_layers {
+            let axis_len = shape[axis_in_diff];
+            if axis_len < 3 {
+                continue;
+            }
+            let inner = shape_product(&shape[axis_in_diff + 1..]);
+            let block = axis_len * inner;
+            let outer = vals.len() / block;
+            if let Some(k0) = valid_true_suffix_start(valid) {
+                let mut o = k0 / block;
+                if k0 % block != 0 && o < outer {
+                    gram.push_masked_block(vals, valid, o * block, axis_len, inner, true);
+                    o += 1;
+                }
+                if inner == 1 {
+                    if o < outer {
+                        gram.push_trailing_rows_all_valid(vals, o, outer, axis_len, eff_width);
+                    }
+                } else {
+                    while o < outer {
+                        gram.push_block_all_valid(vals, o * block, axis_len, inner, eff_width);
+                        o += 1;
+                    }
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * block;
+                    let bvalid = &valid[base..base + block];
+                    if all_true(bvalid) {
+                        gram.push_block_all_valid(vals, base, axis_len, inner, eff_width);
+                    } else if !all_false(bvalid) {
+                        gram.push_masked_block(vals, valid, base, axis_len, inner, true);
+                    }
+                }
+            }
+        }
+        let coefs = gram.solve();
+        est_bits += coef_bit_cost(coefs);
+        let cands = [coefs];
+        let mut base_counts = [0u64; 65];
+        let mut counts = [[0u64; 65]; 1];
+        for (vals, valid, shape) in diff_layers {
+            let axis_len = shape[axis_in_diff];
+            if axis_len < 2 || coefs.is_zero() {
+                let (cnt, nv) = layer_counts(vals, valid, eff_width);
+                if nv > 0 {
+                    est_bits += best_signed_subexp_k(&cnt, eff_width, 0).1;
+                }
+            } else {
+                let inner = shape_product(&shape[axis_in_diff + 1..]);
+                let block = axis_len * inner;
+                let outer = vals.len() / block;
+                base_counts[..=ew_u].fill(0);
+                counts[0][..=ew_u].fill(0);
+                if let Some(k0) = valid_true_suffix_start(valid) {
+                    let mut o = k0 / block;
+                    if k0 % block != 0 && o < outer {
+                        push_ar2_block_masked_counts(
+                            vals,
+                            valid,
+                            o * block,
+                            axis_len,
+                            inner,
+                            coefs,
+                            eff_width,
+                            &mut counts[0],
+                        );
+                        o += 1;
+                    }
+                    if o < outer {
+                        push_ar2_blocks_all_valid_counts_multi(
+                            vals,
+                            o,
+                            outer,
+                            axis_len,
+                            inner,
+                            &cands,
+                            eff_width,
+                            &mut base_counts,
+                            &mut counts,
+                        );
+                    }
+                } else {
+                    let mut o = 0;
+                    while o < outer {
+                        let run_start = o;
+                        while o < outer && all_true(&valid[o * block..(o + 1) * block]) {
+                            o += 1;
+                        }
+                        if o > run_start {
+                            push_ar2_blocks_all_valid_counts_multi(
+                                vals,
+                                run_start,
+                                o,
+                                axis_len,
+                                inner,
+                                &cands,
+                                eff_width,
+                                &mut base_counts,
+                                &mut counts,
+                            );
+                        }
+                        if o < outer {
+                            let base = o * block;
+                            if !all_false(&valid[base..base + block]) {
+                                push_ar2_block_masked_counts(
+                                    vals,
+                                    valid,
+                                    base,
+                                    axis_len,
+                                    inner,
+                                    coefs,
+                                    eff_width,
+                                    &mut counts[0],
+                                );
+                            }
+                            o += 1;
+                        }
+                    }
+                }
+                let mut nv = 0u64;
+                for d in 0..=ew_u {
+                    counts[0][d] += base_counts[d];
+                    nv += counts[0][d];
+                }
+                if nv > 0 {
+                    est_bits += best_signed_subexp_k(&counts[0], eff_width, 0).1;
+                }
+            }
+        }
+    }
+
+    if let Some((u_vals, u_valid, u_shape)) = undiff {
+        let axis_len = u_shape[rem_axis_idx];
+        if axis_len <= 1 {
+            let (cnt, nv) = layer_counts(u_vals, u_valid, eff_width);
+            if nv > 0 {
+                est_bits += best_signed_subexp_k(&cnt, eff_width, 0).1;
+            }
+        } else {
+            let inner = shape_product(&u_shape[rem_axis_idx + 1..]);
+            let block = axis_len * inner;
+            let outer = u_vals.len() / block;
+            let coefs = fit_undiff_delta_ar2_strided(
+                u_vals, u_valid, axis_len, inner, outer, eff_width,
+            );
+            est_bits += coef_bit_cost(coefs);
+            let mut anchor_counts = [0u64; 65];
+            let mut body_counts = [0u64; 65];
+            let mut n_anchor = 0usize;
+            let mut n_body = 0usize;
+            if all_true(u_valid) {
+                for o in 0..outer {
+                    let base = o * block;
+                    for &v in &u_vals[base..base + inner] {
+                        anchor_counts[signed_bit_depth(v).min(eff_width) as usize] += 1;
+                    }
+                    push_peel_delta_block_valid_counts_single(
+                        &u_vals[base..base + block],
+                        axis_len,
+                        inner,
+                        coefs,
+                        eff_width,
+                        &mut body_counts,
+                    );
+                }
+                n_anchor = outer * inner;
+                n_body = outer * (axis_len - 1) * inner;
+            } else {
+                for o in 0..outer {
+                    let base = o * block;
+                    for i in 0..inner {
+                        let mut t0 = 0usize;
+                        while t0 < axis_len && !u_valid[base + t0 * inner + i] {
+                            t0 += 1;
+                        }
+                        if t0 < axis_len {
+                            let anchor = u_vals[base + t0 * inner + i];
+                            anchor_counts[signed_bit_depth(anchor).min(eff_width) as usize] += 1;
+                            n_anchor += 1;
+                            let mut st =
+                                crate::predictor::DeltaAr2State::new(anchor, coefs, eff_width);
+                            for t in (t0 + 1)..axis_len {
+                                let idx = base + t * inner + i;
+                                if u_valid[idx] {
+                                    let sv =
+                                        crate::subexp::sign_extend(u_vals[idx] as u64, eff_width);
+                                    let r = st.encode_valid(sv);
+                                    body_counts[signed_bit_depth(r).min(eff_width) as usize] += 1;
+                                    n_body += 1;
+                                } else {
+                                    st.on_nodata();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if n_body > 0 {
+                est_bits += best_signed_subexp_k(&body_counts, eff_width, 0).1;
+            }
+            if n_anchor > 0 {
+                est_bits += best_signed_subexp_k(&anchor_counts, eff_width, 0).1;
+            }
+        }
+    }
+
+    est_bits
+}
+
 fn greedy_step_pass(
     undiff: &Option<(Vec<i64>, Vec<bool>, Vec<usize>)>,
     diff_layers: &[(Vec<i64>, Vec<bool>, Vec<usize>)],
@@ -3516,8 +4813,6 @@ fn greedy_step_pass(
     let axis_in_diff = chosen_so_far + rem_axis_idx;
     if !diff_layers.is_empty() {
         let mut gram = Ar2Gram::new();
-        let mut fv = Vec::new();
-        let mut fm = Vec::new();
         for (vals, valid, shape) in diff_layers {
             let axis_len = shape[axis_in_diff];
             if axis_len < 3 {
@@ -3529,19 +4824,7 @@ fn greedy_step_pass(
             if let Some(k0) = valid_true_suffix_start(valid) {
                 let mut o = k0 / block;
                 if k0 % block != 0 && o < outer {
-                    if fv.len() < axis_len {
-                        fv.resize(axis_len, 0);
-                        fm.resize(axis_len, false);
-                    }
-                    let base = o * block;
-                    for i in 0..inner {
-                        for t in 0..axis_len {
-                            let idx = base + t * inner + i;
-                            fv[t] = vals[idx];
-                            fm[t] = valid[idx];
-                        }
-                        gram.push_fiber(&fv[..axis_len], &fm[..axis_len], true);
-                    }
+                    gram.push_masked_block(vals, valid, o * block, axis_len, inner, true);
                     o += 1;
                 }
                 while o < outer {
@@ -3555,18 +4838,7 @@ fn greedy_step_pass(
                     if all_true(bvalid) {
                         gram.push_block_all_valid(vals, base, axis_len, inner, eff_width);
                     } else if !all_false(bvalid) {
-                        if fv.len() < axis_len {
-                            fv.resize(axis_len, 0);
-                            fm.resize(axis_len, false);
-                        }
-                        for i in 0..inner {
-                            for t in 0..axis_len {
-                                let idx = base + t * inner + i;
-                                fv[t] = vals[idx];
-                                fm[t] = valid[idx];
-                            }
-                            gram.push_fiber(&fv[..axis_len], &fm[..axis_len], true);
-                        }
+                        gram.push_masked_block(vals, valid, base, axis_len, inner, true);
                     }
                 }
             }
@@ -3690,15 +4962,27 @@ fn eval_plans_bytes_batch(
     totals
 }
 
-fn select_order_greedy_forward(
-    raw_samples: &[(Vec<u64>, Vec<usize>)],
+/// Produce the final 2–3 candidate `DimPlan`s from `GreedyForward` without running
+/// `eval_plans_bytes_batch`, scoring intermediate axes in-place without transposing rejected axes
+/// and skipping `states` materialization on the penultimate step (`remaining.len() == 3`).
+fn select_order_greedy_forward_candidates(
     mapped_samples: &[(Vec<i64>, Vec<bool>, Vec<usize>, u32)],
     ndim: usize,
-    dtype: Dtype,
-    config: &EncodeConfig,
-) -> DimPlan {
+) -> Vec<DimPlan> {
     if ndim <= 1 || mapped_samples.is_empty() {
-        return DimPlan::identity(ndim);
+        return vec![DimPlan::identity(ndim)];
+    }
+    if ndim == 2 {
+        return vec![
+            DimPlan {
+                perm: vec![0, 1],
+                groups: vec![1, 1],
+            },
+            DimPlan {
+                perm: vec![1, 0],
+                groups: vec![1, 1],
+            },
+        ];
     }
 
     let mut remaining: Vec<usize> = (0..ndim).collect();
@@ -3732,57 +5016,90 @@ fn select_order_greedy_forward(
                 perm: p2,
                 groups: vec![1; ndim],
             };
+            let mut cand_plans = vec![plan1, plan2];
             let corr_samples: Vec<(Vec<i64>, Vec<bool>, Vec<usize>)> = mapped_samples
                 .iter()
                 .map(|(v, m, s, _)| (v.clone(), m.clone(), s.clone()))
                 .collect();
             let corr_plan = select_order_greedy_corr(&corr_samples, ndim);
-            let has_distinct_corr = corr_plan.perm != plan1.perm && corr_plan.perm != plan2.perm;
-            let mut cand_plans = vec![plan1, plan2];
-            if has_distinct_corr {
+            if corr_plan.perm != cand_plans[0].perm && corr_plan.perm != cand_plans[1].perm {
                 cand_plans.push(corr_plan);
             }
-            let bytes = eval_plans_bytes_batch(&cand_plans, raw_samples, dtype, config);
-            let (greedy_idx, greedy_bytes) = if bytes[1] < bytes[0] {
-                (1usize, bytes[1])
-            } else {
-                (0usize, bytes[0])
-            };
-            if has_distinct_corr && bytes[2] < greedy_bytes {
-                return cand_plans.swap_remove(2);
-            }
-            return cand_plans.swap_remove(greedy_idx);
+            return cand_plans;
         }
 
         let mut best_ci = 0usize;
         let mut best_cost = u64::MAX;
-        let mut best_next_states = None;
-
         for ci in 0..remaining.len() {
             let mut total_cost = 0u64;
-            let mut trial_states = Vec::with_capacity(states.len());
             for (u, diffs, w) in &states {
-                let (nu, nd, cost) = greedy_step_pass(u, diffs, step, ci, *w);
+                let cost = greedy_step_score_only(u, diffs, step, ci, *w);
                 total_cost = total_cost.saturating_add(cost);
-                trial_states.push((nu, nd, *w));
             }
             if total_cost < best_cost {
                 best_cost = total_cost;
                 best_ci = ci;
-                best_next_states = Some(trial_states);
             }
         }
 
-        chosen.push(remaining.remove(best_ci));
-        if let Some(ns) = best_next_states {
-            states = ns;
+        // Only advance `states` when at least one more greedy scoring step follows (`remaining.len() > 3`)!
+        if remaining.len() > 3 {
+            let mut next_states = Vec::with_capacity(states.len());
+            for (u, diffs, w) in &states {
+                let (nu, nd, _) = greedy_step_pass(u, diffs, step, best_ci, *w);
+                next_states.push((nu, nd, *w));
+            }
+            states = next_states;
         }
+        chosen.push(remaining.remove(best_ci));
     }
 
-    DimPlan {
+    vec![DimPlan {
         perm: chosen,
         groups: vec![1; ndim],
+    }]
+}
+
+fn pick_best_plan_by_bytes(
+    cand_plans: Vec<DimPlan>,
+    raw_samples: &[(Vec<u64>, Vec<usize>)],
+    ndim: usize,
+    dtype: Dtype,
+    config: &EncodeConfig,
+) -> DimPlan {
+    if cand_plans.is_empty() {
+        return DimPlan::identity(ndim);
     }
+    if cand_plans.len() == 1 || raw_samples.is_empty() {
+        return cand_plans.into_iter().next().unwrap();
+    }
+    let bytes = eval_plans_bytes_batch(&cand_plans, raw_samples, dtype, config);
+    let mut best_idx = 0usize;
+    let mut best_bytes = usize::MAX;
+    for (pi, &b) in bytes.iter().enumerate() {
+        if b < best_bytes {
+            best_bytes = b;
+            best_idx = pi;
+        }
+    }
+    cand_plans
+        .into_iter()
+        .nth(best_idx)
+        .unwrap_or_else(|| DimPlan::identity(ndim))
+}
+
+fn select_order_greedy_forward(
+    raw_samples: &[(Vec<u64>, Vec<usize>)],
+    mapped_samples: &[(Vec<i64>, Vec<bool>, Vec<usize>, u32)],
+    ndim: usize,
+    dtype: Dtype,
+    config: &EncodeConfig,
+) -> DimPlan {
+    if ndim <= 1 || raw_samples.is_empty() {
+        return DimPlan::identity(ndim);
+    }
+    let cand_plans = select_order_greedy_forward_candidates(mapped_samples, ndim);
+    pick_best_plan_by_bytes(cand_plans, raw_samples, ndim, dtype, config)
 }
 
 fn select_order_exhaustive(
@@ -3813,16 +5130,7 @@ fn select_order_exhaustive(
     }
 
     let perms = DimPlan::all_permutations(ndim);
-    let bytes = eval_plans_bytes_batch(&perms, raw_samples, dtype, config);
-    let mut best_idx = 0usize;
-    let mut best_bits = usize::MAX;
-    for (pi, &total_bytes) in bytes.iter().enumerate() {
-        if total_bytes < best_bits {
-            best_bits = total_bytes;
-            best_idx = pi;
-        }
-    }
-    perms.into_iter().nth(best_idx).unwrap_or_else(|| DimPlan::identity(ndim))
+    pick_best_plan_by_bytes(perms, raw_samples, ndim, dtype, config)
 }
 
 /// Untrusted heuristic subchunk-shape proposer (clamped inside verified `encode_array_lossless`).
@@ -3873,25 +5181,32 @@ fn select_sample_tile_indices_spread(num_tiles: usize, max_samples: usize) -> Ve
     out
 }
 
-/// Untrusted heuristic axis-order proposer (validated inside verified `encode_array_lossless`).
-pub(crate) fn choose_order_plan_outside(
+/// Untrusted heuristic axis-order proposer returning either a resolved single `DimPlan`
+/// (`resolve_now == true`) or `(candidate_plans, sample_tile_indices)` (`resolve_now == false`)
+/// so verified `encode_array_lossless` can evaluate candidate plans via `encode_tile_lossless_at`
+/// and reuse the winning plan's encoded sample sub-chunks without encoding them a second time.
+pub(crate) fn choose_order_candidates_outside(
     data: &[u8],
     dtype: Dtype,
     shape: &[usize],
     sc_shape: &[usize],
     nodata: NodataValue,
     config: &EncodeConfig,
-) -> DimPlan {
+    resolve_now: bool,
+) -> (Vec<DimPlan>, Vec<usize>) {
     let ndim = shape.len();
+    if ndim <= 1 {
+        return (vec![DimPlan::identity(ndim)], Vec::new());
+    }
     let full_strides = compute_strides(shape);
     let Ok(grid) = SubchunkGrid::new(shape, sc_shape) else {
-        return DimPlan::identity(ndim);
+        return (vec![DimPlan::identity(ndim)], Vec::new());
     };
     let mut cfg = config.clone();
     cfg.nodata = nodata;
     cfg.tolerance = Tolerance::Lossless;
     match &cfg.order_strategy {
-        OrderStrategy::Fixed(p) => p.clone(),
+        OrderStrategy::Fixed(p) => (vec![p.clone()], Vec::new()),
         OrderStrategy::GreedyCorr => {
             let idxs = select_sample_tile_indices_spread(
                 grid.total_tiles(),
@@ -3913,14 +5228,57 @@ pub(crate) fn choose_order_plan_outside(
                     samples.push((vals, valid, clipped));
                 }
             }
-            select_order_greedy_corr(&samples, ndim)
+            (vec![select_order_greedy_corr(&samples, ndim)], Vec::new())
         }
         OrderStrategy::GreedyForward => {
             let idxs = select_sample_tile_indices_spread(
                 grid.total_tiles(),
                 cfg.order_sample_subchunks,
             );
-            let mut raw_samples = Vec::with_capacity(idxs.len());
+            if ndim == 2 {
+                // In 2D, `GreedyForward` immediately compares `(0, 1)` vs `(1, 0)` without reading
+                // `mapped_samples` — skip `map_subchunk_values` completely!
+                let cand_plans = vec![
+                    DimPlan {
+                        perm: vec![0, 1],
+                        groups: vec![1, 1],
+                    },
+                    DimPlan {
+                        perm: vec![1, 0],
+                        groups: vec![1, 1],
+                    },
+                ];
+                if !resolve_now {
+                    let mut valid_idxs = Vec::with_capacity(idxs.len());
+                    for idx in idxs {
+                        let (origin, clipped) = grid.tile_at(idx);
+                        let raw = extract_subchunk_raw(
+                            data, dtype, shape, &full_strides, &origin, &clipped,
+                        );
+                        if raw.iter().any(|&r| !cfg.nodata.is_nodata_raw(dtype, r)) {
+                            valid_idxs.push(idx);
+                        }
+                    }
+                    if valid_idxs.is_empty() {
+                        return (vec![DimPlan::identity(ndim)], Vec::new());
+                    }
+                    return (cand_plans, valid_idxs);
+                }
+                let mut raw_samples = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    let (origin, clipped) = grid.tile_at(idx);
+                    let raw =
+                        extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
+                    if raw.iter().any(|&r| !cfg.nodata.is_nodata_raw(dtype, r)) {
+                        raw_samples.push((raw, clipped));
+                    }
+                }
+                let best = pick_best_plan_by_bytes(cand_plans, &raw_samples, ndim, dtype, &cfg);
+                return (vec![best], Vec::new());
+            }
+
+            let mut valid_idxs = Vec::with_capacity(idxs.len());
+            let mut raw_samples = Vec::with_capacity(if resolve_now { idxs.len() } else { 0 });
             let mut mapped_samples = Vec::with_capacity(idxs.len());
             for idx in idxs {
                 let (origin, clipped) = grid.tile_at(idx);
@@ -3934,25 +5292,93 @@ pub(crate) fn choose_order_plan_outside(
                     Tolerance::Lossless,
                 );
                 if valid.iter().any(|&v| v) {
-                    raw_samples.push((raw, clipped.clone()));
+                    valid_idxs.push(idx);
+                    if resolve_now {
+                        raw_samples.push((raw, clipped.clone()));
+                    }
                     mapped_samples.push((vals, valid, clipped, eff_w));
                 }
             }
-            select_order_greedy_forward(&raw_samples, &mapped_samples, ndim, dtype, &cfg)
+            if valid_idxs.is_empty() {
+                return (vec![DimPlan::identity(ndim)], Vec::new());
+            }
+            let cand_plans = select_order_greedy_forward_candidates(&mapped_samples, ndim);
+            if !resolve_now {
+                (cand_plans, valid_idxs)
+            } else {
+                let best = pick_best_plan_by_bytes(cand_plans, &raw_samples, ndim, dtype, &cfg);
+                (vec![best], Vec::new())
+            }
         }
         OrderStrategy::Exhaustive => {
             let idxs = select_sample_tile_indices_spread(
                 grid.total_tiles(),
                 cfg.order_sample_subchunks,
             );
-            let mut samples = Vec::with_capacity(idxs.len());
-            for idx in idxs {
-                let (origin, clipped) = grid.tile_at(idx);
-                let raw = extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-                samples.push((raw, clipped));
+            if idxs.is_empty() {
+                return (vec![DimPlan::identity(ndim)], Vec::new());
             }
-            select_order_exhaustive(&samples, ndim, dtype, &cfg)
+            if ndim <= 6 {
+                let perms = DimPlan::all_permutations(ndim);
+                if !resolve_now {
+                    return (perms, idxs);
+                }
+                let mut samples = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    let (origin, clipped) = grid.tile_at(idx);
+                    let raw =
+                        extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
+                    samples.push((raw, clipped));
+                }
+                let best = pick_best_plan_by_bytes(perms, &samples, ndim, dtype, &cfg);
+                (vec![best], Vec::new())
+            } else {
+                let mut raw_samples = Vec::with_capacity(if resolve_now { idxs.len() } else { 0 });
+                let mut mapped = Vec::with_capacity(idxs.len());
+                for &idx in &idxs {
+                    let (origin, clipped) = grid.tile_at(idx);
+                    let raw =
+                        extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
+                    let (v, m, w, _, _, _, _) = map_subchunk_values(
+                        &raw,
+                        dtype,
+                        cfg.nodata,
+                        cfg.enable_decimal_float,
+                        cfg.enable_sign_mag_float,
+                        Tolerance::Lossless,
+                    );
+                    if resolve_now {
+                        raw_samples.push((raw, clipped.clone()));
+                    }
+                    mapped.push((v, m, clipped, w));
+                }
+                let cand_plans = select_order_greedy_forward_candidates(&mapped, ndim);
+                if !resolve_now {
+                    (cand_plans, idxs)
+                } else {
+                    let best = pick_best_plan_by_bytes(cand_plans, &raw_samples, ndim, dtype, &cfg);
+                    (vec![best], Vec::new())
+                }
+            }
         }
+    }
+}
+
+/// Untrusted heuristic axis-order proposer (validated inside verified `encode_array_lossless`).
+pub(crate) fn choose_order_plan_outside(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    sc_shape: &[usize],
+    nodata: NodataValue,
+    config: &EncodeConfig,
+) -> DimPlan {
+    let (mut plans, _) =
+        choose_order_candidates_outside(data, dtype, shape, sc_shape, nodata, config, true);
+    if plans.is_empty() {
+        DimPlan::identity(shape.len())
+    } else {
+        plans.swap_remove(0)
     }
 }
 

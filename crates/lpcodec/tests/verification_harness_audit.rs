@@ -1053,6 +1053,7 @@ fn tcb_and_verification_loophole_audit() {
         "audit_e2e_cf_physical_and_noise_sigma",
         "audit_corrupt_input_decoder_no_panic",
         "audit_e2e_partial_decode",
+        "audit_e2e_box_partial_decode",
     ] {
         let marker = format!("fn {sentinel}(");
         let idx = audit_src
@@ -1081,6 +1082,10 @@ fn tcb_and_verification_loophole_audit() {
                 "decode_one_subchunk",
                 "plan_partial_decode",
                 "gather_partial_decode",
+                "gather_partial_decode_with_threads",
+                "plan_box_partial_decode",
+                "gather_box_partial_decode",
+                "gather_box_partial_decode_with_threads",
             ] {
                 assert!(
                     contains_ident(body, dec_fn),
@@ -1095,6 +1100,7 @@ fn tcb_and_verification_loophole_audit() {
             let min_unwraps = if matches!(
                 sentinel,
                 "audit_e2e_partial_decode"
+                    | "audit_e2e_box_partial_decode"
                     | "audit_e2e_relative_max_error_and_db"
                     | "audit_e2e_cf_physical_and_noise_sigma"
             ) {

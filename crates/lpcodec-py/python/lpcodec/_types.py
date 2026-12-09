@@ -128,17 +128,21 @@ def lpcodec_dtype_to_numpy(name: str, *, little_endian: bool = False) -> np.dtyp
     return dt_opt
 
 
-def array_to_le_bytes(arr: np.ndarray[Any, Any]) -> tuple[bytes, str, tuple[int, ...]]:
-    """Return `(le_contiguous_bytes, lpcodec_dtype, shape)` for a NumPy array."""
+def array_to_le_bytes(
+    arr: np.ndarray[Any, Any],
+) -> tuple[memoryview, str, tuple[int, ...]]:
+    """Return `(le_contiguous_memoryview, lpcodec_dtype, shape)` for a NumPy array without `tobytes()`."""
     lp_dtype = numpy_dtype_to_lpcodec(arr.dtype)
     le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
     if arr.dtype != le_dt or not arr.flags.c_contiguous:
         arr = np.ascontiguousarray(arr, dtype=le_dt)
-    return arr.tobytes(), lp_dtype, tuple(int(s) for s in arr.shape)
+    # Use `reshape(-1).view(np.uint8).data` so 0D scalars and custom dtypes (`bfloat16`)
+    # always expose a contiguous `'B'` memoryview without allocating a Python `bytes` copy.
+    return arr.reshape(-1).view(np.uint8).data, lp_dtype, tuple(int(s) for s in arr.shape)
 
 
 def le_bytes_to_array(
-    raw_le: bytes,
+    raw_le: bytes | bytearray,
     lp_dtype: str,
     shape: tuple[int, ...],
     *,
@@ -150,7 +154,10 @@ def le_bytes_to_array(
     out_dt = target_dtype if target_dtype is not None else lpcodec_dtype_to_numpy(lp_dtype)
     if arr.dtype != out_dt:
         return arr.astype(out_dt, copy=True)
-    # Return a writable copy so callers (and Zarr buffers) can mutate safely if needed.
+    # `bytearray` from Rust is already exclusively owned and writable — avoid a redundant copy!
+    if isinstance(raw_le, bytearray):
+        return arr
+    # Return a writable copy for immutable `bytes` so callers (and Zarr buffers) can mutate safely.
     return arr.copy()
 
 

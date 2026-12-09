@@ -1388,7 +1388,6 @@ pub struct BitReader<'a> {
     byte_pos: usize,
     acc: u64,
     nacc: u32,
-    bits_read: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -1397,15 +1396,15 @@ impl<'a> BitReader<'a> {
     }
 
     pub closed spec fn pos(&self) -> nat {
-        self.bits_read as nat
+        (8 * (self.byte_pos as int) - (self.nacc as int)) as nat
     }
 
     pub closed spec fn wf(&self) -> bool {
         &&& self.nacc <= 63
         &&& self.byte_pos <= self.data@.len()
         &&& self.data@.len() * 8 <= usize::MAX
-        &&& self.bits_read as int + self.nacc as int == 8 * self.byte_pos as int
-        &&& self.acc as nat == wbits(bytes_bits(self.data@), self.bits_read as int, self.nacc as nat)
+        &&& (self.nacc as nat) <= 8 * (self.byte_pos as nat)
+        &&& self.acc as nat == wbits(bytes_bits(self.data@), self.pos() as int, self.nacc as nat)
     }
 
     pub fn new(data: &'a [u8]) -> (res: Self)
@@ -1421,7 +1420,6 @@ impl<'a> BitReader<'a> {
             byte_pos: 0,
             acc: 0,
             nacc: 0,
-            bits_read: 0,
         }
     }
 
@@ -1433,7 +1431,7 @@ impl<'a> BitReader<'a> {
             res as nat == self.pos(),
             self.pos() <= 8 * self.data_spec().len(),
     {
-        self.bits_read
+        self.byte_pos * 8 - self.nacc as usize
     }
 
     pub proof fn lemma_wf_pos_bound(&self)
@@ -1450,7 +1448,7 @@ impl<'a> BitReader<'a> {
         ensures
             res as nat == 8 * self.data_spec().len() - self.pos(),
     {
-        self.data.len() * 8 - self.bits_read
+        self.data.len() * 8 - self.bits_read()
     }
 
     #[cold]
@@ -1468,22 +1466,23 @@ impl<'a> BitReader<'a> {
             invariant
                 self.wf(),
                 self.data@ == old(self).data@,
-                self.bits_read == old(self).bits_read,
+                self.pos() == old(self).pos(),
             decreases self.data@.len() - self.byte_pos,
         {
             let b: u64 = self.data[self.byte_pos] as u64;
             let ghost cur_acc = self.acc;
             let ghost cur_nacc = self.nacc;
             let ghost cur_bp = self.byte_pos;
+            let ghost cur_pos = self.pos() as int;
             proof {
                 let bb = bytes_bits(self.data@);
                 lemma_bytes_bits(self.data@);
-                lemma_wbits_bound(bb, self.bits_read as int, cur_nacc as nat);
+                lemma_wbits_bound(bb, cur_pos, cur_nacc as nat);
                 lemma2_to64();
                 assert((b as nat) < pow2(8));
                 lemma_u64_or_shift(cur_acc, b, cur_nacc, 8);
-                lemma_wbits_split(bb, self.bits_read as int, cur_nacc as nat, 8);
-                assert(self.bits_read as int + cur_nacc as int == 8 * cur_bp as int);
+                lemma_wbits_split(bb, cur_pos, cur_nacc as nat, 8);
+                assert(cur_pos + cur_nacc as int == 8 * cur_bp as int);
                 assert(wbits(bb, 8 * cur_bp as int, 8) == b as nat);
             }
             self.acc |= b << self.nacc;
@@ -1527,6 +1526,7 @@ impl<'a> BitReader<'a> {
             let mask: u64 = (1u64 << nbits) - 1;
             let chunk: u64 = word & mask;
             let ghost cur_acc = self.acc;
+            let ghost cur_pos = self.pos() as int;
             proof {
                 let bb = bytes_bits(self.data@);
                 lemma_bytes_bits(self.data@);
@@ -1534,11 +1534,11 @@ impl<'a> BitReader<'a> {
                 lemma_u64_mask_mod(word, nbits);
                 lemma_wbits_divmod(bb, 8 * (p as int), nbits as nat, 64);
                 assert(chunk as nat == wbits(bb, 8 * (p as int), nbits as nat));
-                lemma_wbits_bound(bb, self.bits_read as int, cur_nacc as nat);
+                lemma_wbits_bound(bb, cur_pos, cur_nacc as nat);
                 lemma_wbits_bound(bb, 8 * (p as int), nbits as nat);
                 lemma_u64_or_shift(cur_acc, chunk, cur_nacc, nbits);
-                lemma_wbits_split(bb, self.bits_read as int, cur_nacc as nat, nbits as nat);
-                assert(self.bits_read as int + cur_nacc as int == 8 * (p as int));
+                lemma_wbits_split(bb, cur_pos, cur_nacc as nat, nbits as nat);
+                assert(cur_pos + cur_nacc as int == 8 * (p as int));
             }
             self.acc |= chunk << self.nacc;
             self.nacc += nbits;
@@ -1609,15 +1609,14 @@ impl<'a> BitReader<'a> {
         if n > 0 {
             let ghost cur_acc = self.acc;
             let ghost cur_nacc = self.nacc;
-            let ghost cur_br = self.bits_read;
+            let ghost cur_pos = self.pos() as int;
             proof {
                 let bb = bytes_bits(self.data@);
                 lemma_bytes_bits(self.data@);
-                lemma_shr_acc_wbits(cur_acc, bb, cur_br as int, n, cur_nacc);
+                lemma_shr_acc_wbits(cur_acc, bb, cur_pos, n, cur_nacc);
             }
             self.acc >>= n;
             self.nacc -= n;
-            self.bits_read += n as usize;
         }
     }
 
@@ -1655,17 +1654,16 @@ impl<'a> BitReader<'a> {
         let val: u64 = self.acc & mask;
         let ghost cur_acc = self.acc;
         let ghost cur_nacc = self.nacc;
-        let ghost cur_br = self.bits_read;
+        let ghost cur_pos = self.pos() as int;
         proof {
             let bb = bytes_bits(self.data@);
             lemma_bytes_bits(self.data@);
             lemma_u64_mask_mod(cur_acc, nbits);
             lemma_u64_shr_div(cur_acc, nbits);
-            lemma_wbits_divmod(bb, cur_br as int, nbits as nat, cur_nacc as nat);
+            lemma_wbits_divmod(bb, cur_pos, nbits as nat, cur_nacc as nat);
         }
         self.acc >>= nbits;
         self.nacc -= nbits;
-        self.bits_read += nbits as usize;
         Ok(val)
     }
 
@@ -1810,7 +1808,6 @@ impl<'a> BitReader<'a> {
                 }
                 self.acc >>= consume;
                 self.nacc -= consume;
-                self.bits_read += consume as usize;
                 return Ok(ones + run);
             }
             let step: u32 = if avail < rem_cap { avail } else { rem_cap };
@@ -1826,7 +1823,6 @@ impl<'a> BitReader<'a> {
             }
             self.acc >>= step;
             self.nacc -= step;
-            self.bits_read += step as usize;
             ones += step;
         }
         Ok(ones)
@@ -1865,7 +1861,6 @@ impl<'a> BitReader<'a> {
         self.byte_pos = end;
         self.acc = 0;
         self.nacc = 0;
-        self.bits_read = end * 8;
         Ok(&self.data[start..end])
     }
 
@@ -1888,13 +1883,14 @@ impl<'a> BitReader<'a> {
     {
         let ghost bb = bytes_bits(self.data@);
         proof { lemma_bytes_bits(self.data@); }
-        let rem_u: usize = self.bits_read % 8;
+        let br_val = self.bits_read();
+        let rem_u: usize = br_val % 8;
         if rem_u != 0 {
             let pad_u: usize = 8 - rem_u;
             let pad: u32 = pad_u as u32;
             proof {
-                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(self.bits_read as int, 8);
-                let br = self.bits_read as int;
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(br_val as int, 8);
+                let br = br_val as int;
                 let dlen = self.data@.len() as int;
                 let q = br / 8;
                 assert(br <= 8 * dlen);
@@ -1907,7 +1903,7 @@ impl<'a> BitReader<'a> {
                 return Err(LpcodecError::InvalidHeader("non-zero alignment padding bits"));
             }
         }
-        let off: usize = self.bits_read / 8;
+        let off: usize = self.bits_read() / 8;
         self.byte_pos = off;
         self.acc = 0;
         self.nacc = 0;

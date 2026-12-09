@@ -435,6 +435,218 @@ impl Ar2Gram {
         self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
     }
 
+    /// Batched unit-stride, register-resident 2-wide SIMD Gram accumulation across contiguous
+    /// `all_valid` trailing rows `o_start..o_end` (each of length `axis_len`, `inner == 1`).
+    /// Keeps all 10 Gram accumulators live in XMM registers across all rows instead of
+    /// paying per-row call frame and `merge_pair` overhead.
+    pub(crate) fn push_trailing_rows_all_valid(
+        &mut self,
+        vals: &[i64],
+        o_start: usize,
+        o_end: usize,
+        axis_len: usize,
+        width: u32,
+    ) {
+        if axis_len < 3 || o_start >= o_end {
+            return;
+        }
+        let mut g11 = [0.0f64; 2];
+        let mut g12 = [0.0f64; 2];
+        let mut g22 = [0.0f64; 2];
+        let mut b1 = [0.0f64; 2];
+        let mut b2 = [0.0f64; 2];
+        let mut rg11 = [0.0f64; 2];
+        let mut rg12 = [0.0f64; 2];
+        let mut rg22 = [0.0f64; 2];
+        let mut rb1 = [0.0f64; 2];
+        let mut rb2 = [0.0f64; 2];
+        let mut vec_cnt = 0u64;
+
+        macro_rules! acc2 {
+            ($x2:expr, $x1:expr, $y:expr) => {{
+                let x2: [f64; 2] = $x2;
+                let x1: [f64; 2] = $x1;
+                let y: [f64; 2] = $y;
+                let x1_sq = [x1[0] * x1[0], x1[1] * x1[1]];
+                let x2_sq = [x2[0] * x2[0], x2[1] * x2[1]];
+                let y_sq = [y[0] * y[0], y[1] * y[1]];
+                let x1x2 = [x1[0] * x2[0], x1[1] * x2[1]];
+                let x1y = [x1[0] * y[0], x1[1] * y[1]];
+                let x2y = [x2[0] * y[0], x2[1] * y[1]];
+                let den = [
+                    1.0 + x1_sq[0] + x2_sq[0] + y_sq[0],
+                    1.0 + x1_sq[1] + x2_sq[1] + y_sq[1],
+                ];
+                let w = [1.0 / den[0], 1.0 / den[1]];
+                for l in 0..2 {
+                    g11[l] += x1_sq[l];
+                    g12[l] += x1x2[l];
+                    g22[l] += x2_sq[l];
+                    b1[l] += x1y[l];
+                    b2[l] += x2y[l];
+                    rg11[l] += w[l] * x1_sq[l];
+                    rg12[l] += w[l] * x1x2[l];
+                    rg22[l] += w[l] * x2_sq[l];
+                    rb1[l] += w[l] * x1y[l];
+                    rb2[l] += w[l] * x2y[l];
+                }
+            }};
+        }
+
+        let n = axis_len - 2;
+        let pairs = n & !1;
+        let has_tail = pairs < n;
+        let mut o = o_start;
+        if width <= 32 {
+            while o + 2 <= o_end {
+                let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                let mut t = 0usize;
+                while t < n {
+                    acc2!(
+                        [(r0[t] as i32) as f64, (r1[t] as i32) as f64],
+                        [(r0[t + 1] as i32) as f64, (r1[t + 1] as i32) as f64],
+                        [(r0[t + 2] as i32) as f64, (r1[t + 2] as i32) as f64]
+                    );
+                    t += 1;
+                }
+                vec_cnt += (2 * n) as u64;
+                o += 2;
+            }
+            if o < o_end {
+                let slice = &vals[o * axis_len..(o + 1) * axis_len];
+                if pairs > 0 {
+                    let s2 = &slice[..pairs];
+                    let s1 = &slice[1..1 + pairs];
+                    let s0 = &slice[2..2 + pairs];
+                    for ((a2, a1), a0) in s2
+                        .chunks_exact(2)
+                        .zip(s1.chunks_exact(2))
+                        .zip(s0.chunks_exact(2))
+                    {
+                        acc2!(
+                            [(a2[0] as i32) as f64, (a2[1] as i32) as f64],
+                            [(a1[0] as i32) as f64, (a1[1] as i32) as f64],
+                            [(a0[0] as i32) as f64, (a0[1] as i32) as f64]
+                        );
+                    }
+                    vec_cnt += pairs as u64;
+                }
+                if has_tail {
+                    self.push(slice[pairs], slice[pairs + 1], slice[pairs + 2]);
+                }
+            }
+        } else {
+            while o + 2 <= o_end {
+                let r0 = &vals[o * axis_len..(o + 1) * axis_len];
+                let r1 = &vals[(o + 1) * axis_len..(o + 2) * axis_len];
+                let mut t = 0usize;
+                while t < n {
+                    acc2!(
+                        [r0[t] as f64, r1[t] as f64],
+                        [r0[t + 1] as f64, r1[t + 1] as f64],
+                        [r0[t + 2] as f64, r1[t + 2] as f64]
+                    );
+                    t += 1;
+                }
+                vec_cnt += (2 * n) as u64;
+                o += 2;
+            }
+            if o < o_end {
+                let slice = &vals[o * axis_len..(o + 1) * axis_len];
+                if pairs > 0 {
+                    let s2 = &slice[..pairs];
+                    let s1 = &slice[1..1 + pairs];
+                    let s0 = &slice[2..2 + pairs];
+                    for ((a2, a1), a0) in s2
+                        .chunks_exact(2)
+                        .zip(s1.chunks_exact(2))
+                        .zip(s0.chunks_exact(2))
+                    {
+                        acc2!(
+                            [a2[0] as f64, a2[1] as f64],
+                            [a1[0] as f64, a1[1] as f64],
+                            [a0[0] as f64, a0[1] as f64]
+                        );
+                    }
+                    vec_cnt += pairs as u64;
+                }
+                if has_tail {
+                    self.push(slice[pairs], slice[pairs + 1], slice[pairs + 2]);
+                }
+            }
+        }
+        self.merge_pair(g11, g12, g22, b1, b2, rg11, rg12, rg22, rb1, rb2, vec_cnt);
+    }
+
+    /// Accumulate a masked `axis_len x inner` block directly without copying into temporary fiber buffers.
+    pub(crate) fn push_masked_block(
+        &mut self,
+        vals: &[i64],
+        valid: &[bool],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+        interp_1gap: bool,
+    ) {
+        if axis_len < 3 || inner == 0 {
+            return;
+        }
+        if inner == 1 {
+            self.push_fiber(&vals[base..base + axis_len], &valid[base..base + axis_len], interp_1gap);
+            return;
+        }
+        if !interp_1gap {
+            let mut t = 2usize;
+            while t < axis_len {
+                let b2 = base + (t - 2) * inner;
+                let b1 = base + (t - 1) * inner;
+                let b0 = base + t * inner;
+                let mut i = 0usize;
+                while i < inner {
+                    if valid[b2 + i] && valid[b1 + i] && valid[b0 + i] {
+                        self.push(vals[b2 + i], vals[b1 + i], vals[b0 + i]);
+                    }
+                    i += 1;
+                }
+                t += 1;
+            }
+            return;
+        }
+        let mut i = 0usize;
+        while i < inner {
+            let mut idx = base + i;
+            let mut e2 = if valid[idx] { Some(vals[idx]) } else { None };
+            let idx1 = idx + inner;
+            let mut e1 = if valid[idx1] {
+                Some(vals[idx1])
+            } else if valid[idx] && valid[idx1 + inner] {
+                Some(((vals[idx] as i128 + vals[idx1 + inner] as i128) / 2) as i64)
+            } else {
+                None
+            };
+            idx = idx1 + inner;
+            let mut t = 2usize;
+            while t < axis_len {
+                let e0 = if valid[idx] {
+                    Some(vals[idx])
+                } else if t + 1 < axis_len && valid[idx - inner] && valid[idx + inner] {
+                    Some(((vals[idx - inner] as i128 + vals[idx + inner] as i128) / 2) as i64)
+                } else {
+                    None
+                };
+                if let (Some(a), Some(b), Some(c)) = (e2, e1, e0) {
+                    self.push(a, b, c);
+                }
+                e2 = e1;
+                e1 = e0;
+                idx += inner;
+                t += 1;
+            }
+            i += 1;
+        }
+    }
+
     /// Accumulate valid triples from a 1D fiber with validity mask.
     ///
     /// When `interp_1gap` is true and a single isolated invalid sample sits between two valid
@@ -452,20 +664,29 @@ impl Ar2Gram {
             }
             return;
         }
-        // Build lightweight local effective view filling only isolated 1-sample interior gaps.
-        let eff_val = |i: usize| -> Option<i64> {
-            if valid[i] {
-                Some(vals[i])
-            } else if i > 0 && i + 1 < n && valid[i - 1] && valid[i + 1] {
-                Some(((vals[i - 1] as i128 + vals[i + 1] as i128) / 2) as i64)
+        let mut e2 = if valid[0] { Some(vals[0]) } else { None };
+        let mut e1 = if valid[1] {
+            Some(vals[1])
+        } else if valid[0] && valid[2] {
+            Some(((vals[0] as i128 + vals[2] as i128) / 2) as i64)
+        } else {
+            None
+        };
+        let mut t = 2usize;
+        while t < n {
+            let e0 = if valid[t] {
+                Some(vals[t])
+            } else if t + 1 < n && valid[t - 1] && valid[t + 1] {
+                Some(((vals[t - 1] as i128 + vals[t + 1] as i128) / 2) as i64)
             } else {
                 None
-            }
-        };
-        for t in 2..n {
-            if let (Some(a), Some(b), Some(c)) = (eff_val(t - 2), eff_val(t - 1), eff_val(t)) {
+            };
+            if let (Some(a), Some(b), Some(c)) = (e2, e1, e0) {
                 self.push(a, b, c);
             }
+            e2 = e1;
+            e1 = e0;
+            t += 1;
         }
     }
 
@@ -515,6 +736,75 @@ impl Ar2Gram {
                 }
                 prev_v = Some((i, vals[i]));
             }
+        }
+    }
+
+    /// Accumulate first-order wrapping deltas directly from a masked `axis_len x inner` block
+    /// without allocating or copying into temporary per-fiber `Vec`s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_delta_masked_block(
+        &mut self,
+        vals: &[i64],
+        valid: &[bool],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+        width: u32,
+        interp_1gap: bool,
+    ) {
+        if axis_len < 4 || inner == 0 {
+            return;
+        }
+        if inner == 1 {
+            self.push_delta_fiber(
+                &vals[base..base + axis_len],
+                &valid[base..base + axis_len],
+                width,
+                interp_1gap,
+            );
+            return;
+        }
+        let mut col = 0usize;
+        while col < inner {
+            let mut prev_d2: Option<i64> = None;
+            let mut prev_d1: Option<i64> = None;
+            let mut prev_v: Option<(usize, i64)> = None;
+            let mut idx = base + col;
+            let mut t = 0usize;
+            while t < axis_len {
+                if valid[idx] {
+                    let v = vals[idx];
+                    if let Some((pt, pv)) = prev_v {
+                        if t == pt + 1 {
+                            let d = crate::subexp::wrap_sub(v, pv, width);
+                            if let (Some(d2), Some(d1)) = (prev_d2, prev_d1) {
+                                self.push(d2, d1, d);
+                            }
+                            prev_d2 = prev_d1;
+                            prev_d1 = Some(d);
+                        } else if interp_1gap && t == pt + 2 {
+                            let half = crate::subexp::wrap_sub(v, pv, width) / 2;
+                            if let (Some(d2), Some(d1)) = (prev_d2, prev_d1) {
+                                self.push(d2, d1, half);
+                            }
+                            prev_d2 = prev_d1;
+                            prev_d1 = Some(half);
+                            if let (Some(d2), Some(d1)) = (prev_d2, prev_d1) {
+                                self.push(d2, d1, half);
+                            }
+                            prev_d2 = prev_d1;
+                            prev_d1 = Some(half);
+                        } else {
+                            prev_d2 = None;
+                            prev_d1 = None;
+                        }
+                    }
+                    prev_v = Some((t, v));
+                }
+                idx += inner;
+                t += 1;
+            }
+            col += 1;
         }
     }
 

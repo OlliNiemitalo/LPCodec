@@ -11,10 +11,15 @@ verus! {
 
 /// Minimum total element count before automatic parallelism (`num_threads == 0`) spawns OS threads.
 /// Explicit `num_threads >= 2` always honors the caller's thread count when multiple work items exist.
-const MIN_AUTO_PAR_ELEMS: usize = 8_192;
+const MIN_AUTO_PAR_ELEMS: usize = 49_152;
 
-/// Resolve `num_threads` (`0` => `std::thread::available_parallelism()` when `num_elems >= 8192`,
-/// `1` on smaller chunks to avoid OS thread-spawn overhead; explicit `> 0` honored as-is).
+/// Target elements per worker thread for automatic parallelism (`num_threads == 0`) so small chunks
+/// do not pay full-machine OS thread-spawn overhead while medium chunks saturate available cores.
+const AUTO_ELEMS_PER_THREAD: usize = 16_384;
+
+/// Resolve `num_threads` (`0` => scaled `std::thread::available_parallelism()` when
+/// `num_elems >= MIN_AUTO_PAR_ELEMS`, `1` on smaller chunks to avoid OS thread-spawn overhead;
+/// explicit `> 0` honored as-is).
 /// Postcondition-free hint: Verus soundness holds for any returned `usize`.
 #[cfg_attr(verus_only, verifier::external_body)]
 pub(crate) fn effective_threads(num_threads: usize, num_elems: usize) -> usize {
@@ -23,9 +28,11 @@ pub(crate) fn effective_threads(num_threads: usize, num_elems: usize) -> usize {
     } else if num_elems < MIN_AUTO_PAR_ELEMS {
         1
     } else {
-        std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
+            .unwrap_or(1);
+        let want = (num_elems / AUTO_ELEMS_PER_THREAD).max(1);
+        avail.min(want)
     }
 }
 

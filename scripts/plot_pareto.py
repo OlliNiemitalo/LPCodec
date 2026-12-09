@@ -65,10 +65,10 @@ def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
         ("pco0", "Pcodec-0", "#f59e0b", "D", 70, (-62, 6), (-64, 6)),
         ("pco8", "Pcodec-8", "#d97706", "D", 90, (9, -12), (-64, 9)),
         ("ladder_0_min", "LPCodec1 Min (1T)", "#9ca3af", "o", 60, (8, -11), (8, -10)),
-        ("effort_fast", "LPCodec1 Fast (1T)", "#34d399", "o", 75, (8, -12), (9, -13)),
+        ("effort_fast", "LPCodec1 Fast (1T)", "#34d399", "o", 75, (8, -12), (-94, -12)),
         ("ladder_7_signmag", "LPCodec1 Default (1T)", "#059669", "*", 175, (-56, 12), (-62, 12)),
-        ("effort_fast_mt", "LPCodec1 Fast (MT)", "#14b8a6", "P", 95, (9, -12), (9, -12)),
-        ("default_mt", "LPCodec1 Default (MT)", "#047857", "*", 210, (-48, 13), (-44, 13)),
+        ("effort_fast_mt", "LPCodec1 Fast (MT)", "#14b8a6", "P", 95, (9, -12), (-94, -13)),
+        ("default_mt", "LPCodec1 Default (MT)", "#047857", "*", 210, (-48, 13), (-36, 13)),
     ]
 
     panels = [
@@ -198,14 +198,14 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
             "ladder_3_sparse": (8, -6),
             "ladder_4_corrsc": (-66, -4),
             "ladder_5_slicek": (-58, 7),
-            "ladder_6_rice": (9, -12),
-            "ladder_7_signmag": (-38, 18),
-            "sc_4096": (12, -13),
-            "sc_8192": (12, 10),
-            "sc_32768": (-97, -16),
-            "sc_65536": (-76, -6),
-            "effort_fast": (12, -2),
-            "effort_best": (-72, 7),
+            "ladder_6_rice": (10, -10),
+            "ladder_7_signmag": (-52, 22),
+            "sc_4096": (16, -13),
+            "sc_8192": (16, 13),
+            "sc_32768": (-84, -19),
+            "sc_65536": (-82, -5),
+            "effort_fast": (24, 0),
+            "effort_best": (-82, 10),
             "alt_q8": (8, -11),
             "alt_freerun_kalman": (8, 3),
             "alt_kalman_ma1": (8, 8),
@@ -218,12 +218,12 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
             "ladder_4_corrsc": (8, -4),
             "ladder_5_slicek": (-58, 4),
             "ladder_6_rice": (10, -10),
-            "ladder_7_signmag": (-62, 25),
-            "sc_4096": (6, 16),
-            "sc_8192": (10, 6),
-            "sc_32768": (-24, 14),
+            "ladder_7_signmag": (-68, 26),
+            "sc_4096": (-18, 16),
+            "sc_8192": (8, 13),
+            "sc_32768": (-34, 11),
             "sc_65536": (-38, 10),
-            "effort_fast": (10, -8),
+            "effort_fast": (10, 4),
             "effort_best": (8, 9),
             "alt_q8": (-68, -15),
             "alt_freerun_kalman": (-88, 6),
@@ -236,14 +236,14 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
             "ladder_3_sparse": (8, -6),
             "ladder_4_corrsc": (-68, -6),
             "ladder_5_slicek": (-58, 8),
-            "ladder_6_rice": (10, -20),
-            "ladder_7_signmag": (-38, 28),
-            "sc_4096": (12, 16),
-            "sc_8192": (24, -10),
-            "sc_32768": (-96, 1),
-            "sc_65536": (-30, -24),
-            "effort_fast": (12, 1),
-            "effort_best": (-78, 14),
+            "ladder_6_rice": (10, -18),
+            "ladder_7_signmag": (-56, 25),
+            "sc_4096": (14, 15),
+            "sc_8192": (18, 2),
+            "sc_32768": (-82, -4),
+            "sc_65536": (-22, -23),
+            "effort_fast": (22, -11),
+            "effort_best": (-82, 11),
             "alt_q8": (8, -11),
             "alt_freerun_kalman": (8, 3),
             "alt_kalman_ma1": (8, 8),
@@ -346,9 +346,10 @@ def plot_feature_ablations(pts: dict[str, dict[str, Any]]) -> Path:
         ax.set_xlabel(xlabel, fontsize=9.5)
         ax.set_ylabel(ylabel, fontsize=9.5)
         ymin, ymax = ax.get_ylim()
-        ax.set_ylim(ymin - 0.04 * (ymax - ymin), ymax + 0.14 * (ymax - ymin))
+        ax.set_ylim(ymin - 0.04 * (ymax - ymin), ymax + 0.15 * (ymax - ymin))
         xmin, xmax = ax.get_xlim()
-        ax.set_xlim(xmin - 0.05 * (xmax - xmin), xmax + 0.14 * (xmax - xmin))
+        right_pad = 0.22 if okey.startswith("dec_") else 0.14
+        ax.set_xlim(xmin - 0.05 * (xmax - xmin), xmax + right_pad * (xmax - xmin))
         ax.legend(loc="lower left", fontsize=7.9, frameon=True, framealpha=0.90)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])

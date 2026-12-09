@@ -2,7 +2,7 @@ use crate::bitstream::{BitReader, BitWriter};
 #[cfg(verus_only)]
 use crate::bitstream::{
     bits_of, bytes_bits, is_bits, lemma_bits_of, lemma_bytes_bits, lemma_pow2_eq_u64_shift,
-    lemma_wbits_bits_of, lemma_wbits_bound, wbits,
+    lemma_wbits_bit_at, lemma_wbits_bits_of, lemma_wbits_bound, wbits,
 };
 use crate::error::LpcodecError;
 use crate::subexp::{
@@ -689,27 +689,15 @@ fn choose_mask_strategy_hint(valid: &[bool], shape: &[usize]) -> (u8, u32, usize
     }
     let raw_cost = 2 + n as u64;
 
-    let direct_runs = collect_runs(valid);
-    let (direct_k, direct_rlc_body) = rlc_bit_cost(&direct_runs);
+    let (direct_k, direct_rlc_body) = rlc_bit_cost_direct(valid);
     let direct_cost = 2 + direct_rlc_body;
 
     let strides = candidate_xor_strides(shape);
     let mut best_xor: Option<(usize, u32, u64)> = None;
-    let mut xored = vec![false; n];
     let mut idx = 0usize;
     while idx < strides.len() {
         let stride = strides[idx];
-        let mut i = 0usize;
-        while i < n {
-            xored[i] = if i < stride {
-                valid[i]
-            } else {
-                valid[i] ^ valid[i - stride]
-            };
-            i += 1;
-        }
-        let runs = collect_runs(&xored);
-        let (k, body) = rlc_bit_cost(&runs);
+        let (k, body) = rlc_bit_cost_xor(valid, stride);
         let total = 2 + 3 + body;
         if best_xor.as_ref().is_none_or(|b| total < b.2) {
             best_xor = Some((idx, k, total));
@@ -726,6 +714,79 @@ fn choose_mask_strategy_hint(valid: &[bool], shape: &[usize]) -> (u8, u32, usize
         (2, k, sidx)
     } else {
         (0, 0, 0)
+    }
+}
+
+proof fn lemma_bits_of_at_u64(v: u64, n: u32, k: u32)
+    requires
+        1 <= n <= 56,
+        k < n,
+    ensures
+        bits_of(v as nat, n as nat)[k as int] == (((v >> k) & 1u64) as nat),
+{
+    lemma_bits_of(v as nat, n as nat);
+    let bs = bits_of(v as nat, n as nat);
+    lemma_wbits_bit_at(bs, 0, n as nat, k);
+    assert((1u64 << n) >= 2u64) by (bit_vector) requires 1 <= n <= 56;
+    let m: u64 = ((1u64 << n) - 1) as u64;
+    lemma_pow2_eq_u64_shift(n);
+    vstd::arithmetic::power2::lemma_pow2_pos(n as nat);
+    vstd::bits::lemma_u64_low_bits_mask_is_mod(v, n as nat);
+    assert(vstd::bits::low_bits_mask(n as nat) == (vstd::arithmetic::power2::pow2(n as nat) - 1) as nat);
+    assert(vstd::bits::low_bits_mask(n as nat) == m as nat);
+    assert(wbits(bs, 0, n as nat) == (v as nat) % vstd::arithmetic::power2::pow2(n as nat));
+    assert((v as nat) % vstd::arithmetic::power2::pow2(n as nat) == (v & m) as nat);
+    assert(wbits(bs, 0, n as nat) as u64 == (v & m));
+    assert((((v & m) >> k) & 1u64) == ((v >> k) & 1u64)) by (bit_vector)
+        requires 1 <= n <= 56, k < n, m == ((1u64 << n) - 1) as u64;
+}
+
+proof fn lemma_decode_raw_bits_chunk(
+    bb: Seq<nat>,
+    p: int,
+    rem: nat,
+    chunk: Seq<bool>,
+)
+    requires
+        0 <= p,
+        chunk.len() <= rem,
+        p + chunk.len() <= bb.len(),
+        forall|b: int| 0 <= b < chunk.len() ==> chunk[b] == (bb[p + b] != 0),
+    ensures
+        decode_raw_bits_spec(bb, p, rem) == match decode_raw_bits_spec(bb, p + chunk.len(), (rem - chunk.len()) as nat) {
+            Some((rest, end)) => Some((chunk + rest, end)),
+            None => None,
+        },
+    decreases chunk.len(),
+{
+    if chunk.len() == 0 {
+        match decode_raw_bits_spec(bb, p, rem) {
+            Some((rest, _end)) => { assert(chunk + rest =~= rest); }
+            None => {}
+        }
+    } else {
+        let tail = chunk.subrange(1, chunk.len() as int);
+        lemma_decode_raw_bits_chunk(bb, p + 1, (rem - 1) as nat, tail);
+        match decode_raw_bits_spec(bb, p + chunk.len(), (rem - chunk.len()) as nat) {
+            Some((rest, _end)) => {
+                assert(seq![chunk[0]] + (tail + rest) =~= chunk + rest);
+            }
+            None => {}
+        }
+    }
+}
+
+proof fn lemma_decode_raw_bits_short_none(bb: Seq<nat>, p: int, rem: nat)
+    requires
+        0 <= p,
+        rem > 0,
+        p + rem > bb.len(),
+    ensures
+        decode_raw_bits_spec(bb, p, rem).is_none(),
+    decreases rem,
+{
+    if p < bb.len() {
+        lemma_decode_raw_bits_short_none(bb, p + 1, (rem - 1) as nat);
     }
 }
 
@@ -766,8 +827,65 @@ fn encode_mask_raw(writer: &mut BitWriter, valid: &[bool], _shape: &[usize])
                 writer.bits()[w_after_mode.len() as int + j] == (if valid@[j] { 1nat } else { 0nat }),
         decreases n - i,
     {
-        writer.write_bit(valid[i]);
-        i += 1;
+        let rem = n - i;
+        let chunk_u: usize = if rem >= 56 { 56 } else { rem };
+        let chunk: u32 = chunk_u as u32;
+        let mut word: u64 = 0;
+        proof {
+            assert forall|k: u32| k < 64 implies ((word >> k) & 1u64) == 0u64 by {
+                assert(((0u64 >> k) & 1u64) == 0u64) by (bit_vector) requires k < 64u32;
+            };
+        }
+        let mut b: u32 = 0;
+        while b < chunk
+            invariant
+                0 <= b <= chunk,
+                1 <= chunk <= 56,
+                chunk as usize == chunk_u,
+                i + chunk_u <= n,
+                n == valid@.len(),
+                forall|k: u32| k < b ==> ((word >> k) & 1u64) == (if valid@[(i as int) + (k as int)] { 1u64 } else { 0u64 }),
+                forall|k: u32| b <= k < 64 ==> ((word >> k) & 1u64) == 0u64,
+            decreases chunk - b,
+        {
+            let ghost prev_word = word;
+            let bit_val: u64 = if valid[i + (b as usize)] { 1u64 } else { 0u64 };
+            word = word | (bit_val << b);
+            proof {
+                assert forall|k: u32| k < b + 1 implies ((word >> k) & 1u64) == (if valid@[(i as int) + (k as int)] { 1u64 } else { 0u64 }) by {
+                    if k < b {
+                        assert((((prev_word | (bit_val << b)) >> k) & 1u64) == ((prev_word >> k) & 1u64)) by (bit_vector)
+                            requires k < b, b < 56u32, bit_val <= 1u64;
+                    } else {
+                        assert((((prev_word | (bit_val << b)) >> b) & 1u64) == bit_val) by (bit_vector)
+                            requires b < 56u32, bit_val <= 1u64, ((prev_word >> b) & 1u64) == 0u64;
+                    }
+                };
+                assert forall|k: u32| b + 1 <= k < 64 implies ((word >> k) & 1u64) == 0u64 by {
+                    assert((((prev_word | (bit_val << b)) >> k) & 1u64) == ((prev_word >> k) & 1u64)) by (bit_vector)
+                        requires b < k, k < 64u32, bit_val <= 1u64;
+                };
+            }
+            b += 1;
+        }
+        let ghost pre_w = writer.bits();
+        writer.write_bits(word, chunk);
+        proof {
+            lemma_bits_of(word as nat, chunk as nat);
+            assert(writer.bits().subrange(0, w_after_mode.len() as int) =~= w_after_mode);
+            assert forall|j: int| 0 <= j < (i + chunk_u) as int implies
+                writer.bits()[w_after_mode.len() as int + j] == (if valid@[j] { 1nat } else { 0nat })
+            by {
+                if j < i as int {
+                    assert(writer.bits()[w_after_mode.len() as int + j] == pre_w[w_after_mode.len() as int + j]);
+                } else {
+                    let k: u32 = (j - (i as int)) as u32;
+                    lemma_bits_of_at_u64(word, chunk, k);
+                    assert(writer.bits()[w_after_mode.len() as int + j] == bits_of(word as nat, chunk as nat)[k as int]);
+                }
+            };
+        }
+        i += chunk_u;
     }
     let ghost cw = writer.bits().subrange(w0.len() as int, writer.bits().len() as int);
     proof {
@@ -1050,6 +1168,7 @@ pub fn decode_mask(
                     reader.data_spec() == old(reader).data_spec(),
                     bb == bytes_bits(reader.data_spec()),
                     bb.len() == 8 * reader.data_spec().len(),
+                    is_bits(bb),
                     p0 == old(reader).pos() as int,
                     out@.len() == i,
                     reader.pos() as int == p0 + 2 + i,
@@ -1059,27 +1178,63 @@ pub fn decode_mask(
                     },
                 decreases n - i,
             {
-                let b = match reader.read_bit() {
+                let rem = n - i;
+                let chunk_u: usize = if rem >= 56 { 56 } else { rem };
+                let chunk: u32 = chunk_u as u32;
+                let ghost pos_before: int = p0 + 2 + (i as int);
+                let word = match reader.read_bits(chunk) {
                     Ok(v) => v,
                     Err(e) => {
                         proof {
-                            assert(p0 + 2 + i >= bb.len());
-                            assert(decode_raw_bits_spec(bb, p0 + 2 + i, (n - i) as nat).is_none());
+                            assert(pos_before + (chunk as int) > bb.len());
+                            assert(pos_before + ((n - i) as int) > bb.len());
+                            lemma_decode_raw_bits_short_none(bb, pos_before, (n - i) as nat);
                         }
                         return Err(e);
                     }
                 };
+                let ghost pre_out = out@;
+                let mut b: u32 = 0;
+                while b < chunk
+                    invariant
+                        0 <= b <= chunk,
+                        1 <= chunk <= 56,
+                        chunk as usize == chunk_u,
+                        i + chunk_u <= n,
+                        0 <= pos_before,
+                        pos_before == p0 + 2 + (i as int),
+                        pos_before + (chunk as int) <= bb.len(),
+                        is_bits(bb),
+                        word as nat == wbits(bb, pos_before, chunk as nat),
+                        out@.len() == i + (b as usize),
+                        out@.subrange(0, i as int) =~= pre_out,
+                        forall|k: int| #![trigger out@[i as int + k]] 0 <= k < b as int ==>
+                            out@[i as int + k] == (bb[pos_before + k] != 0),
+                    decreases chunk - b,
+                {
+                    let bit = ((word >> b) & 1u64) != 0;
+                    proof {
+                        lemma_wbits_bit_at(bb, pos_before, chunk as nat, b);
+                        assert((((word >> b) & 1u64) as nat) == bb[pos_before + (b as int)]);
+                    }
+                    out.push(bit);
+                    b += 1;
+                }
                 proof {
-                    let next_opt = decode_raw_bits_spec(bb, p0 + 2 + i + 1, (n - i - 1) as nat);
-                    match next_opt {
-                        Some((rest, end)) => {
-                            assert(out@.push(b) + rest =~= out@ + (seq![b] + rest));
+                    let ch = out@.subrange(i as int, (i + chunk_u) as int);
+                    assert(out@ =~= pre_out + ch);
+                    assert forall|k: int| 0 <= k < ch.len() implies ch[k] == (bb[pos_before + k] != 0) by {
+                        assert(ch[k] == out@[i as int + k]);
+                    };
+                    lemma_decode_raw_bits_chunk(bb, pos_before, (n - i) as nat, ch);
+                    match decode_raw_bits_spec(bb, pos_before + (chunk_u as int), (n - i - chunk_u) as nat) {
+                        Some((rest, _end)) => {
+                            assert(pre_out + (ch + rest) =~= (pre_out + ch) + rest);
                         }
                         None => {}
                     }
                 }
-                out.push(b);
-                i += 1;
+                i += chunk_u;
             }
             proof {
                 assert(out@ + Seq::empty() =~= out@);
@@ -1131,14 +1286,90 @@ pub fn decode_mask(
 
 } // verus!
 
-fn rlc_bit_cost(runs: &[u32]) -> (u32, u64) {
+/// Zero-allocation exact bit-length estimate matching `encode_mask(valid, shape)`.
+pub(crate) fn estimate_mask_bits(valid: &[bool], shape: &[usize]) -> u64 {
+    let n = valid.len();
+    if n == 0 || n > u32::MAX as usize {
+        return 2 + n as u64;
+    }
+    let raw_cost = 2 + n as u64;
+    let (_, direct_rlc_body) = rlc_bit_cost_direct(valid);
+    let mut best = raw_cost.min(2 + direct_rlc_body);
+    let strides = candidate_xor_strides(shape);
+    let mut idx = 0usize;
+    while idx < strides.len() {
+        let (_, body) = rlc_bit_cost_xor(valid, strides[idx]);
+        let total = 2 + 3 + body;
+        if total < best {
+            best = total;
+        }
+        idx += 1;
+    }
+    best
+}
+
+fn rlc_bit_cost_direct(bits: &[bool]) -> (u32, u64) {
+    let n = bits.len();
+    if n == 0 {
+        return (0, 1 + 5);
+    }
     let mut counts = [0u64; (RUN_WIDTH + 1) as usize];
-    let mut i = 0usize;
-    while i < runs.len() {
-        let d = unsigned_bit_depth((runs[i] - 1) as u64).min(RUN_WIDTH) as usize;
-        counts[d] += 1;
+    let mut cur = bits[0];
+    let mut run = 1u32;
+    let mut i = 1usize;
+    while i < n {
+        if bits[i] == cur {
+            run += 1;
+        } else {
+            let d = unsigned_bit_depth((run - 1) as u64).min(RUN_WIDTH) as usize;
+            counts[d] += 1;
+            cur = bits[i];
+            run = 1;
+        }
         i += 1;
     }
+    let d = unsigned_bit_depth((run - 1) as u64).min(RUN_WIDTH) as usize;
+    counts[d] += 1;
+    let (k, body_bits) = best_unsigned_subexp_k(&counts, RUN_WIDTH, 0);
+    (k, 1 + 5 + body_bits)
+}
+
+fn rlc_bit_cost_xor(bits: &[bool], stride: usize) -> (u32, u64) {
+    let n = bits.len();
+    if n == 0 {
+        return (0, 1 + 5);
+    }
+    let mut counts = [0u64; (RUN_WIDTH + 1) as usize];
+    let mut cur = bits[0];
+    let mut run = 1u32;
+    let split = stride.min(n);
+    let mut i = 1usize;
+    while i < split {
+        let b = bits[i];
+        if b == cur {
+            run += 1;
+        } else {
+            let d = unsigned_bit_depth((run - 1) as u64).min(RUN_WIDTH) as usize;
+            counts[d] += 1;
+            cur = b;
+            run = 1;
+        }
+        i += 1;
+    }
+    while i < n {
+        let b = bits[i] ^ bits[i - stride];
+        if b == cur {
+            run += 1;
+        } else {
+            let d = unsigned_bit_depth((run - 1) as u64).min(RUN_WIDTH) as usize;
+            counts[d] += 1;
+            cur = b;
+            run = 1;
+        }
+        i += 1;
+    }
+    let d = unsigned_bit_depth((run - 1) as u64).min(RUN_WIDTH) as usize;
+    counts[d] += 1;
     let (k, body_bits) = best_unsigned_subexp_k(&counts, RUN_WIDTH, 0);
     (k, 1 + 5 + body_bits)
 }

@@ -2,7 +2,7 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, and native Zarr v3 & Python/`numcodecs` integration.
 
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,338 verified, 0 errors`). While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) alongside release packaging and the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`). While the verified core has already undergone substantial throughput and SIMD optimization, further performance work remains active under our [Iterative Optimization Protocol](#iterative-optimization-protocol) alongside release packaging and the final held-out benchmark report (see [Remaining TODOs](#remaining-todos)).
 
 ---
 
@@ -34,14 +34,15 @@
 
   | Development suite | Effort | 1 Thread (MB/s) | Auto Threads (MB/s) | Encoded bytes |
   | :--- | :--- | ---: | ---: | ---: |
-  | 36 scalar arrays (`200.6 MB`) | Fast | 38.4 / 170.5 | 256.9 / 636.0 | 95,579,362 |
-  | 36 scalar arrays (`200.6 MB`) | **Default** | **33.9 / 169.6** | **199.9 / 639.1** | **95,463,064** |
-  | 36 scalar arrays (`200.6 MB`) | Best | 16.9 / 169.8 | 125.9 / 630.0 | 95,388,688 |
-  | 4 complex arrays (`36.8 MiB`) | Fast | 46.8 / 207.7 | 274.5 / 611.9 | 28,920,266 |
-  | 4 complex arrays (`36.8 MiB`) | **Default** | **42.2 / 213.7** | **237.9 / 626.5** | **28,903,557** |
-  | 4 complex arrays (`36.8 MiB`) | Best | 14.5 / 233.7 | 111.1 / 631.7 | 28,938,462 |
+  | 36 scalar arrays (`200.6 MB`) | Fast | 43.8 / 181.2 | 274.4 / 952.0 | 95,579,362 |
+  | 36 scalar arrays (`200.6 MB`) | **Default** | **40.2 / 179.3** | **225.7 / 1004.9** | **95,463,064** |
+  | 36 scalar arrays (`200.6 MB`) | Best | 19.3 / 174.5 | 139.8 / 1035.5 | 95,388,688 |
+  | 4 complex arrays (`36.8 MiB`) | Fast | 54.1 / 237.7 | 296.7 / 957.5 | 28,920,266 |
+  | 4 complex arrays (`36.8 MiB`) | **Default** | **49.5 / 237.3** | **264.2 / 882.9** | **28,903,557** |
+  | 4 complex arrays (`36.8 MiB`) | Best | 16.8 / 267.7 | 128.4 / 991.0 | 28,938,462 |
 
-  - **Host & toolchain:** Intel Core Ultra 5 125H (14 cores / 18 logical CPUs; AVX2, FMA, BMI1/BMI2, AVX-VNNI, F16C; 448 KiB L1d / 14 MiB L2 / 18 MiB L3), 61 GiB RAM, Ubuntu 26.04.1 LTS (Linux `7.0.0-43-generic` `x86_64`), `rustc 1.96.0-nightly` (`--mode pareto` for scalar efforts and `--mode complex` for complex efforts; standalone `--mode prod` Default measures `33.7 / 169.8` 1T and `189.9 / 637.3` Auto). All 40 arrays produce byte-identical streams across `num_threads = 1, 2, 0`.
+  - **Host & toolchain:** Intel Core Ultra 5 125H (14 cores / 18 logical CPUs; AVX2, FMA, BMI1/BMI2, AVX-VNNI, F16C; 448 KiB L1d / 14 MiB L2 / 18 MiB L3), 61 GiB RAM, Ubuntu 26.04.1 LTS (Linux `7.0.0-43-generic` `x86_64`), `rustc 1.96.0-nightly` (`--mode pareto` for scalar efforts and `--mode complex` for complex efforts; standalone `--mode prod` Default measures `40.3 / 181.0` 1T and `215.1 / 947.3` Auto). All 40 arrays produce byte-identical streams across `num_threads = 1, 2, 0`.
+  - **Automatic thread grain sizing & partial-decode budgeting:** Setting `num_threads = 0` (`Auto`) scales up to `available_parallelism` with a `16,384`-element per-thread grain (`AUTO_ELEMS_PER_THREAD = 16_384`) and keeps chunks below `49,152` elements (`MIN_AUTO_PAR_ELEMS = 49_152`, ~3 tiles) single-threaded to avoid thread-spawn overhead. Partial decoding (`gather_partial_decode_with_threads` and `gather_box_partial_decode_with_threads`) accepts an explicit `num_threads` cap and computes auto-parallelism from exact clipped-tile element counts so `lpcodec-zarrs` (`concurrent_target`) and Zarr-Python v3 never oversubscribe CPU cores.
 - Enabling `Threefry-4x32-12` subtractive dithering adds only **`+0.49%` bytes at `0.5σ`** (`5.08x`) and **`+1.52%` at `1.0σ`** (`6.35x`) while whitening error autocorrelation to `~0.00` and eliminating sub-chunk boundary seams.
 - Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`).
 
@@ -155,11 +156,11 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,338 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,750 verified, 0 errors`):
 
-- **Decoder safety, soundness & completeness:** All 7 public decoder/partial-decode entry points (including `decode_array_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
+- **Decoder safety, soundness & completeness:** All 11 public decoder/partial-decode entry points (including `decode_array_with_threads`, `gather_partial_decode_with_threads`, `plan_box_partial_decode`, and `gather_box_partial_decode_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
 - **Encoder totality & accuracy:** `encode_array` is proved total for all 5 tolerance variants (`data.len() < u32::MAX`), satisfies the worst-case byte bound, composes unconditionally with `decode_array` in lossless mode, produces 100% byte-identical output across thread counts, and isolates all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
-- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 10 independent `theorem_audit` sentinels, and all 22 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 11 independent `theorem_audit` sentinels, and all 26 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
 
 See [docs/verification.md](docs/verification.md) for the complete proof inventory and TCB boundary.
 
@@ -174,7 +175,7 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 
 ## Iterative Optimization Protocol
 
-`LPCodec1` already incorporates substantial proof-gated optimizations — safe-Rust multithreading (`par::run`) wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`), 64-bit bit-buffer I/O with outlined cold paths, fused `Subexp`/`Rice+Esc16` encode/decode and single-pass `DualEntropyHist` histogramming, register-resident 2-wide `f64` OLS (`cvtdq2pd`/`divpd`), fused multi-candidate SIMD bit-cost evaluators, Verus-verified branchless `i32`/`i64` 4-lane cascade kernels, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12`. Further optimization rounds follow this strict proof-gated loop so throughput and parallelism can keep advancing without wire drift, silent accuracy regressions, or stale benchmark visuals:
+`LPCodec1` already incorporates substantial proof-gated optimizations — safe-Rust multithreading (`par::run`) wired into `lpcodec-zarrs` (`concurrent_target`) and `lpcodec-py` (GIL-released `num_threads`, zero-copy `memoryview` encode + `PyByteArray` decode), parallel row-slab tile scatter without upfront full-array zero-fill, verified axis-aligned box partial decoding (`plan_box_partial_decode` / `gather_box_partial_decode_with_threads`), zero-transpose order candidate scoring with sample-tile reuse, 64-bit bit-buffer I/O with outlined cold paths, fused `Subexp`/`Rice+Esc16` encode/decode and single-pass `DualEntropyHist` histogramming, register-resident 2-wide `f64` OLS (`cvtdq2pd`/`divpd`), fused multi-candidate SIMD bit-cost evaluators, Verus-verified branchless `i32`/`i64` 4-lane cascade kernels, unit-stride loop-interchanged cascades, row-batched ND permutation/scatter-gather, and 16-wide vectorizable `Threefry-4x32-12`. Further optimization rounds follow this strict proof-gated loop so throughput and parallelism can keep advancing without wire drift, silent accuracy regressions, or stale benchmark visuals:
 
 ### Hard Invariants ("The Ratchet")
 1. **Frozen `LPCodec1` wire format:** Never change `b"LPCodec1"` framing or `spec_decode_array` semantics ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md)); pinned golden wire fixtures in `verification_harness_audit.rs` must pass byte-for-byte.
