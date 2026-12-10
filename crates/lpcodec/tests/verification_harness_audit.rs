@@ -1027,10 +1027,17 @@ fn tcb_and_verification_loophole_audit() {
         "valid_encode_input",
         "valid_encode_input_shape_spec",
         "valid_lossless_encode_input",
+        "valid_heteroscedastic_encode_input",
+        "valid_noise_sigma_map_encode_input",
         "float_rel_elem_ok",
         "bitround_rel_bound_ok",
         "float_abs_elem_ok",
         "int_abs_elem_ok",
+        "float_hetero_elem_ok",
+        "int_hetero_elem_ok",
+        "hetero_abs_elem_ok",
+        "f64_bits_nonneg_finite_spec",
+        "raw_elem_needs_abs_tol_spec",
         "float_scaled_int_spec",
         "int_raw_math_val_spec",
         "abs_tol_is_valid_f64_spec",
@@ -1051,6 +1058,8 @@ fn tcb_and_verification_loophole_audit() {
         "audit_e2e_float_absolute",
         "audit_e2e_relative_max_error_and_db",
         "audit_e2e_cf_physical_and_noise_sigma",
+        "audit_e2e_scale_offset",
+        "audit_e2e_heteroscedastic_and_sigma_map",
         "audit_corrupt_input_decoder_no_panic",
         "audit_e2e_partial_decode",
         "audit_e2e_box_partial_decode",
@@ -1103,6 +1112,7 @@ fn tcb_and_verification_loophole_audit() {
                     | "audit_e2e_box_partial_decode"
                     | "audit_e2e_relative_max_error_and_db"
                     | "audit_e2e_cf_physical_and_noise_sigma"
+                    | "audit_e2e_heteroscedastic_and_sigma_map"
             ) {
                 4
             } else {

@@ -47,8 +47,8 @@ jobs:
       - name: Run Rust workspace tests (includes TCB loophole audit, C99 ABI test & golden wire fixtures)
         run: cargo test --workspace --locked
 
-      - name: Run Clippy on production Rust adapters, CLI, C-ABI, and Micro
-        run: cargo clippy -p lpcodec-zarrs -p lpcodec-cli -p lpcodec-capi -p lpcodec-micro --no-deps --all-targets -- -D warnings
+      - name: Run Clippy on production Rust adapters, CLI, C-ABI, WASM, and Micro
+        run: cargo clippy -p lpcodec-zarrs -p lpcodec-cli -p lpcodec-capi -p lpcodec-wasm -p lpcodec-micro --no-deps --all-targets -- -D warnings
 
       - name: Verify crates.io packaging metadata and tarballs
         run: |
@@ -67,12 +67,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
           toolchain: stable
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - name: Set up Node.js for WASM & zarrita interop
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install Python build and test dependencies
         run: |
@@ -89,3 +95,14 @@ jobs:
 
       - name: Run Python, Zarr v3, numcodecs, and Rust zarrs interop tests
         run: .venv/bin/pytest -v crates/lpcodec-py/tests
+
+      - name: Build lpcodec-wasm and run zarrita + Python Zarr v3 interop tests
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
+          mkdir -p crates/lpcodec-wasm/pkg /tmp/zarrita-ci
+          cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
+          printf '{"private":true}\n' > /tmp/zarrita-ci/package.json
+          npm --prefix /tmp/zarrita-ci install --no-audit --no-fund zarrita
+          ZARRITA_MODULE_PATH="/tmp/zarrita-ci/node_modules/zarrita/dist/src/index.js" \
+            PYTHON_LP_BIN="$PWD/.venv/bin/python" \
+            node crates/lpcodec-wasm/tests/test_wasm_zarrita.mjs

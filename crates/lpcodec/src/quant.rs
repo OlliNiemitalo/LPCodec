@@ -3672,7 +3672,7 @@ fn f64_div_floor_nonneg(p_abs: u64, s_abs: u64) -> (res: u64)
 
 /// Exact downward-rounded IEEE-754 `f64` half-product `floor_f64(0.5 * val(a_abs) * val(b_abs))` (zero FPU).
 #[inline]
-fn f64_half_mul_floor_nonneg(a_abs: u64, b_abs: u64) -> (res: u64)
+pub(crate) fn f64_half_mul_floor_nonneg(a_abs: u64, b_abs: u64) -> (res: u64)
     requires
         a_abs < 0x7FF0_0000_0000_0000u64,
         b_abs < 0x7FF0_0000_0000_0000u64,
@@ -4651,6 +4651,353 @@ pub proof fn lemma_int_step_from_f64_bits_sound(clean_bits: u64, dtype: Dtype)
                 requires kc <= k, (k as nat) == (sig as nat) * p_l, p_sh == p_l * p1074;
         }
     }
+}
+
+/// Pure-integer predicate: raw `f64` bit pattern `bits` represents a finite `f64 >= 0.0`
+/// (accepting `+0.0` and `-0.0`, rejecting negative non-zero values, `±Inf`, and `NaN`).
+pub open spec fn f64_bits_nonneg_finite_spec(bits: u64) -> bool {
+    let abs_b = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let neg = (bits >> 63u32) != 0u64;
+    abs_b < 0x7FF0_0000_0000_0000u64 && (!neg || abs_b == 0u64)
+}
+
+#[inline]
+pub(crate) fn f64_bits_nonneg_finite_exec(bits: u64) -> (ok: bool)
+    ensures
+        ok == f64_bits_nonneg_finite_spec(bits),
+        ok ==> (bits & 0x7FFF_FFFF_FFFF_FFFFu64) < 0x7FF0_0000_0000_0000u64,
+{
+    let abs_b = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let neg = (bits >> 63u32) != 0u64;
+    proof {
+        assert((abs_b < 0x7FF0_0000_0000_0000u64) ==> ((bits & 0x7FFF_FFFF_FFFF_FFFFu64) < 0x7FF0_0000_0000_0000u64))
+            by (bit_vector)
+            requires abs_b == (bits & 0x7FFF_FFFF_FFFF_FFFFu64);
+    }
+    abs_b < 0x7FF0_0000_0000_0000u64 && (!neg || abs_b == 0u64)
+}
+
+/// Spec predicate: element `raw` of `dtype` is a non-`nodata`, finite value that requires
+/// a valid finite `>= 0` error bound (whereas `nodata`, `NaN`, and `±Inf` are preserved bit-exact).
+pub open spec fn raw_elem_needs_abs_tol_spec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+) -> bool {
+    !nodata.is_nodata_raw_spec(dtype, raw)
+        && (!dtype.is_float_spec() || float_is_finite_spec(dtype, raw))
+}
+
+#[inline]
+pub(crate) fn raw_elem_needs_abs_tol_exec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+) -> (need: bool)
+    requires
+        (raw & dtype.width_mask_spec()) == raw,
+    ensures
+        need == raw_elem_needs_abs_tol_spec(dtype, nodata, raw),
+{
+    if nodata.is_nodata_raw(dtype, raw) {
+        return false;
+    }
+    match dtype {
+        Dtype::F16 => ((raw >> 10u32) & 0x1Fu64) < 0x1Fu64,
+        Dtype::BF16 => ((raw >> 7u32) & 0xFFu64) < 0xFFu64,
+        Dtype::F32 => ((raw >> 23u32) & 0xFFu64) < 0xFFu64,
+        Dtype::F64 => ((raw >> 52u32) & 0x7FFu64) < 0x7FFu64,
+        _ => true,
+    }
+}
+
+/// Per-element verified heteroscedastic accuracy predicate for floating-point dtypes:
+/// - `nodata`, `NaN` (including payloads), and `±Inf` are reconstructed bit-for-bit (`recon == raw`),
+///   regardless of `err_f64_bits` (allowing `NaN` uncertainty at masked pixels);
+/// - Every valid finite element satisfies `|x_hat - x| <= err` in exact `2^-1074` dyadic arithmetic.
+pub open spec fn float_hetero_elem_ok(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    err_f64_bits: u64,
+) -> bool {
+    (recon & dtype.width_mask_spec()) == recon
+    && ((nodata.is_nodata_raw_spec(dtype, raw) || !float_is_finite_spec(dtype, raw)) ==> recon == raw)
+    && ((!nodata.is_nodata_raw_spec(dtype, raw) && float_is_finite_spec(dtype, raw)) ==> ({
+        let clean = err_f64_bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+        f64_bits_nonneg_finite_spec(err_f64_bits)
+        && float_is_finite_spec(Dtype::F64, clean)
+        && !float_sign_bit_spec(Dtype::F64, clean)
+        && float_abs_elem_ok(dtype, nodata, raw, recon, clean)
+    }))
+}
+
+/// Per-element verified heteroscedastic accuracy predicate for integer dtypes:
+/// - `nodata` is reconstructed bit-for-bit (`recon == raw`) regardless of `err_f64_bits`;
+/// - Every valid element preserves `0 -> 0` exact and satisfies `|v_hat - v| <= floor(step_i / 2) <= err_i`.
+pub open spec fn int_hetero_elem_ok(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    err_f64_bits: u64,
+) -> bool {
+    (recon & dtype.width_mask_spec()) == recon
+    && (nodata.is_nodata_raw_spec(dtype, raw) ==> recon == raw)
+    && (!nodata.is_nodata_raw_spec(dtype, raw) ==> ({
+        let clean = err_f64_bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+        let step = int_step_from_f64_bits_spec(clean, dtype);
+        f64_bits_nonneg_finite_spec(err_f64_bits)
+        && int_step_valid_for_dtype_spec(dtype, step)
+        && 1u64 <= step && step <= dtype.width_mask_spec()
+        && ((step / 2u64) as int) * (vstd::arithmetic::power2::pow2(1074nat) as int)
+            <= float_scaled_int_spec(Dtype::F64, clean)
+        && int_abs_elem_ok(dtype, nodata, raw, recon, step)
+    }))
+}
+
+/// Unified per-element heteroscedastic accuracy predicate across all 12 integer and float dtypes.
+pub open spec fn hetero_abs_elem_ok(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    err_f64_bits: u64,
+) -> bool {
+    if dtype.is_float_spec() {
+        float_hetero_elem_ok(dtype, nodata, raw, recon, err_f64_bits)
+    } else {
+        int_hetero_elem_ok(dtype, nodata, raw, recon, err_f64_bits)
+    }
+}
+
+pub(crate) proof fn lemma_float_abs_elem_ok_monotone(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    b_lo: u64,
+    b_hi: u64,
+)
+    requires
+        b_lo <= b_hi,
+        b_hi < 0x7FF0_0000_0000_0000u64,
+        float_abs_elem_ok(dtype, nodata, raw, recon, b_lo),
+    ensures
+        float_is_finite_spec(Dtype::F64, b_hi),
+        !float_sign_bit_spec(Dtype::F64, b_hi),
+        float_abs_elem_ok(dtype, nodata, raw, recon, b_hi),
+{
+    assert(b_hi < 0x7FF0_0000_0000_0000u64
+        ==> ((b_hi >> 52u32) & 0x7FFu64) < 0x7FFu64
+            && (b_hi & (1u64 << 63u32)) == 0u64)
+        by (bit_vector);
+    lemma_f64_pos_bits_monotone(b_lo, b_hi);
+}
+
+pub(crate) proof fn lemma_int_abs_elem_ok_monotone(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    s_lo: u64,
+    s_hi: u64,
+)
+    requires
+        1u64 <= s_lo,
+        s_lo <= s_hi,
+        int_abs_elem_ok(dtype, nodata, raw, recon, s_lo),
+    ensures
+        int_abs_elem_ok(dtype, nodata, raw, recon, s_hi),
+{
+    assert((s_lo / 2u64) <= (s_hi / 2u64)) by (nonlinear_arith)
+        requires s_lo <= s_hi;
+}
+
+#[inline]
+fn push_u64_le_bytes(out: &mut Vec<u8>, w: u64)
+    ensures
+        final(out)@.len() == old(out)@.len() + 8,
+        forall|k: int| 0 <= k < old(out)@.len() ==> final(out)@[k] == old(out)@[k],
+        crate::dtype::le_bytes_to_u64_spec(final(out)@, Dtype::F64, old(out)@.len() as int) == w,
+{
+    let ghost base: int = out@.len() as int;
+    let b0 = w as u8;
+    let b1 = (w >> 8u64) as u8;
+    let b2 = (w >> 16u64) as u8;
+    let b3 = (w >> 24u64) as u8;
+    let b4 = (w >> 32u64) as u8;
+    let b5 = (w >> 40u64) as u8;
+    let b6 = (w >> 48u64) as u8;
+    let b7 = (w >> 56u64) as u8;
+    out.push(b0);
+    out.push(b1);
+    out.push(b2);
+    out.push(b3);
+    out.push(b4);
+    out.push(b5);
+    out.push(b6);
+    out.push(b7);
+    proof {
+        assert(
+            ((b0 as u64)
+                | ((b1 as u64) << 8u64)
+                | ((b2 as u64) << 16u64)
+                | ((b3 as u64) << 24u64)
+                | ((b4 as u64) << 32u64)
+                | ((b5 as u64) << 40u64)
+                | ((b6 as u64) << 48u64)
+                | ((b7 as u64) << 56u64)) == w
+        ) by (bit_vector)
+            requires
+                b0 == w as u8,
+                b1 == (w >> 8u64) as u8,
+                b2 == (w >> 16u64) as u8,
+                b3 == (w >> 24u64) as u8,
+                b4 == (w >> 32u64) as u8,
+                b5 == (w >> 40u64) as u8,
+                b6 == (w >> 48u64) as u8,
+                b7 == (w >> 56u64) as u8;
+        assert(out@[base] == b0 && out@[base + 1] == b1 && out@[base + 2] == b2 && out@[base + 3] == b3
+            && out@[base + 4] == b4 && out@[base + 5] == b5 && out@[base + 6] == b6 && out@[base + 7] == b7);
+    }
+}
+
+/// Verified elementwise FPU-free conversion of a little-endian `f64` `sigma` map and scalar
+/// `step_over_sigma` into a little-endian `f64` `max_error` map (`floor_f64(0.5 * sigma[i] * step_over_sigma)`),
+/// preserving invalid/NaN markers at non-finite or negative `sigma[i]` slots so masked `nodata`
+/// pixels may carry `NaN` uncertainty while invalid `sigma[i]` at valid pixels is rejected.
+pub(crate) fn noise_sigma_le_to_max_error_le_verified(
+    sigma_f64_le: &[u8],
+    step_over_sigma: f64,
+    num_elems: usize,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    requires
+        num_elems <= (usize::MAX / 8),
+        (num_elems * 8) <= (isize::MAX as usize),
+    ensures
+        !abs_tol_is_valid_f64_spec(step_over_sigma) ==> res.is_err(),
+        sigma_f64_le@.len() != (num_elems as nat) * 8 ==> res.is_err(),
+        (abs_tol_is_valid_f64_spec(step_over_sigma)
+            && sigma_f64_le@.len() == (num_elems as nat) * 8) ==> res.is_ok(),
+        match res {
+            Ok(out) => {
+                let f_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&step_over_sigma);
+                abs_tol_is_valid_f64_spec(step_over_sigma)
+                && sigma_f64_le@.len() == (num_elems as nat) * 8
+                && out@.len() == (num_elems as nat) * 8
+                && forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, i * 8)]
+                    0 <= i < num_elems as int ==> ({
+                        let sb = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, i * 8);
+                        let mb = crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, i * 8);
+                        (!f64_bits_nonneg_finite_spec(sb) ==> !f64_bits_nonneg_finite_spec(mb))
+                        && (f64_bits_nonneg_finite_spec(sb) ==> (
+                            f64_bits_nonneg_finite_spec(mb)
+                            && (mb & 0x7FFF_FFFF_FFFF_FFFFu64) == mb
+                            && mb < 0x7FF0_0000_0000_0000u64
+                            && 2 * float_scaled_int_spec(Dtype::F64, mb)
+                                * (vstd::arithmetic::power2::pow2(1074nat) as int)
+                                <= float_scaled_int_spec(Dtype::F64, sb & 0x7FFF_FFFF_FFFF_FFFFu64)
+                                    * float_scaled_int_spec(Dtype::F64, f_abs)
+                        ))
+                    })
+            }
+            Err(_) => true,
+        },
+{
+    let expected_bytes = num_elems * 8;
+    if sigma_f64_le.len() != expected_bytes {
+        return Err(LpcodecError::ShapeMismatch {
+            expected: expected_bytes,
+            actual: sigma_f64_le.len(),
+        });
+    }
+    let fb = f64_to_bits_exec(step_over_sigma);
+    let f_abs = fb & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let f_neg = (fb >> 63u32) != 0u64;
+    proof {
+        assert((fb & 0x7FFF_FFFF_FFFF_FFFFu64)
+            == (if fb >= 0x8000_0000_0000_0000u64 { sub(fb, 0x8000_0000_0000_0000u64) } else { fb })
+            && ((fb >> 63u32) != 0u64) == (fb >= 0x8000_0000_0000_0000u64))
+            by (bit_vector);
+    }
+    if f_abs >= 0x7FF0_0000_0000_0000u64 || (f_neg && f_abs != 0u64) {
+        return Err(LpcodecError::InvalidConfig(
+            "step_over_sigma must be finite and >= 0",
+        ));
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(expected_bytes);
+    let mut i: usize = 0;
+    while i < num_elems
+        invariant
+            0 <= i <= num_elems,
+            num_elems <= (usize::MAX / 8),
+            expected_bytes == num_elems * 8,
+            sigma_f64_le@.len() == expected_bytes,
+            out@.len() == i * 8,
+            f_abs == vstd::float::FloatBitsProperties::to_bits_abs_spec(&step_over_sigma),
+            f_abs < 0x7FF0_0000_0000_0000u64,
+            forall|k: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, k * 8)]
+                0 <= k < i as int ==> ({
+                    let sb = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, k * 8);
+                    let mb = crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, k * 8);
+                    (!f64_bits_nonneg_finite_spec(sb) ==> !f64_bits_nonneg_finite_spec(mb))
+                    && (f64_bits_nonneg_finite_spec(sb) ==> (
+                        f64_bits_nonneg_finite_spec(mb)
+                        && (mb & 0x7FFF_FFFF_FFFF_FFFFu64) == mb
+                        && mb < 0x7FF0_0000_0000_0000u64
+                        && 2 * float_scaled_int_spec(Dtype::F64, mb)
+                            * (vstd::arithmetic::power2::pow2(1074nat) as int)
+                            <= float_scaled_int_spec(Dtype::F64, sb & 0x7FFF_FFFF_FFFF_FFFFu64)
+                                * float_scaled_int_spec(Dtype::F64, f_abs)
+                    ))
+                }),
+        decreases num_elems - i,
+    {
+        let sb = read_raw_element(sigma_f64_le, Dtype::F64, i);
+        let mb: u64 = if f64_bits_nonneg_finite_exec(sb) {
+            let s_abs = sb & 0x7FFF_FFFF_FFFF_FFFFu64;
+            let m = f64_half_mul_floor_nonneg(s_abs, f_abs);
+            proof {
+                assert(m < 0x7FF0_0000_0000_0000u64
+                    ==> (m & 0x7FFF_FFFF_FFFF_FFFFu64) == m
+                        && (m >> 63u32) == 0u64)
+                    by (bit_vector);
+            }
+            m
+        } else {
+            let nan_b: u64 = 0x7FF8_0000_0000_0000u64;
+            proof {
+                assert(((0x7FF8_0000_0000_0000u64 & 0x7FFF_FFFF_FFFF_FFFFu64) >= 0x7FF0_0000_0000_0000u64))
+                    by (bit_vector);
+            }
+            nan_b
+        };
+        let ghost pre_out = out@;
+        push_u64_le_bytes(&mut out, mb);
+        proof {
+            assert forall|k: int| #![trigger crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, k * 8)]
+                0 <= k < i as int
+            implies crate::dtype::le_bytes_to_u64_spec(out@, Dtype::F64, k * 8)
+                == crate::dtype::le_bytes_to_u64_spec(pre_out, Dtype::F64, k * 8)
+            by {
+                let off = k * 8;
+                assert(0 <= off && off + 7 < pre_out.len());
+                assert(out@[off] == pre_out[off]
+                    && out@[off + 1] == pre_out[off + 1]
+                    && out@[off + 2] == pre_out[off + 2]
+                    && out@[off + 3] == pre_out[off + 3]
+                    && out@[off + 4] == pre_out[off + 4]
+                    && out@[off + 5] == pre_out[off + 5]
+                    && out@[off + 6] == pre_out[off + 6]
+                    && out@[off + 7] == pre_out[off + 7]);
+            };
+        }
+        i += 1;
+    }
+    Ok(out)
 }
 
 } // verus!

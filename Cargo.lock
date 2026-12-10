@@ -620,6 +620,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lpcodec-wasm"
+version = "0.1.0"
+dependencies = [
+ "lpcodec",
+]
+
+[[package]]
 name = "lpcodec-zarrs"
 version = "0.1.0"
 dependencies = [

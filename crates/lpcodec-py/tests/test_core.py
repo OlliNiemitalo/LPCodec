@@ -280,4 +280,74 @@ def test_package_version_and_py_typed_marker() -> None:
     assert (pkg_dir / "py.typed").is_file()
 
 
+def test_from_noise_sigma_step_over_sigma_and_heteroscedastic_maps() -> None:
+    # 1. `step_over_sigma` positional, keyword, dict, and legacy `factor` compatibility:
+    t_pos = Tolerance.from_noise_sigma(2.0, 1.0)
+    t_kw = Tolerance.from_noise_sigma(2.0, step_over_sigma=1.0)
+    t_fac = Tolerance.from_noise_sigma(2.0, factor=1.0)
+    t_dict = Tolerance.from_dict({"mode": "noise_sigma", "noise_sigma": 2.0, "step_over_sigma": 1.0})
+    assert t_pos == t_kw == t_fac == t_dict
+    assert t_kw.step_over_sigma == 1.0
+    assert t_kw.to_dict() == {"mode": "noise_sigma", "noise_sigma": 2.0, "factor": 1.0}
+    with pytest.raises(ValueError, match="Specify at most one"):
+        Tolerance.from_noise_sigma(2.0, 1.0, factor=1.0)
+
+    # 2. Sparse TROPOMI-style 3D float32 array with NaN pixels and 12x heteroscedastic sigma span:
+    rng = np.random.default_rng(12345)
+    shape = (6, 24, 24)
+    ch4 = np.full(shape, np.nan, dtype=np.float32)
+    sigma = np.full(shape, np.nan, dtype=np.float32)
+    for t in range(3, 6):
+        yy, xx = np.meshgrid(np.arange(24, dtype=np.float32), np.arange(24, dtype=np.float32), indexing="ij")
+        mask = ((yy.astype(int) + xx.astype(int) + t) % 4) != 0
+        ch4[t, mask] = (1890.0 + 0.8 * t + 0.25 * yy + 0.15 * xx)[mask]
+        sig_slice = np.where(xx < 8, 0.85, np.where(xx < 16, 3.4, 10.2)).astype(np.float32)
+        sigma[t, mask] = sig_slice[mask]
+
+    buf_global = encode(
+        ch4,
+        nodata=np.nan,
+        tolerance=Tolerance.from_noise_sigma(0.85, step_over_sigma=1.0),
+        subchunk_shape=(1, 8, 8),
+        dither=0xCAFE_BABE,
+    )
+    buf_het, stats_het = encode_with_stats(
+        ch4,
+        nodata=np.nan,
+        noise_sigma_map=sigma,
+        step_over_sigma=1.0,
+        subchunk_shape=(1, 8, 8),
+        dither=0xCAFE_BABE,
+    )
+    assert stats_het.mode_all_nodata >= 27
+    assert len(buf_het) < len(buf_global)
+
+    dec_het = decode(buf_het)
+    assert np.array_equal(np.isnan(dec_het), np.isnan(ch4))
+    valid = ~np.isnan(ch4)
+    err = np.abs(dec_het[valid].astype(np.float64) - ch4[valid].astype(np.float64))
+    assert np.all(err <= 0.5 * sigma[valid].astype(np.float64))
+
+    # 3. Direct `max_error_map` on integer `int16` with `nodata=-9999` and `0 -> 0` exact:
+    i16_arr = rng.integers(-500, 500, size=(4, 32), dtype=np.int16)
+    i16_arr[0, :] = -9999
+    i16_arr[1, 0] = 0
+    err_map = np.full((4, 32), 10.0, dtype=np.float64)
+    err_map[0, :] = np.nan
+    err_map[1, :] = 1.0
+    buf_i16 = encode(i16_arr, nodata=-9999, max_error_map=err_map, subchunk_shape=(1, 32), dither=42)
+    dec_i16 = decode(buf_i16)
+    assert np.all(dec_i16[0, :] == -9999)
+    assert dec_i16[1, 0] == 0
+    assert np.all(np.abs(dec_i16[1, :].astype(np.int32) - i16_arr[1, :].astype(np.int32)) <= 1)
+    assert np.all(np.abs(dec_i16[2:, :].astype(np.int32) - i16_arr[2:, :].astype(np.int32)) <= 10)
+
+    # Mutual-exclusion & shape validation:
+    with pytest.raises(ValueError, match="Specify either 'tolerance'"):
+        encode(ch4, tolerance=Tolerance.absolute(0.5), noise_sigma_map=sigma)
+    with pytest.raises(ValueError, match="does not match input array shape"):
+        encode(ch4, max_error_map=np.ones((2, 2)))
+
+
+
 

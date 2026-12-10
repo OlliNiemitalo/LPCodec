@@ -5,6 +5,7 @@ members = [
     "crates/lpcodec-zarrs",
     "crates/lpcodec-cli",
     "crates/lpcodec-capi",
+    "crates/lpcodec-wasm",
     "crates/lpcodec-micro",
     "crates/lpcodec-lab",
     "crates/lpcodec-bench",

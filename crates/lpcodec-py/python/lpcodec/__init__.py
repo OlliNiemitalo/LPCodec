@@ -35,6 +35,7 @@ from ._types import (
     Dither,
     Tolerance,
     array_to_le_bytes,
+    error_map_to_f64_le_bytes,
     le_bytes_to_array,
     resolve_exact_special_bits,
     scalar_to_nodata_args,
@@ -62,6 +63,9 @@ def encode_with_stats(
     *,
     effort: str = "default",
     tolerance: Tolerance | dict[str, Any] | None = None,
+    max_error_map: np.ndarray[Any, Any] | None = None,
+    noise_sigma_map: np.ndarray[Any, Any] | None = None,
+    step_over_sigma: float = 1.0,
     nodata: Any = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
@@ -73,9 +77,38 @@ def encode_with_stats(
     exact_special_bits: int | None = None,
     num_threads: int = 0,
 ) -> tuple[bytes, EncodeStats]:
-    """Encode an ND NumPy array into a self-describing `LPCodec1` chunk plus `EncodeStats`."""
+    """Encode an ND NumPy array into a self-describing `LPCodec1` chunk plus `EncodeStats`.
+
+    Heteroscedastic per-subchunk bounded-error options (zero wire-format change; decoded by
+    standard `lpcodec.decode` and Zarr v3 decoders):
+        - `max_error_map`: real array of shape `array.shape` specifying per-element `max_error[i]`
+          (`NaN` allowed at `nodata` / non-finite positions). Each sub-chunk uses
+          `min_{valid i in subchunk} max_error[i]`, guaranteeing `|x_hat[i] - x[i]| <= max_error[i]`.
+        - `noise_sigma_map` + `step_over_sigma` (default `1.0`): real array of shape `array.shape`
+          specifying per-element standard uncertainty `sigma[i]`. Sets quantization step
+          `Δ_i = step_over_sigma * sigma[i]`, guaranteeing `|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`.
+    """
+    if max_error_map is not None and noise_sigma_map is not None:
+        raise ValueError("Specify at most one of 'max_error_map' or 'noise_sigma_map'")
+    if (max_error_map is not None or noise_sigma_map is not None) and tolerance is not None:
+        raise ValueError(
+            "Specify either 'tolerance' or heteroscedastic 'max_error_map'/'noise_sigma_map', not both"
+        )
     arr = np.asarray(array)
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
+    err_map_bytes = (
+        error_map_to_f64_le_bytes(max_error_map, shape, "max_error_map")
+        if max_error_map is not None
+        else None
+    )
+    sig_map_bytes = (
+        error_map_to_f64_le_bytes(noise_sigma_map, shape, "noise_sigma_map")
+        if noise_sigma_map is not None
+        else None
+    )
+    if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
+        raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
+    step_ratio = float(step_over_sigma)
     eff = validate_effort(effort)
     tol = Tolerance.from_dict(tolerance)
     dith = Dither.coerce(dither)
@@ -109,6 +142,9 @@ def encode_with_stats(
         preserve_zero_in_lossy=pzl,
         exact_special_bits=spec_bits,
         num_threads=threads,
+        max_error_map_f64_le=err_map_bytes,
+        noise_sigma_map_f64_le=sig_map_bytes,
+        noise_sigma_step_over_sigma=step_ratio if sig_map_bytes is not None else None,
     )
 
 
@@ -117,6 +153,9 @@ def encode(
     *,
     effort: str = "default",
     tolerance: Tolerance | dict[str, Any] | None = None,
+    max_error_map: np.ndarray[Any, Any] | None = None,
+    noise_sigma_map: np.ndarray[Any, Any] | None = None,
+    step_over_sigma: float = 1.0,
     nodata: Any = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
@@ -133,6 +172,9 @@ def encode(
         array,
         effort=effort,
         tolerance=tolerance,
+        max_error_map=max_error_map,
+        noise_sigma_map=noise_sigma_map,
+        step_over_sigma=step_over_sigma,
         nodata=nodata,
         subchunk_target_elems=subchunk_target_elems,
         subchunk_shape=subchunk_shape,

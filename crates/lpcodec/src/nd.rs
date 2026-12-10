@@ -5844,5 +5844,359 @@ pub fn encode_then_decode_lossless_verified(
     Ok((encoded, dec_res.unwrap()))
 }
 
+/// Open specification predicate characterizing every valid heteroscedastic `max_error` map input
+/// (`max_error_f64_le`: little-endian `f64` array of `num_elems` elements, required finite `>= 0`
+/// only at valid finite `data` elements; `nodata` and non-finite float slots may contain `NaN`)
+/// for which [`encode_array_heteroscedastic`] is guaranteed to succeed (`res.is_ok()`).
+pub open spec fn valid_heteroscedastic_encode_input(
+    data: Seq<u8>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    config: EncodeConfig,
+    max_error_f64_le: Seq<u8>,
+) -> bool {
+    let ndim = shape.len();
+    let num_elems = crate::dtype::shape_prod_spec(shape, ndim as int);
+    let bw = dtype.byte_width_spec() as int;
+    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+    valid_encode_input_shape_spec(data, dtype, shape, config)
+        && max_error_f64_le.len() == num_elems * 8
+        && forall|g: int|
+            #![trigger crate::dtype::le_bytes_to_u64_spec(max_error_f64_le, Dtype::F64, g * 8)]
+            0 <= g < num_elems as int ==> (
+                crate::quant::raw_elem_needs_abs_tol_spec(
+                    dtype,
+                    nd,
+                    crate::dtype::le_bytes_to_u64_spec(data, dtype, g * bw),
+                ) ==> crate::quant::f64_bits_nonneg_finite_spec(
+                    crate::dtype::le_bytes_to_u64_spec(max_error_f64_le, Dtype::F64, g * 8),
+                )
+            )
+}
+
+/// Open specification predicate characterizing every valid heteroscedastic `(sigma_f64_le, step_over_sigma)`
+/// input for which [`encode_array_noise_sigma_map`] is guaranteed to succeed (`res.is_ok()`).
+pub open spec fn valid_noise_sigma_map_encode_input(
+    data: Seq<u8>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    config: EncodeConfig,
+    sigma_f64_le: Seq<u8>,
+    step_over_sigma: f64,
+) -> bool {
+    let ndim = shape.len();
+    let num_elems = crate::dtype::shape_prod_spec(shape, ndim as int);
+    let bw = dtype.byte_width_spec() as int;
+    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+    valid_encode_input_shape_spec(data, dtype, shape, config)
+        && crate::quant::abs_tol_is_valid_f64_spec(step_over_sigma)
+        && sigma_f64_le.len() == num_elems * 8
+        && forall|g: int|
+            #![trigger crate::dtype::le_bytes_to_u64_spec(sigma_f64_le, Dtype::F64, g * 8)]
+            0 <= g < num_elems as int ==> (
+                crate::quant::raw_elem_needs_abs_tol_spec(
+                    dtype,
+                    nd,
+                    crate::dtype::le_bytes_to_u64_spec(data, dtype, g * bw),
+                ) ==> crate::quant::f64_bits_nonneg_finite_spec(
+                    crate::dtype::le_bytes_to_u64_spec(sigma_f64_le, Dtype::F64, g * 8),
+                )
+            )
+}
+
+/// Encode an ND C-contiguous little-endian array into a standard `LPCodec1` chunk with a
+/// heteroscedastic per-element `max_error` map (`max_error_f64_le`: `num_elems * 8` little-endian
+/// IEEE-754 `f64` bytes).
+///
+/// Each sub-chunk independently derives its quantization step / dyadic scale from the tightest
+/// valid finite element in that sub-chunk (`min_{valid i in subchunk} max_error[i]`), requiring
+/// **zero wire-format or decoder changes** while deductively guaranteeing:
+/// - `nodata`, `NaN` (including payloads), and `±Inf` are preserved bit-for-bit (even if
+///   `max_error[i]` is `NaN` at those masked elements);
+/// - Every valid finite element `i` satisfies `|x_hat[i] - x[i]| <= max_error[i]` in exact real arithmetic.
+pub fn encode_array_heteroscedastic(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    max_error_f64_le: &[u8],
+) -> (res: Result<(Vec<u8>, EncodeStats), LpcodecError>)
+    ensures
+        valid_heteroscedastic_encode_input(data@, dtype, shape@, *config, max_error_f64_le@)
+            ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                let num_elems_nat = crate::dtype::shape_prod_spec(shape@, shape@.len() as int);
+                num_elems_nat <= usize::MAX as nat
+                && ({
+                    let num_elems = num_elems_nat as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    max_error_f64_le@.len() == (num_elems as nat) * 8
+                    && encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> crate::quant::hetero_abs_elem_ok(
+                                    dtype,
+                                    nd,
+                                    crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                    crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                    crate::dtype::le_bytes_to_u64_spec(max_error_f64_le@, Dtype::F64, i * 8),
+                                ))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
+    crate::lp_encode::encode_array_hetero_verified(data, dtype, shape, config, max_error_f64_le)
+}
+
+/// Encode an ND C-contiguous little-endian array into a standard `LPCodec1` chunk calibrated to a
+/// heteroscedastic per-element uncertainty map `sigma_f64_le` (`num_elems * 8` little-endian `f64`
+/// bytes) with quantization step ratio `step_over_sigma` (`Δ_i = step_over_sigma * sigma_i`, so
+/// `step_over_sigma == 1.0` bounds every valid pixel within `|x_hat[i] - x[i]| <= 0.5 * sigma[i]`).
+///
+/// Deductively verified FPU-free across all 12 integer and floating-point dtypes (`NaN` allowed in
+/// `sigma_f64_le` at `nodata` / non-finite positions).
+pub fn encode_array_noise_sigma_map(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    sigma_f64_le: &[u8],
+    step_over_sigma: f64,
+) -> (res: Result<(Vec<u8>, EncodeStats), LpcodecError>)
+    ensures
+        !crate::quant::abs_tol_is_valid_f64_spec(step_over_sigma) ==> res.is_err(),
+        valid_noise_sigma_map_encode_input(
+            data@, dtype, shape@, *config, sigma_f64_le@, step_over_sigma,
+        ) ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                let num_elems_nat = crate::dtype::shape_prod_spec(shape@, shape@.len() as int);
+                let f_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&step_over_sigma);
+                let p1074 = vstd::arithmetic::power2::pow2(1074nat) as int;
+                crate::quant::abs_tol_is_valid_f64_spec(step_over_sigma)
+                && num_elems_nat <= usize::MAX as nat
+                && ({
+                    let num_elems = num_elems_nat as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    sigma_f64_le@.len() == (num_elems as nat) * 8
+                    && encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> ({
+                                    let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                                    let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                                    let sb = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, i * 8);
+                                    let sig_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, sb & 0x7FFF_FFFF_FFFF_FFFFu64);
+                                    let fac_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, f_abs);
+                                    (r1 & dtype.width_mask_spec()) == r1
+                                    && if dtype.is_float_spec() {
+                                        ((nd.is_nodata_raw_spec(dtype, r0) || !crate::quant::float_is_finite_spec(dtype, r0)) ==> r1 == r0)
+                                        && ((!nd.is_nodata_raw_spec(dtype, r0) && crate::quant::float_is_finite_spec(dtype, r0)) ==> ({
+                                            let diff = crate::quant::float_scaled_int_spec(dtype, r1)
+                                                - crate::quant::float_scaled_int_spec(dtype, r0);
+                                            crate::quant::f64_bits_nonneg_finite_spec(sb)
+                                            && crate::quant::float_is_finite_spec(dtype, r1)
+                                            && -(sig_1074 * fac_1074) <= 2 * diff * p1074
+                                            && 2 * diff * p1074 <= sig_1074 * fac_1074
+                                        }))
+                                    } else {
+                                        (nd.is_nodata_raw_spec(dtype, r0) ==> r1 == r0)
+                                        && (!nd.is_nodata_raw_spec(dtype, r0) ==> ({
+                                            let diff = crate::quant::int_raw_math_val_spec(dtype, r1)
+                                                - crate::quant::int_raw_math_val_spec(dtype, r0);
+                                            crate::quant::f64_bits_nonneg_finite_spec(sb)
+                                            && (r0 == 0u64 ==> r1 == 0u64)
+                                            && -(sig_1074 * fac_1074) <= (2 * diff * p1074) * p1074
+                                            && (2 * diff * p1074) * p1074 <= sig_1074 * fac_1074
+                                        }))
+                                    }
+                                }))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
+    let fb = crate::quant::f64_to_bits_exec(step_over_sigma);
+    let f_abs = fb & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let f_neg = (fb >> 63u32) != 0u64;
+    proof {
+        assert((fb & 0x7FFF_FFFF_FFFF_FFFFu64)
+            == (if fb >= 0x8000_0000_0000_0000u64 { sub(fb, 0x8000_0000_0000_0000u64) } else { fb })
+            && ((fb >> 63u32) != 0u64) == (fb >= 0x8000_0000_0000_0000u64))
+            by (bit_vector);
+    }
+    if f_abs >= 0x7FF0_0000_0000_0000u64 || (f_neg && f_abs != 0u64) {
+        return Err(LpcodecError::InvalidConfig(
+            "step_over_sigma must be finite and >= 0",
+        ));
+    }
+    if shape.len() > 15 {
+        return Err(LpcodecError::InvalidConfig("ndim must be <= 15"));
+    }
+    proof {
+        if valid_noise_sigma_map_encode_input(data@, dtype, shape@, *config, sigma_f64_le@, step_over_sigma) {
+            let bw_n = dtype.byte_width_spec() as nat;
+            let ne_n = crate::dtype::shape_prod_spec(shape@, shape@.len() as int);
+            assert(ne_n <= data@.len()) by (nonlinear_arith)
+                requires data@.len() == ne_n * bw_n, bw_n >= 1;
+            assert(ne_n <= (usize::MAX / 16) as nat);
+        }
+        assert(usize::MAX >= 0xffff_ffffusize);
+        assert((usize::MAX / 16) <= (isize::MAX as usize) / 8);
+    }
+    let num_elems = crate::dtype::checked_num_elements(shape)?;
+    if num_elems > (usize::MAX / 16) {
+        return Err(LpcodecError::InvalidConfig(
+            "input array exceeds max bit-stream capacity",
+        ));
+    }
+    proof {
+        assert(usize::MAX >= 0xffff_ffffusize);
+        assert(num_elems <= (usize::MAX / 8));
+        assert((num_elems * 8) <= (isize::MAX as usize));
+    }
+    let max_err_buf =
+        crate::quant::noise_sigma_le_to_max_error_le_verified(sigma_f64_le, step_over_sigma, num_elems)?;
+    proof {
+        if valid_noise_sigma_map_encode_input(data@, dtype, shape@, *config, sigma_f64_le@, step_over_sigma) {
+            let bw = dtype.byte_width_spec() as int;
+            let nd = config.nodata.normalize_for_dtype_spec(dtype);
+            assert forall|g: int|
+                #![trigger crate::dtype::le_bytes_to_u64_spec(max_err_buf@, Dtype::F64, g * 8)]
+                0 <= g < num_elems as int
+                    && crate::quant::raw_elem_needs_abs_tol_spec(
+                        dtype,
+                        nd,
+                        crate::dtype::le_bytes_to_u64_spec(data@, dtype, g * bw),
+                    )
+            implies crate::quant::f64_bits_nonneg_finite_spec(
+                crate::dtype::le_bytes_to_u64_spec(max_err_buf@, Dtype::F64, g * 8),
+            ) by {
+                let _ = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, g * 8);
+            };
+        }
+    }
+    let (encoded, stats) =
+        encode_array_heteroscedastic(data, dtype, shape, config, max_err_buf.as_slice())?;
+    proof {
+        let bw = dtype.byte_width_spec() as int;
+        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+        vstd::arithmetic::power2::lemma_pow2_pos(1074nat);
+        let p1074: int = vstd::arithmetic::power2::pow2(1074nat) as int;
+        let (_, _, dec_bytes) = crate::decoder::spec_decode_array(encoded@, num_elems).unwrap();
+        let fac_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, f_abs);
+        assert forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+            0 <= i < num_elems as int
+        implies ({
+            let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+            let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+            let sb = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, i * 8);
+            let sig_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, sb & 0x7FFF_FFFF_FFFF_FFFFu64);
+            (r1 & dtype.width_mask_spec()) == r1
+            && if dtype.is_float_spec() {
+                ((nd.is_nodata_raw_spec(dtype, r0) || !crate::quant::float_is_finite_spec(dtype, r0)) ==> r1 == r0)
+                && ((!nd.is_nodata_raw_spec(dtype, r0) && crate::quant::float_is_finite_spec(dtype, r0)) ==> ({
+                    let diff = crate::quant::float_scaled_int_spec(dtype, r1)
+                        - crate::quant::float_scaled_int_spec(dtype, r0);
+                    crate::quant::f64_bits_nonneg_finite_spec(sb)
+                    && crate::quant::float_is_finite_spec(dtype, r1)
+                    && -(sig_1074 * fac_1074) <= 2 * diff * p1074
+                    && 2 * diff * p1074 <= sig_1074 * fac_1074
+                }))
+            } else {
+                (nd.is_nodata_raw_spec(dtype, r0) ==> r1 == r0)
+                && (!nd.is_nodata_raw_spec(dtype, r0) ==> ({
+                    let diff = crate::quant::int_raw_math_val_spec(dtype, r1)
+                        - crate::quant::int_raw_math_val_spec(dtype, r0);
+                    crate::quant::f64_bits_nonneg_finite_spec(sb)
+                    && (r0 == 0u64 ==> r1 == 0u64)
+                    && -(sig_1074 * fac_1074) <= (2 * diff * p1074) * p1074
+                    && (2 * diff * p1074) * p1074 <= sig_1074 * fac_1074
+                }))
+            }
+        }) by {
+            let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+            let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+            let sb = crate::dtype::le_bytes_to_u64_spec(sigma_f64_le@, Dtype::F64, i * 8);
+            let mb = crate::dtype::le_bytes_to_u64_spec(max_err_buf@, Dtype::F64, i * 8);
+            assert(crate::quant::hetero_abs_elem_ok(dtype, nd, r0, r1, mb));
+            let sig_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, sb & 0x7FFF_FFFF_FFFF_FFFFu64);
+            let m_1074 = crate::quant::float_scaled_int_spec(Dtype::F64, mb);
+            if dtype.is_float_spec() {
+                if !nd.is_nodata_raw_spec(dtype, r0) && crate::quant::float_is_finite_spec(dtype, r0) {
+                    assert(crate::quant::f64_bits_nonneg_finite_spec(mb));
+                    assert(crate::quant::f64_bits_nonneg_finite_spec(sb));
+                    assert((mb & 0x7FFF_FFFF_FFFF_FFFFu64) == mb);
+                    let diff = crate::quant::float_scaled_int_spec(dtype, r1)
+                        - crate::quant::float_scaled_int_spec(dtype, r0);
+                    assert(-m_1074 <= diff && diff <= m_1074);
+                    assert(-(sig_1074 * fac_1074) <= 2 * diff * p1074
+                        && 2 * diff * p1074 <= sig_1074 * fac_1074)
+                        by (nonlinear_arith)
+                        requires -m_1074 <= diff && diff <= m_1074,
+                                 2 * m_1074 * p1074 <= sig_1074 * fac_1074,
+                                 p1074 >= 1;
+                }
+            } else {
+                if !nd.is_nodata_raw_spec(dtype, r0) {
+                    assert(crate::quant::f64_bits_nonneg_finite_spec(mb));
+                    assert(crate::quant::f64_bits_nonneg_finite_spec(sb));
+                    assert((mb & 0x7FFF_FFFF_FFFF_FFFFu64) == mb);
+                    let step = crate::quant::int_step_from_f64_bits_spec(mb, dtype);
+                    let half_step: int = (step / 2u64) as int;
+                    let diff = crate::quant::int_raw_math_val_spec(dtype, r1)
+                        - crate::quant::int_raw_math_val_spec(dtype, r0);
+                    assert(-half_step <= diff && diff <= half_step);
+                    assert(half_step * p1074 <= m_1074);
+                    assert(-(sig_1074 * fac_1074) <= (2 * diff * p1074) * p1074
+                        && (2 * diff * p1074) * p1074 <= sig_1074 * fac_1074)
+                        by (nonlinear_arith)
+                        requires -half_step <= diff && diff <= half_step,
+                                 half_step * p1074 <= m_1074,
+                                 2 * m_1074 * p1074 <= sig_1074 * fac_1074,
+                                 p1074 >= 1;
+                }
+            }
+        };
+    }
+    Ok((encoded, stats))
+}
+
 } // verus!
 

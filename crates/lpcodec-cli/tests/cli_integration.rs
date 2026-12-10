@@ -279,5 +279,73 @@ fn cli_stdin_stdout_raw_pipeline_complex_and_bounded_error() {
         .unwrap();
     assert!(!over_limit.status.success());
 
+    // 4. Heteroscedastic --noise-sigma-map with float32 .npy uncertainty (NaN at NaN pixels)
+    let het_vals: Vec<f32> = (0..64)
+        .map(|i| if i < 16 { f32::NAN } else { 1850.0 + (i as f32) * 0.5 })
+        .collect();
+    let het_sig: Vec<f32> = (0..64)
+        .map(|i| {
+            if i < 16 {
+                f32::NAN
+            } else if i < 32 {
+                0.8
+            } else {
+                8.0
+            }
+        })
+        .collect();
+    let het_in = dir.join("het_in.npy");
+    let het_sig_npy = dir.join("het_sig.npy");
+    let het_lpc = dir.join("het.lpc");
+    let het_out = dir.join("het_out.raw");
+    let het_raw: Vec<u8> = het_vals.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    let sig_raw: Vec<u8> = het_sig.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    write_test_npy(&het_in, "<f4", "(4, 16)", &het_raw);
+    write_test_npy(&het_sig_npy, "<f4", "(4, 16)", &sig_raw);
+
+    assert!(
+        Command::new(bin)
+            .args([
+                "encode",
+                het_in.to_str().unwrap(),
+                "-o",
+                het_lpc.to_str().unwrap(),
+                "--nodata",
+                "nan",
+                "--subchunk-shape",
+                "1,16",
+                "--noise-sigma-map",
+                &format!("{},1.0", het_sig_npy.display()),
+                "--dither",
+                "seed:0123456789abcdef0123456789abcdef",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args([
+                "decode",
+                het_lpc.to_str().unwrap(),
+                "-o",
+                het_out.to_str().unwrap(),
+                "--format",
+                "raw",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let got_het = fs::read(&het_out).unwrap();
+    for (i, b) in got_het.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes(b.try_into().unwrap());
+        if i < 16 {
+            assert!(got.is_nan());
+        } else {
+            assert!((got as f64 - het_vals[i] as f64).abs() <= 0.5 * (het_sig[i] as f64));
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

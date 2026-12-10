@@ -6,9 +6,9 @@ Checks that:
    and the exact pinned item count `EXPECTED_VERIFIED_COUNT` (so any silently dropped or unverified
    item immediately fails CI).
 2. Every function recorded across all modules in `smt-run-module-times` succeeded (`success == true`).
-3. Module `theorem_audit` ran in Verus SMT verification with all 11 independent public-API sentinels
+3. Module `theorem_audit` ran in Verus SMT verification with all 13 independent public-API sentinels
    succeeded (`success == true`).
-4. All 26 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
+4. All 29 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
    appear in `smt-run-module-times` with `success == true`.
 """
 
@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 2769
+EXPECTED_VERIFIED_COUNT = 2824
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -30,6 +30,7 @@ REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_relative_max_error_and_db",
     "lpcodec::theorem_audit::audit_e2e_cf_physical_and_noise_sigma",
     "lpcodec::theorem_audit::audit_e2e_scale_offset",
+    "lpcodec::theorem_audit::audit_e2e_heteroscedastic_and_sigma_map",
     "lpcodec::theorem_audit::audit_corrupt_input_decoder_no_panic",
     "lpcodec::theorem_audit::audit_e2e_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_box_partial_decode",
@@ -37,6 +38,8 @@ REQUIRED_SENTINELS = (
 
 REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::nd::encode_array",
+    "lpcodec::nd::encode_array_heteroscedastic",
+    "lpcodec::nd::encode_array_noise_sigma_map",
     "lpcodec::nd::encode_then_decode_lossless_verified",
     "lpcodec::nd::EncodeConfig::with_effort",
     "lpcodec::decoder::decode_array",

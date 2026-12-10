@@ -1,0 +1,18 @@
+[package]
+name = "lpcodec-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+readme = "README.md"
+description = "Zero-dependency WebAssembly bindings and zarrita Zarr v3 codec for LPCodec1"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lpcodec = { version = "0.1.0", path = "../lpcodec" }

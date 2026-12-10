@@ -2104,3 +2104,158 @@ fn box_partial_decode_and_parallel_assemble_match_full_decode() {
         raw_4d
     );
 }
+
+#[test]
+fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_bounds() {
+    use lpcodec::{
+        DitherMode, decode_array_with_threads, encode_array_heteroscedastic,
+        encode_array_noise_sigma_map,
+    };
+
+    // 1. Sparse 3D float32 satellite grid (TROPOMI-like: >80% NaN including all-NaN sub-chunks,
+    //    plus 12x heteroscedastic uncertainty gradient 0.85 .. 10.2 ppbv across sub-chunks,
+    //    with NaN in `sigma` at masked pixels and +/-Inf outlier pixels).
+    let shape = [8usize, 32, 32]; // 8192 elements; sc_shape [2, 8, 8] -> 64 sub-chunks
+    let n: usize = shape.iter().product();
+    let mut ch4_vals = vec![f32::NAN; n];
+    let mut sigma_vals = vec![f64::NAN; n];
+    for t in 0..shape[0] {
+        for y in 0..shape[1] {
+            for x in 0..shape[2] {
+                let idx = (t * shape[1] + y) * shape[2] + x;
+                // Keep polar-night sub-chunks (t < 4 or y < 16) 100% NaN; populate clear-sky swaths
+                if t >= 4 && y >= 16 && (x + y + t) % 5 != 0 {
+                    ch4_vals[idx] = 1880.0 + (t as f32) * 1.2 + (y as f32) * 0.35 + (x as f32) * 0.15;
+                    // Uncertainty spans 0.85 ppbv (x < 8) up to 10.2 ppbv (x >= 24)
+                    sigma_vals[idx] = if x < 8 {
+                        0.85
+                    } else if x < 16 {
+                        2.50
+                    } else if x < 24 {
+                        5.50
+                    } else {
+                        10.20
+                    };
+                }
+            }
+        }
+    }
+    // Inject +Inf at one valid slot with NaN sigma (non-finite float must still round-trip bit-exact)
+    ch4_vals[(5 * 32 + 20) * 32 + 10] = f32::INFINITY;
+    sigma_vals[(5 * 32 + 20) * 32 + 10] = f64::NAN;
+
+    let raw_f32: Vec<u8> = ch4_vals.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    let sigma_le: Vec<u8> = sigma_vals.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+
+    let seed = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let base_cfg = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        subchunk_shape: Some(vec![2, 8, 8]),
+        dither: DitherMode::Seeded(seed),
+        num_threads: 1,
+        ..EncodeConfig::default()
+    };
+
+    // Compare global conservative `sigma_min = 0.85` vs heteroscedastic `sigma_map` (`step_over_sigma = 1.0` => |err| <= 0.5 * sigma_i)
+    let mut cfg_global = base_cfg.clone();
+    cfg_global.tolerance = Tolerance::from_noise_sigma(0.85, 1.0);
+    let (enc_global, _) = encode_array(&raw_f32, Dtype::F32, &shape, &cfg_global).unwrap();
+
+    let (enc_het_1t, stats_het) =
+        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &base_cfg, &sigma_le, 1.0)
+            .unwrap();
+    let mut cfg_mt = base_cfg.clone();
+    cfg_mt.num_threads = 4;
+    let (enc_het_mt, _) =
+        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &cfg_mt, &sigma_le, 1.0)
+            .unwrap();
+    assert_eq!(enc_het_1t, enc_het_mt, "heteroscedastic encode must be thread-count deterministic");
+    assert!(stats_het.mode_all_nodata >= 32, "polar-night tiles must emit SC_MODE_ALL_NODATA");
+    assert!(
+        enc_het_1t.len() + 120 < enc_global.len(),
+        "heteroscedastic per-subchunk sigma should beat global sigma_min ({} vs {} bytes)",
+        enc_het_1t.len(),
+        enc_global.len()
+    );
+
+    let dec = decode_array_with_threads(&enc_het_1t, n, 2).unwrap();
+    for (i, c) in dec.data.chunks_exact(4).enumerate() {
+        let got_bits = u32::from_le_bytes(c.try_into().unwrap());
+        let orig = ch4_vals[i];
+        if orig.is_nan() || !orig.is_finite() {
+            assert_eq!(got_bits, orig.to_bits(), "NaN/Inf mismatch at {i}");
+        } else {
+            let got = f32::from_bits(got_bits) as f64;
+            let bound = 0.5 * sigma_vals[i];
+            assert!(
+                (got - orig as f64).abs() <= bound,
+                "pixel {i} error {} exceeded 0.5*sigma = {bound}",
+                (got - orig as f64).abs()
+            );
+        }
+    }
+
+    // 2. Integer `I16` heteroscedastic `max_error` map with `nodata = -9999` and `0 -> 0` exact.
+    let mut i16_raw = Vec::with_capacity(256 * 2);
+    let mut i16_err = Vec::with_capacity(256 * 8);
+    let mut i16_orig = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let v: i16 = if i < 64 {
+            -9999
+        } else if i % 19 == 0 {
+            0
+        } else {
+            ((i as i32) * 11 - 1200) as i16
+        };
+        let err: f64 = if i < 64 {
+            f64::NAN // masked nodata tile allows NaN error
+        } else if i < 128 {
+            1.0 // step = 3 (|err| <= 1)
+        } else {
+            12.0 // step = 25 (|err| <= 12)
+        };
+        i16_orig.push((v, err));
+        i16_raw.extend_from_slice(&v.to_le_bytes());
+        i16_err.extend_from_slice(&err.to_bits().to_le_bytes());
+    }
+    let cfg_i16 = EncodeConfig {
+        nodata: NodataValue::from_int(Dtype::I16, -9999),
+        subchunk_shape: Some(vec![64]),
+        dither: DitherMode::Seeded(seed),
+        ..EncodeConfig::default()
+    };
+    let (enc_i16, _) =
+        encode_array_heteroscedastic(&i16_raw, Dtype::I16, &[256], &cfg_i16, &i16_err).unwrap();
+    let dec_i16 = decode_array(&enc_i16, 256).unwrap();
+    for (i, c) in dec_i16.data.chunks_exact(2).enumerate() {
+        let got = i16::from_le_bytes([c[0], c[1]]);
+        let (orig, err) = i16_orig[i];
+        if orig == -9999 || orig == 0 {
+            assert_eq!(got, orig);
+        } else {
+            assert!(((got as i32 - orig as i32).abs() as f64) <= err);
+        }
+    }
+
+    // 3. Reject NaN or negative `max_error` / `sigma` at valid finite pixels.
+    let bad_err: Vec<u8> = f64::NAN.to_bits().to_le_bytes().to_vec();
+    assert!(
+        encode_array_heteroscedastic(&1.0f32.to_le_bytes(), Dtype::F32, &[1], &EncodeConfig::default(), &bad_err)
+            .is_err()
+    );
+    assert!(
+        encode_array_noise_sigma_map(&1.0f32.to_le_bytes(), Dtype::F32, &[1], &EncodeConfig::default(), &bad_err, 1.0)
+            .is_err()
+    );
+    assert!(
+        encode_array_noise_sigma_map(
+            &1.0f32.to_le_bytes(),
+            Dtype::F32,
+            &[1],
+            &EncodeConfig::default(),
+            &1.0f64.to_bits().to_le_bytes(),
+            -0.5,
+        )
+        .is_err()
+    );
+}

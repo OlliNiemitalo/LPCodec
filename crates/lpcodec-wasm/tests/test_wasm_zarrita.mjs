@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+
+import {
+  LPCODEC_V3_NAME,
+  decode,
+  deriveChunkKey,
+  encode,
+  inspectChunk,
+  readSubchunkBox,
+} from "../js/index.mjs";
+import {
+  getSubchunkBox,
+  readSubchunkBoxFromStore,
+  registerLpcodec,
+} from "../js/zarrita.mjs";
+
+// 1. Direct WASM encode / decode / heteroscedastic sigma map / box partial read
+const f32 = new Float32Array(8 * 16 * 16);
+const sigma = new Float64Array(8 * 16 * 16);
+for (let z = 0; z < 8; z++) {
+  for (let y = 0; y < 16; y++) {
+    for (let x = 0; x < 16; x++) {
+      const i = (z * 16 + y) * 16 + x;
+      if (z < 2) {
+        f32[i] = Number.NaN;
+        sigma[i] = Number.NaN;
+      } else {
+        f32[i] = 1880.0 + z * 1.5 + y * 0.25 + x * 0.125;
+        sigma[i] = x < 8 ? 0.8 : 8.0;
+      }
+    }
+  }
+}
+
+const losslessBytes = await encode(f32, "float32", [8, 16, 16], {
+  nodata: "nan",
+  subchunkShape: [2, 8, 8],
+});
+const meta = await inspectChunk(losslessBytes);
+assert.equal(meta.dtype, "float32");
+assert.deepEqual(meta.shape, [8, 16, 16]);
+assert.equal(meta.numSubchunks, 16);
+assert.equal(meta.nodataKind, "float_nan");
+
+const decLossless = await decode(losslessBytes);
+assert.equal(decLossless.data.length, f32.length);
+for (let i = 0; i < f32.length; i++) {
+  if (Number.isNaN(f32[i])) {
+    assert.ok(Number.isNaN(decLossless.data[i]));
+  } else {
+    assert.equal(decLossless.data[i], f32[i]);
+  }
+}
+
+// Heteroscedastic sigma map encode in WASM + per-pixel error check
+const key = await deriveChunkKey(0x1234_5678_9abc_def0n, [0, 1, 2]);
+assert.equal(key.length, 4);
+const hetBytes = await encode(f32, "float32", [8, 16, 16], {
+  nodata: "nan",
+  subchunkShape: [2, 8, 8],
+  noiseSigmaMap: sigma,
+  stepOverSigma: 1.0,
+  dither: { mode: "seeded", key },
+});
+const decHet = await decode(hetBytes);
+for (let i = 0; i < f32.length; i++) {
+  if (Number.isNaN(f32[i])) {
+    assert.ok(Number.isNaN(decHet.data[i]));
+  } else {
+    assert.ok(Math.abs(decHet.data[i] - f32[i]) <= 0.5 * sigma[i] + 1e-6);
+  }
+}
+
+// Range-request partial read of [4..6, 0..8, 8..16] (touches ONLY 1 of the 16 sub-chunks!)
+let rangeCalls = 0;
+let bytesTransferred = 0;
+const box = await readSubchunkBox(
+  async (offset, length) => {
+    rangeCalls++;
+    const slice = length === undefined
+      ? losslessBytes.subarray(offset)
+      : losslessBytes.subarray(offset, offset + length);
+    bytesTransferred += slice.byteLength;
+    return slice;
+  },
+  [4, 0, 8],
+  [2, 8, 8],
+  { initialPrefixBytes: 64 } // tiny initial window to verify range-fetch beyond prefix!
+);
+assert.ok(box);
+assert.equal(box.tilesFetched, 1, `expected 1 intersecting sub-chunk, got ${box.tilesFetched}`);
+assert.ok(rangeCalls <= 2, `expected <= 2 HTTP range calls (prefix + 1 tile), got ${rangeCalls}`);
+assert.ok(bytesTransferred < losslessBytes.byteLength);
+let k = 0;
+for (let z = 4; z < 6; z++) {
+  for (let y = 0; y < 8; y++) {
+    for (let x = 8; x < 16; x++) {
+      assert.equal(box.data[k++], f32[(z * 16 + y) * 16 + x]);
+    }
+  }
+}
+
+// 2. End-to-end zarrita Zarr v3 integration + Python Zarr v3 interop (if zarrita is available)
+const zarritaPath = process.env.ZARRITA_MODULE_PATH;
+if (zarritaPath) {
+  const zarr = await import(zarritaPath);
+  registerLpcodec(zarr.registry);
+
+  // 2a. Create & write a Zarr v3 array in zarrita using "lpcodec", then reopen & slice
+  const memMap = new Map();
+  const rangeLog = [];
+  const trackedStore = {
+    get(k) {
+      return memMap.get(k);
+    },
+    set(k, v) {
+      memMap.set(k, v);
+    },
+    getRange(k, range) {
+      const buf = memMap.get(k);
+      if (!buf) return undefined;
+      rangeLog.push({ k, range });
+      if ("suffixLength" in range) {
+        return buf.subarray(Math.max(0, buf.byteLength - range.suffixLength));
+      }
+      return buf.subarray(range.offset, range.offset + range.length);
+    },
+  };
+
+  const arr = await zarr.create(trackedStore, {
+    shape: [8, 16, 16],
+    chunkShape: [8, 16, 16],
+    dtype: "float32",
+    fillValue: Number.NaN,
+    codecs: [
+      {
+        name: LPCODEC_V3_NAME,
+        configuration: {
+          effort: "default",
+          tolerance: { mode: "lossless" },
+          nodata_mode: "fill_value",
+          subchunk_shape: [2, 8, 8],
+        },
+      },
+    ],
+  });
+  await zarr.set(arr, null, {
+    data: f32,
+    shape: [8, 16, 16],
+    stride: [256, 16, 1],
+  });
+
+  const reopened = await zarr.open(trackedStore, { kind: "array" });
+  const region = await zarr.get(reopened, [zarr.slice(2, 4), zarr.slice(0, 8), zarr.slice(0, 8)]);
+  assert.deepEqual(region.shape, [2, 8, 8]);
+  assert.equal(region.data[0], f32[2 * 256]);
+
+  // Sub-chunk range read via getSubchunkBox on the zarrita Array (also exercises 48->192 prefix widening):
+  rangeLog.length = 0;
+  const subBox = await getSubchunkBox(reopened, [0, 0, 0], [4, 0, 8], [2, 8, 8], {
+    initialPrefixBytes: 48,
+  });
+  assert.equal(subBox.tilesFetched, 1);
+  assert.equal(rangeLog.length, 3, "expected 48B prefix + widened 192B prefix + 1 subchunk getRange");
+  assert.equal(subBox.data[0], f32[(4 * 16 + 0) * 16 + 8]);
+
+  rangeLog.length = 0;
+  const subBoxDirect = await getSubchunkBox(reopened, [0, 0, 0], [4, 0, 8], [2, 8, 8], {
+    initialPrefixBytes: 128,
+  });
+  assert.equal(subBoxDirect.tilesFetched, 1);
+  assert.equal(rangeLog.length, 2, "expected 1 prefix getRange + 1 subchunk getRange");
+
+  // 2b. Cross-language interop: read a Zarr v3 store written on disk by Python `zarr` + `lpcodec`!
+  const pyBin = process.env.PYTHON_LP_BIN;
+  if (pyBin) {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "lpcodec_py_zarrita_"));
+    try {
+      const storeDir = path.join(tmpDir, "tropomi.zarr");
+      execFileSync(pyBin, [
+        "-c",
+        `
+import numpy as np, zarr
+from lpcodec import LpcodecCodec, Tolerance
+arr_np = np.arange(4 * 12 * 12, dtype=np.float32).reshape(4, 12, 12) * 0.25 + 1800.0
+arr_np[0, :4, :4] = np.nan
+z = zarr.create_array(
+    store=${JSON.stringify(storeDir)},
+    shape=arr_np.shape,
+    chunks=arr_np.shape,
+    dtype="float32",
+    fill_value=np.nan,
+    serializer=LpcodecCodec(
+        tolerance=Tolerance.from_noise_sigma(0.4, step_over_sigma=1.0),
+        subchunk_shape=(2, 6, 6),
+    ),
+    compressors=None,
+)
+z[:] = arr_np
+`,
+      ]);
+
+      const fsStore = {
+        async get(k) {
+          try {
+            return new Uint8Array(await fs.readFile(path.join(storeDir, k)));
+          } catch {
+            return undefined;
+          }
+        },
+        async getRange(k, range) {
+          let fh;
+          try {
+            fh = await fs.open(path.join(storeDir, k), "r");
+            const st = await fh.stat();
+            const off = "suffixLength" in range ? Math.max(0, st.size - range.suffixLength) : range.offset;
+            const len = "suffixLength" in range ? Math.min(st.size, range.suffixLength) : Math.min(range.length, Math.max(0, st.size - off));
+            const buf = new Uint8Array(len);
+            const { bytesRead } = await fh.read(buf, 0, len, off);
+            return buf.subarray(0, bytesRead);
+          } catch {
+            return undefined;
+          } finally {
+            await fh?.close();
+          }
+        },
+      };
+
+      const pyArr = await zarr.open(fsStore, { kind: "array" });
+      const fullView = await zarr.get(pyArr);
+      assert.deepEqual(fullView.shape, [4, 12, 12]);
+      assert.ok(Number.isNaN(fullView.data[0]));
+      const expectedLast = (4 * 12 * 12 - 1) * 0.25 + 1800.0;
+      assert.ok(Math.abs(fullView.data[4 * 12 * 12 - 1] - expectedLast) <= 0.2 + 1e-5);
+
+      const pySub = await getSubchunkBox(pyArr, [0, 0, 0], [2, 6, 6], [2, 6, 6]);
+      assert.equal(pySub.tilesFetched, 1);
+      assert.ok(Math.abs(pySub.data[pySub.data.length - 1] - expectedLast) <= 0.2 + 1e-5);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+}
+
+console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");

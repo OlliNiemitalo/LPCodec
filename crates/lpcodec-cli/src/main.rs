@@ -4,8 +4,9 @@ mod npy;
 
 use lpcodec::{
     ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, NodataValue, OrderStrategy,
-    Tolerance, decode_array_with_threads, encode_array, gather_box_partial_decode_with_threads,
-    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
+    Tolerance, decode_array_with_threads, encode_array, encode_array_heteroscedastic,
+    encode_array_noise_sigma_map, gather_box_partial_decode_with_threads, parse_chunk_directory,
+    parse_chunk_directory_prefix, plan_box_partial_decode,
 };
 use npy::{NPY_MAGIC, parse_npy_bytes, write_npy};
 use std::env;
@@ -81,6 +82,9 @@ Options:
       --scale-offset-error <ERR,SCALE>
                                  Zarr scale_offset max error and scale (q = (x - OFFSET) * SCALE)
       --noise-sigma <SIGMA[,K]>  Noise-floor calibrated step = K * SIGMA (default K = 1.0)
+      --max-error-map <PATH>     Per-element max_error array (.npy or raw f64) for heteroscedastic encoding
+      --noise-sigma-map <PATH[,K]>
+                                 Per-element sigma array (.npy or raw f64) and optional step_over_sigma K [default K=1.0]
       --dither <MODE>            Dither mode: none | auto | auto-rel | seed:<HEX128> | seed-rel:<HEX128>
       --preserve-signed-zero <true|false>
                                  Override -0.0 preservation in float --abs-error
@@ -382,6 +386,8 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
     let mut effort = Effort::Default;
     let mut nodata_str: Option<&str> = None;
     let mut tolerance: Option<Tolerance> = None;
+    let mut max_error_map_path: Option<&str> = None;
+    let mut noise_sigma_map_spec: Option<(&str, f64)> = None;
     let mut dither = DitherMode::Auto;
     let mut preserve_signed_zero: Option<bool> = None;
     let mut preserve_zero_in_lossy = true;
@@ -517,6 +523,30 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
                 }
                 set_tol(Tolerance::from_noise_sigma(sigma, factor))?;
             }
+            "--max-error-map" => {
+                if max_error_map_path.is_some() || noise_sigma_map_spec.is_some() {
+                    return Err("specify at most one of --max-error-map or --noise-sigma-map".into());
+                }
+                max_error_map_path = Some(next_val(args, &mut i, arg)?);
+            }
+            "--noise-sigma-map" => {
+                if max_error_map_path.is_some() || noise_sigma_map_spec.is_some() {
+                    return Err("specify at most one of --max-error-map or --noise-sigma-map".into());
+                }
+                let raw = next_val(args, &mut i, arg)?;
+                let (path_s, factor_s) = match raw.rsplit_once(',') {
+                    Some((p, f)) if !p.is_empty() && f.trim().parse::<f64>().is_ok() => (p, f),
+                    _ => (raw, "1.0"),
+                };
+                let k: f64 = factor_s
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid step_over_sigma in --noise-sigma-map: {e}"))?;
+                if !k.is_finite() || k < 0.0 {
+                    return Err("--noise-sigma-map step_over_sigma must be finite and >= 0".into());
+                }
+                noise_sigma_map_spec = Some((path_s, k));
+            }
             "--dither" => dither = parse_dither_arg(next_val(args, &mut i, arg)?)?,
             "--preserve-signed-zero" => {
                 let v = match next_val(args, &mut i, arg)? {
@@ -604,6 +634,11 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
         (dt, sh, raw_file, false)
     };
 
+    if (max_error_map_path.is_some() || noise_sigma_map_spec.is_some()) && tolerance.is_some() {
+        return Err(
+            "cannot combine scalar tolerance flags with --max-error-map or --noise-sigma-map".into(),
+        );
+    }
     let mut cfg = EncodeConfig::with_effort(effort);
     cfg.tolerance = tolerance.unwrap_or(Tolerance::Lossless);
     cfg.dither = dither;
@@ -622,7 +657,17 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
     }
 
     let t0 = Instant::now();
-    let (encoded, stats) = encode_array(&payload, dtype, &shape, &cfg).map_err(|e| e.to_string())?;
+    let (encoded, stats) = if let Some(mpath) = max_error_map_path {
+        let map_f64 = load_f64_map_file(mpath, &shape, "--max-error-map")?;
+        encode_array_heteroscedastic(&payload, dtype, &shape, &cfg, &map_f64)
+            .map_err(|e| e.to_string())?
+    } else if let Some((spath, step_over_sigma)) = noise_sigma_map_spec {
+        let sig_f64 = load_f64_map_file(spath, &shape, "--noise-sigma-map")?;
+        encode_array_noise_sigma_map(&payload, dtype, &shape, &cfg, &sig_f64, step_over_sigma)
+            .map_err(|e| e.to_string())?
+    } else {
+        encode_array(&payload, dtype, &shape, &cfg).map_err(|e| e.to_string())?
+    };
     let elapsed_s = t0.elapsed().as_secs_f64();
 
     write_output_bytes(out_path, &encoded)?;
@@ -1095,4 +1140,50 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 fn fmt_usize_json_array(xs: &[usize]) -> String {
     let parts: Vec<String> = xs.iter().map(usize::to_string).collect();
     format!("[{}]", parts.join(","))
+}
+
+fn load_f64_map_file(path: &str, expected_shape: &[usize], flag: &str) -> Result<Vec<u8>, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read {flag} file {path}: {e}"))?;
+    let num_elems: usize = expected_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| "element count overflow".to_string())?;
+    if path.ends_with(".npy") || raw.starts_with(NPY_MAGIC) {
+        let parsed = parse_npy_bytes(&raw, None)?;
+        if parsed.is_complex {
+            return Err(format!("{flag} .npy array must be real, not complex"));
+        }
+        if parsed.lp_shape != expected_shape {
+            return Err(format!(
+                "{flag} shape {:?} does not match input shape {expected_shape:?}",
+                parsed.lp_shape
+            ));
+        }
+        match parsed.dtype {
+            Dtype::F64 => Ok(parsed.data),
+            Dtype::F32 => {
+                let mut out = Vec::with_capacity(num_elems * 8);
+                for c in parsed.data.chunks_exact(4) {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+                    out.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                Ok(out)
+            }
+            other => Err(format!(
+                "{flag} .npy dtype must be float32 or float64, got {}",
+                other.name()
+            )),
+        }
+    } else {
+        let expected_bytes = num_elems
+            .checked_mul(8)
+            .ok_or_else(|| "map byte count overflow".to_string())?;
+        if raw.len() != expected_bytes {
+            return Err(format!(
+                "raw {flag} file must contain {expected_bytes} little-endian f64 bytes (got {})",
+                raw.len()
+            ));
+        }
+        Ok(raw)
+    }
 }

@@ -16,6 +16,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tomllib
@@ -59,14 +60,18 @@ def main() -> int:
     zarrs_cargo = read_toml("crates/lpcodec-zarrs/Cargo.toml")
     cli_cargo = read_toml("crates/lpcodec-cli/Cargo.toml")
     capi_cargo = read_toml("crates/lpcodec-capi/Cargo.toml")
+    wasm_cargo = read_toml("crates/lpcodec-wasm/Cargo.toml")
     py_cargo = read_toml("crates/lpcodec-py/Cargo.toml")
     pyproject = read_toml("crates/lpcodec-py/pyproject.toml")
+    wasm_pkg = json.loads((ROOT / "crates/lpcodec-wasm/package.json").read_text(encoding="utf-8"))
 
     observed = {
         "Cargo.toml [workspace.package].version": canonical,
         "crates/lpcodec-zarrs/Cargo.toml dependencies.lpcodec.version": zarrs_cargo["dependencies"]["lpcodec"]["version"],
         "crates/lpcodec-cli/Cargo.toml dependencies.lpcodec.version": cli_cargo["dependencies"]["lpcodec"]["version"],
         "crates/lpcodec-capi/Cargo.toml dependencies.lpcodec_core.version": capi_cargo["dependencies"]["lpcodec_core"]["version"],
+        "crates/lpcodec-wasm/Cargo.toml dependencies.lpcodec.version": wasm_cargo["dependencies"]["lpcodec"]["version"],
+        "crates/lpcodec-wasm/package.json version": wasm_pkg["version"],
         "crates/lpcodec-py/Cargo.toml [package].version": py_cargo["package"]["version"],
         "crates/lpcodec-py/Cargo.toml dependencies.lpcodec.version": py_cargo["dependencies"]["lpcodec"]["version"],
         "crates/lpcodec-py/pyproject.toml [project].version": pyproject["project"]["version"],

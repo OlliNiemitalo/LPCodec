@@ -288,7 +288,20 @@ def _selection_to_coords_and_shape(
 
 @dataclass(frozen=True)
 class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
-    """Zarr v3 `ArrayBytesCodec` wrapping the Verus-verified `LPCodec1` engine."""
+    """Zarr v3 `ArrayBytesCodec` wrapping the Verus-verified `LPCodec1` engine.
+
+    Cross-chunk dithering in Zarr v3:
+        - With `dither="auto"` (the default), the Rust encoder generates each Zarr chunk's 128-bit
+          base key via `Threefry-4x32-12` over a per-process OS CSPRNG key, a strictly monotonic
+          atomic `CHUNK_NONCE`, and a fast input digest, then derives per-subchunk keys via
+          `derive_subchunk_key(chunk_key, tile_id)` stored in the `SC_TAG_DITHERED` (`0xA6`) header.
+          Every encoded chunk — even two byte-identical constant chunks — receives a statistically
+          independent keystream, preventing cross-chunk error correlation in regional/temporal means.
+        - Because Zarr-Python v3's `ArrayBytesCodec._encode_sync(chunk_array, chunk_spec)` signature
+          does not pass chunk grid coordinates to codecs, deterministic coordinate-indexed seeding
+          uses `lpcodec.derive_chunk_key(dataset_seed, chunk_coords)` when encoding chunks directly
+          with `lpcodec.encode(..., dither=Dither.seeded(key))`.
+    """
 
     is_fixed_size: bool = False
 

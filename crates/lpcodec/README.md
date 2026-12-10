@@ -6,9 +6,9 @@ Formally verified, FPU-free, zero-dependency Rust core implementing the frozen *
 
 - **True N-D linear prediction (`0D`–`15D`):** Automatic axis ordering (`Effort::Fast`, `Default`, `Best`), correlation-aware sub-chunking, recursive anchor peeling, and native `NaN` / `±Inf` / `nodata` mask coding.
 - **12 scalar scientific dtypes:** `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `F16`, `BF16`, `F32`, `F64`.
-- **Lossless & accuracy-bounded modes:** Bit-exact `Lossless`, `Absolute`, `Relative` (`keepbits`, `relative_max_error`, `relative_db`), `from_cf_physical_error`, `from_scale_offset_error`, and `from_noise_sigma` — with optional `Threefry-4x32-12` pseudorandom subtractive dithering (`DitherMode`).
+- **Lossless & accuracy-bounded modes:** Bit-exact `Lossless`, `Absolute`, `Relative` (`keepbits`, `relative_max_error`, `relative_db`), `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma`, and heteroscedastic per-element maps (`encode_array_heteroscedastic`, `encode_array_noise_sigma_map`) — with optional `Threefry-4x32-12` pseudorandom subtractive dithering (`DitherMode`).
 - **Sub-chunk partial decoding & deterministic parallelism:** Byte-aligned sub-chunks with a compact byte-length directory enable coordinate-list (`plan_partial_decode` / `gather_partial_decode_with_threads`) and axis-aligned box (`plan_box_partial_decode` / `gather_box_partial_decode_with_threads`) partial chunk reads, with byte-identical output across thread counts.
-- **Deductively verified in Verus (`2,769 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
+- **Deductively verified in Verus (`2,824 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
 
 ## Quick Start
 

@@ -8,7 +8,8 @@ use lpcodec::{
     BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
     EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
     PartialDecodePlan, Tolerance, decode_array_with_threads, decode_one_subchunk, derive_chunk_key,
-    encode_array, gather_box_partial_decode_with_threads, gather_partial_decode_with_threads,
+    encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode_with_threads, gather_partial_decode_with_threads,
     parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
     plan_partial_decode,
 };
@@ -469,6 +470,9 @@ impl PyBoxPartialDecodePlan {
     preserve_zero_in_lossy = true,
     exact_special_bits = None,
     num_threads = 0,
+    max_error_map_f64_le = None,
+    noise_sigma_map_f64_le = None,
+    noise_sigma_step_over_sigma = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_bytes<'py>(
@@ -492,6 +496,9 @@ fn encode_bytes<'py>(
     preserve_zero_in_lossy: bool,
     exact_special_bits: Option<u64>,
     num_threads: usize,
+    max_error_map_f64_le: Option<&Bound<'py, PyAny>>,
+    noise_sigma_map_f64_le: Option<&Bound<'py, PyAny>>,
+    noise_sigma_step_over_sigma: Option<f64>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
     let dt = parse_dtype(dtype)?;
     let eff = parse_effort(effort)?;
@@ -553,9 +560,33 @@ fn encode_bytes<'py>(
     }
 
     let raw = extract_bytes(py, data)?;
-    let (encoded, stats) = py
-        .detach(|| encode_array(raw.as_ref(), dt, &shape, &cfg))
-        .map_err(map_lpcodec_err)?;
+    if max_error_map_f64_le.is_some() && noise_sigma_map_f64_le.is_some() {
+        return Err(PyValueError::new_err(
+            "specify at most one of max_error_map_f64_le or noise_sigma_map_f64_le",
+        ));
+    }
+    let (encoded, stats) = if let Some(err_obj) = max_error_map_f64_le {
+        let err_raw = extract_bytes(py, err_obj)?;
+        py.detach(|| encode_array_heteroscedastic(raw.as_ref(), dt, &shape, &cfg, err_raw.as_ref()))
+            .map_err(map_lpcodec_err)?
+    } else if let Some(sig_obj) = noise_sigma_map_f64_le {
+        let step_over_sigma = noise_sigma_step_over_sigma.unwrap_or(1.0);
+        let sig_raw = extract_bytes(py, sig_obj)?;
+        py.detach(|| {
+            encode_array_noise_sigma_map(
+                raw.as_ref(),
+                dt,
+                &shape,
+                &cfg,
+                sig_raw.as_ref(),
+                step_over_sigma,
+            )
+        })
+        .map_err(map_lpcodec_err)?
+    } else {
+        py.detach(|| encode_array(raw.as_ref(), dt, &shape, &cfg))
+            .map_err(map_lpcodec_err)?
+    };
     Ok((PyBytes::new(py, &encoded), PyEncodeStats::from(stats)))
 }
 

@@ -11,8 +11,9 @@ use std::ptr;
 use lpcodec_core::{
     BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
     LpcodecError, NodataValue, OrderStrategy, Tolerance, decode_array_with_threads,
-    derive_chunk_key, encode_array, gather_box_partial_decode_with_threads, parse_chunk_directory,
-    parse_chunk_directory_prefix, plan_box_partial_decode,
+    derive_chunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_box_partial_decode,
 };
 
 pub const LPCODEC_MAX_NDIM: usize = 15;
@@ -728,6 +729,221 @@ pub unsafe extern "C" fn lpcodec_encode(
             let n = stats.subchunk_shape.len().min(LPCODEC_MAX_NDIM);
             sc[..n].copy_from_slice(&stats.subchunk_shape[..n]);
             // SAFETY: `out_stats` is non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out_stats,
+                    lpcodec_encode_stats_t {
+                        ndim: n,
+                        subchunk_shape: sc,
+                        num_subchunks: stats.num_subchunks,
+                        mode_all_nodata: stats.mode_all_nodata,
+                        mode_constant: stats.mode_constant,
+                        mode_raw: stats.mode_raw,
+                        mode_lp: stats.mode_lp,
+                    },
+                );
+            }
+        }
+        lpcodec_status_t::LPCODEC_OK
+    })
+}
+
+/// Encode an ND array with a heteroscedastic per-element `max_error` map (`num_elems` IEEE-754 `f64` values).
+///
+/// # Safety
+/// `data` must point to `data_len` readable bytes (when `data_len > 0`), `shape` to `ndim` readable
+/// `usize` elements (when `ndim > 0`), `max_error_map` to `num_elems` readable `f64` values (when
+/// `num_elems > 0`), `cfg` must be null or point to a valid `lpcodec_encode_config_t`, `out_encoded`
+/// must be a non-null aligned writable pointer, and `out_stats` must be null or an aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
+    data: *const core::ffi::c_void,
+    data_len: usize,
+    dtype: lpcodec_dtype_t,
+    shape: *const usize,
+    ndim: usize,
+    cfg: *const lpcodec_encode_config_t,
+    max_error_map: *const f64,
+    num_elems: usize,
+    out_encoded: *mut lpcodec_buffer_t,
+    out_stats: *mut lpcodec_encode_stats_t,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        if out_encoded.is_null() || !out_encoded.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        }
+        // SAFETY: `out_encoded` is non-null and aligned.
+        unsafe {
+            ptr::write(
+                out_encoded,
+                lpcodec_buffer_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                },
+            );
+        }
+        if ndim > LPCODEC_MAX_NDIM {
+            return lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG;
+        }
+        let dt = match dtype_from_c(dtype) {
+            Ok(d) => d,
+            Err(s) => return s,
+        };
+        let raw_bytes = match unsafe { slice_from_raw(data.cast::<u8>(), data_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let shape_slice = match unsafe { slice_from_raw(shape, ndim) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let map_slice = match unsafe { slice_from_raw(max_error_map, num_elems) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let mut map_le = Vec::with_capacity(map_slice.len().saturating_mul(8));
+        for &v in map_slice {
+            map_le.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let rust_cfg = if cfg.is_null() {
+            EncodeConfig::default()
+        } else {
+            if !cfg.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            let c_ref = unsafe { &*cfg };
+            match unsafe { convert_encode_config(c_ref, dt, ndim) } {
+                Ok(rc) => rc,
+                Err(s) => return s,
+            }
+        };
+        let (encoded, stats) =
+            match encode_array_heteroscedastic(raw_bytes, dt, shape_slice, &rust_cfg, &map_le) {
+                Ok(res) => res,
+                Err(e) => return map_err(e),
+            };
+        unsafe {
+            ptr::write(out_encoded, buffer_from_vec(encoded));
+        }
+        if !out_stats.is_null() {
+            if !out_stats.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            let mut sc = [0usize; LPCODEC_MAX_NDIM];
+            let n = stats.subchunk_shape.len().min(LPCODEC_MAX_NDIM);
+            sc[..n].copy_from_slice(&stats.subchunk_shape[..n]);
+            unsafe {
+                ptr::write(
+                    out_stats,
+                    lpcodec_encode_stats_t {
+                        ndim: n,
+                        subchunk_shape: sc,
+                        num_subchunks: stats.num_subchunks,
+                        mode_all_nodata: stats.mode_all_nodata,
+                        mode_constant: stats.mode_constant,
+                        mode_raw: stats.mode_raw,
+                        mode_lp: stats.mode_lp,
+                    },
+                );
+            }
+        }
+        lpcodec_status_t::LPCODEC_OK
+    })
+}
+
+/// Encode an ND array with a heteroscedastic per-element `sigma` map (`num_elems` IEEE-754 `f64` values)
+/// and quantization step ratio `step_over_sigma`.
+///
+/// # Safety
+/// `data` must point to `data_len` readable bytes (when `data_len > 0`), `shape` to `ndim` readable
+/// `usize` elements (when `ndim > 0`), `sigma_map` to `num_elems` readable `f64` values (when
+/// `num_elems > 0`), `cfg` must be null or point to a valid `lpcodec_encode_config_t`, `out_encoded`
+/// must be a non-null aligned writable pointer, and `out_stats` must be null or an aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_encode_noise_sigma_map(
+    data: *const core::ffi::c_void,
+    data_len: usize,
+    dtype: lpcodec_dtype_t,
+    shape: *const usize,
+    ndim: usize,
+    cfg: *const lpcodec_encode_config_t,
+    sigma_map: *const f64,
+    num_elems: usize,
+    step_over_sigma: f64,
+    out_encoded: *mut lpcodec_buffer_t,
+    out_stats: *mut lpcodec_encode_stats_t,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        if out_encoded.is_null() || !out_encoded.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        }
+        unsafe {
+            ptr::write(
+                out_encoded,
+                lpcodec_buffer_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                },
+            );
+        }
+        if ndim > LPCODEC_MAX_NDIM {
+            return lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG;
+        }
+        let dt = match dtype_from_c(dtype) {
+            Ok(d) => d,
+            Err(s) => return s,
+        };
+        let raw_bytes = match unsafe { slice_from_raw(data.cast::<u8>(), data_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let shape_slice = match unsafe { slice_from_raw(shape, ndim) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let sig_slice = match unsafe { slice_from_raw(sigma_map, num_elems) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let mut sig_le = Vec::with_capacity(sig_slice.len().saturating_mul(8));
+        for &v in sig_slice {
+            sig_le.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let rust_cfg = if cfg.is_null() {
+            EncodeConfig::default()
+        } else {
+            if !cfg.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            let c_ref = unsafe { &*cfg };
+            match unsafe { convert_encode_config(c_ref, dt, ndim) } {
+                Ok(rc) => rc,
+                Err(s) => return s,
+            }
+        };
+        let (encoded, stats) = match encode_array_noise_sigma_map(
+            raw_bytes,
+            dt,
+            shape_slice,
+            &rust_cfg,
+            &sig_le,
+            step_over_sigma,
+        ) {
+            Ok(res) => res,
+            Err(e) => return map_err(e),
+        };
+        unsafe {
+            ptr::write(out_encoded, buffer_from_vec(encoded));
+        }
+        if !out_stats.is_null() {
+            if !out_stats.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            let mut sc = [0usize; LPCODEC_MAX_NDIM];
+            let n = stats.subchunk_shape.len().min(LPCODEC_MAX_NDIM);
+            sc[..n].copy_from_slice(&stats.subchunk_shape[..n]);
             unsafe {
                 ptr::write(
                     out_stats,

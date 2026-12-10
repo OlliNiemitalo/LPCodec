@@ -281,10 +281,10 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     use crate::quant::Tolerance;
     use crate::theorem_audit::{
         audit_corrupt_input_decoder_no_panic, audit_e2e_cf_physical_and_noise_sigma,
-        audit_e2e_float_absolute, audit_e2e_int_absolute, audit_e2e_lossless,
-        audit_e2e_lossless_unsigned_zero, audit_e2e_relative,
-        audit_e2e_relative_max_error_and_db, audit_e2e_relative_unsigned_zero,
-        audit_e2e_scale_offset,
+        audit_e2e_float_absolute, audit_e2e_heteroscedastic_and_sigma_map,
+        audit_e2e_int_absolute, audit_e2e_lossless, audit_e2e_lossless_unsigned_zero,
+        audit_e2e_relative, audit_e2e_relative_max_error_and_db,
+        audit_e2e_relative_unsigned_zero, audit_e2e_scale_offset,
     };
 
     let i16_bytes: Vec<u8> = [0i16, 10, 20, -9999, 30, 40]
@@ -400,6 +400,23 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     assert_eq!(dec_so_i.data.len(), i16_bytes.len());
     let dec_so_f = audit_e2e_scale_offset(&f32_bytes, Dtype::F32, &[2, 3], &cfg_fabs, 0.01, 10.0, 6);
     assert_eq!(dec_so_f.data.len(), f32_bytes.len());
+
+    let sigma_f32_map: Vec<u8> = [0.02f64, 0.04, 0.06, f64::NAN, 0.10, 0.20]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (dec_het_f, dec_sig_f) = audit_e2e_heteroscedastic_and_sigma_map(
+        &f32_bytes,
+        Dtype::F32,
+        &[2, 3],
+        &cfg_fabs,
+        &sigma_f32_map,
+        &sigma_f32_map,
+        1.0,
+        6,
+    );
+    assert_eq!(dec_het_f.data.len(), f32_bytes.len());
+    assert_eq!(dec_sig_f.data.len(), f32_bytes.len());
 }
 
 #[test]

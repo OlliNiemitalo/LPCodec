@@ -219,7 +219,10 @@ jobs:
             target: aarch64
             manylinux: ""
           - os: windows-latest
-            target: x64
+            target: x86_64-pc-windows-msvc
+            manylinux: ""
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
             manylinux: ""
     steps:
       - uses: actions/checkout@v4
@@ -236,6 +239,41 @@ jobs:
         with:
           name: python-wheel-${{ matrix.os }}-${{ matrix.target }}
           path: dist/*.whl
+          if-no-files-found: error
+
+  build-wasm-package:
+    name: Build WebAssembly & zarrita Package
+    needs: verify-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust wasm32 toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          toolchain: stable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build lpcodec_wasm.wasm, run zarrita tests, and pack npm tarball
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
+          mkdir -p crates/lpcodec-wasm/pkg /tmp/zarrita-rel dist
+          cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
+          printf '{"private":true}\n' > /tmp/zarrita-rel/package.json
+          npm --prefix /tmp/zarrita-rel install --no-audit --no-fund zarrita
+          ZARRITA_MODULE_PATH="/tmp/zarrita-rel/node_modules/zarrita/dist/src/index.js" \
+            node crates/lpcodec-wasm/tests/test_wasm_zarrita.mjs
+          npm pack --pack-destination dist ./crates/lpcodec-wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-npm-package
+          path: dist/lpcodec-wasm-*.tgz
           if-no-files-found: error
 
   benchmark-summary:
@@ -286,6 +324,7 @@ jobs:
       - build-native-artifacts
       - build-python-sdist
       - build-python-wheels
+      - build-wasm-package
       - benchmark-summary
     runs-on: ubuntu-latest
     steps:
@@ -300,8 +339,9 @@ jobs:
         run: |
           set -euo pipefail
           VER="${{ needs.verify-gate.outputs.version }}"
+          VERIFIED_CNT="$(PYTHONPATH=scripts python3 -c 'import verify_verus_report as r; print(f"{r.EXPECTED_VERIFIED_COUNT:,}")')"
           mkdir -p release-assets pypi-dist
-          find raw-artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.whl' -o -name 'BENCHMARKS.md' \) \
+          find raw-artifacts -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '*.whl' -o -name 'BENCHMARKS.md' \) \
             -exec cp {} release-assets/ \;
           cp raw-artifacts/python-sdist/*.tar.gz pypi-dist/
           find raw-artifacts -path '*/python-wheel-*/*.whl' -exec cp {} pypi-dist/ \;
@@ -332,8 +372,8 @@ jobs:
           {
             echo "## LPCodec v${VER} (\`LPCodec1\`)"
             echo ""
-            echo "- **Formal Verification Gate:** \`cargo verus verify\` passed (\`2,750 verified, 0 errors\`), TCB loophole audit passed, and pinned \`LPCodec1\` golden wire fixtures verified."
-            echo "- **Artifacts Attached:** Cross-platform \`lpcodec\` CLI + \`liblpcodec\` (\`lpcodec.h\`) archives for Linux/macOS/Windows, \`cp311-abi3\` Python wheels + \`sdist\`, \`BENCHMARKS.md\`, and \`SHA256SUMS.txt\`."
+            echo "- **Formal Verification Gate:** \`cargo verus verify\` passed (\`${VERIFIED_CNT} verified, 0 errors\`), TCB loophole audit passed, and pinned \`LPCodec1\` golden wire fixtures verified."
+            echo "- **Artifacts Attached:** Cross-platform \`lpcodec\` CLI + \`liblpcodec\` (\`lpcodec.h\`) archives for Linux/macOS/Windows, \`cp311-abi3\` Python wheels + \`sdist\`, \`lpcodec-wasm-${VER}.tgz\` (\`zarrita\` Zarr v3 browser/WASM package), \`BENCHMARKS.md\`, and \`SHA256SUMS.txt\`."
             echo ""
             cat release-assets/BENCHMARKS.md
             echo ""

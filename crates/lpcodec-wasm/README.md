@@ -1,0 +1,55 @@
+# lpcodec-wasm
+
+Zero-dependency WebAssembly (`wasm32-unknown-unknown`) package and [`zarrita`](https://github.com/manzt/zarrita.js) Zarr v3 plugin for **`LPCodec1`** — enabling browser-based scientific Zarr v3 viewers, Web Workers, and Node/Deno/Bun apps to decode (including HTTP range-request sub-chunk partial reads) and encode `LPCodec1` chunks.
+
+## Quick Start with `zarrita` (Browser / Vite / Next.js / Node)
+
+```ts
+import * as zarr from "zarrita";
+import { registerLpcodec, getSubchunkBox } from "lpcodec-wasm/zarrita";
+
+// 1. Register "lpcodec" in zarrita's Zarr v3 codec registry (WASM loads lazily on first read)
+registerLpcodec(zarr.registry);
+
+const store = new zarr.FetchStore("https://example.org/tropomi_ch4.zarr");
+const arr = await zarr.open(store, { kind: "array" });
+
+// 2. Standard zarrita chunk / region reads work seamlessly:
+const slice = await zarr.get(arr, [0, zarr.slice(0, 128), zarr.slice(0, 256)]);
+
+// 3. Sub-chunk HTTP range-request partial read inside a large chunk
+//    (downloads only a 16 KiB header prefix + the intersecting ND sub-chunks!):
+const box = await getSubchunkBox(arr, [0, 0, 0], [120, 64, 128], [1, 64, 128]);
+console.log(box.shape, box.tilesFetched, box.data);
+```
+
+## Direct Buffer API
+
+```ts
+import { decode, encode } from "lpcodec-wasm";
+
+const samples = new Float32Array(64 * 64);
+samples.fill(Number.NaN, 0, 64);
+
+const encoded = await encode(samples, "float32", [64, 64], {
+  nodata: "nan",
+  tolerance: { mode: "noise_sigma", noise_sigma: 0.8, step_over_sigma: 1.0 },
+  subchunkShape: [16, 16],
+});
+
+const decoded = await decode(encoded);
+// decoded.data -> Float32Array(4096), decoded.shape -> [64, 64]
+```
+
+## Building from Source
+
+```sh
+cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
+cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
+```
+
+Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.1.0.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
+
+## License
+
+Licensed under [CC0 1.0 Universal](https://github.com/OlliNiemitalo/LPCodec/blob/main/LICENSE).

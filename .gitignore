@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 *.so
 *.pyd
+/crates/lpcodec-wasm/pkg/*.wasm
 paper/*.aux
 paper/*.log
 paper/*.out

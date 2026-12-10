@@ -115,6 +115,31 @@ int main(void) {
 
     lpcodec_buffer_free(&fdec);
     lpcodec_buffer_free(&fenc);
+
+    /* 4. Heteroscedastic per-pixel sigma map (`lpcodec_encode_noise_sigma_map`) */
+    double sig_map[128];
+    for (size_t i = 0; i < 128; ++i) {
+        sig_map[i] = (i < 64) ? 0.01 : 0.10;
+    }
+    size_t sc1[1] = {64};
+    lpcodec_encode_config_init(&cfg);
+    cfg.subchunk_shape = sc1;
+    cfg.subchunk_shape_ndim = 1;
+    cfg.dither_mode = LPCODEC_DITHER_SEEDED;
+    assert(lpcodec_derive_chunk_key(seed, coords, 2, cfg.dither_key) == LPCODEC_OK);
+
+    lpcodec_buffer_t henc = {NULL, 0, 0};
+    lpcodec_buffer_t hdec = {NULL, 0, 0};
+    assert(lpcodec_encode_noise_sigma_map(
+        fdata, sizeof(fdata), LPCODEC_DTYPE_F64, fshape, 1, &cfg, sig_map, 128, 1.0, &henc, NULL
+    ) == LPCODEC_OK);
+    assert(lpcodec_decode(henc.data, henc.len, 128, 1, &hdec, NULL) == LPCODEC_OK);
+    const double *hgot = (const double *)hdec.data;
+    for (size_t i = 0; i < 128; ++i) {
+        assert(fabs(hgot[i] - fdata[i]) <= 0.5 * sig_map[i]);
+    }
+    lpcodec_buffer_free(&hdec);
+    lpcodec_buffer_free(&henc);
     return 0;
 }
 "#;

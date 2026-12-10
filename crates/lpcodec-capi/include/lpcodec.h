@@ -236,6 +236,41 @@ LPCODEC_API lpcodec_status_t lpcodec_encode(
     lpcodec_encode_stats_t *out_stats
 );
 
+/**
+ * Encode an ND array with a heteroscedastic per-element `max_error` map (`num_elems` `double`s in
+ * C-contiguous order; `NaN` allowed at `nodata` or non-finite float positions).
+ */
+LPCODEC_API lpcodec_status_t lpcodec_encode_heteroscedastic(
+    const void *data,
+    size_t data_len,
+    lpcodec_dtype_t dtype,
+    const size_t *shape,
+    size_t ndim,
+    const lpcodec_encode_config_t *cfg,
+    const double *max_error_map,
+    size_t num_elems,
+    lpcodec_buffer_t *out_encoded,
+    lpcodec_encode_stats_t *out_stats
+);
+
+/**
+ * Encode an ND array calibrated to a heteroscedastic per-element `sigma` map (`num_elems` `double`s)
+ * with step ratio `step_over_sigma` (`|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`).
+ */
+LPCODEC_API lpcodec_status_t lpcodec_encode_noise_sigma_map(
+    const void *data,
+    size_t data_len,
+    lpcodec_dtype_t dtype,
+    const size_t *shape,
+    size_t ndim,
+    const lpcodec_encode_config_t *cfg,
+    const double *sigma_map,
+    size_t num_elems,
+    double step_over_sigma,
+    lpcodec_buffer_t *out_encoded,
+    lpcodec_encode_stats_t *out_stats
+);
+
 /** Inspect a full LPCodec1 chunk's header and directory without decoding payload bytes. */
 LPCODEC_API lpcodec_status_t lpcodec_inspect_chunk(
     const uint8_t *encoded,

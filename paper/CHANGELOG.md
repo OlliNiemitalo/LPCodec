@@ -8,6 +8,9 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ## Unreleased (`v1.2` Draft — In-Repository Only)
 
+- **Section 6.4 & Section 9 (Verus-verified heteroscedastic uncertainty maps & WebAssembly/`zarrita` Zarr v3 browser support):**
+  - Added Verus-verified heteroscedastic per-element/per-subchunk encoding (`encode_array_heteroscedastic` and `encode_array_noise_sigma_map`, plus independent theorem sentinel `audit_e2e_heteroscedastic_and_sigma_map`; `2,824` verified items, `0` errors) adapting each sub-chunk's quantization step to $\min_{i\in\text{tile}}\sigma_i$ (ignoring `NaN`/`nodata` slots) with zero wire-format changes.
+  - Added `crates/lpcodec-wasm` (`wasm32-unknown-unknown`) and its `zarrita` Zarr v3 `array_to_bytes` codec + HTTP byte-range sub-chunk partial reader (`getSubchunkBox`) for browser-based Zarr v3 viewers.
 - **Section 3.4 & Section 9 (`--mode gap-passes` pass-decoupled gap propagation & `LPCodec2` outlook):**
   - Added the factorial separation between 1st-order differenced passes (`DeltaOnlyFreeRun`: `+0.045%` bits on real archive masks due to coastline/cloud velocity overshoot) and already zero-mean non-differenced residual passes (`ResidualOnlyKalman`: `-0.013%` overall, up to `-0.39%` on `tropomi_co_ak_3d`, confirming `ZeroReset` for `LPCodec1`).
   - Documented the interior speckled-dropout regime (`5%–30%` isolated 1–2 voxel dropouts, `-0.7%` to `-7.29%` bit savings across 18/18 cases) and added a 1-bit per-subchunk `ShortGapKalman` (`G <= 2`, snapping back to `ZeroReset` at `G >= 3`; `-6.52%` on mixed bathymetry + 5% speckle) to the `LPCodec2` design candidates in Section 9.

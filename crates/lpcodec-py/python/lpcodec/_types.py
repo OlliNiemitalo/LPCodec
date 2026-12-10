@@ -379,9 +379,41 @@ class Tolerance:
             scale=scale,
         )
 
+    @property
+    def step_over_sigma(self) -> float | None:
+        """Quantization step ratio `Δ / σ` for `mode == 'noise_sigma'` (alias for `factor`)."""
+        return self.factor
+
     @classmethod
-    def from_noise_sigma(cls, noise_sigma: float, factor: float) -> Tolerance:
-        return cls(mode="noise_sigma", noise_sigma=noise_sigma, factor=factor)
+    def from_noise_sigma(
+        cls,
+        noise_sigma: float,
+        step_over_sigma: float | None = None,
+        *,
+        factor: float | None = None,
+    ) -> Tolerance:
+        """Derive an absolute tolerance from additive noise standard deviation `noise_sigma`.
+
+        Sets quantization step `Δ = step_over_sigma * noise_sigma`, giving the deductively
+        verified worst-case pointwise bound:
+
+            max_error = floor_f64(0.5 * step_over_sigma * noise_sigma)
+            |x_hat - x| <= 0.5 * step_over_sigma * noise_sigma
+
+        Examples:
+            - `Tolerance.from_noise_sigma(sigma, 1.0)` -> `Δ = 1.0 * σ`, `|x_hat - x| <= 0.50 * σ`
+            - `Tolerance.from_noise_sigma(sigma, 0.5)` -> `Δ = 0.5 * σ`, `|x_hat - x| <= 0.25 * σ`
+
+        (`factor` is accepted as a backward-compatible keyword alias for `step_over_sigma`.)
+        """
+        if step_over_sigma is not None and factor is not None:
+            raise ValueError("Specify at most one of 'step_over_sigma' or 'factor'")
+        chosen = step_over_sigma if step_over_sigma is not None else factor
+        if chosen is None:
+            raise ValueError(
+                "Tolerance.from_noise_sigma requires 'step_over_sigma' (e.g. 1.0 for |err| <= 0.5*sigma)"
+            )
+        return cls(mode="noise_sigma", noise_sigma=noise_sigma, factor=chosen)
 
     @classmethod
     def from_dict(cls, data: Tolerance | dict[str, Any] | None) -> Tolerance:
@@ -434,11 +466,14 @@ class Tolerance:
                 )
             return cls.from_scale_offset_error(data["phys_max_error"], data["scale"])
         if mode == "noise_sigma":
-            if extra_keys != {"noise_sigma", "factor"}:
-                raise ValueError(
-                    f"noise_sigma tolerance requires exactly {{'noise_sigma', 'factor'}}, got {sorted(extra_keys)}"
-                )
-            return cls.from_noise_sigma(data["noise_sigma"], data["factor"])
+            if extra_keys == {"noise_sigma", "factor"}:
+                return cls.from_noise_sigma(data["noise_sigma"], data["factor"])
+            if extra_keys == {"noise_sigma", "step_over_sigma"}:
+                return cls.from_noise_sigma(data["noise_sigma"], data["step_over_sigma"])
+            raise ValueError(
+                "noise_sigma tolerance requires {'noise_sigma', 'factor'} "
+                f"(or 'step_over_sigma'), got {sorted(extra_keys)}"
+            )
         raise ValueError(
             f"Invalid tolerance mode {mode!r}; expected one of {sorted(VALID_TOLERANCE_MODES)}"
         )
@@ -557,7 +592,17 @@ def _validate_key4(key: Any) -> tuple[int, int, int, int]:
 
 @dataclass(frozen=True)
 class Dither:
-    """Immutable `Threefry-4x32-12` subtractive dithering configuration matching `LpcodecDitherConfig`."""
+    """Immutable `Threefry-4x32-12` subtractive dithering configuration matching `LpcodecDitherConfig`.
+
+    Notes on tolerance modes:
+        - `Dither.auto()` (`dither="auto"`, the default) enables subtractive RPDF dithering on
+          uniform/step tolerances (`Tolerance.absolute`, `from_noise_sigma`, `from_cf_physical_error`,
+          `from_scale_offset_error`), while keeping `Relative*` tolerances (`relative_keepbits`,
+          `relative_max_error`, `relative_db`) undithered so trailing mantissa zeros compress cleanly.
+        - Pass `Dither.auto_with_relative()` (`dither="auto_with_relative"`) or
+          `Dither.seeded_with_relative(seed)` to also dither `Relative*` tolerances (recommended
+          for positive-scale fields such as uncertainty maps when whitening spatial error correlation).
+    """
 
     mode: str = "auto"
     key: tuple[int, int, int, int] | None = None
@@ -678,6 +723,28 @@ def validate_dim_order(value: Any) -> tuple[int, ...] | None:
     return out
 
 
+def error_map_to_f64_le_bytes(
+    map_array: Any,
+    expected_shape: tuple[int, ...],
+    name: str,
+) -> memoryview:
+    """Validate an ND real error/sigma array against `expected_shape` and return a `<f8` memoryview."""
+    arr = np.asarray(map_array)
+    if arr.dtype == np.bool_ or np.iscomplexobj(arr) or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise TypeError(f"{name} must be a real numeric array, got dtype {arr.dtype!r}")
+    actual_shape = tuple(int(s) for s in arr.shape)
+    if actual_shape != expected_shape:
+        raise ValueError(
+            f"{name} shape {actual_shape} does not match input array shape {expected_shape}"
+        )
+    le_f64 = np.dtype("<f8")
+    if arr.dtype != le_f64 or not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr, dtype=le_f64)
+    return arr.reshape(-1).view(np.uint8).data
+
+
 __all__ = [
     "Dither",
     "FLOAT_DTYPES",
@@ -690,6 +757,7 @@ __all__ = [
     "VALID_NODATA_MODES",
     "VALID_TOLERANCE_MODES",
     "array_to_le_bytes",
+    "error_map_to_f64_le_bytes",
     "is_float_nan_bits",
     "le_bytes_to_array",
     "lpcodec_dtype_to_numpy",

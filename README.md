@@ -1,10 +1,10 @@
 # LPCodec
 
-**LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, edge sensor streaming (`LPCodec-Micro`), and native Zarr v3 & Python/`numcodecs` integration.
+**LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, scalar and heteroscedastic accuracy-bounded compression with subtractive dithering, edge sensor streaming (`LPCodec-Micro`), and native Rust/Python/WebAssembly Zarr v3 (`zarrs`, `zarr-python`, `zarrita`) & `numcodecs` integration.
 
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,769 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,824 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) ready for the `v0.1.0` tag.
 
 ---
 
@@ -115,7 +115,18 @@ arr[:] = data
 sub = zarr.open_array(store=store, mode="r")[4:8, 16:32, 16:32]
 ```
 
-`numcodecs` (`lpcodec.LPCodec`, `codec_id = "lpcodec"`) is also registered automatically via entry points for Zarr v2 and raw buffer pipelines.
+`numcodecs` (`lpcodec.LPCodec`, `codec_id = "lpcodec"`) is also registered automatically via entry points for Zarr v2 and raw buffer pipelines. For heteroscedastic satellite/sensor uncertainty fields (`σ_i` varying pixel-by-pixel), pass `noise_sigma_map=sigma_arr, step_over_sigma=1.0` (or `max_error_map=...`) to `lpcodec.encode` — see [crates/lpcodec-py/README.md](crates/lpcodec-py/README.md) (including `pip install "git+https://github.com/OlliNiemitalo/LPCodec.git#subdirectory=crates/lpcodec-py"` when installing from source).
+
+### Browser / WebAssembly & `zarrita` (`lpcodec-wasm`)
+
+```ts
+import * as zarr from "zarrita";
+import { registerLpcodec, getSubchunkBox } from "lpcodec-wasm/zarrita";
+
+registerLpcodec(zarr.registry);
+const arr = await zarr.open(new zarr.FetchStore("https://example.org/data.zarr"), { kind: "array" });
+const box = await getSubchunkBox(arr, [0, 0, 0], [4, 16, 16], [4, 16, 16]); // HTTP range sub-chunk read
+```
 
 ### Rust (`lpcodec`)
 
@@ -173,7 +184,7 @@ For C99 / C++11 applications and native filter plugins, link against `liblpcodec
 | **Complex Dtypes** | `complex64`, `complex128` (`lpcodec-zarrs`, `lpcodec-py`) | Zero-copy trailing `(..., 2)` `[Re, Im]` component mapping onto `f32`/`f64`. |
 | **Missing / Special Data** | `None`, `Bits(raw)`, `FloatNaN`, `exact_special_bits` | `nodata`, `NaN` (including non-canonical payloads), and `±Inf` preserved bit-for-bit across all modes. |
 | **Lossless Modes** | `Lossless`, `LosslessUnsignedZero` | Exact bit identity (`LosslessUnsignedZero` canonicalizes `-0.0` to `+0.0`). |
-| **Bounded-Error Modes** | `Absolute { max_error }`, `Relative { keepbits }`, `RelativeUnsignedZero`, `relative_max_error`, `relative_db`, `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma` | Proved worst-case per-element error bounds in pure integer arithmetic (`\|x_hat - x\| <= max_error`, `\|x_hat - x\| * (2^(p+1) + 1) <= \|x\|`); `0 -> 0` exact when `preserve_zero_in_lossy = true`. |
+| **Bounded-Error Modes** | `Absolute { max_error }`, `Relative { keepbits }`, `RelativeUnsignedZero`, `relative_max_error`, `relative_db`, `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma`, heteroscedastic `max_error_map` / `noise_sigma_map` | Proved worst-case per-element error bounds in pure integer arithmetic (`\|x_hat[i] - x[i]\| <= max_error[i]`, `\|x_hat - x\| * (2^(p+1) + 1) <= \|x\|`); `0 -> 0` exact when `preserve_zero_in_lossy = true`. |
 | **Subtractive Dithering** | `DitherMode::Auto`, `AutoWithRelative`, `Seeded(key)`, `SeededWithRelative(key)`, `None`, `derive_chunk_key(seed, coords)` | `Threefry-4x32-12` RPDF subtractive dithering (`SC_TAG_DITHERED = 0xA6`); zero MSE penalty, zero bound loosening, zero sub-chunk boundary seams. |
 | **Effort Presets** | `Effort::Fast` (`GreedyCorr`), `Default` (`GreedyForward`), `Best` (`Exhaustive`) | All presets emit standard `LPCodec1` decoded by the exact same decoder. |
 
@@ -202,11 +213,11 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,769 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,824 verified, 0 errors`):
 
 - **Decoder safety, soundness & completeness:** All 11 public decoder/partial-decode entry points (including `decode_array_with_threads`, `gather_partial_decode_with_threads`, `plan_box_partial_decode`, and `gather_box_partial_decode_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
-- **Encoder totality & accuracy:** `encode_array` is proved total for all 5 tolerance variants (`data.len() < u32::MAX`), satisfies the worst-case byte bound, composes unconditionally with `decode_array` in lossless mode, produces 100% byte-identical output across thread counts, and isolates all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
-- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 12 independent `theorem_audit` sentinels, and all 27 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Encoder totality & accuracy:** `encode_array`, `encode_array_heteroscedastic`, and `encode_array_noise_sigma_map` are proved total across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
+- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 13 independent `theorem_audit` sentinels, and all 29 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
 
 See [docs/verification.md](docs/verification.md) for the complete proof inventory and TCB boundary.
 
@@ -268,6 +279,7 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 | [crates/lpcodec](crates/lpcodec) | Formally verified, zero-dependency Rust core implementing frozen `LPCodec1`. |
 | [crates/lpcodec-zarrs](crates/lpcodec-zarrs) | Zarr v3 (`zarrs`) `ArrayToBytes` + sub-chunk `ArrayPartialDecoderTraits` plugin (`"lpcodec"`). |
 | [crates/lpcodec-py](crates/lpcodec-py) | Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs`, and Zarr-Python v3. |
+| [crates/lpcodec-wasm](crates/lpcodec-wasm) | Zero-dependency WebAssembly (`wasm32-unknown-unknown`) package + [`zarrita`](crates/lpcodec-wasm/README.md) Zarr v3 browser codec & HTTP range sub-chunk reader. |
 | [crates/lpcodec-cli](crates/lpcodec-cli) | Zero-`unsafe`, zero-dependency `lpcodec` CLI (`encode`, `decode --box`, `inspect`, `verify`). |
 | [crates/lpcodec-capi](crates/lpcodec-capi) | Panic-safe C99 / C++11 C-ABI library (`liblpcodec` + [`include/lpcodec.h`](crates/lpcodec-capi/include/lpcodec.h)). |
 | [crates/lpcodec-micro](crates/lpcodec-micro) | `#![no_std]`, zero-FPU, zero-heap `LPCodec1` encoder + C99 single-header ([`lpcodec_micro.h`](crates/lpcodec-micro/include/lpcodec_micro.h)) & Zarr v3 chunk muxer for 32-bit RISC-V MCUs (ESP32-C6 / `RV32IMAC`). |

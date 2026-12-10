@@ -1,0 +1,46 @@
+{
+  "name": "lpcodec-wasm",
+  "version": "0.1.0",
+  "description": "Formally verified LPCodec1 WebAssembly codec and zarrita Zarr v3 plugin with sub-chunk HTTP range reads",
+  "license": "CC0-1.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "js/",
+    "pkg/lpcodec_wasm.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "default": "./js/index.mjs"
+    },
+    "./zarrita": {
+      "types": "./js/zarrita.d.ts",
+      "default": "./js/zarrita.mjs"
+    }
+  },
+  "peerDependencies": {
+    "zarrita": ">=0.5.0"
+  },
+  "peerDependenciesMeta": {
+    "zarrita": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OlliNiemitalo/LPCodec.git",
+    "directory": "crates/lpcodec-wasm"
+  },
+  "keywords": [
+    "lpcodec",
+    "zarr",
+    "zarrita",
+    "wasm",
+    "webassembly",
+    "compression",
+    "scientific"
+  ]
+}
