@@ -3,12 +3,25 @@ use crate::subexp::{wrap_add, wrap_sub};
 /// How the predictor state propagates across `nodata` gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowMode {
-    /// Reset lag history to zero across any gap (ablation baseline).
+    /// Reset lag history to zero across any gap on all passes (`LPCodec1` production behavior).
     ZeroReset,
-    /// Open-loop shadow propagation with rounding-toward-zero and delta gap re-entry damping.
+    /// Open-loop shadow propagation with rounding-toward-zero and delta gap re-entry damping on all passes.
     FreeRunDamped,
     /// `FreeRunDamped` plus causal AR(2) Kalman back-smoothing on pure-AR(2) gap re-entry.
     FreeRunKalman,
+    /// Free-run only on 1st-order differenced (`DeltaAr2State`) passes; `ZeroReset` on non-differenced `Ar2State` passes.
+    DeltaOnlyFreeRun,
+    /// `ZeroReset` on 1st-order differenced (`DeltaAr2State`) passes; `FreeRunDamped` on non-differenced `Ar2State` passes.
+    ResidualOnlyFreeRun,
+    /// `ZeroReset` on 1st-order differenced (`DeltaAr2State`) passes; `FreeRunKalman` on non-differenced `Ar2State` passes.
+    ResidualOnlyKalman,
+    /// `ZeroReset` on all `nodata` steps (zero free-run, zero divisions), with 1-tap `x2 <- sample`
+    /// re-entry hold on `Ar2State` when `c1 > 0 && c2 < 0` to prevent 2nd-sample overshoot.
+    ResidualOnlyHoldReentry,
+    /// Adaptive short-gap Kalman: free-run + Kalman back-smooth across 1-2 sample interior speckles
+    /// (`gap <= 2`), and snap back to `ZeroReset` (`level = pre_gap_level`, lags = 0) once `gap >= 3`
+    /// (structural boundaries such as clouds, continents, and limbs).
+    ShortGapKalman,
 }
 
 impl ShadowMode {
@@ -17,6 +30,11 @@ impl ShadowMode {
             Self::ZeroReset => 0,
             Self::FreeRunDamped => 1,
             Self::FreeRunKalman => 2,
+            Self::DeltaOnlyFreeRun => 3,
+            Self::ResidualOnlyFreeRun => 4,
+            Self::ResidualOnlyKalman => 5,
+            Self::ResidualOnlyHoldReentry => 6,
+            Self::ShortGapKalman => 7,
         }
     }
 
@@ -25,8 +43,44 @@ impl ShadowMode {
             0 => Some(Self::ZeroReset),
             1 => Some(Self::FreeRunDamped),
             2 => Some(Self::FreeRunKalman),
+            3 => Some(Self::DeltaOnlyFreeRun),
+            4 => Some(Self::ResidualOnlyFreeRun),
+            5 => Some(Self::ResidualOnlyKalman),
+            6 => Some(Self::ResidualOnlyHoldReentry),
+            7 => Some(Self::ShortGapKalman),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub const fn delta_free_runs(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRunDamped
+                | Self::FreeRunKalman
+                | Self::DeltaOnlyFreeRun
+                | Self::ShortGapKalman
+        )
+    }
+
+    #[inline]
+    pub const fn residual_free_runs(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRunDamped
+                | Self::FreeRunKalman
+                | Self::ResidualOnlyFreeRun
+                | Self::ResidualOnlyKalman
+                | Self::ShortGapKalman
+        )
+    }
+
+    #[inline]
+    pub const fn residual_uses_kalman(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRunKalman | Self::ResidualOnlyKalman | Self::ShortGapKalman
+        )
     }
 }
 
@@ -157,6 +211,7 @@ pub fn predict_gain(prev: i64, d0: i32, shift: u32, width: u32) -> i64 {
 #[derive(Debug, Clone, Copy)]
 pub struct DeltaAr2State {
     level: i64,
+    pre_gap_level: i64,
     d1: i64,
     d2: i64,
     r1: i64,
@@ -186,6 +241,7 @@ impl DeltaAr2State {
     ) -> Self {
         Self {
             level: anchor,
+            pre_gap_level: anchor,
             d1: 0,
             d2: 0,
             r1: 0,
@@ -241,46 +297,51 @@ impl DeltaAr2State {
     fn update_after_valid(&mut self, sample: i64, pred_delta: i64, residual: i64) {
         let (new_d1, new_r1) = if self.gap == 0 {
             (wrap_add(pred_delta, residual, self.width), residual)
+        } else if !self.shadow.delta_free_runs()
+            || (matches!(self.shadow, ShadowMode::ShortGapKalman) && self.gap > 2)
+        {
+            (0, 0)
         } else {
-            match self.shadow {
-                ShadowMode::ZeroReset => (0, 0),
-                ShadowMode::FreeRunDamped | ShadowMode::FreeRunKalman => {
-                    // Distribute accumulated innovation over (gap + 1) steps to avoid velocity shock.
-                    let step_corr = (residual as i128) / ((self.gap as i128) + 1);
-                    (sat_signed((pred_delta as i128) + step_corr, self.width), 0)
-                }
-            }
+            // Distribute accumulated innovation over (gap + 1) steps to avoid velocity shock.
+            let step_corr = (residual as i128) / ((self.gap as i128) + 1);
+            (sat_signed((pred_delta as i128) + step_corr, self.width), 0)
         };
         self.d2 = self.d1;
         self.d1 = new_d1;
         self.r2 = self.r1;
         self.r1 = new_r1;
         self.level = sample;
+        self.pre_gap_level = sample;
         self.gap = 0;
     }
 
     /// Advance latent predictor state across a `nodata` sample.
     #[inline]
     pub fn on_nodata(&mut self) {
+        if self.gap == 0 {
+            self.pre_gap_level = self.level;
+        }
         self.gap = self.gap.saturating_add(1);
         self.r2 = self.r1;
         self.r1 = 0;
-        match self.shadow {
-            ShadowMode::ZeroReset => {
-                self.d1 = 0;
-                self.d2 = 0;
-                self.r2 = 0;
+        if !self.shadow.delta_free_runs() {
+            self.d1 = 0;
+            self.d2 = 0;
+            self.r2 = 0;
+        } else if matches!(self.shadow, ShadowMode::ShortGapKalman) && self.gap > 2 {
+            self.level = self.pre_gap_level;
+            self.d1 = 0;
+            self.d2 = 0;
+            self.r2 = 0;
+        } else {
+            if self.d1 == 0 && self.d2 == 0 {
+                return;
             }
-            ShadowMode::FreeRunDamped | ShadowMode::FreeRunKalman => {
-                if self.d1 == 0 && self.d2 == 0 {
-                    return;
-                }
-                let pred_delta =
-                    predict_ar2_trunc(self.d1, self.d2, self.coefs, self.shift, self.width);
-                self.level = sat_add(self.level, pred_delta, self.width);
-                self.d2 = self.d1;
-                self.d1 = pred_delta;
-            }
+            let pred_delta =
+                predict_ar2_trunc(self.d1, self.d2, self.coefs, self.shift, self.width);
+            self.level = sat_add(self.level, pred_delta, self.width);
+            self.d2 = self.d1;
+            self.d1 = pred_delta;
         }
     }
 }
@@ -374,26 +435,29 @@ impl Ar2State {
     fn update_after_valid(&mut self, sample: i64, residual: i64) {
         let adj_x1 = if self.gap == 0 {
             self.x1
-        } else {
-            match self.shadow {
-                ShadowMode::ZeroReset => 0,
-                ShadowMode::FreeRunDamped => self.x1,
-                ShadowMode::FreeRunKalman => {
-                    let d = 1i128 << self.shift;
-                    let c1 = self.coefs.c1 as i128;
-                    let c2 = self.coefs.c2 as i128;
-                    if self.gap == 1 {
-                        // 1-step gap Kalman back-smoothing: x1 <- x1 + (c1 * D / (D^2 + c1^2)) * v_t
-                        let denom = d * d + c1 * c1;
-                        let corr = ((residual as i128) * c1 * d) / denom;
-                        sat_signed((self.x1 as i128) + corr, self.width)
-                    } else {
-                        // Stationary lag-1 correlation rho1 = c1 / (D - c2) (D - c2 >= 1 by stability clamp).
-                        let denom = (d - c2).max(1);
-                        sat_signed(((sample as i128) * c1) / denom, self.width)
-                    }
-                }
+        } else if self.shadow.residual_uses_kalman() {
+            let d = 1i128 << self.shift;
+            let c1 = self.coefs.c1 as i128;
+            let c2 = self.coefs.c2 as i128;
+            if self.gap == 1 {
+                // 1-step gap Kalman back-smoothing: x1 <- x1 + (c1 * D / (D^2 + c1^2)) * v_t
+                let denom = d * d + c1 * c1;
+                let corr = ((residual as i128) * c1 * d) / denom;
+                sat_signed((self.x1 as i128) + corr, self.width)
+            } else {
+                // Stationary lag-1 correlation rho1 = c1 / (D - c2) (D - c2 >= 1 by stability clamp).
+                let denom = (d - c2).max(1);
+                sat_signed(((sample as i128) * c1) / denom, self.width)
             }
+        } else if self.shadow.residual_free_runs() {
+            self.x1
+        } else if matches!(self.shadow, ShadowMode::ResidualOnlyHoldReentry)
+            && self.coefs.c1 > 0
+            && self.coefs.c2 < 0
+        {
+            sample
+        } else {
+            0
         };
         self.x2 = adj_x1;
         self.x1 = sample;
@@ -407,20 +471,21 @@ impl Ar2State {
         self.gap = self.gap.saturating_add(1);
         self.r2 = self.r1;
         self.r1 = 0;
-        match self.shadow {
-            ShadowMode::ZeroReset => {
-                self.x1 = 0;
-                self.x2 = 0;
-                self.r2 = 0;
+        if !self.shadow.residual_free_runs() {
+            self.x1 = 0;
+            self.x2 = 0;
+            self.r2 = 0;
+        } else if matches!(self.shadow, ShadowMode::ShortGapKalman) && self.gap > 2 {
+            self.x1 = 0;
+            self.x2 = 0;
+            self.r2 = 0;
+        } else {
+            if self.x1 == 0 && self.x2 == 0 {
+                return;
             }
-            ShadowMode::FreeRunDamped | ShadowMode::FreeRunKalman => {
-                if self.x1 == 0 && self.x2 == 0 {
-                    return;
-                }
-                let pred = predict_ar2_trunc(self.x1, self.x2, self.coefs, self.shift, self.width);
-                self.x2 = self.x1;
-                self.x1 = pred;
-            }
+            let pred = predict_ar2_trunc(self.x1, self.x2, self.coefs, self.shift, self.width);
+            self.x2 = self.x1;
+            self.x1 = pred;
         }
     }
 }

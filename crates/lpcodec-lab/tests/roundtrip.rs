@@ -155,6 +155,11 @@ fn all_integer_dtypes_roundtrip_with_extremes_and_nodata() {
             ShadowMode::ZeroReset,
             ShadowMode::FreeRunDamped,
             ShadowMode::FreeRunKalman,
+            ShadowMode::DeltaOnlyFreeRun,
+            ShadowMode::ResidualOnlyFreeRun,
+            ShadowMode::ResidualOnlyKalman,
+            ShadowMode::ResidualOnlyHoldReentry,
+            ShadowMode::ShortGapKalman,
         ] {
             for order in [
                 OrderStrategy::Fixed(DimPlan::identity(3)),

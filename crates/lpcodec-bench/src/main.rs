@@ -1,6 +1,7 @@
 mod baselines;
 mod dither;
 mod dither_rng_boundary;
+mod gap_passes;
 mod npy;
 
 use baselines::{bench_pco, bench_zstd_bit_shuffle, bench_zstd_byte_shuffle, bench_zstd_raw};
@@ -3678,7 +3679,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lpcodec-bench [--mode prod|release-summary|profile|all|baselines|order|flatten|ablations|kalman|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--markdown-out FILE] [--threads N] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
+                    "Usage: lpcodec-bench [--mode prod|release-summary|profile|all|baselines|order|flatten|ablations|kalman|gap-passes|headers|entropy|pairs|partition|pareto|efforts|tolerance|dither|dither-rng|complex|signmag] [--markdown-out FILE] [--threads N] [--only substr,...] [--domain dom,...] [--ndim 2,3,...] [--data-dir tmp/sample_data]"
                 );
                 return;
             }
@@ -3729,6 +3730,7 @@ fn main() {
         "flatten" => run_flatten_ablation(&datasets),
         "ablations" => run_format_ablations(&datasets),
         "kalman" => run_kalman_ablation(&datasets),
+        "gap-passes" => gap_passes::run_gap_passes_study(&datasets),
         "headers" => run_header_audit(&datasets),
         "entropy" => run_entropy_ablation(&datasets),
         "pairs" => run_pair_ablation(&datasets),

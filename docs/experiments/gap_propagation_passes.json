@@ -1,0 +1,3922 @@
+{
+  "real_nodata_datasets": [
+    {
+      "name": "jason3_range_ocean_1d",
+      "ndim": 1,
+      "shape": [
+        35167
+      ],
+      "dtype": "int32",
+      "raw_bytes": 140668,
+      "gap_stats": {
+        "nodata_pct": 24.35,
+        "chosen_perm": [
+          0
+        ],
+        "secondary_axes_total_gaps": 0,
+        "secondary_axes_gaps_len_1_2_pct": 0.0,
+        "secondary_axes_mean_gap_len": 0.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 56937,
+          "subchunk_bits": 455291,
+          "residual_bits": 440762,
+          "ratio": 2.4706,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 219.1
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 56984,
+          "subchunk_bits": 455665,
+          "residual_bits": 441136,
+          "ratio": 2.4686,
+          "delta_bits_vs_zero_reset": 374,
+          "delta_pct_vs_zero_reset": 0.082,
+          "dec_mb_s": 206.8
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 56937,
+          "subchunk_bits": 455291,
+          "residual_bits": 440762,
+          "ratio": 2.4706,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 216.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 56937,
+          "subchunk_bits": 455291,
+          "residual_bits": 440762,
+          "ratio": 2.4706,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 217.5
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 56937,
+          "subchunk_bits": 455291,
+          "residual_bits": 440762,
+          "ratio": 2.4706,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 216.6
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 56984,
+          "subchunk_bits": 455665,
+          "residual_bits": 441136,
+          "ratio": 2.4686,
+          "delta_bits_vs_zero_reset": 374,
+          "delta_pct_vs_zero_reset": 0.082,
+          "dec_mb_s": 205.9
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 56984,
+          "subchunk_bits": 455665,
+          "residual_bits": 441136,
+          "ratio": 2.4686,
+          "delta_bits_vs_zero_reset": 374,
+          "delta_pct_vs_zero_reset": 0.082,
+          "dec_mb_s": 205.7
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 56967,
+          "subchunk_bits": 455527,
+          "residual_bits": 440998,
+          "ratio": 2.4693,
+          "delta_bits_vs_zero_reset": 236,
+          "delta_pct_vs_zero_reset": 0.052,
+          "dec_mb_s": 212.0
+        }
+      ]
+    },
+    {
+      "name": "chime_frb_waterfall_2d",
+      "ndim": 2,
+      "shape": [
+        8192,
+        96
+      ],
+      "dtype": "float64",
+      "raw_bytes": 6291456,
+      "gap_stats": {
+        "nodata_pct": 55.38,
+        "chosen_perm": [
+          1,
+          0
+        ],
+        "secondary_axes_total_gaps": 18048,
+        "secondary_axes_gaps_len_1_2_pct": 28.2,
+        "secondary_axes_mean_gap_len": 21.94
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2408362,
+          "subchunk_bits": 19266656,
+          "residual_bits": 18907276,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 634.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2408363,
+          "subchunk_bits": 19266656,
+          "residual_bits": 18907276,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 652.1
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2408374,
+          "subchunk_bits": 19266748,
+          "residual_bits": 18907368,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 92,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 634.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2408369,
+          "subchunk_bits": 19266709,
+          "residual_bits": 18907329,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 53,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 632.2
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2408352,
+          "subchunk_bits": 19266572,
+          "residual_bits": 18907192,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": -84,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 664.1
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2408374,
+          "subchunk_bits": 19266748,
+          "residual_bits": 18907368,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 92,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 628.7
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2408369,
+          "subchunk_bits": 19266709,
+          "residual_bits": 18907329,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 53,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 635.2
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2408370,
+          "subchunk_bits": 19266711,
+          "residual_bits": 18907331,
+          "ratio": 2.6123,
+          "delta_bits_vs_zero_reset": 55,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 646.5
+        }
+      ]
+    },
+    {
+      "name": "cloudnet_lidar_beta_2d",
+      "ndim": 2,
+      "shape": [
+        2880,
+        370
+      ],
+      "dtype": "float32",
+      "raw_bytes": 4262400,
+      "gap_stats": {
+        "nodata_pct": 74.65,
+        "chosen_perm": [
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 8970,
+        "secondary_axes_gaps_len_1_2_pct": 49.3,
+        "secondary_axes_mean_gap_len": 13.19
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 778141,
+          "subchunk_bits": 6224884,
+          "residual_bits": 6115745,
+          "ratio": 5.4777,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 444.3
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 778132,
+          "subchunk_bits": 6224813,
+          "residual_bits": 6115731,
+          "ratio": 5.4777,
+          "delta_bits_vs_zero_reset": -71,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 435.4
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 778099,
+          "subchunk_bits": 6224544,
+          "residual_bits": 6115432,
+          "ratio": 5.478,
+          "delta_bits_vs_zero_reset": -340,
+          "delta_pct_vs_zero_reset": -0.005,
+          "dec_mb_s": 418.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 778090,
+          "subchunk_bits": 6224473,
+          "residual_bits": 6115119,
+          "ratio": 5.478,
+          "delta_bits_vs_zero_reset": -411,
+          "delta_pct_vs_zero_reset": -0.007,
+          "dec_mb_s": 418.8
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 778131,
+          "subchunk_bits": 6224804,
+          "residual_bits": 6115415,
+          "ratio": 5.4777,
+          "delta_bits_vs_zero_reset": -80,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 452.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 778086,
+          "subchunk_bits": 6224445,
+          "residual_bits": 6115398,
+          "ratio": 5.4781,
+          "delta_bits_vs_zero_reset": -439,
+          "delta_pct_vs_zero_reset": -0.007,
+          "dec_mb_s": 401.5
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 778070,
+          "subchunk_bits": 6224316,
+          "residual_bits": 6115039,
+          "ratio": 5.4782,
+          "delta_bits_vs_zero_reset": -568,
+          "delta_pct_vs_zero_reset": -0.009,
+          "dec_mb_s": 378.8
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 778183,
+          "subchunk_bits": 6225220,
+          "residual_bits": 6115902,
+          "ratio": 5.4774,
+          "delta_bits_vs_zero_reset": 336,
+          "delta_pct_vs_zero_reset": 0.005,
+          "dec_mb_s": 431.6
+        }
+      ]
+    },
+    {
+      "name": "cloudnet_radar_z_2d",
+      "ndim": 2,
+      "shape": [
+        2880,
+        370
+      ],
+      "dtype": "float32",
+      "raw_bytes": 4262400,
+      "gap_stats": {
+        "nodata_pct": 77.57,
+        "chosen_perm": [
+          1,
+          0
+        ],
+        "secondary_axes_total_gaps": 10247,
+        "secondary_axes_gaps_len_1_2_pct": 45.6,
+        "secondary_axes_mean_gap_len": 25.7
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 666150,
+          "subchunk_bits": 5328954,
+          "residual_bits": 5213549,
+          "ratio": 6.3986,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 364.3
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 666716,
+          "subchunk_bits": 5333482,
+          "residual_bits": 5217792,
+          "ratio": 6.3931,
+          "delta_bits_vs_zero_reset": 4528,
+          "delta_pct_vs_zero_reset": 0.085,
+          "dec_mb_s": 339.2
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 666138,
+          "subchunk_bits": 5328855,
+          "residual_bits": 5213446,
+          "ratio": 6.3987,
+          "delta_bits_vs_zero_reset": -99,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 353.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 666141,
+          "subchunk_bits": 5328882,
+          "residual_bits": 5213537,
+          "ratio": 6.3986,
+          "delta_bits_vs_zero_reset": -72,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 353.0
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 666151,
+          "subchunk_bits": 5328962,
+          "residual_bits": 5213557,
+          "ratio": 6.3985,
+          "delta_bits_vs_zero_reset": 8,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 371.5
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 666702,
+          "subchunk_bits": 5333374,
+          "residual_bits": 5217673,
+          "ratio": 6.3933,
+          "delta_bits_vs_zero_reset": 4420,
+          "delta_pct_vs_zero_reset": 0.083,
+          "dec_mb_s": 334.3
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 666707,
+          "subchunk_bits": 5333411,
+          "residual_bits": 5217772,
+          "ratio": 6.3932,
+          "delta_bits_vs_zero_reset": 4457,
+          "delta_pct_vs_zero_reset": 0.084,
+          "dec_mb_s": 333.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 666295,
+          "subchunk_bits": 5330117,
+          "residual_bits": 5214528,
+          "ratio": 6.3972,
+          "delta_bits_vs_zero_reset": 1163,
+          "delta_pct_vs_zero_reset": 0.022,
+          "dec_mb_s": 343.9
+        }
+      ]
+    },
+    {
+      "name": "tropomi_co_2d",
+      "ndim": 2,
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "raw_bytes": 319920,
+      "gap_stats": {
+        "nodata_pct": 36.24,
+        "chosen_perm": [
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 3433,
+        "secondary_axes_gaps_len_1_2_pct": 53.0,
+        "secondary_axes_mean_gap_len": 7.04
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 141826,
+          "subchunk_bits": 1134363,
+          "residual_bits": 1103657,
+          "ratio": 2.2557,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 215.5
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 141737,
+          "subchunk_bits": 1133652,
+          "residual_bits": 1103000,
+          "ratio": 2.2571,
+          "delta_bits_vs_zero_reset": -711,
+          "delta_pct_vs_zero_reset": -0.063,
+          "dec_mb_s": 200.4
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 141824,
+          "subchunk_bits": 1134349,
+          "residual_bits": 1103643,
+          "ratio": 2.2558,
+          "delta_bits_vs_zero_reset": -14,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 207.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 141824,
+          "subchunk_bits": 1134345,
+          "residual_bits": 1103639,
+          "ratio": 2.2558,
+          "delta_bits_vs_zero_reset": -18,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 194.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 141826,
+          "subchunk_bits": 1134363,
+          "residual_bits": 1103657,
+          "ratio": 2.2557,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 216.5
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 141735,
+          "subchunk_bits": 1133640,
+          "residual_bits": 1102933,
+          "ratio": 2.2572,
+          "delta_bits_vs_zero_reset": -723,
+          "delta_pct_vs_zero_reset": -0.064,
+          "dec_mb_s": 194.4
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 141735,
+          "subchunk_bits": 1133640,
+          "residual_bits": 1102933,
+          "ratio": 2.2572,
+          "delta_bits_vs_zero_reset": -723,
+          "delta_pct_vs_zero_reset": -0.064,
+          "dec_mb_s": 192.8
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 141788,
+          "subchunk_bits": 1134059,
+          "residual_bits": 1103407,
+          "ratio": 2.2563,
+          "delta_bits_vs_zero_reset": -304,
+          "delta_pct_vs_zero_reset": -0.027,
+          "dec_mb_s": 204.6
+        }
+      ]
+    },
+    {
+      "name": "tropomi_co_qa_2d",
+      "ndim": 2,
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "raw_bytes": 319920,
+      "gap_stats": {
+        "nodata_pct": 50.91,
+        "chosen_perm": [
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 7156,
+        "secondary_axes_gaps_len_1_2_pct": 68.9,
+        "secondary_axes_mean_gap_len": 4.85
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 111687,
+          "subchunk_bits": 893252,
+          "residual_bits": 847971,
+          "ratio": 2.8644,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 205.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 111587,
+          "subchunk_bits": 892446,
+          "residual_bits": 847163,
+          "ratio": 2.867,
+          "delta_bits_vs_zero_reset": -806,
+          "delta_pct_vs_zero_reset": -0.09,
+          "dec_mb_s": 189.8
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 111687,
+          "subchunk_bits": 893248,
+          "residual_bits": 847966,
+          "ratio": 2.8644,
+          "delta_bits_vs_zero_reset": -4,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 195.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 111687,
+          "subchunk_bits": 893246,
+          "residual_bits": 847964,
+          "ratio": 2.8644,
+          "delta_bits_vs_zero_reset": -6,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 192.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 111684,
+          "subchunk_bits": 893226,
+          "residual_bits": 847945,
+          "ratio": 2.8645,
+          "delta_bits_vs_zero_reset": -26,
+          "delta_pct_vs_zero_reset": -0.003,
+          "dec_mb_s": 207.3
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 111585,
+          "subchunk_bits": 892435,
+          "residual_bits": 847152,
+          "ratio": 2.8671,
+          "delta_bits_vs_zero_reset": -817,
+          "delta_pct_vs_zero_reset": -0.091,
+          "dec_mb_s": 180.0
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 111584,
+          "subchunk_bits": 892432,
+          "residual_bits": 847149,
+          "ratio": 2.8671,
+          "delta_bits_vs_zero_reset": -820,
+          "delta_pct_vs_zero_reset": -0.092,
+          "dec_mb_s": 155.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 111633,
+          "subchunk_bits": 892816,
+          "residual_bits": 847536,
+          "ratio": 2.8658,
+          "delta_bits_vs_zero_reset": -436,
+          "delta_pct_vs_zero_reset": -0.049,
+          "dec_mb_s": 191.0
+        }
+      ]
+    },
+    {
+      "name": "aviris_cuprite_3d",
+      "ndim": 3,
+      "shape": [
+        128,
+        128,
+        224
+      ],
+      "dtype": "int16",
+      "raw_bytes": 7340032,
+      "gap_stats": {
+        "nodata_pct": 8.04,
+        "chosen_perm": [
+          2,
+          1,
+          0
+        ],
+        "secondary_axes_total_gaps": 3,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 3116681,
+          "subchunk_bits": 24933114,
+          "residual_bits": 24881977,
+          "ratio": 2.3551,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 82.1
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 3119567,
+          "subchunk_bits": 24956203,
+          "residual_bits": 24905069,
+          "ratio": 2.3529,
+          "delta_bits_vs_zero_reset": 23089,
+          "delta_pct_vs_zero_reset": 0.093,
+          "dec_mb_s": 79.5
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 3116680,
+          "subchunk_bits": 24933108,
+          "residual_bits": 24881971,
+          "ratio": 2.3551,
+          "delta_bits_vs_zero_reset": -6,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 82.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 3116680,
+          "subchunk_bits": 24933106,
+          "residual_bits": 24881969,
+          "ratio": 2.3551,
+          "delta_bits_vs_zero_reset": -8,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 79.9
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 3116681,
+          "subchunk_bits": 24933114,
+          "residual_bits": 24881977,
+          "ratio": 2.3551,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 81.6
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 3119566,
+          "subchunk_bits": 24956197,
+          "residual_bits": 24905063,
+          "ratio": 2.3529,
+          "delta_bits_vs_zero_reset": 23083,
+          "delta_pct_vs_zero_reset": 0.093,
+          "dec_mb_s": 79.9
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 3119566,
+          "subchunk_bits": 24956195,
+          "residual_bits": 24905061,
+          "ratio": 2.3529,
+          "delta_bits_vs_zero_reset": 23081,
+          "delta_pct_vs_zero_reset": 0.093,
+          "dec_mb_s": 80.7
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 3116680,
+          "subchunk_bits": 24933106,
+          "residual_bits": 24881969,
+          "ratio": 2.3551,
+          "delta_bits_vs_zero_reset": -8,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 81.7
+        }
+      ]
+    },
+    {
+      "name": "goes18_abi_limb_3d",
+      "ndim": 3,
+      "shape": [
+        36,
+        256,
+        256
+      ],
+      "dtype": "uint16",
+      "raw_bytes": 4718592,
+      "gap_stats": {
+        "nodata_pct": 19.17,
+        "chosen_perm": [
+          0,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 225224,
+        "secondary_axes_gaps_len_1_2_pct": 62.4,
+        "secondary_axes_mean_gap_len": 2.92
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2915105,
+          "subchunk_bits": 23320510,
+          "residual_bits": 22478684,
+          "ratio": 1.6187,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 75.2
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2915882,
+          "subchunk_bits": 23326723,
+          "residual_bits": 22484842,
+          "ratio": 1.6182,
+          "delta_bits_vs_zero_reset": 6213,
+          "delta_pct_vs_zero_reset": 0.027,
+          "dec_mb_s": 73.2
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2915321,
+          "subchunk_bits": 23322231,
+          "residual_bits": 22480546,
+          "ratio": 1.6185,
+          "delta_bits_vs_zero_reset": 1721,
+          "delta_pct_vs_zero_reset": 0.007,
+          "dec_mb_s": 73.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2915273,
+          "subchunk_bits": 23321850,
+          "residual_bits": 22480174,
+          "ratio": 1.6186,
+          "delta_bits_vs_zero_reset": 1340,
+          "delta_pct_vs_zero_reset": 0.006,
+          "dec_mb_s": 72.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2915052,
+          "subchunk_bits": 23320084,
+          "residual_bits": 22478527,
+          "ratio": 1.6187,
+          "delta_bits_vs_zero_reset": -426,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 74.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2916094,
+          "subchunk_bits": 23328420,
+          "residual_bits": 22486483,
+          "ratio": 1.6181,
+          "delta_bits_vs_zero_reset": 7910,
+          "delta_pct_vs_zero_reset": 0.034,
+          "dec_mb_s": 72.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2916054,
+          "subchunk_bits": 23328102,
+          "residual_bits": 22486100,
+          "ratio": 1.6181,
+          "delta_bits_vs_zero_reset": 7592,
+          "delta_pct_vs_zero_reset": 0.033,
+          "dec_mb_s": 70.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2915799,
+          "subchunk_bits": 23326057,
+          "residual_bits": 22484254,
+          "ratio": 1.6183,
+          "delta_bits_vs_zero_reset": 5547,
+          "delta_pct_vs_zero_reset": 0.024,
+          "dec_mb_s": 71.8
+        }
+      ]
+    },
+    {
+      "name": "hls_s30_fmask_3d",
+      "ndim": 3,
+      "shape": [
+        32,
+        128,
+        128
+      ],
+      "dtype": "uint8",
+      "raw_bytes": 524288,
+      "gap_stats": {
+        "nodata_pct": 38.56,
+        "chosen_perm": [
+          2,
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 187287,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 51168,
+          "subchunk_bits": 409018,
+          "residual_bits": 302009,
+          "ratio": 10.2464,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 74.0
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 51465,
+          "subchunk_bits": 411390,
+          "residual_bits": 303565,
+          "ratio": 10.1873,
+          "delta_bits_vs_zero_reset": 2372,
+          "delta_pct_vs_zero_reset": 0.58,
+          "dec_mb_s": 73.3
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 51257,
+          "subchunk_bits": 409729,
+          "residual_bits": 302367,
+          "ratio": 10.2286,
+          "delta_bits_vs_zero_reset": 711,
+          "delta_pct_vs_zero_reset": 0.174,
+          "dec_mb_s": 72.8
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 51276,
+          "subchunk_bits": 409879,
+          "residual_bits": 302516,
+          "ratio": 10.2248,
+          "delta_bits_vs_zero_reset": 861,
+          "delta_pct_vs_zero_reset": 0.211,
+          "dec_mb_s": 72.8
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 51200,
+          "subchunk_bits": 409272,
+          "residual_bits": 302260,
+          "ratio": 10.24,
+          "delta_bits_vs_zero_reset": 254,
+          "delta_pct_vs_zero_reset": 0.062,
+          "dec_mb_s": 71.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 51548,
+          "subchunk_bits": 412063,
+          "residual_bits": 303898,
+          "ratio": 10.1709,
+          "delta_bits_vs_zero_reset": 3045,
+          "delta_pct_vs_zero_reset": 0.744,
+          "dec_mb_s": 72.3
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 51561,
+          "subchunk_bits": 412168,
+          "residual_bits": 304007,
+          "ratio": 10.1683,
+          "delta_bits_vs_zero_reset": 3150,
+          "delta_pct_vs_zero_reset": 0.77,
+          "dec_mb_s": 72.1
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 51289,
+          "subchunk_bits": 409984,
+          "residual_bits": 302724,
+          "ratio": 10.2222,
+          "delta_bits_vs_zero_reset": 966,
+          "delta_pct_vs_zero_reset": 0.236,
+          "dec_mb_s": 72.1
+        }
+      ]
+    },
+    {
+      "name": "jwst_smacs0723_nircam_3d",
+      "ndim": 3,
+      "shape": [
+        3,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "raw_bytes": 3145728,
+      "gap_stats": {
+        "nodata_pct": 0.0,
+        "chosen_perm": [
+          1,
+          0,
+          2
+        ],
+        "secondary_axes_total_gaps": 11,
+        "secondary_axes_gaps_len_1_2_pct": 45.5,
+        "secondary_axes_mean_gap_len": 2.55
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1976043,
+          "subchunk_bits": 15808027,
+          "residual_bits": 15793829,
+          "ratio": 1.5919,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 183.3
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1976043,
+          "subchunk_bits": 15808029,
+          "residual_bits": 15793831,
+          "ratio": 1.5919,
+          "delta_bits_vs_zero_reset": 2,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 184.1
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1976165,
+          "subchunk_bits": 15809004,
+          "residual_bits": 15794810,
+          "ratio": 1.5918,
+          "delta_bits_vs_zero_reset": 977,
+          "delta_pct_vs_zero_reset": 0.006,
+          "dec_mb_s": 184.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1976231,
+          "subchunk_bits": 15809532,
+          "residual_bits": 15795339,
+          "ratio": 1.5918,
+          "delta_bits_vs_zero_reset": 1505,
+          "delta_pct_vs_zero_reset": 0.01,
+          "dec_mb_s": 184.1
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1976022,
+          "subchunk_bits": 15807857,
+          "residual_bits": 15793655,
+          "ratio": 1.5919,
+          "delta_bits_vs_zero_reset": -170,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 184.4
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1976165,
+          "subchunk_bits": 15809004,
+          "residual_bits": 15794810,
+          "ratio": 1.5918,
+          "delta_bits_vs_zero_reset": 977,
+          "delta_pct_vs_zero_reset": 0.006,
+          "dec_mb_s": 182.0
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1976231,
+          "subchunk_bits": 15809532,
+          "residual_bits": 15795339,
+          "ratio": 1.5918,
+          "delta_bits_vs_zero_reset": 1505,
+          "delta_pct_vs_zero_reset": 0.01,
+          "dec_mb_s": 182.0
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1976097,
+          "subchunk_bits": 15808457,
+          "residual_bits": 15794259,
+          "ratio": 1.5919,
+          "delta_bits_vs_zero_reset": 430,
+          "delta_pct_vs_zero_reset": 0.003,
+          "dec_mb_s": 175.4
+        }
+      ]
+    },
+    {
+      "name": "jwst_stephans_quintet_ifu_3d",
+      "ndim": 3,
+      "shape": [
+        1050,
+        43,
+        47
+      ],
+      "dtype": "float32",
+      "raw_bytes": 8488200,
+      "gap_stats": {
+        "nodata_pct": 44.82,
+        "chosen_perm": [
+          0,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 1434,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.17
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 3857984,
+          "subchunk_bits": 30863554,
+          "residual_bits": 29865843,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 201.9
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 3857984,
+          "subchunk_bits": 30863555,
+          "residual_bits": 29865844,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": 1,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 202.6
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 3857986,
+          "subchunk_bits": 30863567,
+          "residual_bits": 29865856,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": 13,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 179.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 3857968,
+          "subchunk_bits": 30863428,
+          "residual_bits": 29865689,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": -126,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 186.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 3857989,
+          "subchunk_bits": 30863592,
+          "residual_bits": 29865881,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": 38,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 197.1
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 3857985,
+          "subchunk_bits": 30863568,
+          "residual_bits": 29865857,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": 14,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 180.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 3857968,
+          "subchunk_bits": 30863429,
+          "residual_bits": 29865690,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": -125,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 187.2
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 3857969,
+          "subchunk_bits": 30863431,
+          "residual_bits": 29865692,
+          "ratio": 2.2002,
+          "delta_bits_vs_zero_reset": -123,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 188.1
+        }
+      ]
+    },
+    {
+      "name": "noaa_ssh_sla_3d",
+      "ndim": 3,
+      "shape": [
+        61,
+        65,
+        129
+      ],
+      "dtype": "float64",
+      "raw_bytes": 4091880,
+      "gap_stats": {
+        "nodata_pct": 9.79,
+        "chosen_perm": [
+          0,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 1946,
+        "secondary_axes_gaps_len_1_2_pct": 40.8,
+        "secondary_axes_mean_gap_len": 4.97
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 523498,
+          "subchunk_bits": 4187669,
+          "residual_bits": 4172229,
+          "ratio": 7.8164,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 248.5
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 523498,
+          "subchunk_bits": 4187667,
+          "residual_bits": 4172227,
+          "ratio": 7.8164,
+          "delta_bits_vs_zero_reset": -2,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 245.6
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 523449,
+          "subchunk_bits": 4187277,
+          "residual_bits": 4171836,
+          "ratio": 7.8172,
+          "delta_bits_vs_zero_reset": -392,
+          "delta_pct_vs_zero_reset": -0.009,
+          "dec_mb_s": 237.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 523251,
+          "subchunk_bits": 4185691,
+          "residual_bits": 4170245,
+          "ratio": 7.8201,
+          "delta_bits_vs_zero_reset": -1978,
+          "delta_pct_vs_zero_reset": -0.047,
+          "dec_mb_s": 244.9
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 523272,
+          "subchunk_bits": 4185858,
+          "residual_bits": 4170406,
+          "ratio": 7.8198,
+          "delta_bits_vs_zero_reset": -1811,
+          "delta_pct_vs_zero_reset": -0.043,
+          "dec_mb_s": 248.0
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 523449,
+          "subchunk_bits": 4187277,
+          "residual_bits": 4171836,
+          "ratio": 7.8172,
+          "delta_bits_vs_zero_reset": -392,
+          "delta_pct_vs_zero_reset": -0.009,
+          "dec_mb_s": 245.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 523251,
+          "subchunk_bits": 4185692,
+          "residual_bits": 4170246,
+          "ratio": 7.8201,
+          "delta_bits_vs_zero_reset": -1977,
+          "delta_pct_vs_zero_reset": -0.047,
+          "dec_mb_s": 245.8
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 523255,
+          "subchunk_bits": 4185721,
+          "residual_bits": 4170276,
+          "ratio": 7.82,
+          "delta_bits_vs_zero_reset": -1948,
+          "delta_pct_vs_zero_reset": -0.047,
+          "dec_mb_s": 248.8
+        }
+      ]
+    },
+    {
+      "name": "openneuro_mri_t1w_3d",
+      "ndim": 3,
+      "shape": [
+        128,
+        160,
+        160
+      ],
+      "dtype": "int16",
+      "raw_bytes": 6553600,
+      "gap_stats": {
+        "nodata_pct": 12.18,
+        "chosen_perm": [
+          0,
+          1,
+          2
+        ],
+        "secondary_axes_total_gaps": 42646,
+        "secondary_axes_gaps_len_1_2_pct": 52.5,
+        "secondary_axes_mean_gap_len": 13.46
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2249985,
+          "subchunk_bits": 17999546,
+          "residual_bits": 17731017,
+          "ratio": 2.9127,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 90.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2250031,
+          "subchunk_bits": 17999912,
+          "residual_bits": 17731416,
+          "ratio": 2.9127,
+          "delta_bits_vs_zero_reset": 366,
+          "delta_pct_vs_zero_reset": 0.002,
+          "dec_mb_s": 89.4
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2249912,
+          "subchunk_bits": 17998959,
+          "residual_bits": 17730503,
+          "ratio": 2.9128,
+          "delta_bits_vs_zero_reset": -587,
+          "delta_pct_vs_zero_reset": -0.003,
+          "dec_mb_s": 92.0
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2249755,
+          "subchunk_bits": 17997708,
+          "residual_bits": 17729210,
+          "ratio": 2.913,
+          "delta_bits_vs_zero_reset": -1838,
+          "delta_pct_vs_zero_reset": -0.01,
+          "dec_mb_s": 91.2
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2249903,
+          "subchunk_bits": 17998887,
+          "residual_bits": 17730394,
+          "ratio": 2.9128,
+          "delta_bits_vs_zero_reset": -659,
+          "delta_pct_vs_zero_reset": -0.004,
+          "dec_mb_s": 90.4
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2249967,
+          "subchunk_bits": 17999401,
+          "residual_bits": 17730979,
+          "ratio": 2.9128,
+          "delta_bits_vs_zero_reset": -145,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 88.3
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2249806,
+          "subchunk_bits": 17998115,
+          "residual_bits": 17729612,
+          "ratio": 2.913,
+          "delta_bits_vs_zero_reset": -1431,
+          "delta_pct_vs_zero_reset": -0.008,
+          "dec_mb_s": 90.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2249811,
+          "subchunk_bits": 17998151,
+          "residual_bits": 17729690,
+          "ratio": 2.913,
+          "delta_bits_vs_zero_reset": -1395,
+          "delta_pct_vs_zero_reset": -0.008,
+          "dec_mb_s": 91.7
+        }
+      ]
+    },
+    {
+      "name": "tropomi_co_ak_3d",
+      "ndim": 3,
+      "shape": [
+        128,
+        215,
+        50
+      ],
+      "dtype": "float32",
+      "raw_bytes": 5504000,
+      "gap_stats": {
+        "nodata_pct": 27.87,
+        "chosen_perm": [
+          2,
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 97000,
+        "secondary_axes_gaps_len_1_2_pct": 46.9,
+        "secondary_axes_mean_gap_len": 5.81
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1995164,
+          "subchunk_bits": 15960993,
+          "residual_bits": 15905850,
+          "ratio": 2.7587,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 175.8
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1995198,
+          "subchunk_bits": 15961263,
+          "residual_bits": 15906003,
+          "ratio": 2.7586,
+          "delta_bits_vs_zero_reset": 270,
+          "delta_pct_vs_zero_reset": 0.002,
+          "dec_mb_s": 175.1
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1987678,
+          "subchunk_bits": 15901106,
+          "residual_bits": 15846003,
+          "ratio": 2.7691,
+          "delta_bits_vs_zero_reset": -59887,
+          "delta_pct_vs_zero_reset": -0.375,
+          "dec_mb_s": 162.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1987351,
+          "subchunk_bits": 15898486,
+          "residual_bits": 15843337,
+          "ratio": 2.7695,
+          "delta_bits_vs_zero_reset": -62507,
+          "delta_pct_vs_zero_reset": -0.392,
+          "dec_mb_s": 165.7
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1995161,
+          "subchunk_bits": 15960969,
+          "residual_bits": 15905904,
+          "ratio": 2.7587,
+          "delta_bits_vs_zero_reset": -24,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 173.0
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1987656,
+          "subchunk_bits": 15900932,
+          "residual_bits": 15845787,
+          "ratio": 2.7691,
+          "delta_bits_vs_zero_reset": -60061,
+          "delta_pct_vs_zero_reset": -0.376,
+          "dec_mb_s": 160.5
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1987320,
+          "subchunk_bits": 15898241,
+          "residual_bits": 15843036,
+          "ratio": 2.7696,
+          "delta_bits_vs_zero_reset": -62752,
+          "delta_pct_vs_zero_reset": -0.393,
+          "dec_mb_s": 165.4
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1989893,
+          "subchunk_bits": 15918823,
+          "residual_bits": 15863616,
+          "ratio": 2.766,
+          "delta_bits_vs_zero_reset": -42170,
+          "delta_pct_vs_zero_reset": -0.264,
+          "dec_mb_s": 159.7
+        }
+      ]
+    },
+    {
+      "name": "cmip6_ocean_thetao_4d",
+      "ndim": 4,
+      "shape": [
+        36,
+        40,
+        32,
+        48
+      ],
+      "dtype": "float32",
+      "raw_bytes": 8847360,
+      "gap_stats": {
+        "nodata_pct": 33.28,
+        "chosen_perm": [
+          3,
+          0,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 31320,
+        "secondary_axes_gaps_len_1_2_pct": 38.6,
+        "secondary_axes_mean_gap_len": 4.12
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2840101,
+          "subchunk_bits": 22720420,
+          "residual_bits": 22614106,
+          "ratio": 3.1152,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 159.9
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2848508,
+          "subchunk_bits": 22787671,
+          "residual_bits": 22681210,
+          "ratio": 3.106,
+          "delta_bits_vs_zero_reset": 67251,
+          "delta_pct_vs_zero_reset": 0.296,
+          "dec_mb_s": 153.5
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2841037,
+          "subchunk_bits": 22727906,
+          "residual_bits": 22621646,
+          "ratio": 3.1141,
+          "delta_bits_vs_zero_reset": 7486,
+          "delta_pct_vs_zero_reset": 0.033,
+          "dec_mb_s": 153.7
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2841161,
+          "subchunk_bits": 22728899,
+          "residual_bits": 22622602,
+          "ratio": 3.114,
+          "delta_bits_vs_zero_reset": 8479,
+          "delta_pct_vs_zero_reset": 0.037,
+          "dec_mb_s": 154.5
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2839912,
+          "subchunk_bits": 22718903,
+          "residual_bits": 22612523,
+          "ratio": 3.1154,
+          "delta_bits_vs_zero_reset": -1517,
+          "delta_pct_vs_zero_reset": -0.007,
+          "dec_mb_s": 159.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2849493,
+          "subchunk_bits": 22795559,
+          "residual_bits": 22689051,
+          "ratio": 3.1049,
+          "delta_bits_vs_zero_reset": 75139,
+          "delta_pct_vs_zero_reset": 0.331,
+          "dec_mb_s": 151.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2848620,
+          "subchunk_bits": 22788575,
+          "residual_bits": 22682005,
+          "ratio": 3.1058,
+          "delta_bits_vs_zero_reset": 68155,
+          "delta_pct_vs_zero_reset": 0.3,
+          "dec_mb_s": 151.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2843268,
+          "subchunk_bits": 22745752,
+          "residual_bits": 22639431,
+          "ratio": 3.1117,
+          "delta_bits_vs_zero_reset": 25332,
+          "delta_pct_vs_zero_reset": 0.111,
+          "dec_mb_s": 155.1
+        }
+      ]
+    },
+    {
+      "name": "cmip6_ocean_thetao_bitround_4d",
+      "ndim": 4,
+      "shape": [
+        36,
+        40,
+        32,
+        48
+      ],
+      "dtype": "float32",
+      "raw_bytes": 8847360,
+      "gap_stats": {
+        "nodata_pct": 33.28,
+        "chosen_perm": [
+          3,
+          0,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 31320,
+        "secondary_axes_gaps_len_1_2_pct": 38.6,
+        "secondary_axes_mean_gap_len": 4.12
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 791167,
+          "subchunk_bits": 6328952,
+          "residual_bits": 6225405,
+          "ratio": 11.1827,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 168.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 797378,
+          "subchunk_bits": 6378635,
+          "residual_bits": 6274505,
+          "ratio": 11.0956,
+          "delta_bits_vs_zero_reset": 49683,
+          "delta_pct_vs_zero_reset": 0.785,
+          "dec_mb_s": 157.3
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 791986,
+          "subchunk_bits": 6335495,
+          "residual_bits": 6231866,
+          "ratio": 11.1711,
+          "delta_bits_vs_zero_reset": 6543,
+          "delta_pct_vs_zero_reset": 0.103,
+          "dec_mb_s": 163.2
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 791912,
+          "subchunk_bits": 6334908,
+          "residual_bits": 6231457,
+          "ratio": 11.1722,
+          "delta_bits_vs_zero_reset": 5956,
+          "delta_pct_vs_zero_reset": 0.094,
+          "dec_mb_s": 162.5
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 790748,
+          "subchunk_bits": 6325591,
+          "residual_bits": 6222068,
+          "ratio": 11.1886,
+          "delta_bits_vs_zero_reset": -3361,
+          "delta_pct_vs_zero_reset": -0.053,
+          "dec_mb_s": 159.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 798068,
+          "subchunk_bits": 6384158,
+          "residual_bits": 6279960,
+          "ratio": 11.086,
+          "delta_bits_vs_zero_reset": 55206,
+          "delta_pct_vs_zero_reset": 0.872,
+          "dec_mb_s": 154.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 797552,
+          "subchunk_bits": 6380029,
+          "residual_bits": 6275842,
+          "ratio": 11.0931,
+          "delta_bits_vs_zero_reset": 51077,
+          "delta_pct_vs_zero_reset": 0.807,
+          "dec_mb_s": 158.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 793135,
+          "subchunk_bits": 6344687,
+          "residual_bits": 6241293,
+          "ratio": 11.1549,
+          "delta_bits_vs_zero_reset": 15735,
+          "delta_pct_vs_zero_reset": 0.249,
+          "dec_mb_s": 162.6
+        }
+      ]
+    },
+    {
+      "name": "hls_s30_ard_4d",
+      "ndim": 4,
+      "shape": [
+        32,
+        6,
+        128,
+        128
+      ],
+      "dtype": "int16",
+      "raw_bytes": 6291456,
+      "gap_stats": {
+        "nodata_pct": 37.19,
+        "chosen_perm": [
+          2,
+          1,
+          3,
+          0
+        ],
+        "secondary_axes_total_gaps": 1083336,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2206501,
+          "subchunk_bits": 17651601,
+          "residual_bits": 17610707,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 109.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2206517,
+          "subchunk_bits": 17651727,
+          "residual_bits": 17610893,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 126,
+          "delta_pct_vs_zero_reset": 0.001,
+          "dec_mb_s": 108.2
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2206502,
+          "subchunk_bits": 17651606,
+          "residual_bits": 17610712,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 5,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 108.7
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2206547,
+          "subchunk_bits": 17651966,
+          "residual_bits": 17611293,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 365,
+          "delta_pct_vs_zero_reset": 0.002,
+          "dec_mb_s": 105.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2206514,
+          "subchunk_bits": 17651708,
+          "residual_bits": 17611037,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 107,
+          "delta_pct_vs_zero_reset": 0.001,
+          "dec_mb_s": 107.4
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2206517,
+          "subchunk_bits": 17651735,
+          "residual_bits": 17610901,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 134,
+          "delta_pct_vs_zero_reset": 0.001,
+          "dec_mb_s": 109.4
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2206563,
+          "subchunk_bits": 17652103,
+          "residual_bits": 17611428,
+          "ratio": 2.8512,
+          "delta_bits_vs_zero_reset": 502,
+          "delta_pct_vs_zero_reset": 0.003,
+          "dec_mb_s": 106.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2206535,
+          "subchunk_bits": 17651874,
+          "residual_bits": 17611200,
+          "ratio": 2.8513,
+          "delta_bits_vs_zero_reset": 273,
+          "delta_pct_vs_zero_reset": 0.002,
+          "dec_mb_s": 105.8
+        }
+      ]
+    },
+    {
+      "name": "hls_s30_sits_4d",
+      "ndim": 4,
+      "shape": [
+        64,
+        4,
+        128,
+        128
+      ],
+      "dtype": "int16",
+      "raw_bytes": 8388608,
+      "gap_stats": {
+        "nodata_pct": 0.03,
+        "chosen_perm": [
+          2,
+          3,
+          1,
+          0
+        ],
+        "secondary_axes_total_gaps": 1536,
+        "secondary_axes_gaps_len_1_2_pct": 94.3,
+        "secondary_axes_mean_gap_len": 1.39
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 4426692,
+          "subchunk_bits": 35413129,
+          "residual_bits": 35373505,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 64.5
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 4426698,
+          "subchunk_bits": 35413177,
+          "residual_bits": 35373553,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 48,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 4426694,
+          "subchunk_bits": 35413148,
+          "residual_bits": 35373524,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 19,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 4426696,
+          "subchunk_bits": 35413163,
+          "residual_bits": 35373539,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 34,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 4426696,
+          "subchunk_bits": 35413159,
+          "residual_bits": 35373535,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 30,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 4426700,
+          "subchunk_bits": 35413196,
+          "residual_bits": 35373572,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 67,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 4426701,
+          "subchunk_bits": 35413206,
+          "residual_bits": 35373582,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 77,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.1
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 4426696,
+          "subchunk_bits": 35413164,
+          "residual_bits": 35373540,
+          "ratio": 1.895,
+          "delta_bits_vs_zero_reset": 35,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 65.2
+        }
+      ]
+    },
+    {
+      "name": "hls_s30_sits_clear_4d",
+      "ndim": 4,
+      "shape": [
+        64,
+        4,
+        128,
+        128
+      ],
+      "dtype": "int16",
+      "raw_bytes": 8388608,
+      "gap_stats": {
+        "nodata_pct": 43.59,
+        "chosen_perm": [
+          0,
+          3,
+          2,
+          1
+        ],
+        "secondary_axes_total_gaps": 2972,
+        "secondary_axes_gaps_len_1_2_pct": 0.0,
+        "secondary_axes_mean_gap_len": 28.32
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2307065,
+          "subchunk_bits": 18456117,
+          "residual_bits": 18351703,
+          "ratio": 3.6361,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 98.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2310387,
+          "subchunk_bits": 18482687,
+          "residual_bits": 18378762,
+          "ratio": 3.6308,
+          "delta_bits_vs_zero_reset": 26570,
+          "delta_pct_vs_zero_reset": 0.144,
+          "dec_mb_s": 89.6
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2307065,
+          "subchunk_bits": 18456117,
+          "residual_bits": 18351703,
+          "ratio": 3.6361,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 97.3
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2306986,
+          "subchunk_bits": 18455478,
+          "residual_bits": 18351099,
+          "ratio": 3.6362,
+          "delta_bits_vs_zero_reset": -639,
+          "delta_pct_vs_zero_reset": -0.003,
+          "dec_mb_s": 98.1
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2306983,
+          "subchunk_bits": 18455455,
+          "residual_bits": 18351078,
+          "ratio": 3.6362,
+          "delta_bits_vs_zero_reset": -662,
+          "delta_pct_vs_zero_reset": -0.004,
+          "dec_mb_s": 96.5
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2310386,
+          "subchunk_bits": 18482687,
+          "residual_bits": 18378762,
+          "ratio": 3.6308,
+          "delta_bits_vs_zero_reset": 26570,
+          "delta_pct_vs_zero_reset": 0.144,
+          "dec_mb_s": 88.9
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2310335,
+          "subchunk_bits": 18482278,
+          "residual_bits": 18378417,
+          "ratio": 3.6309,
+          "delta_bits_vs_zero_reset": 26161,
+          "delta_pct_vs_zero_reset": 0.142,
+          "dec_mb_s": 88.6
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2309455,
+          "subchunk_bits": 18475232,
+          "residual_bits": 18371260,
+          "ratio": 3.6323,
+          "delta_bits_vs_zero_reset": 19115,
+          "delta_pct_vs_zero_reset": 0.104,
+          "dec_mb_s": 91.3
+        }
+      ]
+    },
+    {
+      "name": "openneuro_fmri_bold_4d",
+      "ndim": 4,
+      "shape": [
+        121,
+        32,
+        48,
+        40
+      ],
+      "dtype": "int16",
+      "raw_bytes": 14868480,
+      "gap_stats": {
+        "nodata_pct": 2.5,
+        "chosen_perm": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "secondary_axes_total_gaps": 0,
+        "secondary_axes_gaps_len_1_2_pct": 0.0,
+        "secondary_axes_mean_gap_len": 0.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 5242810,
+          "subchunk_bits": 41942076,
+          "residual_bits": 41838888,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 75.8
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 5242800,
+          "subchunk_bits": 41941993,
+          "residual_bits": 41838805,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -83,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 78.5
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 5242810,
+          "subchunk_bits": 41942076,
+          "residual_bits": 41838888,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 79.2
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 5242772,
+          "subchunk_bits": 41941768,
+          "residual_bits": 41838619,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -308,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 78.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 5242687,
+          "subchunk_bits": 41941086,
+          "residual_bits": 41838125,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -990,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 78.3
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 5242800,
+          "subchunk_bits": 41941993,
+          "residual_bits": 41838805,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -83,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 77.7
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 5242762,
+          "subchunk_bits": 41941696,
+          "residual_bits": 41838547,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -380,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 78.8
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 5242763,
+          "subchunk_bits": 41941696,
+          "residual_bits": 41838547,
+          "ratio": 2.836,
+          "delta_bits_vs_zero_reset": -380,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 78.3
+        }
+      ]
+    },
+    {
+      "name": "sdo_hmi_bvec_4d",
+      "ndim": 4,
+      "shape": [
+        15,
+        3,
+        256,
+        256
+      ],
+      "dtype": "float32",
+      "raw_bytes": 11796480,
+      "gap_stats": {
+        "nodata_pct": 14.3,
+        "chosen_perm": [
+          1,
+          0,
+          2,
+          3
+        ],
+        "secondary_axes_total_gaps": 4,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 8453380,
+          "subchunk_bits": 67626620,
+          "residual_bits": 65081284,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 177.5
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 8453380,
+          "subchunk_bits": 67626620,
+          "residual_bits": 65081284,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 176.6
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 8453378,
+          "subchunk_bits": 67626604,
+          "residual_bits": 65081268,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": -16,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 174.4
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 8453377,
+          "subchunk_bits": 67626591,
+          "residual_bits": 65081255,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": -29,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 170.0
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 8453381,
+          "subchunk_bits": 67626623,
+          "residual_bits": 65081287,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": 3,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 177.5
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 8453378,
+          "subchunk_bits": 67626604,
+          "residual_bits": 65081268,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": -16,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 174.7
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 8453376,
+          "subchunk_bits": 67626591,
+          "residual_bits": 65081255,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": -29,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 174.7
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 8453377,
+          "subchunk_bits": 67626591,
+          "residual_bits": 65081255,
+          "ratio": 1.3955,
+          "delta_bits_vs_zero_reset": -29,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 176.5
+        }
+      ]
+    },
+    {
+      "name": "sentinel2_l2a_4d",
+      "ndim": 4,
+      "shape": [
+        32,
+        4,
+        128,
+        128
+      ],
+      "dtype": "uint16",
+      "raw_bytes": 4194304,
+      "gap_stats": {
+        "nodata_pct": 0.0,
+        "chosen_perm": [
+          2,
+          3,
+          0,
+          1
+        ],
+        "secondary_axes_total_gaps": 3,
+        "secondary_axes_gaps_len_1_2_pct": 100.0,
+        "secondary_axes_mean_gap_len": 1.0
+      },
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2126805,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 85.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2126806,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 84.7
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2126806,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 85.5
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2126806,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 84.2
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2126806,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 85.3
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2126805,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 84.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2126805,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 85.2
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2126806,
+          "subchunk_bits": 17014040,
+          "residual_bits": 16998360,
+          "ratio": 1.9721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 84.8
+        }
+      ]
+    }
+  ],
+  "real_nd_aggregate_bytes": [
+    [
+      "zero_reset",
+      49186315,
+      0.0
+    ],
+    [
+      "delta_only_freerun",
+      49208677,
+      0.045
+    ],
+    [
+      "residual_only_freerun",
+      49180848,
+      -0.011
+    ],
+    [
+      "residual_only_kalman",
+      49180153,
+      -0.013
+    ],
+    [
+      "residual_only_hold_reentry",
+      49185151,
+      -0.002
+    ],
+    [
+      "both_freerun_damped",
+      49203059,
+      0.034
+    ],
+    [
+      "both_freerun_kalman",
+      49200936,
+      0.03
+    ],
+    [
+      "short_gap_le2_kalman",
+      49189097,
+      0.006
+    ]
+  ],
+  "speckled_dropout_sweep": [
+    {
+      "dataset": "cmip6_ocean_thetao_4d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 36.6,
+      "secondary_axes_gaps_len_1_2_pct": 91.1,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 3124730,
+          "subchunk_bits": 24997449,
+          "residual_bits": 24123354,
+          "ratio": 2.8314,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 144.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 3051917,
+          "subchunk_bits": 24414942,
+          "residual_bits": 23540502,
+          "ratio": 2.899,
+          "delta_bits_vs_zero_reset": -582507,
+          "delta_pct_vs_zero_reset": -2.33,
+          "dec_mb_s": 139.4
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 3116771,
+          "subchunk_bits": 24933780,
+          "residual_bits": 24059474,
+          "ratio": 2.8386,
+          "delta_bits_vs_zero_reset": -63669,
+          "delta_pct_vs_zero_reset": -0.255,
+          "dec_mb_s": 138.7
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 3116247,
+          "subchunk_bits": 24929589,
+          "residual_bits": 24055307,
+          "ratio": 2.8391,
+          "delta_bits_vs_zero_reset": -67860,
+          "delta_pct_vs_zero_reset": -0.271,
+          "dec_mb_s": 137.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 3124549,
+          "subchunk_bits": 24995999,
+          "residual_bits": 24121879,
+          "ratio": 2.8316,
+          "delta_bits_vs_zero_reset": -1450,
+          "delta_pct_vs_zero_reset": -0.006,
+          "dec_mb_s": 144.2
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 3039597,
+          "subchunk_bits": 24316386,
+          "residual_bits": 23441996,
+          "ratio": 2.9107,
+          "delta_bits_vs_zero_reset": -681063,
+          "delta_pct_vs_zero_reset": -2.725,
+          "dec_mb_s": 133.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 3038845,
+          "subchunk_bits": 24310375,
+          "residual_bits": 23436013,
+          "ratio": 2.9114,
+          "delta_bits_vs_zero_reset": -687074,
+          "delta_pct_vs_zero_reset": -2.749,
+          "dec_mb_s": 133.2
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 3037417,
+          "subchunk_bits": 24298946,
+          "residual_bits": 23424638,
+          "ratio": 2.9128,
+          "delta_bits_vs_zero_reset": -698503,
+          "delta_pct_vs_zero_reset": -2.794,
+          "dec_mb_s": 134.6
+        }
+      ]
+    },
+    {
+      "dataset": "cmip6_ocean_thetao_4d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 43.3,
+      "secondary_axes_gaps_len_1_2_pct": 94.3,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2995684,
+          "subchunk_bits": 23965084,
+          "residual_bits": 22538622,
+          "ratio": 2.9534,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 129.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2912286,
+          "subchunk_bits": 23297894,
+          "residual_bits": 21968380,
+          "ratio": 3.0379,
+          "delta_bits_vs_zero_reset": -667190,
+          "delta_pct_vs_zero_reset": -2.784,
+          "dec_mb_s": 126.0
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2987565,
+          "subchunk_bits": 23900130,
+          "residual_bits": 22473826,
+          "ratio": 2.9614,
+          "delta_bits_vs_zero_reset": -64954,
+          "delta_pct_vs_zero_reset": -0.271,
+          "dec_mb_s": 122.8
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2987401,
+          "subchunk_bits": 23898816,
+          "residual_bits": 22472533,
+          "ratio": 2.9616,
+          "delta_bits_vs_zero_reset": -66268,
+          "delta_pct_vs_zero_reset": -0.277,
+          "dec_mb_s": 118.1
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2995617,
+          "subchunk_bits": 23964549,
+          "residual_bits": 22538167,
+          "ratio": 2.9534,
+          "delta_bits_vs_zero_reset": -535,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 129.4
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2905959,
+          "subchunk_bits": 23247288,
+          "residual_bits": 21917485,
+          "ratio": 3.0446,
+          "delta_bits_vs_zero_reset": -717796,
+          "delta_pct_vs_zero_reset": -2.995,
+          "dec_mb_s": 114.7
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2905382,
+          "subchunk_bits": 23242670,
+          "residual_bits": 21912878,
+          "ratio": 3.0452,
+          "delta_bits_vs_zero_reset": -722414,
+          "delta_pct_vs_zero_reset": -3.014,
+          "dec_mb_s": 116.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2906218,
+          "subchunk_bits": 23249352,
+          "residual_bits": 21919498,
+          "ratio": 3.0443,
+          "delta_bits_vs_zero_reset": -715732,
+          "delta_pct_vs_zero_reset": -2.987,
+          "dec_mb_s": 118.3
+        }
+      ]
+    },
+    {
+      "dataset": "cmip6_ocean_thetao_4d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 53.27,
+      "secondary_axes_gaps_len_1_2_pct": 89.6,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2598920,
+          "subchunk_bits": 20790972,
+          "residual_bits": 19160659,
+          "ratio": 3.4042,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 120.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2542745,
+          "subchunk_bits": 20341572,
+          "residual_bits": 18711481,
+          "ratio": 3.4795,
+          "delta_bits_vs_zero_reset": -449400,
+          "delta_pct_vs_zero_reset": -2.162,
+          "dec_mb_s": 112.2
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2595236,
+          "subchunk_bits": 20761500,
+          "residual_bits": 19131333,
+          "ratio": 3.4091,
+          "delta_bits_vs_zero_reset": -29472,
+          "delta_pct_vs_zero_reset": -0.142,
+          "dec_mb_s": 111.8
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2595262,
+          "subchunk_bits": 20761702,
+          "residual_bits": 19131528,
+          "ratio": 3.409,
+          "delta_bits_vs_zero_reset": -29270,
+          "delta_pct_vs_zero_reset": -0.141,
+          "dec_mb_s": 108.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2598292,
+          "subchunk_bits": 20785947,
+          "residual_bits": 19155701,
+          "ratio": 3.4051,
+          "delta_bits_vs_zero_reset": -5025,
+          "delta_pct_vs_zero_reset": -0.024,
+          "dec_mb_s": 120.3
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2539906,
+          "subchunk_bits": 20318861,
+          "residual_bits": 18688964,
+          "ratio": 3.4833,
+          "delta_bits_vs_zero_reset": -472111,
+          "delta_pct_vs_zero_reset": -2.271,
+          "dec_mb_s": 104.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2539744,
+          "subchunk_bits": 20317562,
+          "residual_bits": 18687569,
+          "ratio": 3.4836,
+          "delta_bits_vs_zero_reset": -473410,
+          "delta_pct_vs_zero_reset": -2.277,
+          "dec_mb_s": 101.7
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2547256,
+          "subchunk_bits": 20377654,
+          "residual_bits": 18747560,
+          "ratio": 3.4733,
+          "delta_bits_vs_zero_reset": -413318,
+          "delta_pct_vs_zero_reset": -1.988,
+          "dec_mb_s": 104.9
+        }
+      ]
+    },
+    {
+      "dataset": "cmip6_ocean_thetao_bitround_4d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 36.6,
+      "secondary_axes_gaps_len_1_2_pct": 91.1,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1037032,
+          "subchunk_bits": 8295865,
+          "residual_bits": 7423933,
+          "ratio": 8.5314,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 149.7
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 980755,
+          "subchunk_bits": 7845652,
+          "residual_bits": 6972982,
+          "ratio": 9.021,
+          "delta_bits_vs_zero_reset": -450213,
+          "delta_pct_vs_zero_reset": -5.427,
+          "dec_mb_s": 144.9
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1030331,
+          "subchunk_bits": 8242261,
+          "residual_bits": 7369921,
+          "ratio": 8.5869,
+          "delta_bits_vs_zero_reset": -53604,
+          "delta_pct_vs_zero_reset": -0.646,
+          "dec_mb_s": 144.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1029988,
+          "subchunk_bits": 8239510,
+          "residual_bits": 7367600,
+          "ratio": 8.5898,
+          "delta_bits_vs_zero_reset": -56355,
+          "delta_pct_vs_zero_reset": -0.679,
+          "dec_mb_s": 141.5
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1036849,
+          "subchunk_bits": 8294404,
+          "residual_bits": 7422437,
+          "ratio": 8.5329,
+          "delta_bits_vs_zero_reset": -1461,
+          "delta_pct_vs_zero_reset": -0.018,
+          "dec_mb_s": 151.0
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 971262,
+          "subchunk_bits": 7769710,
+          "residual_bits": 6896286,
+          "ratio": 9.1091,
+          "delta_bits_vs_zero_reset": -526155,
+          "delta_pct_vs_zero_reset": -6.342,
+          "dec_mb_s": 140.4
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 970858,
+          "subchunk_bits": 7766476,
+          "residual_bits": 6894133,
+          "ratio": 9.1129,
+          "delta_bits_vs_zero_reset": -529389,
+          "delta_pct_vs_zero_reset": -6.381,
+          "dec_mb_s": 139.6
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 969443,
+          "subchunk_bits": 7755150,
+          "residual_bits": 6882747,
+          "ratio": 9.1262,
+          "delta_bits_vs_zero_reset": -540715,
+          "delta_pct_vs_zero_reset": -6.518,
+          "dec_mb_s": 142.0
+        }
+      ]
+    },
+    {
+      "dataset": "cmip6_ocean_thetao_bitround_4d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 43.3,
+      "secondary_axes_gaps_len_1_2_pct": 94.3,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1119139,
+          "subchunk_bits": 8952724,
+          "residual_bits": 7529045,
+          "ratio": 7.9055,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 133.8
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1043426,
+          "subchunk_bits": 8347020,
+          "residual_bits": 7020648,
+          "ratio": 8.4791,
+          "delta_bits_vs_zero_reset": -605704,
+          "delta_pct_vs_zero_reset": -6.766,
+          "dec_mb_s": 130.6
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1111576,
+          "subchunk_bits": 8892214,
+          "residual_bits": 7468732,
+          "ratio": 7.9593,
+          "delta_bits_vs_zero_reset": -60510,
+          "delta_pct_vs_zero_reset": -0.676,
+          "dec_mb_s": 126.8
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1111538,
+          "subchunk_bits": 8891914,
+          "residual_bits": 7468451,
+          "ratio": 7.9596,
+          "delta_bits_vs_zero_reset": -60810,
+          "delta_pct_vs_zero_reset": -0.679,
+          "dec_mb_s": 123.8
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1119073,
+          "subchunk_bits": 8952195,
+          "residual_bits": 7528533,
+          "ratio": 7.906,
+          "delta_bits_vs_zero_reset": -529,
+          "delta_pct_vs_zero_reset": -0.006,
+          "dec_mb_s": 134.1
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1038038,
+          "subchunk_bits": 8303920,
+          "residual_bits": 6977388,
+          "ratio": 8.5232,
+          "delta_bits_vs_zero_reset": -648804,
+          "delta_pct_vs_zero_reset": -7.247,
+          "dec_mb_s": 123.5
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1037594,
+          "subchunk_bits": 8300368,
+          "residual_bits": 6973802,
+          "ratio": 8.5268,
+          "delta_bits_vs_zero_reset": -652356,
+          "delta_pct_vs_zero_reset": -7.287,
+          "dec_mb_s": 120.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1038174,
+          "subchunk_bits": 8304999,
+          "residual_bits": 6978357,
+          "ratio": 8.522,
+          "delta_bits_vs_zero_reset": -647725,
+          "delta_pct_vs_zero_reset": -7.235,
+          "dec_mb_s": 122.6
+        }
+      ]
+    },
+    {
+      "dataset": "cmip6_ocean_thetao_bitround_4d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 53.27,
+      "secondary_axes_gaps_len_1_2_pct": 89.6,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1050426,
+          "subchunk_bits": 8403022,
+          "residual_bits": 6775481,
+          "ratio": 8.4226,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 123.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 998262,
+          "subchunk_bits": 7985709,
+          "residual_bits": 6358382,
+          "ratio": 8.8628,
+          "delta_bits_vs_zero_reset": -417313,
+          "delta_pct_vs_zero_reset": -4.966,
+          "dec_mb_s": 115.1
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1046730,
+          "subchunk_bits": 8373448,
+          "residual_bits": 6746112,
+          "ratio": 8.4524,
+          "delta_bits_vs_zero_reset": -29574,
+          "delta_pct_vs_zero_reset": -0.352,
+          "dec_mb_s": 113.7
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1046861,
+          "subchunk_bits": 8374499,
+          "residual_bits": 6747184,
+          "ratio": 8.4513,
+          "delta_bits_vs_zero_reset": -28523,
+          "delta_pct_vs_zero_reset": -0.339,
+          "dec_mb_s": 111.4
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1049847,
+          "subchunk_bits": 8398386,
+          "residual_bits": 6770869,
+          "ratio": 8.4273,
+          "delta_bits_vs_zero_reset": -4636,
+          "delta_pct_vs_zero_reset": -0.055,
+          "dec_mb_s": 123.3
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 995551,
+          "subchunk_bits": 7964018,
+          "residual_bits": 6336825,
+          "ratio": 8.8869,
+          "delta_bits_vs_zero_reset": -439004,
+          "delta_pct_vs_zero_reset": -5.224,
+          "dec_mb_s": 107.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 995414,
+          "subchunk_bits": 7962922,
+          "residual_bits": 6335773,
+          "ratio": 8.8881,
+          "delta_bits_vs_zero_reset": -440100,
+          "delta_pct_vs_zero_reset": -5.237,
+          "dec_mb_s": 104.1
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1001896,
+          "subchunk_bits": 8014778,
+          "residual_bits": 6387473,
+          "ratio": 8.8306,
+          "delta_bits_vs_zero_reset": -388244,
+          "delta_pct_vs_zero_reset": -4.62,
+          "dec_mb_s": 106.9
+        }
+      ]
+    },
+    {
+      "dataset": "aviris_cuprite_3d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 12.62,
+      "secondary_axes_gaps_len_1_2_pct": 99.8,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 3251391,
+          "subchunk_bits": 26010797,
+          "residual_bits": 24493105,
+          "ratio": 2.2575,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 77.1
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 3198242,
+          "subchunk_bits": 25585598,
+          "residual_bits": 24069211,
+          "ratio": 2.295,
+          "delta_bits_vs_zero_reset": -425199,
+          "delta_pct_vs_zero_reset": -1.635,
+          "dec_mb_s": 76.9
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 3242632,
+          "subchunk_bits": 25940723,
+          "residual_bits": 24423546,
+          "ratio": 2.2636,
+          "delta_bits_vs_zero_reset": -70074,
+          "delta_pct_vs_zero_reset": -0.269,
+          "dec_mb_s": 75.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 3243321,
+          "subchunk_bits": 25946230,
+          "residual_bits": 24429018,
+          "ratio": 2.2631,
+          "delta_bits_vs_zero_reset": -64567,
+          "delta_pct_vs_zero_reset": -0.248,
+          "dec_mb_s": 75.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 3251384,
+          "subchunk_bits": 26010739,
+          "residual_bits": 24493047,
+          "ratio": 2.2575,
+          "delta_bits_vs_zero_reset": -58,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 77.2
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 3188214,
+          "subchunk_bits": 25505377,
+          "residual_bits": 23989596,
+          "ratio": 2.3022,
+          "delta_bits_vs_zero_reset": -505420,
+          "delta_pct_vs_zero_reset": -1.943,
+          "dec_mb_s": 75.6
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 3188904,
+          "subchunk_bits": 25510903,
+          "residual_bits": 23995131,
+          "ratio": 2.3017,
+          "delta_bits_vs_zero_reset": -499894,
+          "delta_pct_vs_zero_reset": -1.922,
+          "dec_mb_s": 74.7
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 3187717,
+          "subchunk_bits": 25501404,
+          "residual_bits": 23985681,
+          "ratio": 2.3026,
+          "delta_bits_vs_zero_reset": -509393,
+          "delta_pct_vs_zero_reset": -1.958,
+          "dec_mb_s": 73.3
+        }
+      ]
+    },
+    {
+      "dataset": "aviris_cuprite_3d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 21.85,
+      "secondary_axes_gaps_len_1_2_pct": 97.8,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 3194050,
+          "subchunk_bits": 25552071,
+          "residual_bits": 22812659,
+          "ratio": 2.298,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 70.3
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 3114932,
+          "subchunk_bits": 24919125,
+          "residual_bits": 22180259,
+          "ratio": 2.3564,
+          "delta_bits_vs_zero_reset": -632946,
+          "delta_pct_vs_zero_reset": -2.477,
+          "dec_mb_s": 66.7
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 3178582,
+          "subchunk_bits": 25428319,
+          "residual_bits": 22689815,
+          "ratio": 2.3092,
+          "delta_bits_vs_zero_reset": -123752,
+          "delta_pct_vs_zero_reset": -0.484,
+          "dec_mb_s": 67.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 3180418,
+          "subchunk_bits": 25443006,
+          "residual_bits": 22703711,
+          "ratio": 2.3079,
+          "delta_bits_vs_zero_reset": -109065,
+          "delta_pct_vs_zero_reset": -0.427,
+          "dec_mb_s": 66.5
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 3194032,
+          "subchunk_bits": 25551918,
+          "residual_bits": 22812506,
+          "ratio": 2.298,
+          "delta_bits_vs_zero_reset": -153,
+          "delta_pct_vs_zero_reset": -0.001,
+          "dec_mb_s": 70.4
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 3099780,
+          "subchunk_bits": 24797905,
+          "residual_bits": 22059837,
+          "ratio": 2.3679,
+          "delta_bits_vs_zero_reset": -754166,
+          "delta_pct_vs_zero_reset": -2.951,
+          "dec_mb_s": 64.2
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 3101414,
+          "subchunk_bits": 24810980,
+          "residual_bits": 22072535,
+          "ratio": 2.3667,
+          "delta_bits_vs_zero_reset": -741091,
+          "delta_pct_vs_zero_reset": -2.9,
+          "dec_mb_s": 63.4
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 3109491,
+          "subchunk_bits": 24875597,
+          "residual_bits": 22136770,
+          "ratio": 2.3605,
+          "delta_bits_vs_zero_reset": -676474,
+          "delta_pct_vs_zero_reset": -2.647,
+          "dec_mb_s": 64.2
+        }
+      ]
+    },
+    {
+      "dataset": "aviris_cuprite_3d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 35.61,
+      "secondary_axes_gaps_len_1_2_pct": 91.2,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2872194,
+          "subchunk_bits": 22977221,
+          "residual_bits": 19548046,
+          "ratio": 2.5555,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 62.2
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2803001,
+          "subchunk_bits": 22423671,
+          "residual_bits": 18993177,
+          "ratio": 2.6186,
+          "delta_bits_vs_zero_reset": -553550,
+          "delta_pct_vs_zero_reset": -2.409,
+          "dec_mb_s": 57.8
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2853832,
+          "subchunk_bits": 22830323,
+          "residual_bits": 19400348,
+          "ratio": 2.572,
+          "delta_bits_vs_zero_reset": -146898,
+          "delta_pct_vs_zero_reset": -0.639,
+          "dec_mb_s": 58.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2856518,
+          "subchunk_bits": 22851807,
+          "residual_bits": 19421525,
+          "ratio": 2.5696,
+          "delta_bits_vs_zero_reset": -125414,
+          "delta_pct_vs_zero_reset": -0.546,
+          "dec_mb_s": 57.2
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2872180,
+          "subchunk_bits": 22977109,
+          "residual_bits": 19548018,
+          "ratio": 2.5556,
+          "delta_bits_vs_zero_reset": -112,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 62.1
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2790193,
+          "subchunk_bits": 22321214,
+          "residual_bits": 18890191,
+          "ratio": 2.6307,
+          "delta_bits_vs_zero_reset": -656007,
+          "delta_pct_vs_zero_reset": -2.855,
+          "dec_mb_s": 55.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2792205,
+          "subchunk_bits": 22337311,
+          "residual_bits": 18906177,
+          "ratio": 2.6288,
+          "delta_bits_vs_zero_reset": -639910,
+          "delta_pct_vs_zero_reset": -2.785,
+          "dec_mb_s": 53.9
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2815682,
+          "subchunk_bits": 22525118,
+          "residual_bits": 19093585,
+          "ratio": 2.6068,
+          "delta_bits_vs_zero_reset": -452103,
+          "delta_pct_vs_zero_reset": -1.968,
+          "dec_mb_s": 54.8
+        }
+      ]
+    },
+    {
+      "dataset": "openneuro_fmri_bold_4d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 7.38,
+      "secondary_axes_gaps_len_1_2_pct": 99.8,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 5488367,
+          "subchunk_bits": 43906536,
+          "residual_bits": 40417926,
+          "ratio": 2.7091,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 67.3
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 5465675,
+          "subchunk_bits": 43724995,
+          "residual_bits": 40236233,
+          "ratio": 2.7203,
+          "delta_bits_vs_zero_reset": -181541,
+          "delta_pct_vs_zero_reset": -0.413,
+          "dec_mb_s": 67.5
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 5490404,
+          "subchunk_bits": 43922823,
+          "residual_bits": 40434273,
+          "ratio": 2.7081,
+          "delta_bits_vs_zero_reset": 16287,
+          "delta_pct_vs_zero_reset": 0.037,
+          "dec_mb_s": 67.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 5488512,
+          "subchunk_bits": 43907690,
+          "residual_bits": 40419189,
+          "ratio": 2.709,
+          "delta_bits_vs_zero_reset": 1154,
+          "delta_pct_vs_zero_reset": 0.003,
+          "dec_mb_s": 66.2
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 5484641,
+          "subchunk_bits": 43876723,
+          "residual_bits": 40388992,
+          "ratio": 2.7109,
+          "delta_bits_vs_zero_reset": -29813,
+          "delta_pct_vs_zero_reset": -0.068,
+          "dec_mb_s": 69.0
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 5467617,
+          "subchunk_bits": 43740535,
+          "residual_bits": 40251653,
+          "ratio": 2.7194,
+          "delta_bits_vs_zero_reset": -166001,
+          "delta_pct_vs_zero_reset": -0.378,
+          "dec_mb_s": 66.4
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 5465697,
+          "subchunk_bits": 43725169,
+          "residual_bits": 40236276,
+          "ratio": 2.7203,
+          "delta_bits_vs_zero_reset": -181367,
+          "delta_pct_vs_zero_reset": -0.413,
+          "dec_mb_s": 65.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 5465754,
+          "subchunk_bits": 43725629,
+          "residual_bits": 40236760,
+          "ratio": 2.7203,
+          "delta_bits_vs_zero_reset": -180907,
+          "delta_pct_vs_zero_reset": -0.412,
+          "dec_mb_s": 65.3
+        }
+      ]
+    },
+    {
+      "dataset": "openneuro_fmri_bold_4d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 17.12,
+      "secondary_axes_gaps_len_1_2_pct": 97.9,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 5373298,
+          "subchunk_bits": 42985979,
+          "residual_bits": 36901611,
+          "ratio": 2.7671,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 57.6
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 5332508,
+          "subchunk_bits": 42659658,
+          "residual_bits": 36574476,
+          "ratio": 2.7883,
+          "delta_bits_vs_zero_reset": -326321,
+          "delta_pct_vs_zero_reset": -0.759,
+          "dec_mb_s": 56.2
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 5378426,
+          "subchunk_bits": 43027004,
+          "residual_bits": 36942532,
+          "ratio": 2.7645,
+          "delta_bits_vs_zero_reset": 41025,
+          "delta_pct_vs_zero_reset": 0.095,
+          "dec_mb_s": 56.3
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 5374406,
+          "subchunk_bits": 42994840,
+          "residual_bits": 36910429,
+          "ratio": 2.7665,
+          "delta_bits_vs_zero_reset": 8861,
+          "delta_pct_vs_zero_reset": 0.021,
+          "dec_mb_s": 55.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 5365703,
+          "subchunk_bits": 42925220,
+          "residual_bits": 36841231,
+          "ratio": 2.771,
+          "delta_bits_vs_zero_reset": -60759,
+          "delta_pct_vs_zero_reset": -0.141,
+          "dec_mb_s": 59.6
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 5337727,
+          "subchunk_bits": 42701416,
+          "residual_bits": 36615740,
+          "ratio": 2.7855,
+          "delta_bits_vs_zero_reset": -284563,
+          "delta_pct_vs_zero_reset": -0.662,
+          "dec_mb_s": 54.8
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 5333570,
+          "subchunk_bits": 42668156,
+          "residual_bits": 36582856,
+          "ratio": 2.7877,
+          "delta_bits_vs_zero_reset": -317823,
+          "delta_pct_vs_zero_reset": -0.739,
+          "dec_mb_s": 53.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 5334193,
+          "subchunk_bits": 42673134,
+          "residual_bits": 36587843,
+          "ratio": 2.7874,
+          "delta_bits_vs_zero_reset": -312845,
+          "delta_pct_vs_zero_reset": -0.728,
+          "dec_mb_s": 53.6
+        }
+      ]
+    },
+    {
+      "dataset": "openneuro_fmri_bold_4d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 31.74,
+      "secondary_axes_gaps_len_1_2_pct": 91.5,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 4811399,
+          "subchunk_bits": 38490785,
+          "residual_bits": 30956298,
+          "ratio": 3.0903,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 53.9
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 4767202,
+          "subchunk_bits": 38137207,
+          "residual_bits": 30603570,
+          "ratio": 3.1189,
+          "delta_bits_vs_zero_reset": -353578,
+          "delta_pct_vs_zero_reset": -0.919,
+          "dec_mb_s": 51.3
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 4818580,
+          "subchunk_bits": 38548236,
+          "residual_bits": 31013090,
+          "ratio": 3.0857,
+          "delta_bits_vs_zero_reset": 57451,
+          "delta_pct_vs_zero_reset": 0.149,
+          "dec_mb_s": 51.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 4813822,
+          "subchunk_bits": 38510167,
+          "residual_bits": 30975896,
+          "ratio": 3.0887,
+          "delta_bits_vs_zero_reset": 19382,
+          "delta_pct_vs_zero_reset": 0.05,
+          "dec_mb_s": 49.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 4802749,
+          "subchunk_bits": 38421583,
+          "residual_bits": 30888813,
+          "ratio": 3.0958,
+          "delta_bits_vs_zero_reset": -69202,
+          "delta_pct_vs_zero_reset": -0.18,
+          "dec_mb_s": 54.6
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 4774641,
+          "subchunk_bits": 38196721,
+          "residual_bits": 30661748,
+          "ratio": 3.1141,
+          "delta_bits_vs_zero_reset": -294064,
+          "delta_pct_vs_zero_reset": -0.764,
+          "dec_mb_s": 48.2
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 4769406,
+          "subchunk_bits": 38154843,
+          "residual_bits": 30620550,
+          "ratio": 3.1175,
+          "delta_bits_vs_zero_reset": -335942,
+          "delta_pct_vs_zero_reset": -0.873,
+          "dec_mb_s": 46.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 4772880,
+          "subchunk_bits": 38182631,
+          "residual_bits": 30648465,
+          "ratio": 3.1152,
+          "delta_bits_vs_zero_reset": -308154,
+          "delta_pct_vs_zero_reset": -0.801,
+          "dec_mb_s": 47.2
+        }
+      ]
+    },
+    {
+      "dataset": "goes18_abi_radm_4d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 4.99,
+      "secondary_axes_gaps_len_1_2_pct": 99.8,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1983356,
+          "subchunk_bits": 15866445,
+          "residual_bits": 14469064,
+          "ratio": 3.1721,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 66.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1969695,
+          "subchunk_bits": 15757155,
+          "residual_bits": 14359300,
+          "ratio": 3.1941,
+          "delta_bits_vs_zero_reset": -109290,
+          "delta_pct_vs_zero_reset": -0.689,
+          "dec_mb_s": 68.8
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1983505,
+          "subchunk_bits": 15867637,
+          "residual_bits": 14470232,
+          "ratio": 3.1719,
+          "delta_bits_vs_zero_reset": 1192,
+          "delta_pct_vs_zero_reset": 0.008,
+          "dec_mb_s": 66.1
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1983368,
+          "subchunk_bits": 15866538,
+          "residual_bits": 14469127,
+          "ratio": 3.1721,
+          "delta_bits_vs_zero_reset": 93,
+          "delta_pct_vs_zero_reset": 0.001,
+          "dec_mb_s": 65.3
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1982909,
+          "subchunk_bits": 15862869,
+          "residual_bits": 14465488,
+          "ratio": 3.1728,
+          "delta_bits_vs_zero_reset": -3576,
+          "delta_pct_vs_zero_reset": -0.023,
+          "dec_mb_s": 67.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1969913,
+          "subchunk_bits": 15758899,
+          "residual_bits": 14361049,
+          "ratio": 3.1938,
+          "delta_bits_vs_zero_reset": -107546,
+          "delta_pct_vs_zero_reset": -0.678,
+          "dec_mb_s": 67.4
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1969724,
+          "subchunk_bits": 15757386,
+          "residual_bits": 14359562,
+          "ratio": 3.1941,
+          "delta_bits_vs_zero_reset": -109059,
+          "delta_pct_vs_zero_reset": -0.687,
+          "dec_mb_s": 66.5
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1969716,
+          "subchunk_bits": 15757319,
+          "residual_bits": 14359451,
+          "ratio": 3.1941,
+          "delta_bits_vs_zero_reset": -109126,
+          "delta_pct_vs_zero_reset": -0.688,
+          "dec_mb_s": 66.2
+        }
+      ]
+    },
+    {
+      "dataset": "goes18_abi_radm_4d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 15.02,
+      "secondary_axes_gaps_len_1_2_pct": 98.2,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1996429,
+          "subchunk_bits": 15971032,
+          "residual_bits": 13431616,
+          "ratio": 3.1514,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 60.9
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1974640,
+          "subchunk_bits": 15796716,
+          "residual_bits": 13257201,
+          "ratio": 3.1861,
+          "delta_bits_vs_zero_reset": -174316,
+          "delta_pct_vs_zero_reset": -1.091,
+          "dec_mb_s": 58.9
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1996727,
+          "subchunk_bits": 15973413,
+          "residual_bits": 13433995,
+          "ratio": 3.1509,
+          "delta_bits_vs_zero_reset": 2381,
+          "delta_pct_vs_zero_reset": 0.015,
+          "dec_mb_s": 51.9
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1996298,
+          "subchunk_bits": 15969976,
+          "residual_bits": 13430531,
+          "ratio": 3.1516,
+          "delta_bits_vs_zero_reset": -1056,
+          "delta_pct_vs_zero_reset": -0.007,
+          "dec_mb_s": 57.0
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1994929,
+          "subchunk_bits": 15959027,
+          "residual_bits": 13419494,
+          "ratio": 3.1537,
+          "delta_bits_vs_zero_reset": -12005,
+          "delta_pct_vs_zero_reset": -0.075,
+          "dec_mb_s": 60.8
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1975107,
+          "subchunk_bits": 15800456,
+          "residual_bits": 13260969,
+          "ratio": 3.1854,
+          "delta_bits_vs_zero_reset": -170576,
+          "delta_pct_vs_zero_reset": -1.068,
+          "dec_mb_s": 56.3
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1974581,
+          "subchunk_bits": 15796243,
+          "residual_bits": 13256779,
+          "ratio": 3.1862,
+          "delta_bits_vs_zero_reset": -174789,
+          "delta_pct_vs_zero_reset": -1.094,
+          "dec_mb_s": 55.2
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1974881,
+          "subchunk_bits": 15798642,
+          "residual_bits": 13259137,
+          "ratio": 3.1857,
+          "delta_bits_vs_zero_reset": -172390,
+          "delta_pct_vs_zero_reset": -1.079,
+          "dec_mb_s": 55.3
+        }
+      ]
+    },
+    {
+      "dataset": "goes18_abi_radm_4d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 29.99,
+      "secondary_axes_gaps_len_1_2_pct": 92.6,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1801566,
+          "subchunk_bits": 14412124,
+          "residual_bits": 11215999,
+          "ratio": 3.4922,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 60.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1780102,
+          "subchunk_bits": 14240407,
+          "residual_bits": 11042865,
+          "ratio": 3.5343,
+          "delta_bits_vs_zero_reset": -171717,
+          "delta_pct_vs_zero_reset": -1.191,
+          "dec_mb_s": 55.9
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1800743,
+          "subchunk_bits": 14405538,
+          "residual_bits": 11208441,
+          "ratio": 3.4938,
+          "delta_bits_vs_zero_reset": -6586,
+          "delta_pct_vs_zero_reset": -0.046,
+          "dec_mb_s": 57.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1800570,
+          "subchunk_bits": 14404155,
+          "residual_bits": 11207528,
+          "ratio": 3.4941,
+          "delta_bits_vs_zero_reset": -7969,
+          "delta_pct_vs_zero_reset": -0.055,
+          "dec_mb_s": 56.7
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1800636,
+          "subchunk_bits": 14404682,
+          "residual_bits": 11209559,
+          "ratio": 3.494,
+          "delta_bits_vs_zero_reset": -7442,
+          "delta_pct_vs_zero_reset": -0.052,
+          "dec_mb_s": 60.0
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1779792,
+          "subchunk_bits": 14237935,
+          "residual_bits": 11040438,
+          "ratio": 3.5349,
+          "delta_bits_vs_zero_reset": -174189,
+          "delta_pct_vs_zero_reset": -1.209,
+          "dec_mb_s": 54.0
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1779675,
+          "subchunk_bits": 14236994,
+          "residual_bits": 11039602,
+          "ratio": 3.5352,
+          "delta_bits_vs_zero_reset": -175130,
+          "delta_pct_vs_zero_reset": -1.215,
+          "dec_mb_s": 53.4
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1781264,
+          "subchunk_bits": 14249708,
+          "residual_bits": 11052430,
+          "ratio": 3.532,
+          "delta_bits_vs_zero_reset": -162416,
+          "delta_pct_vs_zero_reset": -1.127,
+          "dec_mb_s": 53.5
+        }
+      ]
+    },
+    {
+      "dataset": "tropomi_co_ak_3d",
+      "dropout_pct": 5.0,
+      "effective_nodata_pct": 31.46,
+      "secondary_axes_gaps_len_1_2_pct": 70.6,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2158435,
+          "subchunk_bits": 17267163,
+          "residual_bits": 16615623,
+          "ratio": 2.55,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 153.1
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2080003,
+          "subchunk_bits": 16639704,
+          "residual_bits": 15989277,
+          "ratio": 2.6462,
+          "delta_bits_vs_zero_reset": -627459,
+          "delta_pct_vs_zero_reset": -3.634,
+          "dec_mb_s": 152.9
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2151054,
+          "subchunk_bits": 17208116,
+          "residual_bits": 16556278,
+          "ratio": 2.5587,
+          "delta_bits_vs_zero_reset": -59047,
+          "delta_pct_vs_zero_reset": -0.342,
+          "dec_mb_s": 149.4
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2150573,
+          "subchunk_bits": 17204268,
+          "residual_bits": 16552452,
+          "ratio": 2.5593,
+          "delta_bits_vs_zero_reset": -62895,
+          "delta_pct_vs_zero_reset": -0.364,
+          "dec_mb_s": 146.0
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2158426,
+          "subchunk_bits": 17267090,
+          "residual_bits": 16615545,
+          "ratio": 2.55,
+          "delta_bits_vs_zero_reset": -73,
+          "delta_pct_vs_zero_reset": -0.0,
+          "dec_mb_s": 155.6
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 2065382,
+          "subchunk_bits": 16522737,
+          "residual_bits": 15872042,
+          "ratio": 2.6649,
+          "delta_bits_vs_zero_reset": -744426,
+          "delta_pct_vs_zero_reset": -4.311,
+          "dec_mb_s": 146.0
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 2064594,
+          "subchunk_bits": 16516439,
+          "residual_bits": 15865523,
+          "ratio": 2.6659,
+          "delta_bits_vs_zero_reset": -750724,
+          "delta_pct_vs_zero_reset": -4.348,
+          "dec_mb_s": 144.6
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 2066184,
+          "subchunk_bits": 16529157,
+          "residual_bits": 15878006,
+          "ratio": 2.6638,
+          "delta_bits_vs_zero_reset": -738006,
+          "delta_pct_vs_zero_reset": -4.274,
+          "dec_mb_s": 146.7
+        }
+      ]
+    },
+    {
+      "dataset": "tropomi_co_ak_3d",
+      "dropout_pct": 15.0,
+      "effective_nodata_pct": 38.68,
+      "secondary_axes_gaps_len_1_2_pct": 81.1,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 2082280,
+          "subchunk_bits": 16657924,
+          "residual_bits": 15616479,
+          "ratio": 2.6433,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 143.7
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 2000241,
+          "subchunk_bits": 16001612,
+          "residual_bits": 14959920,
+          "ratio": 2.7517,
+          "delta_bits_vs_zero_reset": -656312,
+          "delta_pct_vs_zero_reset": -3.94,
+          "dec_mb_s": 135.8
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 2077553,
+          "subchunk_bits": 16620106,
+          "residual_bits": 15578984,
+          "ratio": 2.6493,
+          "delta_bits_vs_zero_reset": -37818,
+          "delta_pct_vs_zero_reset": -0.227,
+          "dec_mb_s": 134.6
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 2077805,
+          "subchunk_bits": 16622120,
+          "residual_bits": 15580847,
+          "ratio": 2.6489,
+          "delta_bits_vs_zero_reset": -35804,
+          "delta_pct_vs_zero_reset": -0.215,
+          "dec_mb_s": 131.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 2082237,
+          "subchunk_bits": 16657580,
+          "residual_bits": 15616204,
+          "ratio": 2.6433,
+          "delta_bits_vs_zero_reset": -344,
+          "delta_pct_vs_zero_reset": -0.002,
+          "dec_mb_s": 140.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1990463,
+          "subchunk_bits": 15923388,
+          "residual_bits": 14881673,
+          "ratio": 2.7652,
+          "delta_bits_vs_zero_reset": -734536,
+          "delta_pct_vs_zero_reset": -4.41,
+          "dec_mb_s": 125.1
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1990426,
+          "subchunk_bits": 15923096,
+          "residual_bits": 14881337,
+          "ratio": 2.7652,
+          "delta_bits_vs_zero_reset": -734828,
+          "delta_pct_vs_zero_reset": -4.411,
+          "dec_mb_s": 123.3
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1994578,
+          "subchunk_bits": 15956306,
+          "residual_bits": 14914338,
+          "ratio": 2.7595,
+          "delta_bits_vs_zero_reset": -701618,
+          "delta_pct_vs_zero_reset": -4.212,
+          "dec_mb_s": 126.2
+        }
+      ]
+    },
+    {
+      "dataset": "tropomi_co_ak_3d",
+      "dropout_pct": 30.0,
+      "effective_nodata_pct": 49.53,
+      "secondary_axes_gaps_len_1_2_pct": 80.1,
+      "modes": [
+        {
+          "mode": "zero_reset",
+          "encoded_bytes": 1808000,
+          "subchunk_bits": 14463685,
+          "residual_bits": 13234490,
+          "ratio": 3.0442,
+          "delta_bits_vs_zero_reset": 0,
+          "delta_pct_vs_zero_reset": 0.0,
+          "dec_mb_s": 133.4
+        },
+        {
+          "mode": "delta_only_freerun",
+          "encoded_bytes": 1750176,
+          "subchunk_bits": 14001086,
+          "residual_bits": 12771397,
+          "ratio": 3.1448,
+          "delta_bits_vs_zero_reset": -462599,
+          "delta_pct_vs_zero_reset": -3.198,
+          "dec_mb_s": 122.5
+        },
+        {
+          "mode": "residual_only_freerun",
+          "encoded_bytes": 1801940,
+          "subchunk_bits": 14415203,
+          "residual_bits": 13185718,
+          "ratio": 3.0545,
+          "delta_bits_vs_zero_reset": -48482,
+          "delta_pct_vs_zero_reset": -0.335,
+          "dec_mb_s": 123.5
+        },
+        {
+          "mode": "residual_only_kalman",
+          "encoded_bytes": 1802525,
+          "subchunk_bits": 14419879,
+          "residual_bits": 13190401,
+          "ratio": 3.0535,
+          "delta_bits_vs_zero_reset": -43806,
+          "delta_pct_vs_zero_reset": -0.303,
+          "dec_mb_s": 119.6
+        },
+        {
+          "mode": "residual_only_hold_reentry",
+          "encoded_bytes": 1807947,
+          "subchunk_bits": 14463254,
+          "residual_bits": 13234112,
+          "ratio": 3.0443,
+          "delta_bits_vs_zero_reset": -431,
+          "delta_pct_vs_zero_reset": -0.003,
+          "dec_mb_s": 133.7
+        },
+        {
+          "mode": "both_freerun_damped",
+          "encoded_bytes": 1745515,
+          "subchunk_bits": 13963801,
+          "residual_bits": 12733641,
+          "ratio": 3.1532,
+          "delta_bits_vs_zero_reset": -499884,
+          "delta_pct_vs_zero_reset": -3.456,
+          "dec_mb_s": 116.2
+        },
+        {
+          "mode": "both_freerun_kalman",
+          "encoded_bytes": 1745758,
+          "subchunk_bits": 13965751,
+          "residual_bits": 12735255,
+          "ratio": 3.1528,
+          "delta_bits_vs_zero_reset": -497934,
+          "delta_pct_vs_zero_reset": -3.443,
+          "dec_mb_s": 111.8
+        },
+        {
+          "mode": "short_gap_le2_kalman",
+          "encoded_bytes": 1758915,
+          "subchunk_bits": 14071004,
+          "residual_bits": 12839478,
+          "ratio": 3.1292,
+          "delta_bits_vs_zero_reset": -392681,
+          "delta_pct_vs_zero_reset": -2.715,
+          "dec_mb_s": 115.7
+        }
+      ]
+    }
+  ]
+}

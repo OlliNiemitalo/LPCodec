@@ -3737,7 +3737,13 @@ fn encode_array_inner(
     }
     writer.write_bits((config.coef_shift - 1) as u64, 4);
     writer.write_bits(config.k_min.min(63) as u64, 6);
-    writer.write_bits(config.shadow_mode.to_id(), 2);
+    let sm_id = config.shadow_mode.to_id();
+    if sm_id < 3 {
+        writer.write_bits(sm_id, 2);
+    } else {
+        writer.write_bits(3, 2);
+        writer.write_bits(sm_id - 3, 3);
+    }
     writer.write_bits(config.kalman_ma.order() as u64, 2);
     let allow_per_slice_k = !matches!(config.channel_mode, ChannelMode::Off);
     writer.write_bit(allow_per_slice_k);
@@ -3830,8 +3836,14 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
         return Err(LpcodecError::InvalidHeader("invalid coef_shift"));
     }
     let k_min = reader.read_bits(6)? as u32;
-    let shadow_mode = ShadowMode::from_id(reader.read_bits(2)?)
-        .ok_or(LpcodecError::InvalidHeader("invalid shadow mode"))?;
+    let sm_tag = reader.read_bits(2)?;
+    let sm_id = if sm_tag < 3 {
+        sm_tag
+    } else {
+        3 + reader.read_bits(3)?
+    };
+    let shadow_mode =
+        ShadowMode::from_id(sm_id).ok_or(LpcodecError::InvalidHeader("invalid shadow mode"))?;
     let kalman_ma = KalmanMaMode::from_id(reader.read_bits(2)?)
         .ok_or(LpcodecError::InvalidHeader("invalid kalman_ma mode"))?;
     let allow_per_slice_k = reader.read_bit()?;
