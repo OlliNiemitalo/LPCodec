@@ -1,0 +1,15 @@
+[package]
+name = "lpcodec-micro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Zero-FPU, zero-heap, #![no_std] LPCodec1 encoder & zero-transcode Zarr muxer for ESP32-C6 (RV32IMAC) and sensor nodes"
+
+[dependencies]
+
+[dev-dependencies]
+lpcodec = { path = "../lpcodec" }

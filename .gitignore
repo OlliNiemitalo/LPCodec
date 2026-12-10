@@ -8,3 +8,6 @@ __pycache__/
 .pytest_cache/
 *.so
 *.pyd
+paper/*.aux
+paper/*.log
+paper/*.out

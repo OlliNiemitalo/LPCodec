@@ -47,8 +47,8 @@ jobs:
       - name: Run Rust workspace tests (includes TCB loophole audit, C99 ABI test & golden wire fixtures)
         run: cargo test --workspace --locked
 
-      - name: Run Clippy on production Rust adapters, CLI, and C-ABI
-        run: cargo clippy -p lpcodec-zarrs -p lpcodec-cli -p lpcodec-capi --no-deps --all-targets -- -D warnings
+      - name: Run Clippy on production Rust adapters, CLI, C-ABI, and Micro
+        run: cargo clippy -p lpcodec-zarrs -p lpcodec-cli -p lpcodec-capi -p lpcodec-micro --no-deps --all-targets -- -D warnings
 
       - name: Verify crates.io packaging metadata and tarballs
         run: |

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Renders paper/main.pdf pages to PNGs and extracts the raw PDF text stream under
+# tmp/paper-pages/ for visual layout inspection and zero-context cold-reader reviews.
+set -euo pipefail
+
+repo="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+[ -f "$repo/paper/main.pdf" ] || "$repo/scripts/build-paper"
+
+outdir="$repo/tmp/paper-pages"
+mkdir -p "$outdir"
+rm -f "$outdir"/page-*.png "$outdir/main.txt"
+
+pdftotext -raw "$repo/paper/main.pdf" "$outdir/main.txt"
+
+pages="$(pdfinfo "$repo/paper/main.pdf" | awk '/^Pages:/ {print $2}')"
+first="${1:-1}"
+last="${2:-${1:-$pages}}"
+
+pdftoppm -png -r 180 -f "$first" -l "$last" "$repo/paper/main.pdf" "$outdir/page"
+count="$(ls -1 "$outdir"/page-*.png 2>/dev/null | wc -l)"
+echo "rendered $count page(s) ($first..$last of $pages) to tmp/paper-pages/page-*.png and extracted tmp/paper-pages/main.txt"

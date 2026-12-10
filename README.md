@@ -1,8 +1,10 @@
 # LPCodec
 
-**LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, and native Zarr v3 & Python/`numcodecs` integration.
+**LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, accuracy-bounded compression with subtractive dithering, edge sensor streaming (`LPCodec-Micro`), and native Zarr v3 & Python/`numcodecs` integration.
 
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
+> **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX & PDF](paper/))
+>
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
 
 ---
 
@@ -265,8 +267,10 @@ python3 scripts/verify_verus_report.py /tmp/verus-report.json
 | [crates/lpcodec-py](crates/lpcodec-py) | Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs`, and Zarr-Python v3. |
 | [crates/lpcodec-cli](crates/lpcodec-cli) | Zero-`unsafe`, zero-dependency `lpcodec` CLI (`encode`, `decode --box`, `inspect`, `verify`). |
 | [crates/lpcodec-capi](crates/lpcodec-capi) | Panic-safe C99 / C++11 C-ABI library (`liblpcodec` + [`include/lpcodec.h`](crates/lpcodec-capi/include/lpcodec.h)). |
+| [crates/lpcodec-micro](crates/lpcodec-micro) | `#![no_std]`, zero-FPU, zero-heap `LPCodec1` encoder + C99 single-header ([`lpcodec_micro.h`](crates/lpcodec-micro/include/lpcodec_micro.h)) & Zarr v3 chunk muxer for 32-bit RISC-V MCUs (ESP32-C6 / `RV32IMAC`). |
 | [crates/lpcodec-lab](crates/lpcodec-lab) | `publish = false` snapshot of the parameterized `LPCodec0` research & ablation engine. |
-| [crates/lpcodec-bench](crates/lpcodec-bench) | Benchmark & ablation CLI across the 40-dataset development corpus. |
+| [crates/lpcodec-bench](crates/lpcodec-bench) | Benchmark & ablation CLI across the 40-dataset development corpus and `bench_micro` sensor streams. |
+| [paper/](paper) | `aiXiv` research paper source ([main.tex](paper/main.tex)), compiled PDF ([main.pdf](paper/main.pdf)), metadata ([metadata.json](paper/metadata.json)), and vector figures. |
 | [docs/](docs) | Wire spec ([lpcodec1_spec.md](docs/lpcodec1_spec.md)), design ([design.md](docs/design.md)), verification ([verification.md](docs/verification.md)), corpus tour ([sample_datasets.md](docs/sample_datasets.md)), and experiment archives. |
 | [scripts/](scripts) | Corpus downloader/verifier ([download_samples.py](scripts/download_samples.py)), Verus report auditor ([verify_verus_report.py](scripts/verify_verus_report.py)), version sync checker ([check_release_versions.py](scripts/check_release_versions.py)), and plotting scripts. |
 
