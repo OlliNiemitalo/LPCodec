@@ -125,6 +125,33 @@ fn parse_tolerance(
             }
             Ok(Tolerance::relative_db(max_db))
         }
+        "cf_physical_error" => {
+            let phys = param_a.ok_or_else(|| {
+                PyValueError::new_err("cf_physical_error tolerance requires phys_max_error")
+            })?;
+            let scale_factor = param_b.ok_or_else(|| {
+                PyValueError::new_err("cf_physical_error tolerance requires scale_factor")
+            })?;
+            if !phys.is_finite() || phys < 0.0 || !scale_factor.is_finite() || scale_factor == 0.0 {
+                return Err(PyValueError::new_err(
+                    "cf_physical_error requires finite phys_max_error >= 0 and non-zero finite scale_factor",
+                ));
+            }
+            Ok(Tolerance::from_cf_physical_error(phys, scale_factor))
+        }
+        "scale_offset_error" => {
+            let phys = param_a.ok_or_else(|| {
+                PyValueError::new_err("scale_offset_error tolerance requires phys_max_error")
+            })?;
+            let scale = param_b
+                .ok_or_else(|| PyValueError::new_err("scale_offset_error tolerance requires scale"))?;
+            if !phys.is_finite() || phys < 0.0 || !scale.is_finite() || scale == 0.0 {
+                return Err(PyValueError::new_err(
+                    "scale_offset_error requires finite phys_max_error >= 0 and non-zero finite scale",
+                ));
+            }
+            Ok(Tolerance::from_scale_offset_error(phys, scale))
+        }
         "noise_sigma" => {
             let noise_sigma = param_a.ok_or_else(|| {
                 PyValueError::new_err("noise_sigma tolerance requires noise_sigma")

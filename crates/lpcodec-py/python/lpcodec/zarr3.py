@@ -434,10 +434,18 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             raise ValueError(
                 f"Chunk array dtype {lp_dtype!r} != chunk_spec dtype {expected_dtype!r}"
             )
-        if shape != tuple(chunk_spec.shape):
-            raise ValueError(
-                f"Chunk array shape {shape} != chunk_spec shape {chunk_spec.shape}"
-            )
+        expected_shape = tuple(int(s) for s in chunk_spec.shape)
+        if shape != expected_shape:
+            # `zarr.codecs.numcodecs.*` ArrayArrayCodecs (e.g. `FixedScaleOffset`, `BitRound`)
+            # pass C-contiguous chunks through `numcodecs.abc.Codec.encode()`, which flattens
+            # N-D chunks into a 1D `(N,)` ndarray while preserving `chunk_spec.shape`.
+            expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+            if len(shape) == 1 and shape[0] == expected_elems:
+                shape = expected_shape
+            else:
+                raise ValueError(
+                    f"Chunk array shape {shape} != chunk_spec shape {chunk_spec.shape}"
+                )
         nodata_kind, nodata_bits = map_fill_value_to_nodata_args(
             lp_dtype, chunk_spec.fill_value, self.nodata_mode
         )

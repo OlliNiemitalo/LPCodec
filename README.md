@@ -4,7 +4,7 @@
 
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX & PDF](paper/))
 >
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,750 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
+> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,769 verified, 0 errors`), with `crates.io` / PyPI packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases, and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) complete.
 
 ---
 
@@ -74,8 +74,11 @@ Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blos
 
   - **Host & toolchain:** Intel Core Ultra 5 125H (14 cores / 18 logical CPUs; AVX2, FMA, BMI1/BMI2, AVX-VNNI, F16C; 448 KiB L1d / 14 MiB L2 / 18 MiB L3), 61 GiB RAM, Ubuntu 26.04.1 LTS (Linux `7.0.0-43-generic` `x86_64`), `rustc 1.96.0-nightly` (`--mode pareto` for scalar efforts and `--mode complex` for complex efforts; standalone `--mode prod` Default measures `40.3 / 181.0` 1T and `215.1 / 947.3` Auto). All 40 arrays produce byte-identical streams across `num_threads = 1, 2, 0`.
   - **Automatic thread grain sizing & partial-decode budgeting:** Setting `num_threads = 0` (`Auto`) scales up to `available_parallelism` with a `16,384`-element per-thread grain (`AUTO_ELEMS_PER_THREAD = 16_384`) and keeps chunks below `49,152` elements (`MIN_AUTO_PAR_ELEMS = 49_152`, ~3 tiles) single-threaded to avoid thread-spawn overhead. Partial decoding (`gather_partial_decode_with_threads` and `gather_box_partial_decode_with_threads`) accepts an explicit `num_threads` cap and computes auto-parallelism from exact clipped-tile element counts so `lpcodec-zarrs` (`concurrent_target`) and Zarr-Python v3 never oversubscribe CPU cores.
-- Enabling `Threefry-4x32-12` subtractive dithering adds only **`+0.49%` bytes at `0.5σ`** (`5.08x`) and **`+1.52%` at `1.0σ`** (`6.35x`) while whitening error autocorrelation to `~0.00` and eliminating sub-chunk boundary seams.
-- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`).
+- Enabling `Threefry-4x32-12` subtractive dithering adds only **`+0.49%` bytes at `0.5σ`** (`5.08x`) and **`+1.52%` at `1.0σ`** (`6.35x`) while whitening error autocorrelation to `~0.00`, eliminating staircase terracing (`29.5% → 0.007%` on ERA5 SST at `float16`-equivalent `±0.125 K`), and avoiding the `2×–3×` worst-case error blowup of user additive dither before `float16`:
+
+![Practical demonstration of LPCodec1 subtractive dithering vs. float16 rounding on ERA5 sea-surface temperature](docs/images/dither_practical_sst.png)
+
+- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`, `heldout_evaluation.md`).
 
 ---
 
@@ -170,7 +173,7 @@ For C99 / C++11 applications and native filter plugins, link against `liblpcodec
 | **Complex Dtypes** | `complex64`, `complex128` (`lpcodec-zarrs`, `lpcodec-py`) | Zero-copy trailing `(..., 2)` `[Re, Im]` component mapping onto `f32`/`f64`. |
 | **Missing / Special Data** | `None`, `Bits(raw)`, `FloatNaN`, `exact_special_bits` | `nodata`, `NaN` (including non-canonical payloads), and `±Inf` preserved bit-for-bit across all modes. |
 | **Lossless Modes** | `Lossless`, `LosslessUnsignedZero` | Exact bit identity (`LosslessUnsignedZero` canonicalizes `-0.0` to `+0.0`). |
-| **Bounded-Error Modes** | `Absolute { max_error }`, `Relative { keepbits }`, `RelativeUnsignedZero`, `relative_max_error`, `relative_db`, `from_cf_physical_error`, `from_noise_sigma` | Proved worst-case per-element error bounds in pure integer arithmetic (`\|x_hat - x\| <= max_error`, `\|x_hat - x\| * (2^(p+1) + 1) <= \|x\|`); `0 -> 0` exact when `preserve_zero_in_lossy = true`. |
+| **Bounded-Error Modes** | `Absolute { max_error }`, `Relative { keepbits }`, `RelativeUnsignedZero`, `relative_max_error`, `relative_db`, `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma` | Proved worst-case per-element error bounds in pure integer arithmetic (`\|x_hat - x\| <= max_error`, `\|x_hat - x\| * (2^(p+1) + 1) <= \|x\|`); `0 -> 0` exact when `preserve_zero_in_lossy = true`. |
 | **Subtractive Dithering** | `DitherMode::Auto`, `AutoWithRelative`, `Seeded(key)`, `SeededWithRelative(key)`, `None`, `derive_chunk_key(seed, coords)` | `Threefry-4x32-12` RPDF subtractive dithering (`SC_TAG_DITHERED = 0xA6`); zero MSE penalty, zero bound loosening, zero sub-chunk boundary seams. |
 | **Effort Presets** | `Effort::Fast` (`GreedyCorr`), `Default` (`GreedyForward`), `Best` (`Exhaustive`) | All presets emit standard `LPCodec1` decoded by the exact same decoder. |
 
@@ -199,11 +202,11 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,750 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,769 verified, 0 errors`):
 
 - **Decoder safety, soundness & completeness:** All 11 public decoder/partial-decode entry points (including `decode_array_with_threads`, `gather_partial_decode_with_threads`, `plan_box_partial_decode`, and `gather_box_partial_decode_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
 - **Encoder totality & accuracy:** `encode_array` is proved total for all 5 tolerance variants (`data.len() < u32::MAX`), satisfies the worst-case byte bound, composes unconditionally with `decode_array` in lossless mode, produces 100% byte-identical output across thread counts, and isolates all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
-- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 11 independent `theorem_audit` sentinels, and all 26 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 12 independent `theorem_audit` sentinels, and all 27 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
 
 See [docs/verification.md](docs/verification.md) for the complete proof inventory and TCB boundary.
 
@@ -294,4 +297,5 @@ cargo run --release -p lpcodec-bench -- --mode prod
 - Derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac).
 - Bounded signed subexponential coding follows P. G. Howard and J. S. Vitter, *"Fast Progressive Lossless Image Compression"*, Proc. IS&T/SPIE Vol. 2186 (1994).
 - Counter-based pseudorandom subtractive dithering uses `Threefry-4x32-12` (J. K. Salmon et al., *SC '11*, 2011).
-- Licensed under **CC0 1.0 Universal** (see [LICENSE](LICENSE)).
+- Benchmark dataset provenance and third-party license attributions (including Copernicus C3S/Sentinel, ESA WorldCover CC BY 4.0, GWOSC LIGO, OpenNeuro, Janelia, Umbra, and Xiph.org) are documented in [docs/sample_datasets.md §7](docs/sample_datasets.md#7-upstream-provenance--license-attributions) and [docs/experiments/heldout_evaluation.md §7](docs/experiments/heldout_evaluation.md#7-dataset-provenance--license-attributions).
+- Repository code, proofs, and documentation are dedicated to the public domain under **CC0 1.0 Universal** (see [LICENSE](LICENSE)).

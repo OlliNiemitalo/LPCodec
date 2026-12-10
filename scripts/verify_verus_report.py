@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 2750
+EXPECTED_VERIFIED_COUNT = 2769
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -29,6 +29,7 @@ REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_float_absolute",
     "lpcodec::theorem_audit::audit_e2e_relative_max_error_and_db",
     "lpcodec::theorem_audit::audit_e2e_cf_physical_and_noise_sigma",
+    "lpcodec::theorem_audit::audit_e2e_scale_offset",
     "lpcodec::theorem_audit::audit_corrupt_input_decoder_no_panic",
     "lpcodec::theorem_audit::audit_e2e_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_box_partial_decode",
@@ -52,6 +53,7 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::quant::Tolerance::relative_max_error",
     "lpcodec::quant::Tolerance::relative_db",
     "lpcodec::quant::Tolerance::from_cf_physical_error",
+    "lpcodec::quant::Tolerance::from_scale_offset_error",
     "lpcodec::quant::Tolerance::from_noise_sigma",
     "lpcodec::dtype::NodataValue::from_int",
     "lpcodec::dtype::NodataValue::from_f64",

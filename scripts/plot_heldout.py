@@ -63,9 +63,18 @@ def plot_domain_bars(ds: list[dict]) -> None:
         ("PNG (level 6, 2D)", "png_6_1t", COLORS["png"]),
     ]
 
-    fig, ax = plt.subplots(figsize=(14.4, 5.7), dpi=180)
+    fig, (ax_top, ax_bot) = plt.subplots(
+        2,
+        1,
+        sharex=True,
+        figsize=(14.4, 5.9),
+        dpi=180,
+        gridspec_kw={"height_ratios": [1.0, 2.35], "hspace": 0.07},
+    )
     x = np.arange(len(groups))
     width = 0.125
+    y_bot_max = 7.35
+    y_top_min, y_top_max = 15.0, 30.5
 
     labeled = set()
     for g_idx, (_, subset) in enumerate(groups):
@@ -79,45 +88,79 @@ def plot_domain_bars(ds: list[dict]) -> None:
             bx = x[g_idx] + (j - (m - 1) / 2) * width
             bar_label = label if key not in labeled else None
             labeled.add(key)
-            ax.bar([bx], [bv], width=width * 0.90, label=bar_label, color=color, edgecolor="white", linewidth=0.5)
-            ax.text(
-                bx,
-                bv * 1.045,
-                f"{bv:.2f}x" if bv < 10 else f"{bv:.1f}x",
-                ha="center",
-                va="bottom",
-                fontsize=6.6,
-                rotation=90,
-                color="#222222",
-                fontweight="bold" if key == "lpcodec1_default_1t" else "normal",
-            )
+            ax_bot.bar([bx], [bv], width=width * 0.90, color=color, edgecolor="white", linewidth=0.5)
+            ax_top.bar([bx], [bv], width=width * 0.90, label=bar_label, color=color, edgecolor="white", linewidth=0.5)
+            lbl_txt = f"{bv:.2f}x" if bv < 10 else f"{bv:.1f}x"
+            fw = "bold" if key == "lpcodec1_default_1t" else "normal"
+            if bv <= y_bot_max:
+                ax_bot.text(
+                    bx,
+                    bv + 0.12,
+                    lbl_txt,
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.6,
+                    rotation=90,
+                    color="#222222",
+                    fontweight=fw,
+                )
+            else:
+                ax_top.text(
+                    bx,
+                    bv + 0.45,
+                    lbl_txt,
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.6,
+                    rotation=90,
+                    color="#222222",
+                    fontweight=fw,
+                )
 
-    ax.set_yscale("log")
-    ax.set_xticks(x)
-    ax.set_xticklabels([g[0] for g in groups], fontsize=8.3)
-    ax.set_ylabel("Weighted Compression Ratio (log scale, higher is better)", fontsize=9.8)
-    ax.set_ylim(1.0, 56.0)
-    ax.set_yticks([1, 2, 3, 5, 10, 20, 30])
-    ax.get_yaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax.set_title("Held-Out Lossless Evaluation Across 6 Domains + CF-Prepared Air Quality", fontsize=11.5, fontweight="bold", pad=10)
-    ax.grid(axis="y", which="both", linestyle="--", alpha=0.3)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.92, fontsize=8.2)
-    ax.text(
-        0.99,
-        0.97,
+    ax_top.set_ylim(y_top_min, y_top_max)
+    ax_bot.set_ylim(0.0, y_bot_max)
+    ax_top.set_yticks([16, 20, 24, 28])
+    ax_bot.set_yticks([0, 1, 2, 3, 4, 5, 6, 7])
+    ax_bot.set_xticks(x)
+    ax_bot.set_xticklabels([g[0] for g in groups], fontsize=8.3)
+    fig.supylabel("Compression Ratio (linear scale, split y-axis; higher is better)", fontsize=9.8, x=0.012)
+    ax_top.set_title(
+        "Held-Out Lossless Evaluation Across 6 Domains + CF-Prepared Air Quality",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
+
+    for a in (ax_top, ax_bot):
+        a.grid(axis="y", linestyle="--", alpha=0.3)
+        a.set_axisbelow(True)
+        a.spines["right"].set_visible(False)
+    ax_top.spines["top"].set_visible(False)
+    ax_top.spines["bottom"].set_visible(False)
+    ax_bot.spines["top"].set_visible(False)
+    ax_top.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+
+    # Diagonal break marks (`//`) on the left y-axis spine
+    d = 0.008
+    kwargs_top = dict(transform=ax_top.transAxes, color="#333333", clip_on=False, linewidth=1.1)
+    ax_top.plot((-d, +d), (-d * 2.35, +d * 2.35), **kwargs_top)
+    kwargs_bot = dict(transform=ax_bot.transAxes, color="#333333", clip_on=False, linewidth=1.1)
+    ax_bot.plot((-d, +d), (1 - d, 1 + d), **kwargs_bot)
+
+    ax_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=8.2)
+    ax_top.text(
+        0.74,
+        0.88,
         "FLAC, CCSDS 123.0-B-2 & PNG shown where\nformat-applicable (PNG also 1.68x on 2D X-ray)",
-        transform=ax.transAxes,
+        transform=ax_top.transAxes,
         ha="right",
         va="top",
-        fontsize=7.8,
+        fontsize=7.7,
         color="#444444",
         bbox=dict(boxstyle="round,pad=0.3", facecolor="#f7f7f7", edgecolor="#cccccc"),
     )
 
-    fig.tight_layout()
+    fig.subplots_adjust(left=0.055, right=0.99, top=0.91, bottom=0.11, hspace=0.07)
     out = OUT_DIR / "heldout_ratios_by_domain.png"
     fig.savefig(out, dpi=180)
     plt.close(fig)

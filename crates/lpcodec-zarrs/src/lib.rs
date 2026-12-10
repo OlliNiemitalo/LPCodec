@@ -96,6 +96,15 @@ pub enum LpcodecToleranceConfig {
     RelativeMaxError { max_rel_error: f64 },
     /// Multiplicative relative bound specified in decibels `max_error_db` (float dtypes only).
     RelativeDb { max_error_db: f64 },
+    /// CF Conventions physical-unit bound `|x_hat - x| * |scale_factor| <= phys_max_error`
+    /// (`x_phys = q * scale_factor + add_offset`).
+    CfPhysicalError {
+        phys_max_error: f64,
+        scale_factor: f64,
+    },
+    /// Zarr `scale_offset` physical-unit bound `|x_hat - x| / |scale| <= phys_max_error`
+    /// (`out = (in - offset) * scale`, `in = out / scale + offset`; reciprocal of CF `scale_factor`).
+    ScaleOffsetError { phys_max_error: f64, scale: f64 },
     /// Noise-floor calibrated absolute tolerance `max_error = 0.5 * factor * noise_sigma` (`Δ = factor * noise_sigma`).
     NoiseSigma { noise_sigma: f64, factor: f64 },
 }
@@ -124,6 +133,41 @@ impl LpcodecToleranceConfig {
                     return Err("relative max_error_db must be finite and > 0".into());
                 }
                 Ok(Tolerance::relative_db(max_error_db))
+            }
+            LpcodecToleranceConfig::CfPhysicalError {
+                phys_max_error,
+                scale_factor,
+            } => {
+                if !phys_max_error.is_finite()
+                    || phys_max_error < 0.0
+                    || !scale_factor.is_finite()
+                    || scale_factor == 0.0
+                {
+                    return Err(
+                        "cf_physical_error requires finite phys_max_error >= 0 and non-zero finite scale_factor"
+                            .into(),
+                    );
+                }
+                Ok(Tolerance::from_cf_physical_error(
+                    phys_max_error,
+                    scale_factor,
+                ))
+            }
+            LpcodecToleranceConfig::ScaleOffsetError {
+                phys_max_error,
+                scale,
+            } => {
+                if !phys_max_error.is_finite()
+                    || phys_max_error < 0.0
+                    || !scale.is_finite()
+                    || scale == 0.0
+                {
+                    return Err(
+                        "scale_offset_error requires finite phys_max_error >= 0 and non-zero finite scale"
+                            .into(),
+                    );
+                }
+                Ok(Tolerance::from_scale_offset_error(phys_max_error, scale))
             }
             LpcodecToleranceConfig::NoiseSigma {
                 noise_sigma,

@@ -89,6 +89,13 @@ pub open spec fn cf_scale_is_valid_f64_spec(scale_factor: f64) -> bool {
     0u64 < s_abs && s_abs <= 0x7ff0_0000_0000_0000u64
 }
 
+/// Pure-integer predicate: `scale` in `Tolerance::from_scale_offset_error` (Zarr `scale_offset`
+/// codec `out = (in - offset) * scale`) is finite and non-zero.
+pub open spec fn scale_offset_scale_is_valid_f64_spec(scale: f64) -> bool {
+    let s_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&scale);
+    0u64 < s_abs && s_abs < 0x7ff0_0000_0000_0000u64
+}
+
 #[verifier::opaque]
 pub open spec fn rel_db_ceil_f64_bits_spec(p: u32) -> u64 {
     match p {
@@ -1878,7 +1885,7 @@ proof fn lemma_mant_mask_pow2(dtype: Dtype)
     vstd::arithmetic::power2::lemma2_to64_rest();
 }
 
-#[cfg_attr(verus_only, verifier::rlimit(40))]
+#[verifier::rlimit(50)]
 pub proof fn lemma_bitround_rel_bound_ok(dtype: Dtype, raw: u64, keepbits: u32)
     requires
         (raw & dtype.width_mask_spec()) == raw,
@@ -3818,6 +3825,161 @@ fn f64_half_mul_floor_nonneg(a_abs: u64, b_abs: u64) -> (res: u64)
     }
 }
 
+/// Exact downward-rounded IEEE-754 `f64` product `floor_f64(val(a_abs) * val(b_abs))` (zero FPU,
+/// clamping finite overflow cleanly to `f64::MAX` while preserving `res <= val(a_abs) * val(b_abs)`).
+#[inline]
+fn f64_mul_floor_nonneg(a_abs: u64, b_abs: u64) -> (res: u64)
+    requires
+        a_abs < 0x7FF0_0000_0000_0000u64,
+        b_abs < 0x7FF0_0000_0000_0000u64,
+    ensures
+        res < 0x7FF0_0000_0000_0000u64,
+        float_scaled_int_spec(Dtype::F64, res) >= 0,
+        float_scaled_int_spec(Dtype::F64, res)
+            * (vstd::arithmetic::power2::pow2(1074nat) as int)
+            <= float_scaled_int_spec(Dtype::F64, a_abs)
+                * float_scaled_int_spec(Dtype::F64, b_abs),
+{
+    if a_abs == 0 || b_abs == 0 {
+        proof {
+            lemma_f64_nonneg_bits_val(0u64);
+            lemma_f64_nonneg_bits_val(a_abs);
+            lemma_f64_nonneg_bits_val(b_abs);
+            assert(0int * (vstd::arithmetic::power2::pow2(1074nat) as int) == 0int)
+                by (nonlinear_arith);
+            assert(float_scaled_int_spec(Dtype::F64, a_abs) * float_scaled_int_spec(Dtype::F64, b_abs) >= 0int)
+                by (nonlinear_arith)
+                requires float_scaled_int_spec(Dtype::F64, a_abs) >= 0,
+                         float_scaled_int_spec(Dtype::F64, b_abs) >= 0;
+        }
+        return 0;
+    }
+    let (na, sh_a, la) = normalize_pos_f64_bits(a_abs);
+    let (nb, sh_b, lb) = normalize_pos_f64_bits(b_abs);
+    proof {
+        assert((na as u128) * (nb as u128) < 0x400_0000_0000_0000_0000_0000_0000u128
+            && (na as u128) * (nb as u128) >= 0x100_0000_0000_0000_0000_0000_0000u128)
+            by (nonlinear_arith)
+            requires 0x0010_0000_0000_0000u64 <= na && na < 0x0020_0000_0000_0000u64,
+                     0x0010_0000_0000_0000u64 <= nb && nb < 0x0020_0000_0000_0000u64;
+    }
+    let prod: u128 = (na as u128) * (nb as u128);
+    let ghost val_a: nat = float_scaled_int_spec(Dtype::F64, a_abs) as nat;
+    let ghost val_b: nat = float_scaled_int_spec(Dtype::F64, b_abs) as nat;
+    if prod >= 0x200_0000_0000_0000_0000_0000_0000u128 {
+        let s128: u128 = prod >> 53;
+        proof {
+            assert(0x200_0000_0000_0000_0000_0000_0000u128 <= prod
+                && prod < 0x400_0000_0000_0000_0000_0000_0000u128
+                && s128 == (prod >> 53u32)
+                ==> 0x0010_0000_0000_0000u128 <= s128
+                    && s128 < 0x0020_0000_0000_0000u128
+                    && (s128 << 53u32) <= prod)
+                by (bit_vector);
+            lemma_pow2_128_vals();
+            vstd::arithmetic::power2::lemma_pow2_strictly_increases(53nat, 75nat);
+            lemma_u128_shift_left_mul_pow2(s128, 53u32);
+        }
+        let sig53: u64 = s128 as u64;
+        let plus_e: u32 = sh_a + sh_b + 1;
+        let minus_e: u32 = la + lb + 1022;
+        let res = pack_f64_floor_dyadic(sig53, plus_e, minus_e);
+        proof {
+            let val_r: nat = float_scaled_int_spec(Dtype::F64, res) as nat;
+            let p53 = vstd::arithmetic::power2::pow2(53nat);
+            let p52 = vstd::arithmetic::power2::pow2(52nat);
+            vstd::arithmetic::power2::lemma2_to64();
+            vstd::arithmetic::power2::lemma2_to64_rest();
+            assert(p52 == 0x0010_0000_0000_0000nat && p53 == 2 * p52);
+            assert((sig53 as nat) * p53 <= (na as nat) * (nb as nat));
+            let p_sha = vstd::arithmetic::power2::pow2(sh_a as nat);
+            let p_shb = vstd::arithmetic::power2::pow2(sh_b as nat);
+            let p_la = vstd::arithmetic::power2::pow2(la as nat);
+            let p_lb = vstd::arithmetic::power2::pow2(lb as nat);
+            let p1022 = vstd::arithmetic::power2::pow2(1022nat);
+            let p1074 = vstd::arithmetic::power2::pow2(1074nat);
+            vstd::arithmetic::power2::lemma_pow2_pos(la as nat);
+            vstd::arithmetic::power2::lemma_pow2_pos(lb as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(sh_a as nat, sh_b as nat);
+            vstd::arithmetic::power2::lemma_pow2_unfold(((sh_a + sh_b) + 1) as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(la as nat, lb as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds((la + lb) as nat, 1022nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(52nat, 1022nat);
+            let p_pe = vstd::arithmetic::power2::pow2(plus_e as nat);
+            let p_me = vstd::arithmetic::power2::pow2(minus_e as nat);
+            assert(p_pe == 2 * (p_sha * p_shb));
+            assert(p_me == (p_la * p_lb) * p1022);
+            assert(p1074 == p52 * p1022);
+            assert((val_r * p1074) * (p_la * p_lb) <= (val_a * val_b) * (p_la * p_lb))
+                by (nonlinear_arith)
+                requires val_r * ((p_la * p_lb) * p1022) <= (sig53 as nat) * (2 * (p_sha * p_shb)),
+                         (sig53 as nat) * (2 * p52) <= (na as nat) * (nb as nat),
+                         val_a * p_la == (na as nat) * p_sha,
+                         val_b * p_lb == (nb as nat) * p_shb,
+                         p1074 == p52 * p1022,
+                         p52 >= 1, p_sha >= 0, p_shb >= 0;
+            assert(val_r * p1074 <= val_a * val_b) by (nonlinear_arith)
+                requires (val_r * p1074) * (p_la * p_lb) <= (val_a * val_b) * (p_la * p_lb),
+                         p_la >= 1, p_lb >= 1;
+        }
+        res
+    } else {
+        let s128: u128 = prod >> 52;
+        proof {
+            assert(0x100_0000_0000_0000_0000_0000_0000u128 <= prod
+                && prod < 0x200_0000_0000_0000_0000_0000_0000u128
+                && s128 == (prod >> 52u32)
+                ==> 0x0010_0000_0000_0000u128 <= s128
+                    && s128 < 0x0020_0000_0000_0000u128
+                    && (s128 << 52u32) <= prod)
+                by (bit_vector);
+            vstd::arithmetic::power2::lemma2_to64();
+            vstd::arithmetic::power2::lemma2_to64_rest();
+            lemma_pow2_128_vals();
+            vstd::arithmetic::power2::lemma_pow2_strictly_increases(53nat, 76nat);
+            lemma_u128_shift_left_mul_pow2(s128, 52u32);
+        }
+        let sig53: u64 = s128 as u64;
+        let plus_e: u32 = sh_a + sh_b;
+        let minus_e: u32 = la + lb + 1022;
+        let res = pack_f64_floor_dyadic(sig53, plus_e, minus_e);
+        proof {
+            let val_r: nat = float_scaled_int_spec(Dtype::F64, res) as nat;
+            let p52 = vstd::arithmetic::power2::pow2(52nat);
+            assert((sig53 as nat) * p52 <= (na as nat) * (nb as nat));
+            let p_sha = vstd::arithmetic::power2::pow2(sh_a as nat);
+            let p_shb = vstd::arithmetic::power2::pow2(sh_b as nat);
+            let p_la = vstd::arithmetic::power2::pow2(la as nat);
+            let p_lb = vstd::arithmetic::power2::pow2(lb as nat);
+            let p1022 = vstd::arithmetic::power2::pow2(1022nat);
+            let p1074 = vstd::arithmetic::power2::pow2(1074nat);
+            vstd::arithmetic::power2::lemma_pow2_pos(la as nat);
+            vstd::arithmetic::power2::lemma_pow2_pos(lb as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(sh_a as nat, sh_b as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(la as nat, lb as nat);
+            vstd::arithmetic::power2::lemma_pow2_adds((la + lb) as nat, 1022nat);
+            vstd::arithmetic::power2::lemma_pow2_adds(52nat, 1022nat);
+            let p_pe = vstd::arithmetic::power2::pow2(plus_e as nat);
+            let p_me = vstd::arithmetic::power2::pow2(minus_e as nat);
+            assert(p_pe == p_sha * p_shb);
+            assert(p_me == (p_la * p_lb) * p1022);
+            assert(p1074 == p52 * p1022);
+            assert((val_r * p1074) * (p_la * p_lb) <= (val_a * val_b) * (p_la * p_lb))
+                by (nonlinear_arith)
+                requires val_r * ((p_la * p_lb) * p1022) <= (sig53 as nat) * (p_sha * p_shb),
+                         (sig53 as nat) * p52 <= (na as nat) * (nb as nat),
+                         val_a * p_la == (na as nat) * p_sha,
+                         val_b * p_lb == (nb as nat) * p_shb,
+                         p1074 == p52 * p1022,
+                         p52 >= 1, p_sha >= 0, p_shb >= 0;
+            assert(val_r * p1074 <= val_a * val_b) by (nonlinear_arith)
+                requires (val_r * p1074) * (p_la * p_lb) <= (val_a * val_b) * (p_la * p_lb),
+                         p_la >= 1, p_lb >= 1;
+        }
+        res
+    }
+}
+
 /// Monotonicity of IEEE-754 `f64` unsigned bit representation on non-negative finite numbers:
 /// `a <= b < 0x7FF0_0000_0000_0000` implies `val_1074(a) <= val_1074(b)` (strictly `<` when `a < b`).
 pub proof fn lemma_f64_pos_bits_monotone(a: u64, b: u64)
@@ -4053,6 +4215,68 @@ impl Tolerance {
             return Self::Absolute { max_error: zero };
         }
         let m_bits = f64_div_floor_nonneg(p_abs, s_abs);
+        proof {
+            assert(m_bits < 0x7FF0_0000_0000_0000u64
+                ==> (m_bits & 0x7FFF_FFFF_FFFF_FFFFu64) <= 0x7FF0_0000_0000_0000u64
+                    && m_bits < 0x8000_0000_0000_0000u64)
+                by (bit_vector);
+        }
+        let max_error = f64_from_bits_exec(m_bits);
+        Self::Absolute { max_error }
+    }
+
+    /// Convert a physical-unit maximum error into stored array units for the Zarr `scale_offset`
+    /// codec (`https://extensions.zarr.dev/codecs/scale_offset/` and `numcodecs.fixedscaleoffset`),
+    /// where encoding computes `out = (in - offset) * scale` and decoding computes
+    /// `in = out / scale + offset` (reciprocal of CF `scale_factor`). Computes
+    /// `stored_err = floor_f64(phys_err * |scale|)` 100% FPU-free and deductively proved to satisfy
+    /// `max_error <= phys_max_error * |scale|` in exact real arithmetic without rounding overshoot.
+    #[inline]
+    pub fn from_scale_offset_error(phys_max_error: f64, scale: f64) -> (res: Self)
+        ensures
+            !(abs_tol_is_valid_f64_spec(phys_max_error) && scale_offset_scale_is_valid_f64_spec(scale)) ==>
+                match res {
+                    Tolerance::Absolute { max_error } => !abs_tol_is_valid_f64_spec(max_error),
+                    _ => false,
+                },
+            (abs_tol_is_valid_f64_spec(phys_max_error) && scale_offset_scale_is_valid_f64_spec(scale)) ==>
+                match res {
+                    Tolerance::Absolute { max_error } => {
+                        let m_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+                        let p_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&phys_max_error);
+                        let s_abs = vstd::float::FloatBitsProperties::to_bits_abs_spec(&scale);
+                        abs_tol_is_valid_f64_spec(max_error)
+                        && float_scaled_int_spec(Dtype::F64, m_abs)
+                            * (vstd::arithmetic::power2::pow2(1074nat) as int)
+                            <= float_scaled_int_spec(Dtype::F64, p_abs)
+                                * float_scaled_int_spec(Dtype::F64, s_abs)
+                    }
+                    _ => false,
+                },
+    {
+        let pb = f64_to_bits_exec(phys_max_error);
+        let sb = f64_to_bits_exec(scale);
+        let p_abs = pb & 0x7FFF_FFFF_FFFF_FFFFu64;
+        let p_neg = (pb >> 63) != 0;
+        let s_abs = sb & 0x7FFF_FFFF_FFFF_FFFFu64;
+        proof {
+            assert((pb & 0x7FFF_FFFF_FFFF_FFFFu64)
+                == (if pb >= 0x8000_0000_0000_0000u64 { sub(pb, 0x8000_0000_0000_0000u64) } else { pb })
+                && ((pb >> 63u32) != 0u64) == (pb >= 0x8000_0000_0000_0000u64))
+                by (bit_vector);
+            assert((sb & 0x7FFF_FFFF_FFFF_FFFFu64)
+                == (if sb >= 0x8000_0000_0000_0000u64 { sub(sb, 0x8000_0000_0000_0000u64) } else { sb }))
+                by (bit_vector);
+        }
+        if p_abs >= 0x7FF0_0000_0000_0000u64
+            || (p_neg && p_abs != 0)
+            || s_abs == 0
+            || s_abs >= 0x7FF0_0000_0000_0000u64
+        {
+            let nan = f64_from_bits_exec(0x7FF8_0000_0000_0000u64);
+            return Self::Absolute { max_error: nan };
+        }
+        let m_bits = f64_mul_floor_nonneg(p_abs, s_abs);
         proof {
             assert(m_bits < 0x7FF0_0000_0000_0000u64
                 ==> (m_bits & 0x7FFF_FFFF_FFFF_FFFFu64) <= 0x7FF0_0000_0000_0000u64

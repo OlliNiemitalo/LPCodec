@@ -1697,13 +1697,32 @@ fn signed_zero_exact_special_bits_inf_isolation_and_robust_ols() {
     let tol_cf_neg_scale = Tolerance::from_cf_physical_error(0.1, -0.3);
     assert_eq!(tol_cf_neg_scale, tol_cf_01_03);
 
-    // Invalid `from_cf_physical_error` and `from_noise_sigma` parameters must be rejected by `encode_array`
+    // Zarr `scale_offset` reciprocal convention (`out = (in - offset) * scale`):
+    // `(1 + 2^-52) * (1.5 + 2^-52) = 1.5 + 2.5*2^-52 + 2^-104` rounds UP under hardware RNE
+    // (`0x3FF8000000000003`), which would overshoot `phys_max_error * |scale|`;
+    // `from_scale_offset_error` floors to `0x3FF8000000000002`.
+    let so_a = f64::from_bits(0x3FF0_0000_0000_0001);
+    let so_b = f64::from_bits(0x3FF8_0000_0000_0001);
+    let tol_so = Tolerance::from_scale_offset_error(so_a, so_b);
+    let Tolerance::Absolute { max_error: so_m } = tol_so else {
+        panic!("expected Tolerance::Absolute");
+    };
+    assert_eq!(so_m.to_bits(), (so_a * so_b).to_bits() - 1);
+    assert_eq!(Tolerance::from_scale_offset_error(so_a, -so_b), tol_so);
+
+    // Invalid `from_cf_physical_error`, `from_scale_offset_error`, and `from_noise_sigma`
+    // parameters must be rejected by `encode_array`
     // (including negative*negative `from_noise_sigma(-1.0, -1.0)` which naive FPU multiplication accepted!).
     for bad_tol in [
         Tolerance::from_cf_physical_error(0.1, 0.0),
         Tolerance::from_cf_physical_error(0.1, f64::NAN),
         Tolerance::from_cf_physical_error(-0.1, 0.3),
         Tolerance::from_cf_physical_error(f64::INFINITY, 0.3),
+        Tolerance::from_scale_offset_error(0.1, 0.0),
+        Tolerance::from_scale_offset_error(0.1, f64::NAN),
+        Tolerance::from_scale_offset_error(0.1, f64::INFINITY),
+        Tolerance::from_scale_offset_error(-0.1, 10.0),
+        Tolerance::from_scale_offset_error(f64::INFINITY, 10.0),
         Tolerance::from_noise_sigma(-1.0, -1.0),
         Tolerance::from_noise_sigma(-1.0, 0.5),
         Tolerance::from_noise_sigma(1.0, -0.5),

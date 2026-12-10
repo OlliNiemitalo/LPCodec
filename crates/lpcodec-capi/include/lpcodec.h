@@ -85,7 +85,9 @@ typedef enum lpcodec_tolerance_mode_t {
     /** CF physical error: phys_max_error = tolerance_param_a, scale_factor = tolerance_param_b. */
     LPCODEC_TOL_CF_PHYSICAL_ERROR = 7,
     /** Noise-floor calibrated: noise_sigma = tolerance_param_a, step_over_sigma = tolerance_param_b. */
-    LPCODEC_TOL_NOISE_SIGMA = 8
+    LPCODEC_TOL_NOISE_SIGMA = 8,
+    /** Zarr scale_offset physical error: phys_max_error = tolerance_param_a, scale = tolerance_param_b. */
+    LPCODEC_TOL_SCALE_OFFSET_ERROR = 9
 } lpcodec_tolerance_mode_t;
 
 /** Missing / fill sentinel classification. */

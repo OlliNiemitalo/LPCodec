@@ -71,6 +71,7 @@ pub enum lpcodec_tolerance_mode_t {
     LPCODEC_TOL_RELATIVE_DB = 6,
     LPCODEC_TOL_CF_PHYSICAL_ERROR = 7,
     LPCODEC_TOL_NOISE_SIGMA = 8,
+    LPCODEC_TOL_SCALE_OFFSET_ERROR = 9,
 }
 
 #[repr(C)]
@@ -382,6 +383,16 @@ unsafe fn convert_encode_config(
                 return Err(lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG);
             }
             Tolerance::from_noise_sigma(c.tolerance_param_a, c.tolerance_param_b)
+        }
+        lpcodec_tolerance_mode_t::LPCODEC_TOL_SCALE_OFFSET_ERROR => {
+            if !c.tolerance_param_a.is_finite()
+                || c.tolerance_param_a < 0.0
+                || !c.tolerance_param_b.is_finite()
+                || c.tolerance_param_b == 0.0
+            {
+                return Err(lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG);
+            }
+            Tolerance::from_scale_offset_error(c.tolerance_param_a, c.tolerance_param_b)
         }
     };
 

@@ -7,7 +7,7 @@ Zero-`unsafe` Python, NumPy, `numcodecs`, and Zarr v3 bindings for **`LPCodec1`*
 - **Direct NumPy `encode` / `decode` (`0D`–`15D`):** Supports `int8`..`uint64`, `float16`, `bfloat16` (via `ml-dtypes`), `float32`, `float64`, `complex64`, and `complex128` with GIL-released multithreading.
 - **Zarr v3 (`zarr>=3.0`) & `numcodecs` (`"lpcodec"`) plugins:** Auto-registered via Python entry points and 100% wire-compatible with Rust [`lpcodec-zarrs`](https://crates.io/crates/lpcodec-zarrs), including sub-chunk partial reads that fetch and decode only intersecting ND sub-chunks.
 - **Lossless + calibrated bounded-error + subtractive dithering:** Bit-exact lossless mode alongside `Tolerance.absolute`, `Tolerance.relative_keepbits`, `Tolerance.relative_max_error`, `Tolerance.relative_db`, and `Tolerance.noise_sigma`, with optional `Threefry-4x32-12` subtractive dithering (`Dither`).
-- **Formally verified core:** Backed by the Verus-verified `lpcodec` Rust core (`2,750 verified, 0 errors`, zero `unsafe`, proved crash-free and sound on untrusted inputs).
+- **Formally verified core:** Backed by the Verus-verified `lpcodec` Rust core (`2,769 verified, 0 errors`, zero `unsafe`, proved crash-free and sound on untrusted inputs).
 
 ## Installation
 

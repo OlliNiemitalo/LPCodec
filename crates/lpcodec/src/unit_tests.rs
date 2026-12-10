@@ -284,6 +284,7 @@ fn theorem_audit_sentinels_execute_at_runtime() {
         audit_e2e_float_absolute, audit_e2e_int_absolute, audit_e2e_lossless,
         audit_e2e_lossless_unsigned_zero, audit_e2e_relative,
         audit_e2e_relative_max_error_and_db, audit_e2e_relative_unsigned_zero,
+        audit_e2e_scale_offset,
     };
 
     let i16_bytes: Vec<u8> = [0i16, 10, 20, -9999, 30, 40]
@@ -394,6 +395,11 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     );
     assert_eq!(dec_cf_f.data.len(), f32_bytes.len());
     assert_eq!(dec_ns_f.data.len(), f32_bytes.len());
+
+    let dec_so_i = audit_e2e_scale_offset(&i16_bytes, Dtype::I16, &[2, 3], &cfg_ll, 0.3, 10.0, 6);
+    assert_eq!(dec_so_i.data.len(), i16_bytes.len());
+    let dec_so_f = audit_e2e_scale_offset(&f32_bytes, Dtype::F32, &[2, 3], &cfg_fabs, 0.01, 10.0, 6);
+    assert_eq!(dec_so_f.data.len(), f32_bytes.len());
 }
 
 #[test]

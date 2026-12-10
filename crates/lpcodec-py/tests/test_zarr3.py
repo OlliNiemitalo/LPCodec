@@ -288,6 +288,8 @@ def test_zarr_v3_tolerance_modes_and_config_validation() -> None:
     # Tolerance modes round-trip via Zarr v3 metadata.
     for tol in [
         Tolerance.absolute(0.005),
+        Tolerance.from_cf_physical_error(0.05, 10.0),
+        Tolerance.from_scale_offset_error(0.05, 0.1),
         Tolerance.from_noise_sigma(0.01, 0.5),
         Tolerance.relative_keepbits(10),
         Tolerance.relative_max_error(1e-3),
@@ -378,6 +380,53 @@ def test_zarr_v3_0d_scalar_and_multichunk_local_store(tmp_path: Any) -> None:
     am[:] = data
     reopened = zarr.open_array(store=sm, mode="r")
     assert np.array_equal(reopened[12:20, 20:30], data[12:20, 20:30])
+
+
+def test_zarr_v3_scale_offset_and_fixedscaleoffset_pipelines() -> None:
+    import zarr.codecs as zc
+
+    # 1. Zarr extension `scale_offset` on integer range shift (`uint16` [1000, 1255]) + LpcodecCodec.
+    s_u16 = MemoryStore()
+    arr_u16 = zarr.create_array(
+        store=s_u16,
+        shape=(32, 32),
+        chunks=(16, 16),
+        dtype="uint16",
+        fill_value=1000,
+        filters=[zc.ScaleOffset(offset=1000, scale=1)],
+        serializer=LpcodecCodec(effort="fast"),
+        compressors=None,
+    )
+    u16_data = (1000 + (np.arange(32 * 32, dtype=np.uint16).reshape(32, 32) % 256))
+    arr_u16[:] = u16_data
+    got_u16 = zarr.open_array(store=s_u16, mode="r")[:]
+    assert np.array_equal(got_u16, u16_data)
+
+    # 2. `numcodecs.fixedscaleoffset` (`float32 -> int16`, `scale=100.0`) + LpcodecCodec
+    #    with `Tolerance.from_scale_offset_error(0.05, scale=100.0)` (stored int16 max_error = 5).
+    s_fso = MemoryStore()
+    arr_fso = zarr.create_array(
+        store=s_fso,
+        shape=(32, 48),
+        chunks=(16, 24),
+        dtype="float32",
+        fill_value=0.0,
+        filters=[
+            zc.numcodecs.FixedScaleOffset(offset=270.0, scale=100.0, dtype="f4", astype="i2")
+        ],
+        serializer=LpcodecCodec(
+            effort="default",
+            tolerance=Tolerance.from_scale_offset_error(0.05, scale=100.0),
+        ),
+        compressors=None,
+    )
+    sst = (275.0 + np.sin(np.linspace(0, 4, 32))[:, None] * 5.0 + np.cos(np.linspace(0, 4, 48))[None, :] * 3.0).astype(
+        np.float32
+    )
+    arr_fso[:] = sst
+    got_fso = zarr.open_array(store=s_fso, mode="r")[:]
+    # Total physical error <= 0.005 (FixedScaleOffset 0.01 step) + 0.05 (LPCodec1 int_step) = 0.055.
+    assert float(np.max(np.abs(got_fso - sst))) <= 0.055 + 1e-5
 
     # Runtime `num_threads` is excluded from Zarr v3 JSON metadata (preserving Rust `deny_unknown_fields`
     # compatibility) and concurrent multi-chunk writes/reads succeed without oversubscription.

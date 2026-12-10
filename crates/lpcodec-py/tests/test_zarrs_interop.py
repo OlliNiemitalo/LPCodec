@@ -182,6 +182,8 @@ def test_python_zarr_write_rust_zarrs_read(tmp_path: Path) -> None:
     # 3. Tolerance modes written by Python -> verified by Rust `zarrs`.
     tol_cases = [
         ("py_tol_abs", Tolerance.absolute(0.005), 0.005, None),
+        ("py_tol_cf", Tolerance.from_cf_physical_error(0.005, 1.0), 0.005, None),
+        ("py_tol_so", Tolerance.from_scale_offset_error(0.005, 1.0), 0.005, None),
         ("py_tol_sigma", Tolerance.from_noise_sigma(0.01, 0.5), 0.005, None),
         ("py_tol_db", Tolerance.relative_db(0.5), None, 10.0 ** (0.5 / 10.0) - 1.0),
     ]

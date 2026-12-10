@@ -77,7 +77,9 @@ Options:
                                  Relative mantissa bits canonicalizing -0.0 -> +0.0
       --rel-error <REL>          Multiplicative relative max error |x_hat - x| <= REL * |x|
       --rel-db <DB>              Multiplicative relative bound in decibels
-      --cf-error <ERR,SCALE>     CF physical max error and scale_factor
+      --cf-error <ERR,SCALE>     CF physical max error and scale_factor (x = q * SCALE + OFFSET)
+      --scale-offset-error <ERR,SCALE>
+                                 Zarr scale_offset max error and scale (q = (x - OFFSET) * SCALE)
       --noise-sigma <SIGMA[,K]>  Noise-floor calibrated step = K * SIGMA (default K = 1.0)
       --dither <MODE>            Dither mode: none | auto | auto-rel | seed:<HEX128> | seed-rel:<HEX128>
       --preserve-signed-zero <true|false>
@@ -478,6 +480,26 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
                     return Err("--cf-error requires finite phys_error >= 0 and non-zero finite scale_factor".into());
                 }
                 set_tol(Tolerance::from_cf_physical_error(phys, scale))?;
+            }
+            "--scale-offset-error" => {
+                let raw = next_val(args, &mut i, arg)?;
+                let (err_s, scale_s) = raw
+                    .split_once(',')
+                    .ok_or_else(|| "expected --scale-offset-error <PHYS_MAX_ERROR>,<SCALE>".to_string())?;
+                let phys: f64 = err_s
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid Zarr scale_offset physical error: {e}"))?;
+                let scale: f64 = scale_s
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid Zarr scale_offset scale: {e}"))?;
+                if !phys.is_finite() || phys < 0.0 || !scale.is_finite() || scale == 0.0 {
+                    return Err(
+                        "--scale-offset-error requires finite phys_error >= 0 and non-zero finite scale".into(),
+                    );
+                }
+                set_tol(Tolerance::from_scale_offset_error(phys, scale))?;
             }
             "--noise-sigma" => {
                 let raw = next_val(args, &mut i, arg)?;

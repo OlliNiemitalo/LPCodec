@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate all publication-grade vector PDF figures for `paper/main.tex` from checked-in
-JSON experiment artifacts under `docs/experiments/`.
+"""Generate all publication-grade vector PDF figures for `paper/main.tex` (and companion
+PNGs under `docs/images/`) from checked-in JSON experiment artifacts and benchmark arrays.
 
 Outputs:
+  - `paper/fig_corpus_gallery.pdf` (+ `docs/images/corpus_gallery.png`)
   - `paper/fig_pareto_dev.pdf`
   - `paper/fig_heldout.pdf`
   - `paper/fig_lossy_vs_bitdepth.pdf`
   - `paper/fig_noise_moments_psd.pdf`
+  - `paper/fig_dither_practical.pdf` (+ `docs/images/dither_practical_sst.png`)
   - `paper/fig_micro_sensor.pdf`
 """
 
@@ -15,14 +17,22 @@ from __future__ import annotations
 import json
 import pathlib
 
+import lpcodec
+from lpcodec import Dither, Tolerance
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import numpy as np
 
 PAPER_DIR = pathlib.Path("paper")
 EXP_DIR = pathlib.Path("docs/experiments")
+IMG_DIR = pathlib.Path("docs/images")
+DEV_DIR = pathlib.Path("tmp/sample_data")
+HELDOUT_DIR = pathlib.Path("tmp/heldout_data")
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -176,10 +186,16 @@ def build_fig_heldout() -> None:
         dec_s = sum(x["codecs"][key]["dec_s"] for x in subset)
         return orig / comp, (orig / 1e6) / dec_s
 
-    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(12.2, 4.6), gridspec_kw={"width_ratios": [1.55, 1.0]})
+    fig = plt.figure(figsize=(12.4, 4.75))
+    outer = gridspec.GridSpec(1, 2, figure=fig, width_ratios=[1.58, 1.0], wspace=0.22)
+    left_gs = gridspec.GridSpecFromSubplotSpec(
+        2, 1, subplot_spec=outer[0], height_ratios=[1.0, 2.35], hspace=0.08
+    )
+    ax0_top = fig.add_subplot(left_gs[0])
+    ax0_bot = fig.add_subplot(left_gs[1], sharex=ax0_top)
+    ax1 = fig.add_subplot(outer[1])
 
-    # Panel A: Domain bar chart
-    style_ax(ax0)
+    # Panel A: Domain bar chart on linear compression-ratio scale with split y-axis for Land Cover 2D
     groups = [
         ("HSI 3D\n(CCSDS, 96M)", [x for x in primary if x["origin_codec"] == "CCSDS123"]),
         ("Medical\n(Silesia, 18M)", [x for x in primary if x["origin_codec"] == "Zstd"]),
@@ -201,6 +217,8 @@ def build_fig_heldout() -> None:
     ]
     x = np.arange(len(groups))
     width = 0.13
+    y_bot_max = 7.35
+    y_top_min, y_top_max = 15.0, 30.5
     labeled = set()
     for g_idx, (_, subset) in enumerate(groups):
         present = []
@@ -213,21 +231,33 @@ def build_fig_heldout() -> None:
             bx = x[g_idx] + (j - (m - 1) / 2) * width
             bl = lbl if key not in labeled else None
             labeled.add(key)
-            ax0.bar([bx], [bv], width=width * 0.90, label=bl, color=col, edgecolor="white", linewidth=0.45)
-            ax0.text(
-                bx, bv * 1.045, f"{bv:.2f}x" if bv < 10 else f"{bv:.1f}x",
-                ha="center", va="bottom", fontsize=6.1, rotation=90,
-                fontweight="bold" if key == "lpcodec1_default_1t" else "normal",
-            )
-    ax0.set_yscale("log")
-    ax0.set_ylim(1.0, 52.0)
-    ax0.set_yticks([1, 2, 3, 5, 10, 20, 30])
-    ax0.yaxis.set_major_formatter(mticker.ScalarFormatter())
-    ax0.set_xticks(x)
-    ax0.set_xticklabels([g[0] for g in groups], fontsize=7.5)
-    ax0.set_ylabel("Compression Ratio (log scale)")
-    ax0.set_title("(a) Unseen Held-Out Suites + CF Air Quality", fontweight="bold")
-    ax0.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.92, fontsize=7.2)
+            ax0_bot.bar([bx], [bv], width=width * 0.90, color=col, edgecolor="white", linewidth=0.45)
+            ax0_top.bar([bx], [bv], width=width * 0.90, label=bl, color=col, edgecolor="white", linewidth=0.45)
+            txt = f"{bv:.2f}x" if bv < 10 else f"{bv:.1f}x"
+            fw = "bold" if key == "lpcodec1_default_1t" else "normal"
+            if bv <= y_bot_max:
+                ax0_bot.text(bx, bv + 0.13, txt, ha="center", va="bottom", fontsize=5.9, rotation=90, fontweight=fw)
+            else:
+                ax0_top.text(bx, bv + 0.45, txt, ha="center", va="bottom", fontsize=5.9, rotation=90, fontweight=fw)
+
+    for a in (ax0_top, ax0_bot):
+        style_ax(a)
+    ax0_top.spines["bottom"].set_visible(False)
+    ax0_top.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+    ax0_top.set_ylim(y_top_min, y_top_max)
+    ax0_bot.set_ylim(0.0, y_bot_max)
+    ax0_top.set_yticks([16, 20, 24, 28])
+    ax0_bot.set_yticks([0, 1, 2, 3, 4, 5, 6, 7])
+    ax0_bot.set_xticks(x)
+    ax0_bot.set_xticklabels([g[0] for g in groups], fontsize=7.3)
+    ax0_bot.set_ylabel("Compression Ratio (linear, split y)")
+    ax0_top.set_title("(a) Unseen Held-Out Suites + CF Air Quality", fontweight="bold")
+    ax0_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=7.0)
+
+    # Diagonal break marks (`//`) on left spine
+    d_brk = 0.011
+    ax0_top.plot((-d_brk, +d_brk), (-d_brk * 2.35, +d_brk * 2.35), transform=ax0_top.transAxes, color="#334155", clip_on=False, lw=1.0)
+    ax0_bot.plot((-d_brk, +d_brk), (1 - d_brk, 1 + d_brk), transform=ax0_bot.transAxes, color="#334155", clip_on=False, lw=1.0)
 
     # Panel B: 5 2D/3D 16-bit Imaging Arrays (114.9 MB) Ratio vs Decode Speed
     style_ax(ax1)
@@ -243,14 +273,14 @@ def build_fig_heldout() -> None:
         ("FLAC (1T)", "flac_1t", "#d95f02", "o", (8, -5)),
         ("Blosc2-Shf (1T)", "blosc2_zstd3_shf_1t", "#7570b3", "v", (-70, -22)),
         ("Blosc2-Shf (MT)", "blosc2_zstd3_shf_mt", "#7570b3", "D", (-72, 10)),
-        ("Zstd-3 (1T)", "zstd_3_1t", "#666666", "X", (-46, -12)),
+        ("Zstd-3 (1T)", "Zstd" if False else "zstd_3_1t", "#666666", "X", (-46, -12)),
     ]
     for lbl, key, col, mk, (dx, dy) in pts_img:
         ratio, dec_mbs = agg(imaging, key)
         ax1.scatter([dec_mbs], [ratio], s=110 if mk == "*" else 62, color=col, marker=mk, edgecolors="white", lw=0.6, zorder=4)
         ax1.annotate(
             f"{lbl}\n({ratio:.2f}x)", (dec_mbs, ratio), xytext=(dx, dy), textcoords="offset points",
-            fontsize=6.9, color=col, fontweight="bold" if ("Default" in lbl or "CCSDS" in lbl) else "normal",
+            fontsize=6.8, color=col, fontweight="bold" if ("Default" in lbl or "CCSDS" in lbl) else "normal",
             arrowprops=dict(arrowstyle="-", color=col, alpha=0.45, lw=0.6) if abs(dy) >= 12 else None,
         )
     ax1.set_xlim(10, 18000)
@@ -259,7 +289,7 @@ def build_fig_heldout() -> None:
     ax1.set_ylabel("Compression Ratio")
     ax1.set_title("(b) 16-bit 2D/3D Imaging (114.9 MB, incl. CCSDS 123)", fontweight="bold")
 
-    fig.tight_layout()
+    fig.subplots_adjust(left=0.055, right=0.99, top=0.91, bottom=0.13)
     fig.savefig(PAPER_DIR / "fig_heldout.pdf")
     plt.close(fig)
 
@@ -268,11 +298,12 @@ def build_fig_lossy_vs_bitdepth() -> None:
     d = json.loads((EXP_DIR / "lossy_vs_bitdepth.json").read_text())
     by_name = {r["name"]: r for r in d["comparisons"]}
     rd = d["rd_curves"]
+    f16d = {r["name"]: r for r in d["f16_dither_study"]["datasets"]}
 
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 4.15))
+    fig, axes = plt.subplots(2, 2, figsize=(12.0, 7.3))
 
     # Panel A: Matched 10-bit mantissa precision (`f32 -> f16` vs `LPCodec1 f32 Rel(10)`) on 6 valid in-range datasets
-    ax = axes[0]
+    ax = axes[0, 0]
     style_ax(ax)
     in_range = [
         ("cmip6_ocean_thetao_4d", "CMIP6\nthetao"),
@@ -299,19 +330,56 @@ def build_fig_lossy_vs_bitdepth() -> None:
     ax.set_xticklabels([lbl for _, lbl in in_range], fontsize=7.6)
     ax.set_ylim(0, 16.5)
     ax.set_ylabel("Compression Ratio vs. f32 Original")
-    ax.set_title("(a) Matched 10-bit Mantissa (In-Range f32)", fontweight="bold")
-    ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.1)
+    ax.set_title("(a) Matched 10-bit Mantissa (Undithered In-Range f32)", fontweight="bold")
+    ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.0)
     ax.text(
-        0.98, 0.62,
+        0.98, 0.60,
         "Out-of-range f16 failures:\n• ERA5 MSLP: 100% +Inf\n• LIGO strain: 100% 0.0\n• Lidar beta: 30% p99 rel err",
-        transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color="#7f1d1d",
+        transform=ax.transAxes, ha="right", va="top", fontsize=6.7, color="#7f1d1d",
         bbox=dict(boxstyle="round,pad=0.28", facecolor="#fef2f2", edgecolor="#fca5a5"),
     )
 
-    # Panel B & C: Rate-Distortion (`Max Abs Error` vs `Ratio`) on `era5_u10_wind_3d` and `cris_fs_swir_4d`
+    # Panel B: User `f16` (undithered / +RPDF / +TPDF) vs `LPCodec1` Subtractive Dither on ERA5 SST
+    ax = axes[0, 1]
+    style_ax(ax)
+    sst_d = f16d["era5_sst_canon_3d"]
+    methods = [
+        ("f16 Undith\n+ Blosc2", sst_d["f16_undithered"]["blosc2_shf_ratio"], sst_d["f16_undithered"]["max_abs_err"], sst_d["f16_undithered"]["terracing_pct"], "#7570b3"),
+        ("f16 + RPDF\n+ Blosc2", sst_d["f16_add_rpdf"]["blosc2_shf_ratio"], sst_d["f16_add_rpdf"]["max_abs_err"], sst_d["f16_add_rpdf"]["terracing_pct"], "#d97706"),
+        ("f16 + TPDF\n+ Blosc2", sst_d["f16_add_tpdf"]["blosc2_shf_ratio"], sst_d["f16_add_tpdf"]["max_abs_err"], sst_d["f16_add_tpdf"]["terracing_pct"], "#dc2626"),
+        ("f16 + TPDF\n+ LPCodec1", sst_d["f16_add_tpdf"]["lpcodec1_f16_ratio"], sst_d["f16_add_tpdf"]["max_abs_err"], sst_d["f16_add_tpdf"]["terracing_pct"], "#f59e0b"),
+        ("f32 LP Rel10\n+ SubDith", sst_d["lpcodec1_rel10_subtractive_dither"]["ratio"], sst_d["lpcodec1_rel10_subtractive_dither"]["max_abs_err"], sst_d["lpcodec1_rel10_subtractive_dither"]["terracing_pct"], "#10b981"),
+        ("f32 LP Abs\n+ SubDith", sst_d["lpcodec1_abs_subtractive_dither"]["ratio"], sst_d["lpcodec1_abs_subtractive_dither"]["max_abs_err"], sst_d["lpcodec1_abs_subtractive_dither"]["terracing_pct"], "#0b6e4f"),
+    ]
+    xm = np.arange(len(methods))
+    ratios_m = [m[1] for m in methods]
+    cols_m = [m[4] for m in methods]
+    ax.bar(xm, ratios_m, width=0.58, color=cols_m, edgecolor="white", lw=0.5)
+    for xi, (_, r_v, mx_v, tr_v, col_v) in enumerate(methods):
+        terr_lbl = f"{tr_v:.0f}% terr" if tr_v >= 1.0 else f"{tr_v:.2f}% terr"
+        ax.text(
+            xi, r_v + 0.7,
+            f"{r_v:.1f}x\nMax {mx_v:.3f}K\n({terr_lbl})",
+            ha="center", va="bottom", fontsize=6.3,
+            fontweight="bold" if xi >= 4 else "normal",
+            color="#064e3b" if xi >= 4 else ("#991b1b" if mx_v > 0.13 else "#334155"),
+        )
+    ax.set_xticks(xm)
+    ax.set_xticklabels([m[0] for m in methods], fontsize=7.1)
+    ax.set_ylim(0, 41.5)
+    ax.set_ylabel("Compression Ratio vs. f32 Original")
+    ax.set_title("(b) ERA5 SST: User f16 (±Dither) vs. LPCodec1 SubDith", fontweight="bold")
+    ax.text(
+        0.02, 0.96,
+        "Additive dither before f16 2×–3×s MaxErr (0.25–0.37 K)\nand STILL leaves 25–27% 0.25 K lattice terracing!",
+        transform=ax.transAxes, ha="left", va="top", fontsize=6.7, color="#7f1d1d",
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#fffbeb", edgecolor="#fcd34d"),
+    )
+
+    # Panel C & D: Rate-Distortion (`Max Abs Error` vs `Ratio`) on `era5_u10_wind_3d` and `cris_fs_swir_4d`
     for ax, ds_key, title_str, unit in [
-        (axes[1], "era5_u10_wind_3d", "(b) ERA5 10m Wind (-28..+28 m/s)", "m/s"),
-        (axes[2], "cris_fs_swir_4d", "(c) CrIS SWIR Radiance (Zero-Cross)", "mW/(m²·sr·cm⁻¹)"),
+        (axes[1, 0], "era5_u10_wind_3d", "(c) ERA5 10m Wind (-28..+28 m/s)", "m/s"),
+        (axes[1, 1], "cris_fs_swir_4d", "(d) CrIS SWIR Radiance (Zero-Cross)", "mW/(m²·sr·cm⁻¹)"),
     ]:
         style_ax(ax)
         ax.set_xscale("log")
@@ -332,8 +400,6 @@ def build_fig_lossy_vs_bitdepth() -> None:
         ax.scatter([f16_p["max_abs_err"]], [f16_p["blosc2_shf_ratio"]], c="#7570b3", marker="^", s=68, zorder=6, label="f16 + Blosc2-Shf")
         ax.scatter([f16_p["max_abs_err"]], [f16_p["lpcodec1_f16_ratio"]], c="#d97706", marker="D", s=62, zorder=6, label="f16 + LPCodec1")
         ax.scatter([bf16_p["max_abs_err"]], [bf16_p["blosc2_shf_ratio"]], c="#dc2626", marker="v", s=68, zorder=6, label="bf16 + Blosc2-Shf")
-        ax.invert_xaxis()  # Tighter accuracy (smaller error) to the right, or standard error on x: keep standard left=tight, right=coarse?
-        ax.invert_xaxis()  # Revert so left = smaller error, right = larger tolerance (intuitive!)
         ax.set_xlabel(f"Worst-Case Error |x̂ − x|_max ({unit}, log)")
         ax.set_ylabel("Compression Ratio")
         ax.set_title(title_str, fontweight="bold")
@@ -488,14 +554,259 @@ def build_fig_micro_sensor() -> None:
     plt.close(fig)
 
 
+def build_fig_corpus_gallery() -> None:
+    """Render a 6-panel multi-domain gallery of real benchmark arrays with attribution labels."""
+    fig, axes = plt.subplots(2, 3, figsize=(12.2, 6.9))
+
+    # (a) ROSIS PaviaU 3D Hyperspectral Cube (`103 x 610 x 340` uint16)
+    ax = axes[0, 0]
+    pavia = np.load(HELDOUT_DIR / "hsi_paviau_3d.npy")  # (103, 610, 340)
+    rgb_p = np.stack([pavia[55], pavia[30], pavia[10]], axis=-1).astype(np.float32)
+    p99 = np.percentile(rgb_p, 99.2)
+    rgb_p = np.clip(rgb_p / max(1.0, p99), 0.0, 1.0) ** 0.82
+    ax.imshow(rgb_p[:320, :340], aspect="auto", interpolation="nearest", rasterized=True)
+    ax.set_title("(a) 3D Hyperspectral: ROSIS PaviaU (u16)", fontweight="bold", fontsize=8.9)
+    ax.set_xlabel("x (340 px) × y crop (103 bands, LP1 2.40x)", fontsize=7.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    # (b) Silesia 3D Cranial MRI (`19 x 512 x 512` uint16)
+    ax = axes[0, 1]
+    mr = np.load(HELDOUT_DIR / "silesia_mr_3d.npy")
+    sl = mr[9].astype(np.float32)
+    vmax_mr = float(np.percentile(sl, 99.5))
+    ax.imshow(sl, cmap="bone", vmin=0.0, vmax=vmax_mr, interpolation="nearest", rasterized=True)
+    ax.set_title("(b) 3D Medical MRI: Silesia mr (u16)", fontweight="bold", fontsize=8.9)
+    ax.set_xlabel("19 × 512 × 512 (dominant air bg, LP1 5.28x)", fontsize=7.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    # (c) ARCO-ERA5 Global Sea-Surface Temperature (`32 x 512 x 256` float32, land NaNs)
+    ax = axes[0, 2]
+    sst = np.load(HELDOUT_DIR / "era5_sst_3d.npy")
+    sst_map = sst[0].T  # (lat=256, lon=512)
+    cmap_sst = plt.get_cmap("Spectral_r").copy()
+    cmap_sst.set_bad("#e2e8f0")
+    im_c = ax.imshow(sst_map, cmap=cmap_sst, vmin=271.5, vmax=303.5, aspect="auto", interpolation="nearest", rasterized=True)
+    cb_c = fig.colorbar(im_c, ax=ax, fraction=0.042, pad=0.02)
+    cb_c.ax.tick_params(labelsize=6.8)
+    cb_c.set_label("K", fontsize=7.2)
+    ax.set_title("(c) 3D Climate Grid: ERA5 SST (f32 + NaN)", fontweight="bold", fontsize=8.9)
+    ax.set_xlabel("30.5% land -NaN (LP1 18.45x w/ sentinel)", fontsize=7.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    # (d) JWST SMACS 0723 NIRCam 3-Filter Deep Field (`3 x 512 x 512` float32)
+    ax = axes[1, 0]
+    jwst = np.load(DEV_DIR / "jwst_smacs0723_nircam_3d.npy")  # (3, 512, 512)
+    chans = []
+    for c in [2, 1, 0]:
+        b = jwst[c].astype(np.float64)
+        med = float(np.nanmedian(b))
+        mad = max(1e-6, float(np.nanmedian(np.abs(b - med))))
+        b_clean = np.where(np.isfinite(b), b, med)
+        s = np.arcsinh(np.clip((b_clean - med) / (3.0 * mad), -1.0, 250.0)) / np.arcsinh(250.0)
+        chans.append(np.clip((s + 0.12) / 1.12, 0.0, 1.0))
+    ax.imshow(np.stack(chans, axis=-1), interpolation="nearest", rasterized=True)
+    ax.set_title("(d) 3D Astrophysics: JWST SMACS 0723 (f32)", fontweight="bold", fontsize=8.9)
+    ax.set_xlabel("3 × 512 × 512 (sky + 10⁴× stars, 0.5σ: 12.1x)", fontsize=7.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    # (e) ESA WorldCover 2021 10m Categorical Land Cover (`4096 x 4096` uint8, 512x512 crop)
+    ax = axes[1, 1]
+    wc = np.load(HELDOUT_DIR / "esa_worldcover_2d.npy")[1400:1912, 1800:2312]
+    wc_palette = {
+        10: ("Tree", "#006400"),
+        20: ("Shrub", "#ffbb22"),
+        30: ("Grass", "#ffff4c"),
+        40: ("Crop", "#f096ff"),
+        50: ("Built", "#fa0000"),
+        60: ("Bare", "#b4b4b4"),
+        80: ("Water", "#0064c8"),
+        90: ("Wetland", "#0096a0"),
+        95: ("Mangrove", "#00cf75"),
+        100: ("Moss", "#fae6a0"),
+    }
+    rgb_wc = np.zeros((wc.shape[0], wc.shape[1], 3), dtype=np.float32)
+    for code, (_, hex_col) in wc_palette.items():
+        rgb_wc[wc == code] = mcolors.to_rgb(hex_col)
+    ax.imshow(rgb_wc, interpolation="nearest", rasterized=True)
+    patches = [mpatches.Patch(color=wc_palette[k][1], label=f"{k}:{wc_palette[k][0]}") for k in (10, 40, 30, 50, 80)]
+    ax.legend(handles=patches, loc="lower right", fontsize=6.1, frameon=True, framealpha=0.92, ncol=2)
+    ax.set_title("(e) 2D Nominal Classes: ESA WorldCover (u8)", fontweight="bold", fontsize=8.9)
+    ax.set_xlabel("Unordered IDs (PCodec 25.8x, PNG 21.7x, LP1 18.0x)", fontsize=7.4)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    # (f) Plantower PMS5003 12-Channel Sensor Stream (`823,743 x 12` int16)
+    ax = axes[1, 2]
+    style_ax(ax)
+    airq = np.load(HELDOUT_DIR / "pco_airq_sensors_cf_2d.npy")  # (823743, 12)
+    sl_t = slice(120_000, 124_000)
+    hrs = np.arange(4000) * 0.8708 / 3600.0
+    ax.plot(hrs, airq[sl_t, 0], color="#0b6e4f", lw=1.1, label="PM1.0 (µg/m³)")
+    ax.plot(hrs, airq[sl_t, 1], color="#2563eb", lw=1.2, label="PM2.5 (µg/m³)")
+    ax.plot(hrs, airq[sl_t, 2], color="#dc2626", lw=1.1, label="PM10 (µg/m³)")
+    ax.set_xlim(0, hrs[-1])
+    ax.set_ylabel("Concentration (µg/m³)", fontsize=8.0)
+    ax.set_xlabel("Elapsed Sensor Time (hours; 2D LP1 8.21x, Micro 7.47x)", fontsize=7.4)
+    ax.set_title("(f) 2D Edge Sensor Stream: PMS5003 AirQ (i16)", fontweight="bold", fontsize=8.9)
+    ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.8)
+
+    fig.tight_layout()
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
+    fig.savefig(PAPER_DIR / "fig_corpus_gallery.pdf")
+    fig.savefig(IMG_DIR / "corpus_gallery.png", dpi=180)
+    plt.close(fig)
+
+
+def build_fig_dither_practical() -> None:
+    """Practical real-data demonstration of subtractive dithering on ERA5 SST across
+    illustrative error tolerances (`±0.25 K` down to `±0.01 K`) vs. user `float16` (±TPDF).
+    """
+    d = json.loads((EXP_DIR / "lossy_vs_bitdepth.json").read_text())
+    ladder = d["f16_dither_study"]["sst_tolerance_ladder"]
+
+    sst_raw = np.load(HELDOUT_DIR / "era5_sst_3d.npy")  # (32, 512, 256) = (time, lon, lat)
+    sst = np.where(np.isnan(sst_raw), np.float32(np.nan), sst_raw)
+
+    # Reconstruct full 3D cubes under:
+    # 1. Undithered float16
+    f16_u = sst.astype(np.float16).astype(np.float32)
+    # 2. User float16 + additive TPDF
+    rng = np.random.default_rng(20261210)
+    x64 = sst.astype(np.float64)
+    fin = np.isfinite(x64)
+    ulp = np.zeros_like(x64)
+    ulp[fin] = np.ldexp(
+        1.0,
+        np.maximum(np.floor(np.log2(np.maximum(np.abs(x64[fin]), 2.0**-24))).astype(np.int32), -14) - 10,
+    )
+    tpdf = (rng.uniform(-0.5, 0.5, size=x64.shape) + rng.uniform(-0.5, 0.5, size=x64.shape)) * ulp
+    f16_tpdf = np.where(fin, x64 + tpdf, np.nan).astype(np.float16).astype(np.float32)
+    # 3. LPCodec1 Abs(0.125 K) + Subtractive RPDF (`31.8x`) and Abs(0.05 K) + Subtractive RPDF (`28.5x`)
+    seed_abs = Dither.seeded([0x12345678, 0x9ABCDEF0, 0x13579BDF, 0x2468ACE0])
+    lp_0125_sub = lpcodec.decode(lpcodec.encode(sst, nodata=np.nan, tolerance=Tolerance.absolute(0.125), dither=seed_abs))
+    lp_005_sub = lpcodec.decode(lpcodec.encode(sst, nodata=np.nan, tolerance=Tolerance.absolute(0.05), dither=seed_abs))
+
+    # Clean 100%-ocean central Pacific window: lon_idx 236..316 (~166E..222E), lat_idx 92..136 (~25N..6S)
+    lon_s = slice(236, 316)
+    lat_s = slice(92, 136)
+    ref_mean = np.mean(sst[:, lon_s, lat_s], axis=0).T        # (lat=44, lon=80)
+    err_f16_mean = np.mean(f16_u[:, lon_s, lat_s] - sst[:, lon_s, lat_s], axis=0).T
+    err_tpdf_mean = np.mean(f16_tpdf[:, lon_s, lat_s] - sst[:, lon_s, lat_s], axis=0).T
+    err_sub_mean = np.mean(lp_0125_sub[:, lon_s, lat_s] - sst[:, lon_s, lat_s], axis=0).T
+
+    fig = plt.figure(figsize=(12.6, 6.95))
+    gs = gridspec.GridSpec(2, 1, figure=fig, height_ratios=[1.05, 1.0], hspace=0.34)
+    top_gs = gridspec.GridSpecFromSubplotSpec(1, 4, subplot_spec=gs[0], wspace=0.16)
+    bot_gs = gridspec.GridSpecFromSubplotSpec(1, 3, subplot_spec=gs[1], wspace=0.26)
+
+    # (a) Reference 8-day (32-step) mean SST + 0.25 K float16 grid contours
+    ax = fig.add_subplot(top_gs[0])
+    im0 = ax.imshow(ref_mean, cmap="Spectral_r", aspect="auto", interpolation="nearest", rasterized=True)
+    levels_25 = np.arange(np.floor(ref_mean.min() * 4) / 4, np.ceil(ref_mean.max() * 4) / 4 + 0.01, 0.25)
+    ax.contour(ref_mean, levels=levels_25[::2], colors="black", linewidths=0.45, alpha=0.45)
+    cb0 = fig.colorbar(im0, ax=ax, fraction=0.046, pad=0.03)
+    cb0.ax.tick_params(labelsize=6.5)
+    cb0.set_label("K", fontsize=7.0)
+    ax.set_title("(a) Reference f32 Mean SST\n(Pacific 44×80, 0.5K contours)", fontweight="bold", fontsize=8.4)
+    ax.set_xlabel("Longitude bins (166°E–222°E)", fontsize=7.3)
+    ax.set_ylabel("Latitude bins", fontsize=7.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    err_panels = [
+        (top_gs[1], err_f16_mean, "(b) Undithered f16 (B2 10.4x)\n8-Day Mean Err: Contour Bias!", "Max 0.125K | 29.5% terr"),
+        (top_gs[2], err_tpdf_mean, "(c) User f16 + TPDF (B2 8.4x)\n3× MaxErr (0.374K) & 25% Terr", "Max 0.374K | 25.0% terr"),
+        (top_gs[3], err_sub_mean, "(d) LPCodec1 ±0.125K + SubDith\n31.8x: Zero Rings, 0.007% Terr", "Max 0.125K | RMSE₃₂ 0.013K"),
+    ]
+    im_err = None
+    for idx_e, (sp, emap, ttl, x_lbl) in enumerate(err_panels):
+        ax_e = fig.add_subplot(sp)
+        im_err = ax_e.imshow(emap, cmap="RdBu_r", vmin=-0.09, vmax=0.09, aspect="auto", interpolation="nearest", rasterized=True)
+        ax_e.contour(ref_mean, levels=levels_25[::2], colors="black", linewidths=0.35, alpha=0.25)
+        ax_e.set_title(ttl, fontweight="bold", fontsize=8.3)
+        ax_e.set_xlabel(x_lbl, fontsize=7.3, fontweight="bold" if idx_e == 2 else "normal")
+        ax_e.set_xticks([])
+        ax_e.set_yticks([])
+        if idx_e == 2:
+            cb_e = fig.colorbar(im_err, ax=ax_e, fraction=0.046, pad=0.03)
+            cb_e.ax.tick_params(labelsize=6.5)
+            cb_e.set_label("Mean Err (K)", fontsize=6.9)
+
+    # (e) Instantaneous 1D latitudinal ocean transect (t=0, lon_idx=270, lat_idx=96..126)
+    ax_p = fig.add_subplot(bot_gs[0])
+    style_ax(ax_p)
+    lat_prof = slice(95, 123)
+    lon_col = 272
+    px = np.arange(lat_prof.stop - lat_prof.start) * 0.703
+    ax_p.plot(px, sst[0, lon_col, lat_prof], "-", color="#0f172a", lw=1.9, label="True f32 profile (t=0)", zorder=5)
+    ax_p.step(px, f16_u[0, lon_col, lat_prof], where="mid", color="#dc2626", lw=1.4, label="Undithered f16 (0.25K stairs)", zorder=4)
+    ax_p.plot(px, f16_tpdf[0, lon_col, lat_prof], ":", color="#d97706", lw=1.25, label="f16 + TPDF (±0.37K jumps)", zorder=3)
+    ax_p.plot(px, np.mean(lp_0125_sub[:8, lon_col, lat_prof], axis=0), "--", color="#10b981", lw=1.5, label="LP1 ±0.125K SubDith (2-day avg)", zorder=6)
+    ax_p.plot(px, lp_005_sub[0, lon_col, lat_prof], "-", color="#2563eb", lw=1.1, alpha=0.85, label="LP1 ±0.05K SubDith (single t=0)", zorder=4)
+    ax_p.set_xlabel("Meridional Distance Along Transect (deg)")
+    ax_p.set_ylabel("Sea-Surface Temperature (K)")
+    ax_p.set_title("(e) 1D Ocean Slope: Staircase vs. SubDith", fontweight="bold", fontsize=8.8)
+    ax_p.legend(loc="lower right", frameon=True, framealpha=0.92, fontsize=6.5)
+
+    # (f) Illustrative Tolerance Ladder: Terracing % + LPCodec1 SubDith Compression Ratio
+    ax_t = fig.add_subplot(bot_gs[1])
+    style_ax(ax_t)
+    tols = [f"±{r['max_error_k']:g}K" + ("\n(f16)" if r["max_error_k"] == 0.125 else "") for r in ladder]
+    xt = np.arange(len(ladder))
+    u_terr = [r["undithered_terracing_pct"] for r in ladder]
+    d_terr = [r["subtractive_dither_terracing_pct"] for r in ladder]
+    d_rat = [r["subtractive_dither_ratio"] for r in ladder]
+    ax_t.bar(xt - 0.17, u_terr, width=0.32, color="#dc2626", label="Undithered Terracing (%)")
+    ax_t.bar(xt + 0.17, d_terr, width=0.32, color="#0b6e4f", label="LPCodec1 SubDith Terracing (%)")
+    for xi, ut, dt, dr in zip(xt, u_terr, d_terr, d_rat):
+        ax_t.text(xi - 0.17, ut + 1.0, f"{ut:.1f}%", ha="center", va="bottom", fontsize=6.4, color="#991b1b")
+        ax_t.text(xi + 0.17, dt + 1.0, f"{dt:.2f}%\n({dr:.1f}x)", ha="center", va="bottom", fontsize=6.2, fontweight="bold", color="#064e3b")
+    ax_t.set_xticks(xt)
+    ax_t.set_xticklabels(tols, fontsize=7.4)
+    ax_t.set_ylim(0, 56.0)
+    ax_t.set_xlabel("Pointwise Error Tolerance |T̂ − T|_max")
+    ax_t.set_ylabel("Zero-Gradient Terracing (% of ocean pairs)")
+    ax_t.set_title("(f) Terracing & Ratio Across Tolerances", fontweight="bold", fontsize=8.8)
+    ax_t.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.8)
+
+    # (g) 8-Day (32-Step) Temporal-Mean SST Error Across Tolerances
+    ax_m = fig.add_subplot(bot_gs[2])
+    style_ax(ax_m)
+    ax_m.set_xscale("log")
+    ax_m.set_yscale("log")
+    tol_vals = [r["max_error_k"] for r in ladder]
+    u_r32 = [r["undithered_rmse32_k"] for r in ladder]
+    d_r32 = [r["subtractive_dither_rmse32_k"] for r in ladder]
+    th_r32 = [(2.0 * e) / np.sqrt(12.0 * 32.0) for e in tol_vals]
+    ax_m.plot(tol_vals, u_r32, "-s", color="#dc2626", lw=1.7, ms=5.2, label="Undithered (persistent contour bias)")
+    ax_m.plot(tol_vals, d_r32, "-o", color="#0b6e4f", lw=1.9, ms=5.2, label="LPCodec1 SubDith (2.1×–2.9× lower)")
+    ax_m.plot(tol_vals, th_r32, "--", color="#334155", lw=1.1, label="Unbiased Theory  Δ / √(12 · 32)")
+    ax_m.set_xlabel("Pointwise Error Tolerance e_max (K, log)")
+    ax_m.set_ylabel("8-Day (32-Step) Mean SST RMSE (K, log)")
+    ax_m.set_title("(g) Multi-Day Mean SST Accuracy vs. Tolerance", fontweight="bold", fontsize=8.8)
+    ax_m.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.6)
+
+    fig.subplots_adjust(left=0.055, right=0.96, top=0.92, bottom=0.09)
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
+    fig.savefig(PAPER_DIR / "fig_dither_practical.pdf")
+    fig.savefig(IMG_DIR / "dither_practical_sst.png", dpi=180)
+    plt.close(fig)
+
+
 def main() -> None:
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
+    build_fig_corpus_gallery()
     build_fig_pareto_dev()
     build_fig_heldout()
     build_fig_lossy_vs_bitdepth()
     build_fig_noise_moments_psd()
+    build_fig_dither_practical()
     build_fig_micro_sensor()
-    print("Generated all 5 data PDF figures in paper/")
+    print("Generated all 7 data PDF figures in paper/ and companion PNGs in docs/images/")
 
 
 if __name__ == "__main__":

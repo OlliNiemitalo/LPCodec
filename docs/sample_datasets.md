@@ -453,4 +453,19 @@ Co-registered 3-filter long-wavelength NIRCam cutout of the **JWST First Deep Fi
 
 Four-dimensional radio interferometry visibility tensor from NRAO's `XRADIO` Zarr v2/v3 MeasurementSet v4 test archive, combining `70` time integrations, `86` antenna-pair baselines, `96` spectral channels across the bright CO(3–2) emission line (peaking at channel 47), and dual linear polarizations (`[XX, YY]`), with `34.9%` `NaN`-flagged shadowed/offline baselines. Magnitude correlation is strong across `time`, `baseline`, and `polarization` ($\rho_{|z|} \approx 0.81$), making this our first **4D and `NaN`-masked complex dataset**.
 
+---
+
+## 7. Upstream Provenance & License Attributions
+
+No dataset binaries are stored in git; [scripts/download_samples.py](../scripts/download_samples.py) fetches slices directly from public scientific open-data archives into `./tmp/sample_data/` and records `source_name`, `source_url`, and `license_or_origin` per array in `manifest.json`. Derived visualizations and published benchmarks acknowledge the following data providers and licenses:
+
+- **Copernicus Sentinel & ECMWF / WeatherBench 2 (`sentinel1_rtc_4d`, `sentinel2_l2a_4d`, `hls_s30_*`, `tropomi_co_*`, `wb2_ifs_ens_5d`):** Contains modified Copernicus Sentinel data (2023–2024) processed by ESA, NASA/USGS Harmonized Landsat Sentinel-2 (HLS), and KNMI; ECMWF IFS ensemble subset via WeatherBench 2 (Rasp et al., 2024, **CC BY 4.0**).
+- **NOAA / NASA Earth & Space Science Public Domain (`jason3_*`, `goes18_abi_*`, `noaa_ssh_sla_3d`, `cris_fs_*`, `wmap_cmb_healpix_1d`, `jwst_smacs0723_nircam_3d`, `jwst_stephans_quintet_ifu_3d`):** U.S. Government public-domain datasets courtesy of NOAA NESDIS/NCEI/CoastWatch, CNES/EUMETSAT (Jason-3), NASA GSFC LAMBDA (WMAP DR5), and NASA/ESA/CSA/STScI Mikulski Archive for Space Telescopes (JWST Early Release Observations `jw02732` and `jw02736`).
+- **ACTRIS / FMI Cloudnet (`cloudnet_lidar_beta_2d`, `cloudnet_radar_z_2d`):** Finnish Meteorological Institute / ACTRIS Cloudnet data portal (Hyytiälä station, **CC BY 4.0**).
+- **WCRP CMIP6 (`cmip6_ocean_thetao_4d`, `cmip6_ocean_thetao_bitround_4d`):** NASA Goddard Institute for Space Studies (`GISS-E2-1-G` historical `r1i1p1f1`, AWS Open Data `cmip6-pds`, **CC BY 4.0**).
+- **GeoTessera (`tessera_embeddings_4d`, `tessera_scales_3d`):** University of Cambridge Conservation Research Institute / Source Cooperative (`ucam-eo/geotessera`, **CC BY 4.0**).
+- **Microscopy (`janelia_fibsem_3d`, `cells3d_confocal_4d`):** HHMI Janelia Research Campus OpenOrganelle (`jrc_hela-2` FIB-SEM, **CC BY 4.0**) and Allen Institute for Cell Science (`cells3d` via `scikit-image`, **CC0**).
+- **Medical Imaging (`openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t2star_complex_3d`, `mri_kspace_complex_3d`):** OpenNeuro public-domain neuroimaging archives (**CC0 1.0**) and Zenodo `19086853` multi-coil free-breathing breast MRI k-space (Isaieva et al., *Magn. Reson. Med.* 2023, **CC BY 4.0**).
+- **SAR & Astrophysics (`umbra_sar_slc_2d`, `ligo_gw150914_strain_1d`, `chime_frb_waterfall_2d`, `sdo_hmi_bvec_4d`, `alma_antennae_vis_4d`):** © Umbra Lab Inc. Open Data Program (**CC BY 4.0**); Gravitational Wave Open Science Center (GWOSC) LIGO/Virgo `GW150914` (`doi:10.7935/K5MW2F23`, **CC BY 4.0**); CHIME/FRB Collaboration Catalog 1 (`FRB20180911A`, CANFAR DOI `10.11570/21.0007`); NASA SDO/HMI & FDL `SDOML v2` (**CC BY 4.0**); and ALMA / NRAO `XRADIO` MeasurementSet v4 public test archive (NGC 4038/4039 Band 7).
+
 

@@ -2,7 +2,7 @@
 
 The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally verified with [Verus](https://github.com/verus-lang/verus) (Z3 SMT) while compiling cleanly under stable `rustc` with zero runtime dependencies (build-time `vstd` proof annotations erase completely).
 
-Current verification baseline: **`2,750 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
+Current verification baseline: **`2,769 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items inside `verus!` with empty `requires`**.
 
 The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalence to the original two's-complement specifications for all `i64` values and widths `1..=64` (`zigzag(x) | 1` is always safe to bit-scan, its unsigned depth needs a correction only for `x == 0`, and sign extension at width 64 is a shift by zero). Similarly, [predictor.rs](../crates/lpcodec/src/predictor.rs) and [cascade_exec.rs](../crates/lpcodec/src/cascade_exec.rs) prove bit-exact observational equivalence of branchless `i32` (`width <= 25`) and `i64` (`width <= 57`) 4-lane SIMD-vectorizable AR(2) and Delta-AR(2) cascade row kernels to the reference `predict_ar2` / `wrap_add` / `wrap_sub` specifications. The decoder specification is unchanged.
 
@@ -14,7 +14,7 @@ The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalen
 - All internal modules of `crates/lpcodec` are `pub(crate)`.
 - `DimPlan`, `ChunkDirectory`, `PartialDecodePlan`, and `BoxPartialDecodePlan` fields are private with validated read-only getters.
 - `decode_one_subchunk` validates `DimPlan` at runtime and derives `default_nodata_bits` internally.
-- Every `pub fn` and `pub const fn` across the entire crate — including parameter converters (`Tolerance::relative_max_error`, `Tolerance::relative_db`, `Tolerance::from_cf_physical_error`, `Tolerance::from_noise_sigma`, `NodataValue::from_int`, `NodataValue::from_f64`, `Dtype::from_numpy_name`, `DitherMode::*`, `EncodeConfig::with_effort`, `DimPlan::contiguous_flattenings`, and `DimPlan::label`) — lives inside `verus!` with empty `requires`, so arbitrary Rust callers cannot violate erased preconditions.
+- Every `pub fn` and `pub const fn` across the entire crate — including parameter converters (`Tolerance::relative_max_error`, `Tolerance::relative_db`, `Tolerance::from_cf_physical_error`, `Tolerance::from_scale_offset_error`, `Tolerance::from_noise_sigma`, `NodataValue::from_int`, `NodataValue::from_f64`, `Dtype::from_numpy_name`, `DitherMode::*`, `EncodeConfig::with_effort`, `DimPlan::contiguous_flattenings`, and `DimPlan::label`) — lives inside `verus!` with empty `requires`, so arbitrary Rust callers cannot violate erased preconditions.
 
 ### 1.2 Canonical Framing, Crash-Freedom, Termination, Soundness & Completeness
 - Pure, total, 100% FPU-free mathematical specifications (`spec_decode_one_subchunk_seq` and `spec_decode_array`) define the frozen `LPCodec1` bitstream 1-to-1 with [docs/lpcodec1_spec.md](./lpcodec1_spec.md):
@@ -50,7 +50,7 @@ The [residual width primitives](../crates/lpcodec/src/subexp.rs) prove equivalen
 - **FPU-free user parameter converters:**
   - `Tolerance::relative_max_error`: proves $|\hat{x} - x| \le \text{max\_rel\_error} \cdot |x|$.
   - `Tolerance::relative_db`: uses an exact 1-ULP IEEE 754 ceiling lookup table (`rel_db_ceil_f64_bits(0..=52)`) certified by pure-integer `U256`/`U512` alternating-Taylor brackets.
-  - `Tolerance::from_cf_physical_error` and `Tolerance::from_noise_sigma`: downward-rounded pure-integer arithmetic proving $|\hat{x} - x| \cdot |\text{scale\_factor}| \le \text{phys\_max\_error}$ and $2|\hat{x} - x| \le \sigma \cdot \text{step\_over\_sigma}$ without rounding overshoot.
+  - `Tolerance::from_cf_physical_error`, `Tolerance::from_scale_offset_error`, and `Tolerance::from_noise_sigma`: downward-rounded pure-integer arithmetic proving $|\hat{x} - x| \cdot |\text{scale\_factor}| \le \text{phys\_max\_error}$, $|\hat{x} - x| \le \text{phys\_max\_error} \cdot |\text{scale}|$, and $2|\hat{x} - x| \le \sigma \cdot \text{step\_over\_sigma}$ without rounding overshoot.
 
 ---
 
@@ -67,8 +67,8 @@ Thin ecosystem adapters (`crates/lpcodec-zarrs` I/O & endianness traits, `crates
 CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) enforces three independent regression layers:
 
 1. **Independent Theorem Sentinels & SMT Report Gate**:
-   - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 11 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` across all 12 dtypes, coordinate-list and box-slice partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 11 public decoder entry points).
-   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`2,750`), zero errors, and that all 11 sentinels plus all 26 public API entry points ran and succeeded in SMT.
+   - [crates/lpcodec/src/theorem_audit.rs](../crates/lpcodec/src/theorem_audit.rs) checks 12 standalone sentinels using self-contained local `audit_*` domain and error-inequality definitions (covering `Lossless`, `LosslessUnsignedZero`, `Relative`, `RelativeUnsignedZero`, integer & float `Absolute`, end-to-end `relative_max_error` / `relative_db`, end-to-end `from_cf_physical_error` / `from_noise_sigma` / `from_scale_offset_error` across all 12 dtypes, coordinate-list and box-slice partial-decode equivalence, and zero-`requires` corrupt-input decoding across all 11 public decoder entry points).
+   - [scripts/verify_verus_report.py](../scripts/verify_verus_report.py) inspects Verus's `--time --output-json` report to verify the exact verified item count (`2,769`), zero errors, and that all 12 sentinels plus all 27 public API entry points ran and succeeded in SMT.
 2. **Static TCB & Loophole Scanner (`verification_harness_audit.rs`)**:
    - [crates/lpcodec/tests/verification_harness_audit.rs](../crates/lpcodec/tests/verification_harness_audit.rs) strips comments/strings/chars across `crates/lpcodec/src/` and asserts:
      - Zero `assume`, `admit`, `assume_specification`, `external_fn_specification`, `external_trait_specification`, `external_derive`, `exec_allows_no_decreases_clause`, `inline_air_stmt`, `unsafe`, `uninterp`, `axiom`, `verus_keep_ghost`, `cfg!(...)`, or unauthorized `external` / `cfg` / `not(verus_only)` attributes.

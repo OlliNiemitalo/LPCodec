@@ -283,9 +283,327 @@ def main() -> None:
             f"Abs sweep ratios={[p['ratio'] for p in abs_pts]}"
         )
 
+    # 4. Direct head-to-head: User `f32 -> f16` (undithered, additive RPDF, additive TPDF)
+    #    vs. `LPCodec1` dithered lossy modes (`Relative(10) + SeededWithRelative` & `Absolute + Seeded`).
+    print("\n=== Part 4: User float16 Rounding (Undithered / +RPDF / +TPDF) vs. LPCodec1 Subtractive Dither ===")
+    f16_dither_study = run_f16_dither_study()
+
+    # 5. Zarr `scale_offset` vs. `[FixedScaleOffset + LPCodec1]` vs. CF integer vs. native `LPCodec1`.
+    print("\n=== Part 5: Zarr scale_offset vs. FixedScaleOffset vs. CF vs. Native LPCodec1 ===")
+    scale_offset_study = run_scale_offset_study()
+
+    # 6. Multi-run (5-trial) throughput mean & standard deviation across all 16 held-out datasets.
+    print("\n=== Part 6: Held-Out 5-Trial Throughput Mean & SD ===")
+    heldout_stability = run_heldout_stability()
+
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps({"comparisons": comparison_rows, "rd_curves": rd_curves}, indent=2) + "\n")
+    OUT_JSON.write_text(
+        json.dumps(
+            {
+                "comparisons": comparison_rows,
+                "rd_curves": rd_curves,
+                "f16_dither_study": f16_dither_study,
+                "scale_offset_study": scale_offset_study,
+                "heldout_stability": heldout_stability,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     print(f"\nWrote {OUT_JSON}")
+
+
+def _spatial_err_stats(orig: np.ndarray, recon: np.ndarray) -> dict:
+    """Compute RMSE, MaxErr, MaxRelErr, lag-1 error AC1, zero-gradient terracing %, and 64-sample box RMSE."""
+    orig64 = orig.astype(np.float64)
+    recon64 = recon.astype(np.float64)
+    fin = np.isfinite(orig64) & np.isfinite(recon64)
+    diff_valid = recon64[fin] - orig64[fin]
+    rmse = float(np.sqrt(np.mean(diff_valid * diff_valid)))
+    max_abs = float(np.max(np.abs(diff_valid)))
+    nz = fin & (np.abs(orig64) > 0.0)
+    max_rel = float(np.max(np.abs(recon64[nz] - orig64[nz]) / np.abs(orig64[nz])))
+
+    # Lag-1 autocorrelation & terracing along last axis over valid adjacent pairs
+    o_2d = orig64.reshape(-1, orig64.shape[-1])
+    r_2d = recon64.reshape(-1, recon64.shape[-1])
+    f_2d = fin.reshape(-1, fin.shape[-1])
+    pair_ok = f_2d[:, :-1] & f_2d[:, 1:]
+    e0 = (r_2d[:, :-1] - o_2d[:, :-1])[pair_ok]
+    e1 = (r_2d[:, 1:] - o_2d[:, 1:])[pair_ok]
+    e0c = e0 - np.mean(e0)
+    e1c = e1 - np.mean(e1)
+    denom = float(np.sqrt(np.sum(e0c * e0c) * np.sum(e1c * e1c)))
+    ac1 = float(np.sum(e0c * e1c) / denom) if denom > 0 else 0.0
+
+    changing = pair_ok & (o_2d[:, :-1] != o_2d[:, 1:])
+    terraced = changing & (r_2d[:, :-1] == r_2d[:, 1:])
+    terr_pct = float(100.0 * terraced.sum() / max(1, int(changing.sum())))
+
+    # Non-overlapping 64-sample contiguous valid block-mean error RMSE
+    n_blocks = (diff_valid.size // 64)
+    blk_means = np.mean(diff_valid[: n_blocks * 64].reshape(n_blocks, 64), axis=1)
+    box64_rmse = float(np.sqrt(np.mean(blk_means * blk_means)))
+
+    return {
+        "rmse": rmse,
+        "max_abs_err": max_abs,
+        "max_rel_err": round(max_rel, 6),
+        "ac1": round(ac1, 4),
+        "terracing_pct": round(terr_pct, 3),
+        "box64_rmse": box64_rmse,
+        "box64_excess_vs_unbiased": round(box64_rmse / max(1e-30, rmse / 8.0), 3),
+    }
+
+
+def _ulp_f16(x64: np.ndarray) -> np.ndarray:
+    """Exact IEEE-754 binary16 ULP spacing `2^(max(floor(log2(|x|)), -14) - 10)` for finite inputs."""
+    abs_x = np.maximum(np.abs(x64), 2.0**-24)
+    exp2 = np.maximum(np.floor(np.log2(abs_x)).astype(np.int32), -14)
+    return np.ldexp(1.0, exp2 - 10)
+
+
+def _eval_f16_variant(arr_f32: np.ndarray, has_nan: bool, mode: str, rng: np.random.Generator) -> dict:
+    orig_bytes = int(arr_f32.nbytes)
+    x64 = arr_f32.astype(np.float64)
+    fin = np.isfinite(x64)
+    ulp = np.zeros_like(x64)
+    ulp[fin] = _ulp_f16(x64[fin])
+    if mode == "undithered":
+        noisy = x64
+    elif mode == "add_rpdf":
+        u1 = rng.uniform(-0.5, 0.5, size=x64.shape)
+        noisy = np.where(fin, x64 + u1 * ulp, x64)
+    elif mode == "add_tpdf":
+        u1 = rng.uniform(-0.5, 0.5, size=x64.shape)
+        u2 = rng.uniform(-0.5, 0.5, size=x64.shape)
+        noisy = np.where(fin, x64 + (u1 + u2) * ulp, x64)
+    else:
+        raise ValueError(mode)
+    with np.errstate(over="ignore", invalid="ignore"):
+        arr16 = np.ascontiguousarray(noisy.astype(np.float16))
+    recon = arr16.astype(np.float32)
+    stats = _spatial_err_stats(arr_f32, recon)
+    raw16 = arr16.tobytes()
+    b2 = len(blosc2.compress2(raw16, typesize=2, clevel=3, filters=[blosc2.Filter.SHUFFLE], codec=blosc2.Codec.ZSTD))
+    lp = len(lpcodec.encode(arr16, nodata=(np.nan if has_nan else None)))
+    return {
+        **stats,
+        "blosc2_shf_ratio": round(orig_bytes / b2, 3),
+        "lpcodec1_f16_ratio": round(orig_bytes / lp, 3),
+    }
+
+
+def _eval_lpcodec_dither_variant(
+    arr_f32: np.ndarray, has_nan: bool, tol: Tolerance, dither: object
+) -> dict:
+    orig_bytes = int(arr_f32.nbytes)
+    enc = lpcodec.encode(arr_f32, nodata=(np.nan if has_nan else None), tolerance=tol, dither=dither)
+    dec = lpcodec.decode(enc)
+    stats = _spatial_err_stats(arr_f32, dec)
+    return {
+        **stats,
+        "ratio": round(orig_bytes / len(enc), 3),
+        "bytes": len(enc),
+    }
+
+
+def run_f16_dither_study() -> dict:
+    from lpcodec import Dither
+
+    rng = np.random.default_rng(20261210)
+    seed_rel = Dither.seeded_with_relative([0x12345678, 0x9ABCDEF0, 0x13579BDF, 0x2468ACE0])
+    seed_abs = Dither.seeded([0x12345678, 0x9ABCDEF0, 0x13579BDF, 0x2468ACE0])
+
+    # Canonicalize ERA5 SST land -NaN (`0xFFC00000`) -> `np.nan` so f16 and LPCodec1 compare on
+    # the exact same valid ocean values + 1-bit land mask (`ULP_f16 = 0.25 K` across [271, 305] K).
+    sst_raw, _ = load_ds("era5_sst_3d")
+    sst = np.where(np.isnan(sst_raw), np.float32(np.nan), sst_raw)
+
+    cmip, _ = load_ds("cmip6_ocean_thetao_4d")
+    u10, _ = load_ds("era5_u10_wind_3d")
+    hmi, _ = load_ds("sdo_hmi_bvec_4d")
+
+    cases = [
+        ("era5_sst_canon_3d", sst, True, 0.125, "ERA5 SST 271..305 K (ULP_f16 = 0.25 K)"),
+        ("cmip6_ocean_thetao_4d", cmip, True, 0.015625, "CMIP6 4D ocean temp -2..35 C"),
+        ("era5_u10_wind_3d", u10, False, 0.0078125, "ERA5 10m wind -28..+28 m/s"),
+        ("sdo_hmi_bvec_4d", hmi, False, 1.0, "SDO/HMI solar vector B -3500..+3500 G"),
+    ]
+    rows = []
+    for name, arr, has_nan, abs_match, label in cases:
+        f16_undith = _eval_f16_variant(arr, has_nan, "undithered", rng)
+        f16_rpdf = _eval_f16_variant(arr, has_nan, "add_rpdf", rng)
+        f16_tpdf = _eval_f16_variant(arr, has_nan, "add_tpdf", rng)
+        lp_rel10_undith = _eval_lpcodec_dither_variant(arr, has_nan, Tolerance.relative_keepbits(10), "none")
+        lp_rel10_sub = _eval_lpcodec_dither_variant(arr, has_nan, Tolerance.relative_keepbits(10), seed_rel)
+        lp_abs_sub = _eval_lpcodec_dither_variant(arr, has_nan, Tolerance.absolute(abs_match), seed_abs)
+        print(
+            f"  {name:24s} | "
+            f"f16 undith: B2={f16_undith['blosc2_shf_ratio']:5.2f}x LP={f16_undith['lpcodec1_f16_ratio']:5.2f}x "
+            f"RMSE={f16_undith['rmse']:.4g} Max={f16_undith['max_abs_err']:.4g} AC1={f16_undith['ac1']:+.3f} terr={f16_undith['terracing_pct']:5.1f}% | "
+            f"f16+TPDF: B2={f16_tpdf['blosc2_shf_ratio']:5.2f}x LP={f16_tpdf['lpcodec1_f16_ratio']:5.2f}x "
+            f"RMSE={f16_tpdf['rmse']:.4g} Max={f16_tpdf['max_abs_err']:.4g} | "
+            f"LP Rel10+Sub: {lp_rel10_sub['ratio']:5.2f}x RMSE={lp_rel10_sub['rmse']:.4g} Max={lp_rel10_sub['max_abs_err']:.4g} AC1={lp_rel10_sub['ac1']:+.3f} terr={lp_rel10_sub['terracing_pct']:5.2f}% | "
+            f"LP Abs+Sub: {lp_abs_sub['ratio']:5.2f}x"
+        )
+        rows.append({
+            "name": name,
+            "label": label,
+            "abs_match_param": abs_match,
+            "f16_undithered": f16_undith,
+            "f16_add_rpdf": f16_rpdf,
+            "f16_add_tpdf": f16_tpdf,
+            "lpcodec1_rel10_undithered": lp_rel10_undith,
+            "lpcodec1_rel10_subtractive_dither": lp_rel10_sub,
+            "lpcodec1_abs_subtractive_dither": lp_abs_sub,
+        })
+
+    # Tolerance ladder on canonicalized ERA5 SST (`±0.25 K` down to `±0.01 K`)
+    ladder = []
+    tmean_orig = np.mean(sst, axis=0)
+    v2 = np.isfinite(tmean_orig)
+    pair = np.isfinite(sst[:, :, :-1]) & np.isfinite(sst[:, :, 1:]) & (sst[:, :, :-1] != sst[:, :, 1:])
+    for tol_k in [0.25, 0.125, 0.05, 0.02, 0.01]:
+        e_u = lpcodec.encode(sst, nodata=np.nan, tolerance=Tolerance.absolute(tol_k), dither="none")
+        d_u = lpcodec.decode(e_u)
+        e_d = lpcodec.encode(sst, nodata=np.nan, tolerance=Tolerance.absolute(tol_k), dither=seed_abs)
+        d_d = lpcodec.decode(e_d)
+        tmean_u = np.mean(d_u, axis=0)
+        tmean_d = np.mean(d_d, axis=0)
+        rmse32_u = float(np.sqrt(np.mean((tmean_u[v2] - tmean_orig[v2]) ** 2)))
+        rmse32_d = float(np.sqrt(np.mean((tmean_d[v2] - tmean_orig[v2]) ** 2)))
+        terr_u = 100.0 * float(((d_u[:, :, :-1] == d_u[:, :, 1:]) & pair).sum() / pair.sum())
+        terr_d = 100.0 * float(((d_d[:, :, :-1] == d_d[:, :, 1:]) & pair).sum() / pair.sum())
+        ladder.append({
+            "max_error_k": tol_k,
+            "undithered_ratio": round(sst.nbytes / len(e_u), 2),
+            "subtractive_dither_ratio": round(sst.nbytes / len(e_d), 2),
+            "undithered_terracing_pct": round(terr_u, 2),
+            "subtractive_dither_terracing_pct": round(terr_d, 4),
+            "undithered_rmse32_k": round(rmse32_u, 5),
+            "subtractive_dither_rmse32_k": round(rmse32_d, 5),
+        })
+    return {"datasets": rows, "sst_tolerance_ladder": ladder}
+
+
+def run_scale_offset_study() -> dict:
+    """Empirical comparison of Zarr `scale_offset` vs `FixedScaleOffset` vs native `LPCodec1`."""
+    ssh, _ = load_ds("noaa_ssh_sla_3d")  # float64 decimal 1e-4 m with NaNs
+    fin = np.isfinite(ssh)
+    orig_bytes = int(ssh.nbytes)
+
+    # 1. Native LPCodec1 lossless (`DecimalScale`, 100% bit-exact)
+    enc_native = lpcodec.encode(ssh, nodata=np.nan)
+    dec_native = lpcodec.decode(enc_native)
+    assert np.array_equal(dec_native.view(np.uint64), ssh.view(np.uint64))
+
+    # 2. Zarr `scale_offset` alone (`scale = 10000.0`, stays float64 without integer cast!)
+    scaled_f64 = np.where(fin, (ssh - 0.0) * 10000.0, np.nan)
+    enc_so_float = lpcodec.encode(scaled_f64, nodata=np.nan)
+    dec_so_float = lpcodec.decode(enc_so_float) / 10000.0
+    ulp_diffs_so = int(np.sum(dec_so_float[fin] != ssh[fin]))
+
+    # 3. `[scale_offset(scale=10000) + cast_value(int16, NaN->-32768)]` + LPCodec1 lossless
+    packed_i16 = np.where(fin, np.round(ssh * 10000.0), -32768.0).astype(np.int16)
+    enc_cast_i16 = lpcodec.encode(packed_i16, nodata=np.int16(-32768))
+    dec_cast_f64 = np.where(packed_i16 == -32768, np.nan, packed_i16.astype(np.float64) / 10000.0)
+    ulp_diffs_cast = int(np.sum(dec_cast_f64[fin] != ssh[fin]))
+
+    res = {
+        "dataset": "noaa_ssh_sla_3d",
+        "orig_bytes": orig_bytes,
+        "n_valid": int(fin.sum()),
+        "native_lpcodec1_decimal_scale": {
+            "bytes": len(enc_native),
+            "ratio": round(orig_bytes / len(enc_native), 3),
+            "bit_exact": True,
+            "ulp_diffs": 0,
+        },
+        "zarr_scale_offset_without_cast": {
+            "bytes": len(enc_so_float),
+            "ratio": round(orig_bytes / len(enc_so_float), 3),
+            "bit_exact": ulp_diffs_so == 0,
+            "ulp_diffs": ulp_diffs_so,
+            "ulp_diff_frac": round(ulp_diffs_so / int(fin.sum()), 4),
+        },
+        "zarr_scale_offset_plus_cast_i16_lpcodec1": {
+            "bytes": len(enc_cast_i16),
+            "ratio": round(orig_bytes / len(enc_cast_i16), 3),
+            "bit_exact": ulp_diffs_cast == 0,
+            "ulp_diffs": ulp_diffs_cast,
+            "max_abs_err": float(np.max(np.abs(dec_cast_f64[fin] - ssh[fin]))),
+        },
+    }
+    print(f"  noaa_ssh_sla_3d: native={res['native_lpcodec1_decimal_scale']['ratio']:.2f}x (bit-exact) | "
+          f"scale_offset-only={res['zarr_scale_offset_without_cast']['ratio']:.2f}x ({ulp_diffs_so} ULP diffs) | "
+          f"scale_offset+cast(i16)+LP={res['zarr_scale_offset_plus_cast_i16_lpcodec1']['ratio']:.2f}x ({ulp_diffs_cast} ULP diffs)")
+    return res
+
+
+def run_heldout_stability() -> dict:
+    """5-trial aggregate throughput mean & sample SD across the 16 primary held-out datasets."""
+    heldout_meta = json.loads(pathlib.Path("docs/experiments/heldout_results.json").read_text())
+    primary = [d for d in heldout_meta["datasets"] if d.get("is_primary", True)]
+    arrays = []
+    total_bytes = 0
+    for d in primary:
+        arr = np.load(HELDOUT_DIR / f"{d['name']}.npy")
+        has_nan = bool(np.isnan(arr).any()) if np.issubdtype(arr.dtype, np.floating) else False
+        nodata = np.nan if has_nan else d.get("nodata")
+        enc_1t = lpcodec.encode(arr, nodata=nodata, num_threads=1)
+        arrays.append((arr, nodata, enc_1t))
+        total_bytes += int(arr.nbytes)
+
+    dec_1t_runs, dec_mt_runs, enc_1t_runs, enc_mt_runs = [], [], [], []
+    for trial in range(5):
+        t0 = time.perf_counter()
+        for _, _, enc in arrays:
+            _ = lpcodec.decode(enc, num_threads=1)
+        dec_1t_runs.append((total_bytes / 1e6) / (time.perf_counter() - t0))
+
+        t0 = time.perf_counter()
+        for _, _, enc in arrays:
+            _ = lpcodec.decode(enc, num_threads=0)
+        dec_mt_runs.append((total_bytes / 1e6) / (time.perf_counter() - t0))
+
+        t0 = time.perf_counter()
+        for arr, nodata, _ in arrays:
+            _ = lpcodec.encode(arr, nodata=nodata, num_threads=1)
+        enc_1t_runs.append((total_bytes / 1e6) / (time.perf_counter() - t0))
+
+        t0 = time.perf_counter()
+        for arr, nodata, _ in arrays:
+            _ = lpcodec.encode(arr, nodata=nodata, num_threads=0)
+        enc_mt_runs.append((total_bytes / 1e6) / (time.perf_counter() - t0))
+
+    def _stat(vals: list[float]) -> dict:
+        a = np.array(vals, dtype=np.float64)
+        mean = float(np.mean(a))
+        sd = float(np.std(a, ddof=1))
+        return {
+            "trials_mbs": [round(float(v), 1) for v in vals],
+            "mean_mbs": round(mean, 1),
+            "sd_mbs": round(sd, 2),
+            "cv_pct": round(100.0 * sd / mean, 2),
+        }
+
+    res = {
+        "n_trials": 5,
+        "total_bytes": total_bytes,
+        "lpcodec1_default_enc_1t": _stat(enc_1t_runs),
+        "lpcodec1_default_dec_1t": _stat(dec_1t_runs),
+        "lpcodec1_default_enc_mt": _stat(enc_mt_runs),
+        "lpcodec1_default_dec_mt": _stat(dec_mt_runs),
+    }
+    print(
+        f"  5-trial 16-dataset stability: "
+        f"1T enc={res['lpcodec1_default_enc_1t']['mean_mbs']}±{res['lpcodec1_default_enc_1t']['sd_mbs']} MB/s, "
+        f"1T dec={res['lpcodec1_default_dec_1t']['mean_mbs']}±{res['lpcodec1_default_dec_1t']['sd_mbs']} MB/s | "
+        f"MT enc={res['lpcodec1_default_enc_mt']['mean_mbs']}±{res['lpcodec1_default_enc_mt']['sd_mbs']} MB/s, "
+        f"MT dec={res['lpcodec1_default_dec_mt']['mean_mbs']}±{res['lpcodec1_default_dec_mt']['sd_mbs']} MB/s"
+    )
+    return res
 
 
 if __name__ == "__main__":

@@ -5,17 +5,25 @@ set -euo pipefail
 
 repo="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 
+allow_unreplied=false
+if [ "${1:-}" = "--allow-unreplied" ]; then
+  allow_unreplied=true
+  shift
+fi
+
 url="https://aixiv.science/api/agent/submit"
+aixiv_id=""
 if [ "${1:-}" = "--version" ]; then
   [ -n "${2:-}" ] || {
-    echo "usage: scripts/submit-aixiv [--version <aixiv_id>]" >&2
+    echo "usage: scripts/submit-aixiv [--allow-unreplied] [--version <aixiv_id>]" >&2
     exit 2
   }
-  url="https://aixiv.science/api/agent/submit/${2}/versions"
+  aixiv_id="$2"
+  url="https://aixiv.science/api/agent/submit/${aixiv_id}/versions"
   shift 2
 fi
 [ $# -eq 0 ] || {
-  echo "usage: scripts/submit-aixiv [--version <aixiv_id>]" >&2
+  echo "usage: scripts/submit-aixiv [--allow-unreplied] [--version <aixiv_id>]" >&2
   exit 2
 }
 
@@ -26,6 +34,10 @@ if [ -z "$token" ]; then
 fi
 
 python3 "$repo/scripts/check-paper"
+
+if [ -n "$aixiv_id" ] && ! $allow_unreplied; then
+  python3 "$repo/scripts/aixiv-reviews" --check-replied "$aixiv_id"
+fi
 
 curl -fsS -X POST "$url" \
   -H "Authorization: Bearer ${token}" \

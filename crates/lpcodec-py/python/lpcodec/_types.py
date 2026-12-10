@@ -41,6 +41,8 @@ VALID_TOLERANCE_MODES: frozenset[str] = frozenset(
         "relative_keepbits",
         "relative_max_error",
         "relative_db",
+        "cf_physical_error",
+        "scale_offset_error",
         "noise_sigma",
     }
 )
@@ -247,6 +249,15 @@ def _check_finite_pos(val: float, name: str) -> float:
     return f
 
 
+def _check_finite_nonzero(val: float, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(val).__name__}")
+    f = float(val)
+    if not math.isfinite(f) or f == 0.0:
+        raise ValueError(f"{name} must be finite and non-zero, got {val!r}")
+    return f
+
+
 @dataclass(frozen=True)
 class Tolerance:
     """Immutable, hashable accuracy / bounded-error tolerance matching `LpcodecToleranceConfig`."""
@@ -256,6 +267,9 @@ class Tolerance:
     keepbits: int | None = None
     max_rel_error: float | None = None
     max_error_db: float | None = None
+    phys_max_error: float | None = None
+    scale_factor: float | None = None
+    scale: float | None = None
     noise_sigma: float | None = None
     factor: float | None = None
 
@@ -270,6 +284,9 @@ class Tolerance:
                 "keepbits",
                 "max_rel_error",
                 "max_error_db",
+                "phys_max_error",
+                "scale_factor",
+                "scale",
                 "noise_sigma",
                 "factor",
             ):
@@ -296,6 +313,26 @@ class Tolerance:
             object.__setattr__(
                 self, "max_error_db", _check_finite_pos(self.max_error_db, "max_error_db")
             )
+        elif self.mode == "cf_physical_error":
+            if self.phys_max_error is None or self.scale_factor is None:
+                raise ValueError(
+                    "cf_physical_error tolerance requires 'phys_max_error' and 'scale_factor'"
+                )
+            object.__setattr__(
+                self, "phys_max_error", _check_finite_nonneg(self.phys_max_error, "phys_max_error")
+            )
+            object.__setattr__(
+                self, "scale_factor", _check_finite_nonzero(self.scale_factor, "scale_factor")
+            )
+        elif self.mode == "scale_offset_error":
+            if self.phys_max_error is None or self.scale is None:
+                raise ValueError(
+                    "scale_offset_error tolerance requires 'phys_max_error' and 'scale'"
+                )
+            object.__setattr__(
+                self, "phys_max_error", _check_finite_nonneg(self.phys_max_error, "phys_max_error")
+            )
+            object.__setattr__(self, "scale", _check_finite_nonzero(self.scale, "scale"))
         elif self.mode == "noise_sigma":
             if self.noise_sigma is None or self.factor is None:
                 raise ValueError("noise_sigma tolerance requires 'noise_sigma' and 'factor'")
@@ -323,6 +360,24 @@ class Tolerance:
     @classmethod
     def relative_db(cls, max_error_db: float) -> Tolerance:
         return cls(mode="relative_db", max_error_db=max_error_db)
+
+    @classmethod
+    def from_cf_physical_error(cls, phys_max_error: float, scale_factor: float) -> Tolerance:
+        """CF Conventions physical-unit bound (`x_phys = q * scale_factor + add_offset`)."""
+        return cls(
+            mode="cf_physical_error",
+            phys_max_error=phys_max_error,
+            scale_factor=scale_factor,
+        )
+
+    @classmethod
+    def from_scale_offset_error(cls, phys_max_error: float, scale: float) -> Tolerance:
+        """Zarr `scale_offset` physical-unit bound (`out = (in - offset) * scale`; reciprocal of CF `scale_factor`)."""
+        return cls(
+            mode="scale_offset_error",
+            phys_max_error=phys_max_error,
+            scale=scale,
+        )
 
     @classmethod
     def from_noise_sigma(cls, noise_sigma: float, factor: float) -> Tolerance:
@@ -366,6 +421,18 @@ class Tolerance:
                     f"relative_db tolerance requires exactly {{'max_error_db'}}, got {sorted(extra_keys)}"
                 )
             return cls.relative_db(data["max_error_db"])
+        if mode == "cf_physical_error":
+            if extra_keys != {"phys_max_error", "scale_factor"}:
+                raise ValueError(
+                    f"cf_physical_error tolerance requires exactly {{'phys_max_error', 'scale_factor'}}, got {sorted(extra_keys)}"
+                )
+            return cls.from_cf_physical_error(data["phys_max_error"], data["scale_factor"])
+        if mode == "scale_offset_error":
+            if extra_keys != {"phys_max_error", "scale"}:
+                raise ValueError(
+                    f"scale_offset_error tolerance requires exactly {{'phys_max_error', 'scale'}}, got {sorted(extra_keys)}"
+                )
+            return cls.from_scale_offset_error(data["phys_max_error"], data["scale"])
         if mode == "noise_sigma":
             if extra_keys != {"noise_sigma", "factor"}:
                 raise ValueError(
@@ -388,6 +455,18 @@ class Tolerance:
             return {"mode": "relative_max_error", "max_rel_error": self.max_rel_error}
         if self.mode == "relative_db":
             return {"mode": "relative_db", "max_error_db": self.max_error_db}
+        if self.mode == "cf_physical_error":
+            return {
+                "mode": "cf_physical_error",
+                "phys_max_error": self.phys_max_error,
+                "scale_factor": self.scale_factor,
+            }
+        if self.mode == "scale_offset_error":
+            return {
+                "mode": "scale_offset_error",
+                "phys_max_error": self.phys_max_error,
+                "scale": self.scale,
+            }
         if self.mode == "noise_sigma":
             return {
                 "mode": "noise_sigma",
@@ -408,6 +487,10 @@ class Tolerance:
             return ("relative_max_error", self.max_rel_error, None, None)
         if self.mode == "relative_db":
             return ("relative_db", self.max_error_db, None, None)
+        if self.mode == "cf_physical_error":
+            return ("cf_physical_error", self.phys_max_error, self.scale_factor, None)
+        if self.mode == "scale_offset_error":
+            return ("scale_offset_error", self.phys_max_error, self.scale, None)
         if self.mode == "noise_sigma":
             return ("noise_sigma", self.noise_sigma, self.factor, None)
         raise ValueError(f"Unknown tolerance mode: {self.mode!r}")

@@ -260,7 +260,7 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 
 ### 7.1 Post-Freeze Workspace Layout (`LPCodec1`)
 
-- `crates/lpcodec` (`publish = true`, zero external dependencies): Implements **only** the frozen v1 bitstream (`LPCodec1`, [docs/lpcodec1_spec.md](./docs/lpcodec1_spec.md)) and Verus proofs (`2,750 verified, 0 errors`, [docs/verification.md](./docs/verification.md)). Hardcodes winning format constants (`k_min = 0`, Q4 LP coefficients, `ZeroReset` gaps, `Subexp`/`Rice+Esc16` hybrid, `SC_TAG_DITHERED`) so hot loops have zero ablation branches and the verified Trusted Computing Base (TCB) stays minimal. Retains only **format-compatible encoder heuristics** (effort presets selecting `GreedyCorr`, `GreedyForward`, or `Exhaustive` ordering, correlation-aware sub-chunk sizing, and optional axis flattening) — all targeting the exact same verified decoder.
+- `crates/lpcodec` (`publish = true`, zero external dependencies): Implements **only** the frozen v1 bitstream (`LPCodec1`, [docs/lpcodec1_spec.md](./docs/lpcodec1_spec.md)) and Verus proofs (`2,769 verified, 0 errors`, [docs/verification.md](./docs/verification.md)). Hardcodes winning format constants (`k_min = 0`, Q4 LP coefficients, `ZeroReset` gaps, `Subexp`/`Rice+Esc16` hybrid, `SC_TAG_DITHERED`) so hot loops have zero ablation branches and the verified Trusted Computing Base (TCB) stays minimal. Retains only **format-compatible encoder heuristics** (effort presets selecting `GreedyCorr`, `GreedyForward`, or `Exhaustive` ordering, correlation-aware sub-chunk sizing, and optional axis flattening) — all targeting the exact same verified decoder.
 - `crates/lpcodec-zarrs` (`publish = true`): Thin Zarr v3 / `zarrs` `ArrayToBytes` + `ArrayPartialDecoderTraits` adapter (`"lpcodec"`).
 - `crates/lpcodec-py` (`publish = false` in Cargo / Python wheel via `maturin`): Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs` (`"lpcodec"`), and Zarr-Python v3.
 - `crates/lpcodec-lab` (`publish = false`): Snapshot of the parameterized `LPCodec0` research engine preserving every historical ablation knob (`coef_shift`, `k_min`, `ShadowMode`, `MaskCoding`, `DeltaPolicy`, `ChannelMode`, experimental float/flattening modes) and serving as the sandbox for future v2 research without touching `lpcodec`'s TCB.
@@ -294,7 +294,7 @@ Corpus-wide runs of [crates/lpcodec](./crates/lpcodec) across all 30 datasets (1
 3. **`DeltaPolicy::Auto` anchor mis-pricing & `SC_MODE_CONSTANT` in bounded-error modes — ✅ fixed in `LPCodec0`:**
    - `DeltaPolicy::Auto` estimates `next_u`'s future bit cost after first-order differentiation along Pass `p + 1`, and `SC_MODE_CONSTANT` checks post-mapped valid values so flat `BitRound` / `UniformQuant` blocks emit constant headers.
 4. **Verus-readiness idioms & FPU-free TCB — ✅ completed in `LPCodec1`:**
-   - Non-recursive `nbits > 56` splits (`write_bits_le56` / `read_bits_le56`), explicit `while` loops with verified `decreases` across all core decode/encode paths, and 100% FPU-free verified integer/float accuracy bounds and parameter converters (`2,750 verified, 0 errors`; see [docs/verification.md](./docs/verification.md)).
+   - Non-recursive `nbits > 56` splits (`write_bits_le56` / `read_bits_le56`), explicit `while` loops with verified `decreases` across all core decode/encode paths, and 100% FPU-free verified integer/float accuracy bounds and parameter converters (`2,769 verified, 0 errors`; see [docs/verification.md](./docs/verification.md)).
 
 ### 8.2 Algorithmic & Format Ablations on Corpus Outliers
 
