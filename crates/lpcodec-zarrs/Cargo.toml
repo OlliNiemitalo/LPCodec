@@ -6,7 +6,6 @@ rust-version = "1.91"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/lpcodec-zarrs"
 readme = "README.md"
 description = "Zarr v3 (zarrs) ArrayToBytes and sub-chunk partial-decode codec adapter for LPCodec1"

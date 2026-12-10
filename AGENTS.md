@@ -277,7 +277,7 @@ See the [development benchmark snapshot](./README.md#development-corpus-snapshot
 - **Tagged GitHub Releases (`v*`, [.github/workflows/release.yml](./.github/workflows/release.yml)):**
   1. Gate release builds on version synchronization (`scripts/check_release_versions.py`), the full test suite, and `cargo verus verify`.
   2. Cross-compile and attach prebuilt release artifacts (`lpcodec` CLI binary + `liblpcodec` C-ABI library & `lpcodec.h` for Linux/macOS/Windows, plus `cp311-abi3` Python wheels & `sdist`) with `SHA256SUMS.txt`.
-  3. Attach a generated benchmark table (`lpcodec-bench --mode release-summary`: `LPCodec1` vs. Zstd/ByteShuffle+Zstd/Pcodec ratio and MB/s on the pinned corpus) in the GitHub Release notes and `BENCHMARKS.md`.
+  3. Render the held-out benchmark summary table directly from checked-in [heldout_results.json](./docs/experiments/heldout_results.json) in the GitHub Release notes (no external dataset downloads during CI/release).
   4. Publish only production crates (`lpcodec`, `lpcodec-zarrs`) to crates.io (and wheels/`sdist` to PyPI when Trusted Publishing is enabled); keep `lpcodec-lab` and `lpcodec-bench` as `publish = false`.
 
 ---

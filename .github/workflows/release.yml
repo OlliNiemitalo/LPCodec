@@ -97,7 +97,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
             archive: tar.gz
-            cross_apt: gcc-aarch64-linux-gnu
+            cross_apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             cross_linker: aarch64-linux-gnu-gcc
           - target: x86_64-apple-darwin
             os: macos-latest
@@ -118,7 +118,7 @@ jobs:
         if: matrix.cross_apt != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ${{ matrix.cross_apt }}
+          sudo apt-get install -y ${{ matrix.cross_apt }}
 
       - name: Install Rust target toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -276,47 +276,6 @@ jobs:
           path: dist/lpcodec-wasm-*.tgz
           if-no-files-found: error
 
-  benchmark-summary:
-    name: Pinned Corpus Benchmark Summary
-    needs: verify-gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-
-      - name: Set up Python for sample corpus downloader
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Cache pinned development sample corpus
-        uses: actions/cache@v4
-        with:
-          path: tmp/sample_data
-          key: lpcodec-sample-corpus-${{ hashFiles('scripts/sample_checksums.json', 'scripts/sample_sources.json') }}
-
-      - name: Fetch and checksum-verify pinned sample corpus
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip numpy netCDF4
-          .venv/bin/python scripts/download_samples.py
-
-      - name: Run LPCodec1 vs Zstd/Pcodec release benchmark table
-        run: |
-          cargo run --release --locked -p lpcodec-bench -- \
-            --mode release-summary \
-            --markdown-out BENCHMARKS.md
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-summary
-          path: BENCHMARKS.md
-          if-no-files-found: error
-
   assemble-release:
     name: Checksums & Release Notes
     needs:
@@ -325,7 +284,6 @@ jobs:
       - build-python-sdist
       - build-python-wheels
       - build-wasm-package
-      - benchmark-summary
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -341,7 +299,7 @@ jobs:
           VER="${{ needs.verify-gate.outputs.version }}"
           VERIFIED_CNT="$(PYTHONPATH=scripts python3 -c 'import verify_verus_report as r; print(f"{r.EXPECTED_VERIFIED_COUNT:,}")')"
           mkdir -p release-assets pypi-dist
-          find raw-artifacts -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '*.whl' -o -name 'BENCHMARKS.md' \) \
+          find raw-artifacts -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '*.whl' \) \
             -exec cp {} release-assets/ \;
           cp raw-artifacts/python-sdist/*.tar.gz pypi-dist/
           find raw-artifacts -path '*/python-wheel-*/*.whl' -exec cp {} pypi-dist/ \;
@@ -369,13 +327,41 @@ jobs:
           print("Verified SHA256SUMS.txt across all release assets.")
           '
 
+          VER="${VER}" python3 - <<'PY' > HELD_OUT.md
+          import json, os, pathlib
+          ver = os.environ["VER"]
+          doc = json.loads(pathlib.Path("docs/experiments/heldout_results.json").read_text(encoding="utf-8"))
+          prim = [d for d in doc["datasets"] if d.get("is_primary")]
+          raw = sum(d["nbytes"] for d in prim)
+          def ratio_str(key: str) -> str:
+              comp = sum(d["codecs"][key]["bytes"] for d in prim)
+              return f"{raw / comp:.2f}x"
+          enc1 = raw / sum(d["codecs"]["lpcodec1_default_1t"]["enc_s"] for d in prim) / 1e6
+          dec1 = raw / sum(d["codecs"]["lpcodec1_default_1t"]["dec_s"] for d in prim) / 1e6
+          encm = raw / sum(d["codecs"]["lpcodec1_default_mt"]["enc_s"] for d in prim) / 1e6
+          decm = raw / sum(d["codecs"]["lpcodec1_default_mt"]["dec_s"] for d in prim) / 1e6
+          h = doc["host"]
+          cpu, ncpu, os_name = h["cpu_model"], h["logical_cpus"], h["os"]
+          mb = f"{raw / 1e6:.1f} MB"
+          url = f"https://github.com/OlliNiemitalo/LPCodec/blob/v{ver}/docs/experiments/heldout_evaluation.md"
+          print(f"### Held-Out Benchmark Summary (16 Unseen Datasets, {mb})\n")
+          print(f"- **Host:** {cpu} ({ncpu} logical CPUs), {os_name} — full breakdown in [`docs/experiments/heldout_evaluation.md`]({url}).\n")
+          print("| Suite | Zstd-3 | Blosc2 ByteShf | PCodec-8 | **LPCodec1 (Default)** | **LPCodec1 (Best)** | **1T Enc/Dec** | **Auto-MT Enc/Dec** |")
+          print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+          print(
+              f"| All 16 Held-Out Arrays (`{mb}`) | `{ratio_str('zstd_3_1t')}` | `{ratio_str('blosc2_zstd3_shf_1t')}` "
+              f"| `{ratio_str('pcodec_8_1t')}` | **`{ratio_str('lpcodec1_default_1t')}`** | `{ratio_str('lpcodec1_best_1t')}` "
+              f"| {enc1:.1f} / {dec1:.1f} MB/s | {encm:.1f} / {decm:.1f} MB/s |"
+          )
+          PY
+
           {
             echo "## LPCodec v${VER} (\`LPCodec1\`)"
             echo ""
             echo "- **Formal Verification Gate:** \`cargo verus verify\` passed (\`${VERIFIED_CNT} verified, 0 errors\`), TCB loophole audit passed, and pinned \`LPCodec1\` golden wire fixtures verified."
-            echo "- **Artifacts Attached:** Cross-platform \`lpcodec\` CLI + \`liblpcodec\` (\`lpcodec.h\`) archives for Linux/macOS/Windows, \`cp311-abi3\` Python wheels + \`sdist\`, \`lpcodec-wasm-${VER}.tgz\` (\`zarrita\` Zarr v3 browser/WASM package), \`BENCHMARKS.md\`, and \`SHA256SUMS.txt\`."
+            echo "- **Artifacts Attached:** Cross-platform \`lpcodec\` CLI + \`liblpcodec\` (\`lpcodec.h\`) archives for Linux/macOS/Windows, \`cp311-abi3\` Python wheels + \`sdist\`, \`lpcodec-wasm-${VER}.tgz\` (\`zarrita\` Zarr v3 browser/WASM package), and \`SHA256SUMS.txt\`."
             echo ""
-            cat release-assets/BENCHMARKS.md
+            cat HELD_OUT.md
             echo ""
             echo "### SHA-256 Checksums (\`SHA256SUMS.txt\`)"
             echo ""

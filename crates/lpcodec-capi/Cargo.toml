@@ -6,7 +6,6 @@ rust-version = "1.85"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/lpcodec-capi"
 readme = "README.md"
 description = "C99 / C++11 C-ABI library (liblpcodec + lpcodec.h) wrapping the formally verified LPCodec1 Rust core"

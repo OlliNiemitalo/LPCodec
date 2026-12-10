@@ -6,7 +6,6 @@ rust-version = "1.85"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/lpcodec"
 readme = "README.md"
 description = "Formally verified, FPU-free multi-dimensional linear-predictive array chunk codec (LPCodec1)"

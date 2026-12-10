@@ -20,7 +20,6 @@ edition = "2024"
 license = "CC0-1.0"
 authors = ["Olli Niemitalo"]
 repository = "https://github.com/OlliNiemitalo/LPCodec"
-homepage = "https://github.com/OlliNiemitalo/LPCodec"
 
 [profile.release]
 opt-level = 3
