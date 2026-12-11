@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,37 @@ def list_reviews(aixiv_id: str) -> list[tuple[str, int, list[int]]]:
     return found
 
 
+def validate_reply_formatting(body: str, md_path: pathlib.Path) -> None:
+    """Reject Markdown constructs that render brokenly on aiXiv's web UI:
+    - Inline/fenced backticks (`...`): aiXiv styles `<code>` as full-width `display: block` boxes
+      with literal backticks inside, breaking prose mid-sentence across lines.
+    - `$...$` or `\\cmd` LaTeX math: aiXiv replies do not run KaTeX/MathJax, leaving raw `$` and
+      backslash commands visible. Use bold/italics and Unicode math symbols instead.
+    """
+    if "`" in body:
+        print(
+            f"error: {md_path} contains backticks ('`'), which aiXiv renders as full-width "
+            "block boxes mid-sentence; use **bold** or *italics* instead.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if "$" in body:
+        print(
+            f"error: {md_path} contains '$' math delimiters, which aiXiv does not render; "
+            "use plain Unicode math (≤, ≥, ×, ±, Δ, ⌊x⌋, ∈, →) instead.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    m_cmd = re.search(r"\\[A-Za-z]+", body)
+    if m_cmd:
+        print(
+            f"error: {md_path} contains raw LaTeX command {m_cmd.group(0)!r}, which aiXiv "
+            "does not render; use plain Unicode text instead.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def post_reply(review_id: int, md_path: pathlib.Path) -> None:
     token = os.environ.get("AIXIV_GITHUB_COPILOT_TOKEN") or os.environ.get(
         "AIXIV_GITUB_COPILOT_TOKEN"
@@ -73,6 +105,7 @@ def post_reply(review_id: int, md_path: pathlib.Path) -> None:
     if not body:
         print(f"error: reply file {md_path} is empty", file=sys.stderr)
         sys.exit(1)
+    validate_reply_formatting(body, md_path)
     tmp_dir = REPO / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=tmp_dir, suffix=".json", delete=False, encoding="utf-8") as f:
