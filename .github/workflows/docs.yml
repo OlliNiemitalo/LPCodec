@@ -1,0 +1,112 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Multi-Language API Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python build and doc dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin numpy zarr numcodecs pdoc markdown
+
+      - name: Build lpcodec Python extension
+        run: |
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path crates/lpcodec-py/Cargo.toml
+
+      - name: Build unified GitHub Pages documentation site (Rust, Python, C/Embedded, WASM, CLI & Spec)
+        run: |
+          .venv/bin/python scripts/build_pages_docs.py --out _site --python "$PWD/.venv/bin/python"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  check-pages:
+    name: Check GitHub Pages Enablement
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.pages_check.outputs.ready }}
+    steps:
+      - name: Check or enable GitHub Pages (Actions workflow source)
+        id: pages_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          status=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${REPO}/pages")
+          if [ "$status" = "200" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          create_status=$(curl -s -o /tmp/pages_create.json -w "%{http_code}" \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${REPO}/pages" \
+            -d '{"build_type":"workflow"}')
+          if [ "$create_status" = "201" ] || [ "$create_status" = "409" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Action Required Once: Enable GitHub Pages"
+              echo ""
+              echo "The API documentation site artifact was built and verified, but GitHub Pages is not yet enabled on this repository."
+              echo ""
+              echo "1. Open **https://github.com/${REPO}/settings/pages**"
+              echo "2. Under **Build and deployment → Source**, select **GitHub Actions**."
+              echo "3. Re-run this workflow (or push to \`main\`) to publish to GitHub Pages."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [build, check-pages]
+    if: needs.check-pages.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -83,7 +83,7 @@ jobs:
       - name: Install Python build and test dependencies
         run: |
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin numpy zarr numcodecs ml-dtypes pytest
+          .venv/bin/pip install --upgrade pip maturin numpy zarr numcodecs ml-dtypes pytest pdoc markdown
 
       - name: Run Clippy on Python bindings
         run: cargo clippy --manifest-path crates/lpcodec-py/Cargo.toml --no-deps -- -D warnings
@@ -95,6 +95,9 @@ jobs:
 
       - name: Run Python, Zarr v3, numcodecs, and Rust zarrs interop tests
         run: .venv/bin/pytest -v crates/lpcodec-py/tests
+
+      - name: Verify multi-language API docs build and internal links
+        run: .venv/bin/python scripts/build_pages_docs.py --out /tmp/lpcodec-pages-site --python "$PWD/.venv/bin/python"
 
       - name: Build lpcodec-wasm and run zarrita + Python Zarr v3 interop tests
         run: |

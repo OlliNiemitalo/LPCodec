@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""Build the unified multi-language LPCodec API documentation site for GitHub Pages.
+
+Generates:
+  - /index.html          Landing portal across all language bindings & specifications
+  - /rust/               rustdoc API reference (lpcodec, lpcodec_zarrs, lpcodec_micro, lpcodec_wasm)
+  - /python/             pdoc API reference (lpcodec, lpcodec.zarr3, lpcodec.numcodecs, lpcodec._types)
+  - /c/index.html        C99 / C++11 FFI (lpcodec.h) & Embedded MCU C99 (lpcodec_micro.h) API reference
+  - /wasm/index.html     WebAssembly & zarrita.js TypeScript/JS API reference
+  - /cli/index.html      Command-line interface (lpcodec) reference
+  - /spec/index.html     Frozen LPCodec1 wire format specification
+  - /verification/       Verus deductive formal verification & TCB reference
+  - /paper/main.pdf      Technical paper PDF
+  - /.nojekyll           Disables Jekyll processing on GitHub Pages
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+import markdown
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+RUST_CRATES = [
+    ("lpcodec", "lpcodec", "Formally verified core ND lossless & error-bounded codec, sub-chunk directory, partial box decode, and zero-drift dither-preserving re-encode."),
+    ("lpcodec-zarrs", "lpcodec_zarrs", "Zarr v3 array-to-bytes codec plugin for Rust zarrs (sync & async partial sub-chunk decoding, complex64/128 adapter)."),
+    ("lpcodec-micro", "lpcodec_micro", "#![no_std], zero-FPU Rust encoder & zero-transcode multi-packet Zarr v3 chunk muxer for RV32IMAC / ESP32-C6 MCUs."),
+    ("lpcodec-wasm", "lpcodec_wasm", "Zero-dependency wasm32-unknown-unknown exports powering browser & Node.js LPCodec1 encode, decode, and HTTP Range box reads."),
+]
+
+
+@dataclass
+class ApiItem:
+    module: str
+    kind: str
+    name: str
+    anchor: str
+    doc: str
+    signature: str
+
+
+SHARED_CSS = """
+:root {
+  --bg: #ffffff;
+  --bg-alt: #f6f8fa;
+  --bg-card: #ffffff;
+  --fg: #1f2328;
+  --fg-muted: #59636e;
+  --border: #d1d9e0;
+  --accent: #0969da;
+  --accent-soft: #ddf4ff;
+  --code-bg: #f6f8fa;
+  --badge-ok-bg: #dafbe1;
+  --badge-ok-fg: #1a7f37;
+  --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --bg-alt: #161b22;
+    --bg-card: #161b22;
+    --fg: #e6edf3;
+    --fg-muted: #8b949e;
+    --border: #30363d;
+    --accent: #58a6ff;
+    --accent-soft: rgba(56, 139, 253, 0.15);
+    --code-bg: #161b22;
+    --badge-ok-bg: rgba(46, 160, 67, 0.18);
+    --badge-ok-fg: #3fb950;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.6;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+}
+code {
+  background: var(--code-bg);
+  padding: 0.15em 0.38em;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.9rem 1.1rem;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+pre code {
+  background: none;
+  padding: 0;
+  border: none;
+  font-size: 0.88rem;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  padding: 0.65rem 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--fg);
+}
+.topbar-brand:hover { text-decoration: none; }
+.badge {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.badge-ok {
+  background: var(--badge-ok-bg);
+  color: var(--badge-ok-fg);
+}
+.topnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  font-size: 0.9rem;
+}
+.topnav a {
+  color: var(--fg-muted);
+  font-weight: 500;
+  padding: 0.2rem 0.45rem;
+  border-radius: 6px;
+}
+.topnav a.active, .topnav a:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 2rem 1.5rem 3.5rem;
+}
+.hero {
+  padding: 1.25rem 0 1.75rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2rem;
+}
+.hero h1 {
+  margin: 0 0 0.6rem;
+  font-size: 2.1rem;
+  letter-spacing: -0.02em;
+}
+.hero p {
+  margin: 0.4rem 0 1rem;
+  color: var(--fg-muted);
+  font-size: 1.06rem;
+  max-width: 880px;
+}
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1.15rem;
+  margin-bottom: 2.2rem;
+}
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.2rem 1.3rem;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.card h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1.18rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.card p {
+  margin: 0 0 0.85rem;
+  color: var(--fg-muted);
+  font-size: 0.93rem;
+}
+.symbol-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+}
+.symbol-links a {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.15rem 0.45rem;
+}
+.doc-layout {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 235px minmax(0, 1fr);
+  gap: 1.6rem;
+  padding: 1.5rem;
+}
+.doc-layout > main {
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .doc-layout { grid-template-columns: 1fr; }
+  .sidebar { position: static !important; max-height: none !important; }
+}
+.sidebar {
+  position: sticky;
+  top: 4.1rem;
+  align-self: start;
+  max-height: calc(100vh - 5.2rem);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem;
+  background: var(--bg-alt);
+}
+.sidebar input[type="search"] {
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.88rem;
+  margin-bottom: 0.75rem;
+}
+.sidebar h3 {
+  margin: 0.7rem 0 0.3rem;
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--fg-muted);
+}
+.sidebar ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.sidebar li {
+  margin: 0.14rem 0;
+}
+.sidebar a {
+  display: block;
+  font-size: 0.84rem;
+  padding: 0.18rem 0.4rem;
+  border-radius: 4px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar a code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.83rem;
+}
+.sidebar a:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+}
+.api-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem 1.2rem;
+  margin-bottom: 1rem;
+  background: var(--bg-card);
+  scroll-margin-top: 4.8rem;
+}
+.api-item-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+  margin-bottom: 0.45rem;
+}
+.api-kind {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.12rem 0.45rem;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.api-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+.api-module {
+  font-size: 0.8rem;
+  color: var(--fg-muted);
+  margin-left: auto;
+}
+.api-doc {
+  margin: 0.45rem 0 0.7rem;
+  color: var(--fg);
+  font-size: 0.94rem;
+  white-space: pre-line;
+}
+.md-content h1, .md-content h2, .md-content h3 {
+  scroll-margin-top: 4.8rem;
+}
+.md-content table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0 1.4rem;
+  font-size: 0.9rem;
+}
+.md-content th, .md-content td {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+}
+.md-content th { background: var(--bg-alt); }
+footer {
+  border-top: 1px solid var(--border);
+  padding: 1.4rem 1.5rem;
+  text-align: center;
+  color: var(--fg-muted);
+  font-size: 0.86rem;
+}
+"""
+
+FILTER_JS = """
+<script>
+(function() {
+  const input = document.getElementById('api-filter');
+  if (!input) return;
+  const items = Array.from(document.querySelectorAll('.api-item'));
+  const navLinks = Array.from(document.querySelectorAll('.sidebar li[data-symbol]'));
+  input.addEventListener('input', function() {
+    const q = input.value.trim().toLowerCase();
+    items.forEach(function(el) {
+      const hay = (el.getAttribute('data-search') || '').toLowerCase();
+      el.style.display = (!q || hay.includes(q)) ? '' : 'none';
+    });
+    navLinks.forEach(function(li) {
+      const hay = (li.getAttribute('data-symbol') || '').toLowerCase();
+      li.style.display = (!q || hay.includes(q)) ? '' : 'none';
+    });
+  });
+})();
+</script>
+"""
+
+
+def read_workspace_version() -> str:
+    cargo_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    return str(cargo_toml["workspace"]["package"]["version"])
+
+
+def render_topbar(root_rel: str, version: str, active: str) -> str:
+    r = root_rel.rstrip("/")
+    prefix = f"{r}/" if r else ""
+    links = [
+        ("overview", "Overview", f"{prefix}index.html"),
+        ("rust", "Rust", f"{prefix}rust/index.html"),
+        ("python", "Python", f"{prefix}python/lpcodec.html"),
+        ("c", "C / Embedded", f"{prefix}c/index.html"),
+        ("wasm", "WASM / JS", f"{prefix}wasm/index.html"),
+        ("cli", "CLI", f"{prefix}cli/index.html"),
+        ("spec", "LPCodec1 Spec", f"{prefix}spec/index.html"),
+        ("verification", "Verification", f"{prefix}verification/index.html"),
+        ("paper", "Paper (PDF)", f"{prefix}paper/main.pdf"),
+        ("github", "GitHub ↗", "https://github.com/OlliNiemitalo/LPCodec"),
+    ]
+    nav_html = "".join(
+        f'<a href="{href}" class="{"active" if key == active else ""}">{label}</a>'
+        for key, label, href in links
+    )
+    return f"""<header class="topbar">
+  <a class="topbar-brand" href="{prefix}index.html">
+    <span>LPCodec Docs</span>
+    <span class="badge">v{html.escape(version)}</span>
+    <span class="badge badge-ok">LPCodec1 · Verus Verified</span>
+  </a>
+  <nav class="topnav">{nav_html}</nav>
+</header>"""
+
+
+def page_shell(title: str, root_rel: str, version: str, active: str, body: str, extra_js: str = "") -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title)} — LPCodec v{html.escape(version)}</title>
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  {render_topbar(root_rel, version, active)}
+  {body}
+  <footer>
+    LPCodec v{html.escape(version)} · Wire format <code>LPCodec1</code> ·
+    <a href="https://github.com/OlliNiemitalo/LPCodec">OlliNiemitalo/LPCodec</a> ·
+    Licensed under MIT OR Apache-2.0 (<code>lpcodec_micro.h</code> CC0-1.0)
+  </footer>
+  {extra_js}
+</body>
+</html>
+"""
+
+
+def clean_doc_comment(raw: str) -> str:
+    lines = []
+    for line in raw.strip().splitlines():
+        s = line.strip()
+        s = re.sub(r"^/\*\*+\s?", "", s)
+        s = re.sub(r"\*+/$", "", s)
+        s = re.sub(r"^\*\s?", "", s)
+        lines.append(s)
+    return "\n".join(lines).strip()
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9-]+", "-", text).strip("-").lower()
+
+
+def parse_c_header(header_path: Path, module_label: str) -> list[ApiItem]:
+    src = header_path.read_text(encoding="utf-8")
+    items: list[ApiItem] = []
+    pattern = re.compile(r"(/\*\*(?:(?!\*/).)*\*/)\s*", re.DOTALL)
+    pos = 0
+    while True:
+        m = pattern.search(src, pos)
+        if not m:
+            break
+        doc = clean_doc_comment(m.group(1))
+        rest = src[m.end():]
+        pos = m.end()
+        if not rest.strip():
+            break
+
+        if rest.startswith("#define "):
+            line_end = rest.find("\n")
+            stmt = rest[:line_end if line_end != -1 else len(rest)].strip()
+            parts = stmt.split()
+            name = parts[1].split("(")[0]
+            items.append(ApiItem(module_label, "macro", name, slugify(f"{module_label}-{name}"), doc, stmt))
+            continue
+
+        if rest.startswith("typedef enum") or rest.startswith("typedef struct"):
+            brace_open = rest.find("{")
+            semi = rest.find(";")
+            if brace_open != -1 and (semi == -1 or brace_open < semi):
+                depth = 0
+                end_idx = brace_open
+                for idx in range(brace_open, len(rest)):
+                    if rest[idx] == "{":
+                        depth += 1
+                    elif rest[idx] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            semi_after = rest.find(";", idx)
+                            end_idx = semi_after + 1 if semi_after != -1 else idx + 1
+                            break
+                decl = rest[:end_idx].strip()
+                pos = m.end() + end_idx
+            else:
+                decl = rest[:semi + 1].strip()
+                pos = m.end() + semi + 1
+            m_name = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$", decl)
+            name = m_name.group(1) if m_name else "typedef"
+            kind = "enum" if rest.startswith("typedef enum") else "struct"
+            items.append(ApiItem(module_label, kind, name, slugify(f"{module_label}-{name}"), doc, decl))
+            continue
+
+        if rest.startswith("LPCODEC_API ") or rest.startswith("static inline "):
+            semi = rest.find(";")
+            brace = rest.find("{")
+            if brace != -1 and (semi == -1 or brace < semi):
+                decl = rest[:brace].strip() + ";"
+            elif semi != -1:
+                decl = rest[:semi + 1].strip()
+            else:
+                continue
+            m_fn = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", decl)
+            name = m_fn.group(1) if m_fn else "function"
+            items.append(ApiItem(module_label, "function", name, slugify(f"{module_label}-{name}"), doc, decl))
+    return items
+
+
+def parse_dts_file(dts_path: Path, module_label: str) -> list[ApiItem]:
+    src = dts_path.read_text(encoding="utf-8")
+    items: list[ApiItem] = []
+    pattern = re.compile(r"(/\*\*(?:(?!\*/).)*\*/)\s*", re.DOTALL)
+    pos = 0
+    while True:
+        m = pattern.search(src, pos)
+        if not m:
+            break
+        doc = clean_doc_comment(m.group(1))
+        rest = src[m.end():]
+        pos = m.end()
+        if not rest.startswith("export "):
+            continue
+
+        brace = rest.find("{")
+        semi = rest.find(";")
+        # Type aliases may contain inline `{ mode: ... }` unions; interfaces/classes open a top-level `{` before `;`.
+        if rest.startswith("export interface ") or rest.startswith("export declare class "):
+            depth = 0
+            end_idx = brace
+            for idx in range(brace, len(rest)):
+                if rest[idx] == "{":
+                    depth += 1
+                elif rest[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx + 1
+                        break
+            decl = rest[:end_idx].strip()
+            pos = m.end() + end_idx
+        elif rest.startswith("export type "):
+            # Read until the semicolon that terminates the type alias at brace depth 0.
+            depth = 0
+            end_idx = len(rest)
+            for idx, ch in enumerate(rest):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+                elif ch == ";" and depth == 0:
+                    end_idx = idx + 1
+                    break
+            decl = rest[:end_idx].strip()
+            pos = m.end() + end_idx
+        else:
+            depth = 0
+            end_idx = len(rest)
+            for idx, ch in enumerate(rest):
+                if ch in "{(":
+                    depth += 1
+                elif ch in "})":
+                    depth = max(0, depth - 1)
+                elif ch == ";" and depth == 0:
+                    end_idx = idx + 1
+                    break
+            decl = rest[:end_idx].strip()
+            pos = m.end() + end_idx
+
+        m_head = re.match(
+            r"export\s+(?:declare\s+)?(type|interface|const|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            decl,
+        )
+        if not m_head:
+            continue
+        kind, name = m_head.group(1), m_head.group(2)
+        items.append(ApiItem(module_label, kind, name, slugify(f"{module_label}-{name}"), doc, decl))
+    return items
+
+
+def rewrite_repo_links(html_body: str, md_path: Path) -> str:
+    internal_map = {
+        (REPO_ROOT / "docs" / "lpcodec1_spec.md").resolve(): "../spec/index.html",
+        (REPO_ROOT / "docs" / "verification.md").resolve(): "../verification/index.html",
+        (REPO_ROOT / "crates" / "lpcodec-cli" / "README.md").resolve(): "../cli/index.html",
+        (REPO_ROOT / "crates" / "lpcodec-capi" / "README.md").resolve(): "../c/index.html",
+        (REPO_ROOT / "crates" / "lpcodec-micro" / "README.md").resolve(): "../c/index.html",
+        (REPO_ROOT / "crates" / "lpcodec-wasm" / "README.md").resolve(): "../wasm/index.html",
+    }
+
+    def repl(match: re.Match[str]) -> str:
+        href = match.group(1)
+        if href.startswith(("http://", "https://", "mailto:", "#", "javascript:")):
+            return match.group(0)
+        path_part, sep, frag = href.partition("#")
+        if not path_part:
+            return match.group(0)
+        candidate = (md_path.parent / path_part).resolve()
+        frag_suffix = f"#{frag}" if sep else ""
+        if candidate in internal_map:
+            return f'href="{internal_map[candidate]}{frag_suffix}"'
+        try:
+            rel = candidate.relative_to(REPO_ROOT.resolve()).as_posix()
+        except ValueError:
+            return match.group(0)
+        if candidate.is_dir():
+            return f'href="https://github.com/OlliNiemitalo/LPCodec/tree/main/{rel}{frag_suffix}"'
+        if candidate.exists():
+            return f'href="https://github.com/OlliNiemitalo/LPCodec/blob/main/{rel}{frag_suffix}"'
+        return match.group(0)
+
+    return re.sub(r'href="([^"]+)"', repl, html_body)
+
+
+def render_markdown(md_text: str, md_path: Path | None = None) -> tuple[str, str]:
+    md = markdown.Markdown(extensions=["tables", "fenced_code", "toc"])
+    html_body = md.convert(md_text)
+    if md_path is not None:
+        html_body = rewrite_repo_links(html_body, md_path)
+    toc_html = getattr(md, "toc", "")
+    return html_body, toc_html
+
+
+def render_api_reference_page(
+    *,
+    title: str,
+    subtitle: str,
+    version: str,
+    active: str,
+    groups: list[tuple[str, str, list[ApiItem]]],
+    guide_markdowns: list[tuple[str, Path]],
+) -> str:
+    sidebar_parts = ['<input id="api-filter" type="search" placeholder="Filter symbols..." aria-label="Filter symbols">']
+    main_parts = [
+        f'<div class="hero" style="margin-bottom:1.5rem;padding-top:0.25rem;">'
+        f"<h1>{html.escape(title)}</h1>"
+        f"<p>{subtitle}</p>"
+        f"</div>"
+    ]
+
+    for group_id, group_title, group_items in groups:
+        sidebar_parts.append(f"<h3>{html.escape(group_title)}</h3><ul>")
+        main_parts.append(f'<h2 id="{html.escape(group_id)}">{html.escape(group_title)}</h2>')
+        for item in group_items:
+            search_blob = f"{item.name} {item.kind} {item.module} {item.doc}"
+            sidebar_parts.append(
+                f'<li data-symbol="{html.escape(search_blob)}">'
+                f'<a href="#{html.escape(item.anchor)}"><code>{html.escape(item.name)}</code></a></li>'
+            )
+            main_parts.append(
+                f'<section class="api-item" id="{html.escape(item.anchor)}" data-search="{html.escape(search_blob)}">'
+                f'  <div class="api-item-header">'
+                f'    <span class="api-kind">{html.escape(item.kind)}</span>'
+                f'    <a class="api-name" href="#{html.escape(item.anchor)}">{html.escape(item.name)}</a>'
+                f'    <span class="api-module">{html.escape(item.module)}</span>'
+                f"  </div>"
+                f'  <div class="api-doc">{html.escape(item.doc)}</div>'
+                f"  <pre><code>{html.escape(item.signature)}</code></pre>"
+                f"</section>"
+            )
+        sidebar_parts.append("</ul>")
+
+    if guide_markdowns:
+        sidebar_parts.append("<h3>Usage Guides</h3><ul>")
+        for guide_title, md_path in guide_markdowns:
+            gid = f"guide-{slugify(guide_title)}"
+            sidebar_parts.append(f'<li><a href="#{gid}">{html.escape(guide_title)}</a></li>')
+            md_html, _ = render_markdown(md_path.read_text(encoding="utf-8"), md_path)
+            main_parts.append(
+                f'<hr style="border:none;border-top:1px solid var(--border);margin:2.2rem 0;">'
+                f'<section id="{gid}" class="md-content">{md_html}</section>'
+            )
+        sidebar_parts.append("</ul>")
+
+    body = (
+        f'<div class="doc-layout">'
+        f'  <aside class="sidebar">{"".join(sidebar_parts)}</aside>'
+        f'  <main>{"".join(main_parts)}</main>'
+        f"</div>"
+    )
+    return page_shell(title, "..", version, active, body, extra_js=FILTER_JS)
+
+
+def render_markdown_doc_page(title: str, md_path: Path, version: str, active: str) -> str:
+    md_html, toc_html = render_markdown(md_path.read_text(encoding="utf-8"), md_path)
+    body = (
+        f'<div class="doc-layout">'
+        f'  <aside class="sidebar"><h3>Contents</h3>{toc_html}</aside>'
+        f'  <main class="md-content">{md_html}</main>'
+        f"</div>"
+    )
+    return page_shell(title, "..", version, active, body)
+
+
+def build_rust_docs(out_dir: Path, version: str, skip_cargo_doc: bool) -> None:
+    if not skip_cargo_doc:
+        env = os.environ.copy()
+        env["RUSTDOCFLAGS"] = "-D warnings"
+        cmd = ["cargo", "doc", "--no-deps"]
+        for pkg, _, _ in RUST_CRATES:
+            cmd.extend(["-p", pkg])
+        print("[docs] Running:", " ".join(cmd))
+        subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
+
+    rust_src = REPO_ROOT / "target" / "doc"
+    rust_dst = out_dir / "rust"
+    if rust_dst.exists():
+        shutil.rmtree(rust_dst)
+    shutil.copytree(rust_src, rust_dst)
+
+    cards_html = []
+    for pkg, mod_dir, desc in RUST_CRATES:
+        cards_html.append(
+            f'<div class="card">'
+            f"  <div>"
+            f'    <h2><a href="./{mod_dir}/index.html"><code>{html.escape(pkg)}</code></a>'
+            f'    <span class="badge">rustdoc</span></h2>'
+            f"    <p>{html.escape(desc)}</p>"
+            f"  </div>"
+            f'  <div><a href="./{mod_dir}/index.html">Open {html.escape(mod_dir)} rustdoc →</a></div>'
+            f"</div>"
+        )
+    body = f"""<div class="container">
+  <div class="hero">
+    <h1>Rust Crates API Reference</h1>
+    <p>Generated with <code>cargo doc --no-deps</code> from workspace version <code>v{html.escape(version)}</code>.
+        Note that <code>lpcodec-capi</code> exposes a C99/C++11 ABI documented under <a href="../c/index.html">C / Embedded API</a>.</p>
+  </div>
+  <div class="grid">{''.join(cards_html)}</div>
+</div>"""
+    (rust_dst / "index.html").write_text(
+        page_shell("Rust API Reference", "..", version, "rust", body),
+        encoding="utf-8",
+    )
+
+
+def build_python_docs(out_dir: Path, version: str, python_exe: str) -> None:
+    py_dst = out_dir / "python"
+    if py_dst.exists():
+        shutil.rmtree(py_dst)
+    py_dst.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        python_exe,
+        "-m",
+        "pdoc",
+        "--no-show-source",
+        "--footer-text",
+        f"LPCodec v{version} Python API",
+        "-o",
+        str(py_dst),
+        "lpcodec",
+        "lpcodec.zarr3",
+        "lpcodec.numcodecs",
+        "lpcodec._types",
+    ]
+    print("[docs] Running:", " ".join(cmd))
+    subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+
+    # Add a subtle top-left return banner to pdoc's nav sidebar so users can navigate back to the portal.
+    for html_file in py_dst.rglob("*.html"):
+        rel_root = os.path.relpath(out_dir / "index.html", html_file.parent).replace("\\", "/")
+        txt = html_file.read_text(encoding="utf-8")
+        banner = (
+            f'<div style="padding:0.55rem 0.75rem;margin-bottom:0.75rem;border-radius:6px;'
+            f'background:rgba(9,105,218,0.1);font-size:0.85rem;font-weight:600;">'
+            f'<a href="{rel_root}" style="text-decoration:none;">← All LPCodec Docs (v{html.escape(version)})</a>'
+            f"</div>"
+        )
+        if '<nav class="pdoc">' in txt:
+            txt = txt.replace('<nav class="pdoc">', f'<nav class="pdoc">{banner}', 1)
+            html_file.write_text(txt, encoding="utf-8")
+
+
+def build_c_docs(out_dir: Path, version: str) -> None:
+    capi_items = parse_c_header(
+        REPO_ROOT / "crates" / "lpcodec-capi" / "include" / "lpcodec.h",
+        "lpcodec.h",
+    )
+    micro_items = parse_c_header(
+        REPO_ROOT / "crates" / "lpcodec-micro" / "include" / "lpcodec_micro.h",
+        "lpcodec_micro.h",
+    )
+    c_dir = out_dir / "c"
+    c_dir.mkdir(parents=True, exist_ok=True)
+    html_out = render_api_reference_page(
+        title="C99 / C++11 & Embedded MCU C API Reference",
+        subtitle=(
+            "Complete header reference for <code>lpcodec.h</code> (<code>liblpcodec</code> panic-safe FFI backed by "
+            "the Verus-verified Rust core) and <code>lpcodec_micro.h</code> (zero-heap, zero-FPU single-header C99 "
+            "encoder for ESP32-C6 / RV32IMAC microcontrollers)."
+        ),
+        version=version,
+        active="c",
+        groups=[
+            ("lpcodec-h", "liblpcodec C99 / C++11 FFI (include/lpcodec.h)", capi_items),
+            ("lpcodec-micro-h", "Embedded MCU Single-Header Encoder (include/lpcodec_micro.h)", micro_items),
+        ],
+        guide_markdowns=[
+            ("liblpcodec C FFI Guide", REPO_ROOT / "crates" / "lpcodec-capi" / "README.md"),
+            ("LPCodec-Micro Embedded Guide", REPO_ROOT / "crates" / "lpcodec-micro" / "README.md"),
+        ],
+    )
+    (c_dir / "index.html").write_text(html_out, encoding="utf-8")
+
+
+def build_wasm_docs(out_dir: Path, version: str) -> None:
+    core_items = parse_dts_file(
+        REPO_ROOT / "crates" / "lpcodec-wasm" / "js" / "index.d.ts",
+        "lpcodec-wasm",
+    )
+    zarrita_items = parse_dts_file(
+        REPO_ROOT / "crates" / "lpcodec-wasm" / "js" / "zarrita.d.ts",
+        "lpcodec-wasm/zarrita",
+    )
+    wasm_dir = out_dir / "wasm"
+    wasm_dir.mkdir(parents=True, exist_ok=True)
+    html_out = render_api_reference_page(
+        title="WebAssembly & zarrita.js TypeScript / JavaScript API Reference",
+        subtitle=(
+            "Zero-dependency browser and Node.js WebAssembly bindings (<code>lpcodec-wasm</code>) and Zarr v3 "
+            "<code>zarrita.js</code> codec adapter (<code>lpcodec-wasm/zarrita</code>) with HTTP Range sub-chunk "
+            "partial decoding."
+        ),
+        version=version,
+        active="wasm",
+        groups=[
+            ("wasm-core", "Core WebAssembly API (lpcodec-wasm)", core_items),
+            ("wasm-zarrita", "Zarr v3 zarrita.js Adapter & HTTP Range Box Reader (lpcodec-wasm/zarrita)", zarrita_items),
+        ],
+        guide_markdowns=[
+            ("WebAssembly & zarrita Usage Guide", REPO_ROOT / "crates" / "lpcodec-wasm" / "README.md"),
+        ],
+    )
+    (wasm_dir / "index.html").write_text(html_out, encoding="utf-8")
+
+
+def build_portal_index(out_dir: Path, version: str) -> None:
+    body = f"""<div class="container">
+  <section class="hero">
+    <h1>LPCodec API Documentation</h1>
+    <p>Unified multi-language API reference and wire-format documentation for <strong>LPCodec v{html.escape(version)}</strong>
+       (<code>LPCodec1</code>) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
+       scientific computing, browsers, and embedded sensors.</p>
+    <div class="pill-row">
+      <span class="badge badge-ok">2,876 Verus Verified Items · 0 Errors</span>
+      <span class="badge">0D–15D Arrays · Int8–Int64, F16, BF16, F32, F64, Complex64/128</span>
+      <span class="badge">Lossless · Absolute · Relative · Subtractive Dithering</span>
+      <span class="badge">HTTP Range Partial Sub-Chunk Decoding</span>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <div>
+        <h2><a href="./rust/lpcodec/index.html">Rust Core &amp; zarrs</a> <span class="badge">rustdoc</span></h2>
+        <p>Zero-dependency, Verus-verified <code>lpcodec</code> crate, <code>lpcodec-zarrs</code> Zarr v3 plugin, and
+           <code>#![no_std]</code> <code>lpcodec-micro</code> crate.</p>
+        <div class="symbol-links">
+          <a href="./rust/lpcodec/fn.encode_array.html">encode_array</a>
+          <a href="./rust/lpcodec/fn.decode_array.html">decode_array</a>
+          <a href="./rust/lpcodec/fn.reencode_preserving_dither.html">reencode_preserving_dither</a>
+          <a href="./rust/lpcodec/struct.ChunkDirectory.html">ChunkDirectory</a>
+          <a href="./rust/lpcodec/enum.Tolerance.html">Tolerance</a>
+          <a href="./rust/lpcodec_zarrs/struct.LpcodecCodec.html">lpcodec_zarrs::LpcodecCodec</a>
+          <a href="./rust/lpcodec_micro/index.html">lpcodec_micro</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./rust/index.html">Browse all Rust crates →</a></div>
+    </div>
+
+    <div class="card">
+      <div>
+        <h2><a href="./python/lpcodec.html">Python, Zarr v3 &amp; NumCodecs</a> <span class="badge">pdoc</span></h2>
+        <p>Zero-<code>unsafe</code> PyO3 (<code>abi3-py311</code>) bindings for NumPy, Zarr-Python v3
+           (<code>"lpcodec"</code>), <code>numcodecs</code>, partial box reads, and zero-drift re-encoding.</p>
+        <div class="symbol-links">
+          <a href="./python/lpcodec.html#encode">lpcodec.encode</a>
+          <a href="./python/lpcodec.html#decode">lpcodec.decode</a>
+          <a href="./python/lpcodec.html#reencode">lpcodec.reencode</a>
+          <a href="./python/lpcodec.html#Tolerance">Tolerance</a>
+          <a href="./python/lpcodec.html#Dither">Dither</a>
+          <a href="./python/lpcodec/zarr3.html#LpcodecCodec">zarr3.LpcodecCodec</a>
+          <a href="./python/lpcodec/numcodecs.html#LPCodec">numcodecs.LPCodec</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./python/lpcodec.html">Open Python API reference →</a></div>
+    </div>
+
+    <div class="card">
+      <div>
+        <h2><a href="./c/index.html">C99 / C++11 &amp; Embedded MCU</a> <span class="badge">Headers</span></h2>
+        <p>Panic-safe C ABI (<code>liblpcodec</code> + <code>lpcodec.h</code>) and single-header zero-FPU C99 encoder
+           (<code>lpcodec_micro.h</code>) for ESP32-C6 / RV32IMAC microcontrollers.</p>
+        <div class="symbol-links">
+          <a href="./c/index.html#lpcodec-h-lpcodec-encode">lpcodec_encode</a>
+          <a href="./c/index.html#lpcodec-h-lpcodec-decode">lpcodec_decode</a>
+          <a href="./c/index.html#lpcodec-h-lpcodec-box-plan-create">lpcodec_box_plan_create</a>
+          <a href="./c/index.html#lpcodec-micro-h-lpc-micro-encode-subchunk">lpc_micro_encode_subchunk</a>
+          <a href="./c/index.html#lpcodec-micro-h-lpc-micro-encode-chunk">lpc_micro_encode_chunk</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./c/index.html">Open C &amp; Embedded reference →</a></div>
+    </div>
+
+    <div class="card">
+      <div>
+        <h2><a href="./wasm/index.html">WebAssembly &amp; zarrita.js</a> <span class="badge">TS / JS</span></h2>
+        <p>Browser &amp; Node.js WebAssembly bindings and Zarr v3 <code>zarrita.js</code> codec with HTTP
+           <code>Range</code> sub-chunk partial reads.</p>
+        <div class="symbol-links">
+          <a href="./wasm/index.html#lpcodec-wasm-encode">encode</a>
+          <a href="./wasm/index.html#lpcodec-wasm-decode">decode</a>
+          <a href="./wasm/index.html#lpcodec-wasm-readsubchunkbox">readSubchunkBox</a>
+          <a href="./wasm/index.html#lpcodec-wasm-zarrita-lpcodeczarritacodec">LpcodecZarritaCodec</a>
+          <a href="./wasm/index.html#lpcodec-wasm-zarrita-getsubchunkbox">getSubchunkBox</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./wasm/index.html">Open WASM &amp; zarrita reference →</a></div>
+    </div>
+
+    <div class="card">
+      <div>
+        <h2><a href="./cli/index.html">Standalone CLI (<code>lpcodec</code>)</a> <span class="badge">CLI</span></h2>
+        <p>Zero-dependency command-line tool for compressing, decompressing, inspecting chunk headers, and partial
+           ND bounding-box extraction on <code>.npy</code> and raw binary files.</p>
+        <div class="symbol-links">
+          <a href="./cli/index.html">compress</a>
+          <a href="./cli/index.html">decompress</a>
+          <a href="./cli/index.html">inspect</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./cli/index.html">Open CLI reference →</a></div>
+    </div>
+
+    <div class="card">
+      <div>
+        <h2><a href="./spec/index.html">Wire Spec &amp; Verification</a> <span class="badge">LPCodec1</span></h2>
+        <p>Frozen <code>LPCodec1</code> bitstream specification, deductive Verus formal verification architecture,
+           TCB boundary table, and technical paper.</p>
+        <div class="symbol-links">
+          <a href="./spec/index.html">LPCodec1 Bitstream Spec</a>
+          <a href="./verification/index.html">Verus Proofs &amp; TCB</a>
+          <a href="./paper/main.pdf">Technical Paper (PDF)</a>
+        </div>
+      </div>
+      <div style="margin-top:1rem;"><a href="./spec/index.html">Read LPCodec1 specification →</a></div>
+    </div>
+  </section>
+
+  <h2>Quick Installation</h2>
+  <div class="grid">
+    <div>
+      <h3>Rust</h3>
+      <pre><code>cargo add lpcodec lpcodec-zarrs</code></pre>
+    </div>
+    <div>
+      <h3>Python (NumPy, Zarr v3 &amp; NumCodecs)</h3>
+      <pre><code>pip install lpcodec</code></pre>
+    </div>
+    <div>
+      <h3>C / CLI / WebAssembly</h3>
+      <pre><code># Prebuilt CLI, liblpcodec + lpcodec.h, and lpcodec-wasm .tgz:
+# https://github.com/OlliNiemitalo/LPCodec/releases/latest</code></pre>
+    </div>
+  </div>
+</div>"""
+    (out_dir / "index.html").write_text(
+        page_shell("API Documentation", ".", version, "overview", body),
+        encoding="utf-8",
+    )
+
+
+def verify_internal_links(out_dir: Path) -> None:
+    pages = [
+        out_dir / "index.html",
+        out_dir / "rust" / "index.html",
+        out_dir / "c" / "index.html",
+        out_dir / "wasm" / "index.html",
+        out_dir / "cli" / "index.html",
+        out_dir / "spec" / "index.html",
+        out_dir / "verification" / "index.html",
+        out_dir / "python" / "lpcodec.html",
+    ]
+    id_cache: dict[Path, set[str]] = {}
+    broken: list[tuple[str, str, str]] = []
+
+    def get_ids(p: Path) -> set[str]:
+        if p not in id_cache:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            id_cache[p] = set(re.findall(r'\bid="([^"]+)"', txt))
+        return id_cache[p]
+
+    for page in pages:
+        raw = page.read_text(encoding="utf-8")
+        no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", raw, flags=re.DOTALL | re.IGNORECASE)
+        for href in re.findall(r'href="([^"]+)"', no_scripts):
+            if href.startswith(("http://", "https://", "mailto:", "javascript:")):
+                continue
+            path_part, sep, frag = href.partition("#")
+            target = (page.parent / path_part).resolve() if path_part else page
+            if target.is_dir():
+                target = target / "index.html"
+            if not target.exists():
+                broken.append((str(page.relative_to(out_dir)), href, "missing file"))
+                continue
+            if sep and frag and target.suffix == ".html":
+                if frag not in get_ids(target):
+                    broken.append((str(page.relative_to(out_dir)), href, f"missing #{frag}"))
+
+    if broken:
+        details = "\n".join(f"  - {src}: {href} ({why})" for src, href, why in broken[:25])
+        raise RuntimeError(f"Broken internal documentation links ({len(broken)}):\n{details}")
+    print(f"[docs] Verified all internal links and anchors across {len(pages)} top-level pages (0 broken).")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build LPCodec GitHub Pages documentation site.")
+    parser.add_argument("--out", default="_site", help="Output directory for generated static site")
+    parser.add_argument("--python", default=sys.executable, help="Python interpreter with lpcodec, pdoc, and markdown installed")
+    parser.add_argument("--skip-cargo-doc", action="store_true", help="Reuse existing target/doc output")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out).resolve()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
+
+    version = read_workspace_version()
+    print(f"[docs] Building LPCodec v{version} documentation site into {out_dir}")
+
+    build_rust_docs(out_dir, version, args.skip_cargo_doc)
+    build_python_docs(out_dir, version, args.python)
+    build_c_docs(out_dir, version)
+    build_wasm_docs(out_dir, version)
+
+    for slug, title, md_rel, active in [
+        ("cli", "CLI Reference (lpcodec)", "crates/lpcodec-cli/README.md", "cli"),
+        ("spec", "LPCodec1 Wire Format Specification", "docs/lpcodec1_spec.md", "spec"),
+        ("verification", "Verus Formal Verification & TCB", "docs/verification.md", "verification"),
+    ]:
+        sec_dir = out_dir / slug
+        sec_dir.mkdir(parents=True, exist_ok=True)
+        (sec_dir / "index.html").write_text(
+            render_markdown_doc_page(title, REPO_ROOT / md_rel, version, active),
+            encoding="utf-8",
+        )
+
+    paper_pdf = REPO_ROOT / "paper" / "main.pdf"
+    if paper_pdf.exists():
+        paper_dst = out_dir / "paper"
+        paper_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(paper_pdf, paper_dst / "main.pdf")
+
+    build_portal_index(out_dir, version)
+    verify_internal_links(out_dir)
+    print(f"[docs] Successfully built GitHub Pages site at {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

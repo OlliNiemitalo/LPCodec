@@ -23,6 +23,7 @@
 extern "C" {
 #endif
 
+/** Supported 8/16/32-bit integer dtypes matching `LPCodec1` wire `dtype_id`s `0..5`. */
 typedef enum {
     LPC_MICRO_I8  = 0,
     LPC_MICRO_U8  = 1,
@@ -32,12 +33,14 @@ typedef enum {
     LPC_MICRO_U32 = 5
 } lpc_micro_dtype_t;
 
+/** Predictor family for Pass 0 along the `steps` axis (`Delta1`, `Delta2`, or integer `AdaptiveAr2`). */
 typedef enum {
     LPC_MICRO_PRED_DELTA1       = 0,
     LPC_MICRO_PRED_DELTA2       = 1,
     LPC_MICRO_PRED_ADAPTIVE_AR2 = 2
 } lpc_micro_pred_t;
 
+/** Configuration for `lpcodec_micro.h` sub-chunk and chunk encoding. */
 typedef struct {
     lpc_micro_pred_t predictor;
     uint32_t         int_step;      /* 1 = lossless; odd 2*k+1 = |err| <= k */
@@ -359,7 +362,7 @@ static inline void lpc_micro_write_layer(
     }
 }
 
-/*
+/**
  * Encode one sensor sub-chunk (`[steps]` when `channels == 1` or `[steps, channels]`).
  * Returns encoded byte count (`>= 1`, `<= 1 + steps * channels * elem_bytes`), or `< 0` on error.
  */
@@ -495,8 +498,9 @@ static inline int lpc_micro_encode_subchunk(
     return (int)raw_cap;
 }
 
-/*
+/**
  * Encode a standalone single-subchunk LPCodec1 chunk (`b"LPCodec1"` + header + sub-chunk).
+ * Decodable by any standard `LPCodec1` decoder (`lpcodec`, Python, C, or WASM).
  */
 static inline int lpc_micro_encode_chunk(
     const uint8_t *raw_le,

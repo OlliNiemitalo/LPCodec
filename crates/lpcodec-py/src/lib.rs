@@ -24,7 +24,12 @@ pub const LPCODEC_V3_NAME: &str = "lpcodec";
 /// URI alias for `LPCodec1` in Zarr v3 metadata (matches `crates/lpcodec-zarrs`).
 pub const LPCODEC_V3_URI: &str = "https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1";
 
-create_exception!(_lpcodec, TruncatedInputError, PyValueError);
+create_exception!(
+    _lpcodec,
+    TruncatedInputError,
+    PyValueError,
+    "Raised when an LPCodec1 byte slice or HTTP Range prefix ends before the header/directory completes."
+);
 
 fn map_lpcodec_err(err: LpcodecError) -> PyErr {
     match err {
@@ -225,25 +230,35 @@ fn extract_bytes<'a, 'py>(py: Python<'py>, obj: &'a Bound<'py, PyAny>) -> PyResu
     Ok(Cow::Owned(vec))
 }
 
+/// Diagnostic statistics returned by `encode_with_stats()` and `reencode_with_stats()`.
 #[pyclass(name = "EncodeStats", frozen, from_py_object)]
 #[derive(Clone, Debug)]
 struct PyEncodeStats {
+    /// Chosen axis permutation across the ND chunk.
     #[pyo3(get)]
     perm: Vec<usize>,
+    /// Consecutive axis flatten-group sizes in `perm`.
     #[pyo3(get)]
     groups: Vec<usize>,
+    /// Sub-chunk tile shape used to partition the chunk.
     #[pyo3(get)]
     subchunk_shape: Vec<usize>,
+    /// Total number of sub-chunks in the encoded chunk.
     #[pyo3(get)]
     num_subchunks: usize,
+    /// Number of sub-chunks encoded with `SC_MODE_ALL_NODATA`.
     #[pyo3(get)]
     mode_all_nodata: usize,
+    /// Number of sub-chunks encoded with `SC_MODE_CONSTANT`.
     #[pyo3(get)]
     mode_constant: usize,
+    /// Number of sub-chunks encoded with `SC_MODE_RAW` fallback.
     #[pyo3(get)]
     mode_raw: usize,
+    /// Number of sub-chunks encoded with `SC_MODE_LP` linear prediction.
     #[pyo3(get)]
     mode_lp: usize,
+    /// 128-bit chunk-level `Threefry-4x32-12` dither key when subtractive dithering was active, else `None`.
     #[pyo3(get)]
     dither_chunk_key: Option<u128>,
 }
@@ -282,6 +297,7 @@ impl PyEncodeStats {
     }
 }
 
+/// Parsed `LPCodec1` chunk header and byte-aligned sub-chunk directory metadata.
 #[pyclass(name = "ChunkDirectory", frozen)]
 struct PyChunkDirectory {
     inner: ChunkDirectory,
@@ -289,66 +305,79 @@ struct PyChunkDirectory {
 
 #[pymethods]
 impl PyChunkDirectory {
+    /// Canonical NumPy-style scalar dtype string (e.g. `"int16"`, `"float32"`).
     #[getter]
     fn dtype(&self) -> &'static str {
         dtype_to_name(self.inner.dtype())
     }
 
+    /// Scalar element width in bytes (`1`, `2`, `4`, or `8`).
     #[getter]
     fn byte_width(&self) -> usize {
         self.inner.dtype().byte_width()
     }
 
+    /// Logical ND array shape encoded in the chunk header.
     #[getter]
     fn shape(&self) -> Vec<usize> {
         self.inner.shape().to_vec()
     }
 
+    /// Raw sub-chunk shape stored in the chunk header.
     #[getter]
     fn sc_shape(&self) -> Vec<usize> {
         self.inner.sc_shape().to_vec()
     }
 
+    /// Effective sub-chunk shape clamped to `[1 .. shape[d]]` along each axis.
     #[getter]
     fn clamped_sc(&self) -> Vec<usize> {
         self.inner.clamped_sc().to_vec()
     }
 
+    /// Number of sub-chunk tiles along each axis (`ceil(shape[d] / clamped_sc[d])`).
     #[getter]
     fn grid_dims(&self) -> Vec<usize> {
         self.inner.grid_dims().to_vec()
     }
 
+    /// Axis permutation stored in the chunk header.
     #[getter]
     fn perm(&self) -> Vec<usize> {
         self.inner.plan().perm().to_vec()
     }
 
+    /// Flatten-group sizes stored in the chunk header.
     #[getter]
     fn groups(&self) -> Vec<usize> {
         self.inner.plan().groups().to_vec()
     }
 
+    /// Total number of scalar elements in the chunk.
     #[getter]
     fn num_elems(&self) -> usize {
         self.inner.num_elems()
     }
 
+    /// Total number of byte-aligned sub-chunks in the chunk.
     #[getter]
     fn num_subchunks(&self) -> usize {
         self.inner.sc_lens().len()
     }
 
+    /// Byte offset where sub-chunk 0 payload begins.
     #[getter]
     fn data_offset(&self) -> usize {
         self.inner.data_offset()
     }
 
+    /// Compressed byte lengths of each sub-chunk when `num_subchunks > 1` (empty when `num_subchunks <= 1`).
     #[getter]
     fn sc_lens(&self) -> Vec<usize> {
         self.inner.sc_lens().to_vec()
     }
 
+    /// Nodata sentinel kind (`"none"`, `"bits"`, or `"float_nan"`).
     #[getter]
     fn nodata_kind(&self) -> &'static str {
         match self.inner.nodata() {
@@ -358,6 +387,7 @@ impl PyChunkDirectory {
         }
     }
 
+    /// Raw sentinel bit pattern when `nodata_kind == "bits"`, else `None`.
     #[getter]
     fn nodata_bits(&self) -> Option<u64> {
         match self.inner.nodata() {
@@ -366,6 +396,7 @@ impl PyChunkDirectory {
         }
     }
 
+    /// Extract per-subchunk 128-bit `SC_TAG_DITHERED` (`0xA6`) keys (`int` or `None` per sub-chunk) without decoding payloads.
     fn subchunk_dither_keys<'py>(
         &self,
         py: Python<'py>,
@@ -391,6 +422,7 @@ impl PyChunkDirectory {
     }
 }
 
+/// Verified byte-range plan for decoding arbitrary linear `(start_elem, len_elems)` element spans.
 #[pyclass(name = "PartialDecodePlan", frozen)]
 struct PyPartialDecodePlan {
     inner: PartialDecodePlan,
@@ -398,16 +430,19 @@ struct PyPartialDecodePlan {
 
 #[pymethods]
 impl PyPartialDecodePlan {
+    /// Number of requested linear element spans in this plan.
     #[getter]
     fn num_reqs(&self) -> usize {
         self.inner.num_reqs()
     }
 
+    /// Sorted, deduplicated indices of sub-chunks intersected by the requested spans.
     #[getter]
     fn tile_ids(&self) -> Vec<usize> {
         self.inner.tile_ids().to_vec()
     }
 
+    /// Byte `(offset, length_or_none)` ranges in the chunk object for each entry in `tile_ids`.
     #[getter]
     fn tile_byte_ranges(&self) -> Vec<(u64, Option<u64>)> {
         self.inner.tile_byte_ranges().to_vec()
@@ -422,6 +457,7 @@ impl PyPartialDecodePlan {
     }
 }
 
+/// Verified byte-range plan for decoding an ND axis-aligned bounding box `[box_start .. box_start + box_shape)`.
 #[pyclass(name = "BoxPartialDecodePlan", frozen)]
 struct PyBoxPartialDecodePlan {
     inner: BoxPartialDecodePlan,
@@ -429,26 +465,31 @@ struct PyBoxPartialDecodePlan {
 
 #[pymethods]
 impl PyBoxPartialDecodePlan {
+    /// Total scalar elements in the requested ND bounding box.
     #[getter]
     fn num_elems(&self) -> usize {
         self.inner.num_elems()
     }
 
+    /// Starting element coordinates of the requested ND bounding box.
     #[getter]
     fn box_start(&self) -> Vec<usize> {
         self.inner.box_start().to_vec()
     }
 
+    /// Shape of the requested ND bounding box along each axis.
     #[getter]
     fn box_shape(&self) -> Vec<usize> {
         self.inner.box_shape().to_vec()
     }
 
+    /// Sorted, deduplicated indices of sub-chunks intersected by the bounding box.
     #[getter]
     fn tile_ids(&self) -> Vec<usize> {
         self.inner.tile_ids().to_vec()
     }
 
+    /// Byte `(offset, length_or_none)` ranges in the chunk object for each entry in `tile_ids`.
     #[getter]
     fn tile_byte_ranges(&self) -> Vec<(u64, Option<u64>)> {
         self.inner.tile_byte_ranges().to_vec()

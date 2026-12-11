@@ -1,3 +1,4 @@
+/** Supported scalar element types in `LPCodec1`. */
 export type LpcodecDtype =
   | "int8"
   | "uint8"
@@ -12,6 +13,7 @@ export type LpcodecDtype =
   | "float32"
   | "float64";
 
+/** JavaScript TypedArray views returned for decoded scalar elements (`float16`/`bfloat16` return raw `Uint16Array` bit patterns). */
 export type LpcodecTypedArray =
   | Int8Array
   | Uint8Array
@@ -24,6 +26,7 @@ export type LpcodecTypedArray =
   | Float32Array
   | Float64Array;
 
+/** Parsed `LPCodec1` chunk header and sub-chunk directory metadata. */
 export interface ChunkMetadata {
   dtype: LpcodecDtype;
   byteWidth: number;
@@ -37,6 +40,7 @@ export interface ChunkMetadata {
   nodataBits: bigint | null;
 }
 
+/** Decoded ND chunk or partial box slice returned by `decode` and `readSubchunkBox`. */
 export interface DecodedChunk {
   dtype: LpcodecDtype;
   shape: number[];
@@ -47,6 +51,7 @@ export interface DecodedChunk {
   tilesFetched?: number;
 }
 
+/** Pointwise error tolerance policy (`lossless`, `absolute`, `relative_*`, CF/scale-offset, or `noise_sigma`). */
 export type ToleranceSpec =
   | { mode: "lossless" }
   | { mode: "lossless_unsigned_zero" }
@@ -58,6 +63,7 @@ export type ToleranceSpec =
   | { mode: "scale_offset_error"; phys_max_error?: number; physMaxError?: number; scale: number }
   | { mode: "noise_sigma"; noise_sigma?: number; noiseSigma?: number; step_over_sigma?: number; stepOverSigma?: number; factor?: number };
 
+/** Pseudorandom `Threefry-4x32-12` subtractive dithering policy (`"none"`, `"auto"`, or deterministic `"seeded"`). */
 export type DitherSpec =
   | "none"
   | "auto"
@@ -68,6 +74,7 @@ export type DitherSpec =
   | { mode: "none" | "auto" | "auto_with_relative" }
   | { mode: "seeded" | "seeded_with_relative"; key: Uint32Array | number[] | bigint };
 
+/** Options controlling `LPCodec1` chunk compression (`effort`, `tolerance`, `nodata`, sub-chunking, and `dither`). */
 export interface EncodeOptions {
   effort?: "fast" | "default" | "best";
   tolerance?: ToleranceSpec;
@@ -84,50 +91,65 @@ export interface EncodeOptions {
   exactSpecialBits?: bigint | number | null;
 }
 
+/** Canonical Zarr v3 codec identifier (`"lpcodec"`). */
 export declare const LPCODEC_V3_NAME: "lpcodec";
+/** Canonical Zarr v3 extension URI (`"https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1"`). */
 export declare const LPCODEC_V3_URI: "https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1";
+/** 8-byte wire magic prefix (`"LPCodec1"`). */
 export declare const MAGIC: "LPCodec1";
+/** Default anti-zip-bomb element cap (`268_435_456` elements). */
 export declare const DEFAULT_MAX_ELEMENTS: number;
 
+/** Thrown by `inspectChunkPrefix*` when a byte prefix is shorter than the chunk header + sub-chunk directory. */
 export declare class TruncatedInputError extends Error {}
 
+/** Initialize and cache the WebAssembly module (called automatically by async functions). */
 export declare function initLpcodec(
   wasmInput?: Response | BufferSource | WebAssembly.Module | URL | string
 ): Promise<void>;
 
+/** Compute row-major (C-contiguous) element strides for `shape`. */
 export declare function getCStrides(shape: readonly number[]): number[];
+/** Convert little-endian bytes into the native JavaScript TypedArray corresponding to `dtype`. */
 export declare function leBytesToTypedArray(leBytes: Uint8Array, dtype: LpcodecDtype): LpcodecTypedArray;
 
+/** Asynchronously decode a full `LPCodec1` chunk (initializes WASM automatically if needed). */
 export declare function decode(
   encoded: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): Promise<DecodedChunk>;
 
+/** Synchronously decode a full `LPCodec1` chunk (requires prior `await initLpcodec()`). */
 export declare function decodeSync(
   encoded: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): DecodedChunk;
 
+/** Inspect chunk metadata and sub-chunk directory from a complete `LPCodec1` chunk without decoding payload bytes. */
 export declare function inspectChunk(
   encoded: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): Promise<ChunkMetadata>;
 
+/** Synchronously inspect chunk metadata from a complete `LPCodec1` chunk. */
 export declare function inspectChunkSync(
   encoded: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): ChunkMetadata;
 
+/** Inspect chunk header and sub-chunk directory from an HTTP Range prefix (throws `TruncatedInputError` if prefix is too short). */
 export declare function inspectChunkPrefix(
   prefix: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): Promise<ChunkMetadata>;
 
+/** Synchronously inspect chunk header and sub-chunk directory from a byte prefix. */
 export declare function inspectChunkPrefixSync(
   prefix: ArrayBufferView | ArrayBuffer,
   options?: { maxElements?: number }
 ): ChunkMetadata;
 
+/** Read and decode only the sub-chunks intersecting `[boxStart .. boxStart + boxShape)` via byte-range callback `getRange`. */
 export declare function readSubchunkBox(
   getRange: (offset: number, length?: number) => Promise<Uint8Array | undefined> | Uint8Array | undefined,
   boxStart: readonly number[],
@@ -135,6 +157,7 @@ export declare function readSubchunkBox(
   options?: { maxElements?: number; initialPrefixBytes?: number; maxPrefixBytes?: number }
 ): Promise<DecodedChunk | undefined>;
 
+/** Asynchronously encode a C-contiguous TypedArray or little-endian buffer into an `LPCodec1` chunk. */
 export declare function encode(
   data: ArrayBufferView | ArrayBuffer,
   dtype: LpcodecDtype,
@@ -142,6 +165,7 @@ export declare function encode(
   options?: EncodeOptions
 ): Promise<Uint8Array>;
 
+/** Synchronously encode a C-contiguous TypedArray or little-endian buffer into an `LPCodec1` chunk. */
 export declare function encodeSync(
   data: ArrayBufferView | ArrayBuffer,
   dtype: LpcodecDtype,
@@ -149,6 +173,7 @@ export declare function encodeSync(
   options?: EncodeOptions
 ): Uint8Array;
 
+/** Deterministically derive a 128-bit `Uint32Array(4)` chunk dither key from a dataset seed and ND chunk coordinates. */
 export declare function deriveChunkKey(
   datasetSeed: bigint | number | Uint32Array | readonly number[],
   chunkCoords: readonly (number | bigint)[]

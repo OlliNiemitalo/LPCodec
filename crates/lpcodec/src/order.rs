@@ -3534,7 +3534,7 @@ impl DimPlan {
         plans
     }
 
-    /// Human-readable label, e.g. "(0,1,2,3)" or "([0*1],2,3)".
+    /// Human-readable label, e.g. `"(0,1,2,3)"` or `"([0*1],2,3)"`.
     pub fn label(&self) -> (res: String) {
         let mut s = String::new();
         s.push('(');
