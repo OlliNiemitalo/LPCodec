@@ -11,7 +11,7 @@ To evaluate **`LPCodec1`** without development-corpus overfitting, all 16 benchm
 - **FLAC (Xiph.org CC-BY 48 kHz 16-bit PCM):** 60 seconds (`t = 120s..180s`) of Xiph.org's Elephants Dream 48 kHz 16-bit audio as both stereo 2D (`2,880,000 × 2` `int16`) and left-channel mono 1D (`2,880,000` `int16`).
 - **Categorical 2D Land Cover (ESA WorldCover 2021 v200):** A `4096 × 4096` `uint8` (`16.78 MB`) 10 m land-cover classification crop (`N60E024`, southern Finland) containing 9 unordered nominal class IDs (`10` tree cover `63.6%`, `40` cropland `24.9%`, `30` grassland `5.5%`, `50` built-up `3.7%`, `80` water `1.4%`, `90` wetland `0.5%`, plus shrub/bare/moss).
 
-Frozen `LPCodec1` (`b"LPCodec1"`, Verus-verified `2,843 verified, 0 errors`; see [docs/verification.md](../verification.md)) was evaluated **as-is with zero code or heuristic changes**. Every codec run verified **100% bit-exact lossless round-trip reconstruction** before recording size and timing (median of 3 uncontended runs; single run when `encode + decode > 1.5s`; across 5 independent full-suite repetitions, `LPCodec1 Default` runs at `41.6 ± 0.3 / 172.2 ± 1.4 MB/s` 1T and `282.8 ± 5.6 / 943.1 ± 55.8 MB/s` MT).
+Frozen `LPCodec1` (`b"LPCodec1"`, Verus-verified `2,876 verified, 0 errors`; see [docs/verification.md](../verification.md)) was evaluated **as-is with zero code or heuristic changes**. Every codec run verified **100% bit-exact lossless round-trip reconstruction** before recording size and timing (median of 3 uncontended runs; single run when `encode + decode > 1.5s`; across 5 independent full-suite repetitions, `LPCodec1 Default` runs at `41.6 ± 0.3 / 172.2 ± 1.4 MB/s` 1T and `282.8 ± 5.6 / 943.1 ± 55.8 MB/s` MT).
 
 ### Host, Toolchain & Baseline Versions
 

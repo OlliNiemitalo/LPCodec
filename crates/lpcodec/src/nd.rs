@@ -130,6 +130,7 @@ impl EncodeConfig {
         ensures
             res.nodata == NodataValue::None,
             res.subchunk_shape.is_none(),
+            res.subchunk_target_elems == 16384,
             res.tolerance == Tolerance::Lossless,
             res.order_strategy == (match effort {
                 Effort::Fast => OrderStrategy::GreedyCorr,
@@ -6270,6 +6271,19 @@ fn clone_encode_config_with(
         res.nodata == nodata,
         res.tolerance == config.tolerance,
         res.dither == dither,
+        res.subchunk_shape == subchunk_shape,
+        res.subchunk_target_elems == config.subchunk_target_elems,
+        match (config.order_strategy, res.order_strategy) {
+            (OrderStrategy::Fixed(p1), OrderStrategy::Fixed(p2)) => {
+                p2.perm_spec() == p1.perm_spec()
+                && p2.groups_spec() == p1.groups_spec()
+                && forall|n: nat| #[trigger] p1.wf(n) ==> p2.wf(n)
+            }
+            (OrderStrategy::GreedyCorr, OrderStrategy::GreedyCorr) => true,
+            (OrderStrategy::GreedyForward, OrderStrategy::GreedyForward) => true,
+            (OrderStrategy::Exhaustive, OrderStrategy::Exhaustive) => true,
+            _ => false,
+        },
 {
     let order_strategy = match &config.order_strategy {
         OrderStrategy::Fixed(p) => OrderStrategy::Fixed(p.clone_verified()),
@@ -6513,36 +6527,90 @@ pub fn encode_array_with_subchunk_dither(
     }
 }
 
+/// Open specification predicate characterizing inputs on which [`reencode_preserving_dither`]
+/// is deductively guaranteed to succeed (`res.is_ok()`).
+pub open spec fn valid_reencode_input(
+    encoded: Seq<u8>,
+    max_elements: usize,
+    config: EncodeConfig,
+) -> bool {
+    matches!(config.tolerance, Tolerance::Lossless)
+        && config.subchunk_shape.is_none()
+        && config.subchunk_target_elems >= 1
+        && match crate::decoder::spec_decode_array(encoded, max_elements) {
+            Some((_dtype, shape_seq, orig_bytes)) => {
+                let num_elems = crate::dtype::shape_prod_spec(shape_seq, shape_seq.len() as int);
+                orig_bytes.len() <= (usize::MAX / 16) as nat
+                    && orig_bytes.len() < u32::MAX as nat
+                    && 153 + 5 * num_elems + orig_bytes.len() <= (usize::MAX / 8) as nat
+                    && match config.order_strategy {
+                        OrderStrategy::Fixed(p) => p.wf(shape_seq.len()),
+                        _ => true,
+                    }
+            }
+            None => false,
+        }
+}
+
+fn u8_slices_eq_nd(a: &[u8], b: &[u8]) -> (eq: bool)
+    ensures
+        eq == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+            a@.len() == b@.len(),
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
 /// Re-encode a valid `LPCodec1` chunk (for example, transcoding `Effort::Fast` -> `Effort::Best`
-/// or re-chunking `LPCodec-Micro` gateway packets) while preserving per-subchunk dither keys and
-/// avoiding multi-generation error accumulation:
-/// - For dithered (`Auto` or `Seeded`) chunks: locks `subchunk_shape` to the input directory's
-///   `sc_shape`, replays each `0xA6` sub-chunk's exact 128-bit `sc_key`, and preserves non-`0xA6`
-///   remainder/fallback tiles losslessly (`SubchunkDither::LosslessPassthrough`). Passing a
-///   conflicting `config.subchunk_shape` returns `Err(LpcodecError::InvalidConfig(...))`.
-/// - For undithered chunks (`DitherMode::None` or muxed `LPCodec-Micro` packets): forces
-///   `DitherMode::None` (preventing the `Auto` dither $+3\text{ dB}$ gateway trap) while allowing
-///   `config.subchunk_shape` to merge or resize sub-chunks freely.
+/// or re-chunking `LPCodec-Micro` gateway packets) with **deductively verified zero additional
+/// error** (`spec_decode_array(reencoded@, num_elems) == Some((dtype, shape_seq, orig_bytes))`):
+/// - For dithered (`Auto`, `Seeded`, or heteroscedastic `0xA6`) chunks: locks `subchunk_shape` to
+///   the input directory's `sc_shape`, transcodes each `0xA6` sub-chunk's inner quantized lattice
+///   directly under the new `Effort`/`OrderStrategy` (keeping its 36-byte `0xA6` header + `sc_key`
+///   + passthrough slice untouched, without even requiring `Tolerance` or `noise_sigma_map`), and
+///   preserves non-`0xA6` remainder/fallback tiles losslessly. Passing a conflicting
+///   `config.subchunk_shape` returns `Err(LpcodecError::InvalidConfig(...))`.
+/// - For undithered chunks (`Lossless`, `DitherMode::None`, or muxed `LPCodec-Micro` packets):
+///   forces `DitherMode::None` (preventing the `Auto` dither $+3\text{ dB}$ gateway trap), allows
+///   `config.subchunk_shape` to merge or resize sub-chunks freely, and rejects any coarser
+///   `config.tolerance` that would alter `orig_bytes`.
 pub fn reencode_preserving_dither(
     encoded: &[u8],
     max_elements: usize,
     config: &EncodeConfig,
 ) -> (res: Result<(Vec<u8>, EncodeStats), LpcodecError>)
     ensures
+        valid_reencode_input(encoded@, max_elements, *config) ==> res.is_ok(),
         match res {
             Ok((reencoded, _stats)) => {
                 match crate::decoder::spec_decode_array(encoded@, max_elements) {
                     Some((dtype, shape_seq, orig_bytes)) => {
                         let num_elems_nat = crate::dtype::shape_prod_spec(shape_seq, shape_seq.len() as int);
                         num_elems_nat <= usize::MAX as nat
-                        && match crate::decoder::spec_decode_array(reencoded@, num_elems_nat as usize) {
-                            Some((d_dt, d_sh, re_bytes)) => {
-                                d_dt == dtype
-                                && d_sh == shape_seq
-                                && re_bytes.len() == orig_bytes.len()
-                            }
-                            None => false,
-                        }
+                        && crate::decoder::spec_decode_array(reencoded@, num_elems_nat as usize)
+                            == Some((dtype, shape_seq, orig_bytes))
+                        && (forall|lim: usize|
+                            #![trigger crate::decoder::spec_decode_array(reencoded@, lim)]
+                            lim >= (num_elems_nat as usize) ==>
+                                crate::decoder::spec_decode_array(reencoded@, lim)
+                                    == Some((dtype, shape_seq, orig_bytes)))
                     }
                     None => false,
                 }
@@ -6550,22 +6618,28 @@ pub fn reencode_preserving_dither(
             Err(_) => true,
         },
 {
+    if config.subchunk_target_elems == 0 {
+        return Err(LpcodecError::InvalidConfig(
+            "subchunk_target_elems must be >= 1",
+        ));
+    }
+    proof {
+        if crate::decoder::spec_decode_array(encoded@, max_elements).is_some() {
+            crate::decoder::lemma_spec_decode_array_props(encoded@, max_elements);
+        }
+    }
     let dir = crate::decoder::parse_chunk_directory(encoded, max_elements)?;
     let orig = crate::decoder::decode_array(encoded, max_elements)?;
-    let sc_plan = dir.extract_subchunk_dither(encoded)?;
-    let mut needs_locked_sc = false;
-    let mut i: usize = 0;
-    while i < sc_plan.len()
-        invariant
-            0 <= i <= sc_plan@.len(),
-        decreases sc_plan@.len() - i,
-    {
-        if !matches!(sc_plan[i], crate::dither::SubchunkDither::Undithered) {
-            needs_locked_sc = true;
-        }
-        i += 1;
+    if orig.data.len() > usize::MAX / 16 {
+        return Err(LpcodecError::InvalidConfig(
+            "input array exceeds max bit-stream capacity",
+        ));
     }
-    if needs_locked_sc {
+    let num_elems = dir.num_elems();
+    let bw = orig.dtype.byte_width();
+    let tiny_chunk = num_elems <= crate::dither::DITHER_HEADER_BYTES / bw;
+    let has_any_dither = dir.has_any_dithered_subchunk(encoded);
+    if (has_any_dither || tiny_chunk) && num_elems > 0 {
         if let Some(ref req_sc) = config.subchunk_shape {
             if !usize_slices_eq_nd(req_sc.as_slice(), dir.sc_shape()) {
                 return Err(LpcodecError::InvalidConfig(
@@ -6573,18 +6647,19 @@ pub fn reencode_preserving_dither(
                 ));
             }
         }
-        let eff_cfg = clone_encode_config_with(
-            config,
-            dir.nodata(),
-            Some(clone_usize_slice_nd(dir.sc_shape())),
-            crate::dither::DitherMode::None,
-        );
-        encode_array_with_subchunk_dither(
+        if let OrderStrategy::Fixed(ref p) = config.order_strategy {
+            p.validate(orig.shape.len())?;
+        }
+        crate::lp_encode::transcode_dithered_chunk_verified(
+            encoded,
+            &dir,
             orig.data.as_slice(),
             orig.dtype,
             orig.shape.as_slice(),
-            &eff_cfg,
-            sc_plan.as_slice(),
+            dir.sc_shape(),
+            dir.nodata(),
+            config,
+            num_elems,
         )
     } else {
         let sc_opt = match &config.subchunk_shape {
@@ -6597,12 +6672,48 @@ pub fn reencode_preserving_dither(
             sc_opt,
             crate::dither::DitherMode::None,
         );
-        encode_array(
-            orig.data.as_slice(),
-            orig.dtype,
-            orig.shape.as_slice(),
-            &eff_cfg,
-        )
+        if matches!(config.tolerance, Tolerance::Lossless) {
+            proof {
+                if valid_reencode_input(encoded@, max_elements, *config) {
+                    assert(valid_lossless_encode_input(
+                        orig.data@, orig.dtype, orig.shape@, eff_cfg,
+                    ));
+                }
+            }
+            crate::lp_encode::encode_array_lossless(
+                orig.data.as_slice(),
+                orig.dtype,
+                orig.shape.as_slice(),
+                &eff_cfg,
+            )
+        } else {
+            let (cand_enc, cand_stats) = encode_array(
+                orig.data.as_slice(),
+                orig.dtype,
+                orig.shape.as_slice(),
+                &eff_cfg,
+            )?;
+            let cand_dec = crate::decoder::decode_array(cand_enc.as_slice(), num_elems)?;
+            if !u8_slices_eq_nd(cand_dec.data.as_slice(), orig.data.as_slice()) {
+                return Err(LpcodecError::InvalidConfig(
+                    "reencode tolerance would alter decoded values; pass matching tolerance or Tolerance::Lossless",
+                ));
+            }
+            proof {
+                assert(cand_dec.data@ == orig.data@);
+                assert forall|lim: usize|
+                    #![trigger crate::decoder::spec_decode_array(cand_enc@, lim)]
+                    lim >= num_elems
+                implies crate::decoder::spec_decode_array(cand_enc@, lim)
+                    == Some((orig.dtype, orig.shape@, orig.data@))
+                by {
+                    crate::decoder::lemma_spec_decode_array_max_elems_monotone(
+                        cand_enc@, num_elems, lim,
+                    );
+                };
+            }
+            Ok((cand_enc, cand_stats))
+        }
     }
 }
 

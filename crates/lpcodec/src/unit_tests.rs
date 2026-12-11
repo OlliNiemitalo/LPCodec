@@ -417,6 +417,18 @@ fn theorem_audit_sentinels_execute_at_runtime() {
     );
     assert_eq!(dec_het_f.data.len(), f32_bytes.len());
     assert_eq!(dec_sig_f.data.len(), f32_bytes.len());
+
+    let (enc_dith_fast, _) =
+        crate::nd::encode_array(&f32_bytes, Dtype::F32, &[2, 3], &cfg_fabs).unwrap();
+    let (orig_r, _re_bytes, _re_st, re_dec, opt_any) =
+        crate::theorem_audit::audit_e2e_reencode_zero_additional_error(
+            &enc_dith_fast,
+            6,
+            crate::nd::Effort::Best,
+            &cfg_fabs,
+        );
+    assert_eq!(re_dec.data, orig_r.data);
+    assert_eq!(opt_any.unwrap().data, orig_r.data);
 }
 
 #[test]

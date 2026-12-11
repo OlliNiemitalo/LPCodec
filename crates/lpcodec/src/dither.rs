@@ -3599,4 +3599,298 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
     Some((fb_mode, fb_bytes, Ghost(eff_raw_orig@)))
 }
 
+fn u64_slices_eq_dith(a: &[u64], b: &[u64]) -> (eq: bool)
+    ensures
+        eq == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+            a@.len() == b@.len(),
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
+fn all_u64_masked_dith(s: &[u64], wm: u64) -> (ok: bool)
+    ensures
+        ok ==> forall|k: int| #![trigger s@[k]] 0 <= k < s@.len() ==> (s@[k] & wm) == s@[k],
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            forall|k: int| #![trigger s@[k]] 0 <= k < i ==> (s@[k] & wm) == s@[k],
+        decreases s@.len() - i,
+    {
+        if (s[i] & wm) != s[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Transcode an existing `SC_TAG_DITHERED` (`0xA6`) sub-chunk directly from `old_plan` to `new_plan`
+/// by decoding its inner quantized `q_raw_orig` / `wire_orig` array and re-encoding that inner array
+/// losslessly under `new_plan` while keeping the 36-byte `0xA6` header (`kind`, `sc_key`, `param_u64`,
+/// `b_bits`, and `pt_slice`) untouched — deductively proving `spec_decode_one_subchunk == Some(raw_orig@)`
+/// (`0` additional error, even on heteroscedastic sub-chunks without needing `Tolerance` or `sigma`!).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_transcode_dithered_subchunk_verified(
+    old_sc_bytes: &[u8],
+    raw_orig: &[u64],
+    clipped: &[usize],
+    old_plan: &DimPlan,
+    new_plan: &DimPlan,
+    dtype: Dtype,
+    nodata: NodataValue,
+    enable_decimal: bool,
+    sign_mag_mode: u8,
+    enable_rice: bool,
+    enable_slice_k: bool,
+    enable_sparse_bg: bool,
+) -> (res: Option<(u64, Vec<u8>)>)
+    requires
+        raw_orig@.len() >= 1,
+        old_plan.wf(clipped@.len()),
+        new_plan.wf(clipped@.len()),
+        forall|d: int| 0 <= d < clipped@.len() ==> #[trigger] clipped@[d] >= 1,
+        raw_orig@.len() == shape_prod_spec(clipped@, clipped@.len() as int),
+        raw_orig@.len() <= ((isize::MAX as usize) / 8) as nat,
+        1 + raw_orig@.len() * dtype.byte_width_spec() <= (usize::MAX / 8) as nat,
+        nodata.wf_for_dtype_spec(dtype),
+    ensures
+        match res {
+            Some((_mode, bytes)) => {
+                1 <= bytes@.len() <= 1 + raw_orig@.len() * dtype.byte_width_spec()
+                && bytes@.len() <= (usize::MAX / 8) as nat
+                && crate::lp_decode::spec_decode_one_subchunk(
+                    bytes@,
+                    clipped@,
+                    *new_plan,
+                    dtype,
+                    nodata,
+                    crate::lp_encode::default_nodata_bits_spec(dtype, nodata),
+                ) == Some(raw_orig@)
+            }
+            None => true,
+        },
+{
+    if old_sc_bytes.len() < DITHER_HEADER_BYTES
+        || old_sc_bytes.len() > usize::MAX / 8
+        || old_sc_bytes[0] != SC_TAG_DITHERED
+    {
+        return None;
+    }
+    let n = raw_orig.len();
+    let bw = dtype.byte_width();
+    proof {
+        assert(1 + (n as nat) * (bw as nat) <= (usize::MAX / 8) as nat);
+    }
+    let raw_byte_len: usize = 1 + n * bw;
+    let def_nd: u64 = match nodata {
+        NodataValue::Bits(b) => b,
+        NodataValue::FloatNaN => crate::float_map::canonical_nan_bits(dtype),
+        NodataValue::None => 0u64,
+    };
+
+    let kind = old_sc_bytes[1];
+    let aux = old_sc_bytes[2];
+    let pt_mode = old_sc_bytes[3];
+    let pt_hdr = read_le_u64_at(old_sc_bytes, 28);
+
+    let (inner_off, new_inner): (usize, Vec<u8>) = if kind == DITHER_KIND_INT_ABS || kind == DITHER_KIND_FLOAT_ABS {
+        let q_id: u8 = if kind == DITHER_KIND_INT_ABS { aux } else { aux >> 4 };
+        let q_dtype = match q_dtype_from_id(q_id) {
+            Some(dt) => dt,
+            None => return None,
+        };
+        if pt_mode > 1 {
+            return None;
+        }
+        let pt_bytes_len: usize = if pt_mode == 0 {
+            0usize
+        } else {
+            if pt_hdr > (n as u64) {
+                return None;
+            }
+            let pt_cnt = pt_hdr as usize;
+            proof {
+                assert((pt_cnt as nat) * (bw as nat) <= (isize::MAX as nat)) by (nonlinear_arith)
+                    requires pt_cnt <= n, n <= (isize::MAX as usize) / 8, bw <= 8;
+            }
+            let pbl = pt_cnt * bw;
+            if pbl >= old_sc_bytes.len() - DITHER_HEADER_BYTES {
+                return None;
+            }
+            pbl
+        };
+        let ioff = DITHER_HEADER_BYTES + pt_bytes_len;
+        let sent_raw = min_sentinel_raw(q_dtype);
+        let q_nd = NodataValue::Bits(sent_raw);
+        let q_raw_orig = match crate::lp_decode::decode_core_subchunk_verified(
+            &old_sc_bytes[ioff..], clipped, old_plan, q_dtype, q_nd, sent_raw,
+        ) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if !all_u64_masked_dith(q_raw_orig.as_slice(), q_dtype.width_mask()) {
+            return None;
+        }
+        let qbw = q_dtype.byte_width();
+        let max_q_n: usize = (usize::MAX / 8 - 1) / qbw;
+        if n > max_q_n {
+            return None;
+        }
+        proof {
+            assert((max_q_n as nat) * (qbw as nat) <= ((usize::MAX / 8 - 1) as nat)) by (nonlinear_arith)
+                requires max_q_n == ((usize::MAX / 8 - 1) as nat) / (qbw as nat), qbw >= 1;
+            assert(1 + (n as nat) * (qbw as nat) <= (usize::MAX / 8) as nat) by (nonlinear_arith)
+                requires n <= max_q_n, (max_q_n as nat) * (qbw as nat) <= ((usize::MAX / 8 - 1) as nat), qbw >= 1;
+            assert(1 + (q_raw_orig@.len() as nat) * (q_dtype.byte_width_spec() as nat) <= (usize::MAX / 8) as nat);
+            assert((sent_raw & q_dtype.width_mask_spec()) == sent_raw) by {
+                match q_dtype {
+                    Dtype::I8 => assert((0x80u64 & 0xFFu64) == 0x80u64) by (bit_vector),
+                    Dtype::I16 => assert((0x8000u64 & 0xFFFFu64) == 0x8000u64) by (bit_vector),
+                    Dtype::I32 => assert((0x8000_0000u64 & 0xFFFF_FFFFu64) == 0x8000_0000u64) by (bit_vector),
+                    _ => assert((0x8000_0000_0000_0000u64 & 0xFFFF_FFFF_FFFF_FFFFu64) == 0x8000_0000_0000_0000u64) by (bit_vector),
+                }
+            };
+        }
+        let (_im, nib) = crate::lp_encode::encode_one_subchunk_lossless(
+            q_raw_orig.as_slice(),
+            clipped,
+            new_plan,
+            q_dtype,
+            q_nd,
+            false,
+            0,
+            enable_rice,
+            enable_slice_k,
+            enable_sparse_bg,
+        );
+        (ioff, nib)
+    } else if kind == DITHER_KIND_FLOAT_REL {
+        if DITHER_HEADER_BYTES >= old_sc_bytes.len() {
+            return None;
+        }
+        let wire_orig = match crate::lp_decode::decode_core_subchunk_verified(
+            &old_sc_bytes[DITHER_HEADER_BYTES..], clipped, old_plan, dtype, nodata, def_nd,
+        ) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if !all_u64_masked_dith(wire_orig.as_slice(), dtype.width_mask()) {
+            return None;
+        }
+        let (_im, nib) = crate::lp_encode::encode_one_subchunk_lossless(
+            wire_orig.as_slice(),
+            clipped,
+            new_plan,
+            dtype,
+            nodata,
+            enable_decimal,
+            sign_mag_mode,
+            enable_rice,
+            enable_slice_k,
+            enable_sparse_bg,
+        );
+        (DITHER_HEADER_BYTES, nib)
+    } else {
+        return None;
+    };
+
+    if new_inner.is_empty()
+        || inner_off > raw_byte_len
+        || new_inner.len() > raw_byte_len - inner_off
+    {
+        return None;
+    }
+
+    let mut cand_sc: Vec<u8> = Vec::with_capacity(inner_off + new_inner.len());
+    let mut hi: usize = 0;
+    while hi < inner_off
+        invariant
+            0 <= hi <= inner_off,
+            inner_off <= old_sc_bytes@.len(),
+            old_sc_bytes@[0] == SC_TAG_DITHERED,
+            cand_sc@.len() == hi,
+            hi > 0 ==> cand_sc@[0] == SC_TAG_DITHERED,
+        decreases inner_off - hi,
+    {
+        let b = old_sc_bytes[hi];
+        let ghost pre = cand_sc@;
+        cand_sc.push(b);
+        proof {
+            if hi == 0 {
+                assert(cand_sc@[0] == SC_TAG_DITHERED);
+            } else {
+                assert(cand_sc@[0] == pre[0]);
+            }
+        }
+        hi += 1;
+    }
+    let mut ii: usize = 0;
+    while ii < new_inner.len()
+        invariant
+            0 <= ii <= new_inner@.len(),
+            inner_off >= DITHER_HEADER_BYTES,
+            cand_sc@.len() == inner_off + ii,
+            cand_sc@[0] == SC_TAG_DITHERED,
+        decreases new_inner@.len() - ii,
+    {
+        let b = new_inner[ii];
+        let ghost pre = cand_sc@;
+        cand_sc.push(b);
+        proof {
+            assert(cand_sc@[0] == pre[0]);
+        }
+        ii += 1;
+    }
+
+    let dec_check = match decode_dithered_subchunk_verified(
+        cand_sc.as_slice(), clipped, new_plan, dtype, nodata, def_nd, n,
+    ) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if !u64_slices_eq_dith(dec_check.as_slice(), raw_orig) {
+        return None;
+    }
+    proof {
+        crate::order::lemma_shape_prod_eq_suffix_prod(clipped@);
+    }
+    let _eff_s = new_plan.effective_shape_checked_wf(clipped).unwrap();
+    proof {
+        reveal(crate::lp_decode::spec_decode_one_subchunk_seq);
+        let bb = crate::bitstream::bytes_bits(cand_sc@);
+        crate::bitstream::lemma_bytes_bits(cand_sc@);
+        assert(crate::bitstream::wbits(bb, 8 * 0int, 8) == 166nat);
+        assert(crate::bitstream::wbits(bb, 0, 8) == 166nat);
+        crate::bitstream::lemma_wbits_split(bb, 0, 2, 6);
+        crate::bitstream::lemma_wbits_bound(bb, 0, 2);
+        vstd::arithmetic::power2::lemma2_to64();
+        assert(crate::bitstream::wbits(bb, 0, 2) == 2nat) by (nonlinear_arith)
+            requires crate::bitstream::wbits(bb, 0, 8) == 166nat,
+                     crate::bitstream::wbits(bb, 0, 8) == crate::bitstream::wbits(bb, 0, 2) + 4nat * crate::bitstream::wbits(bb, 2, 6),
+                     crate::bitstream::wbits(bb, 0, 2) < 4nat;
+        assert(dec_check@ == raw_orig@);
+    }
+    Some((crate::decoder::SC_MODE_LP, cand_sc))
+}
+
 } // verus!

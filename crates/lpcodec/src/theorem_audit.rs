@@ -52,8 +52,8 @@ use crate::decoder::{
 use crate::dtype::{Dtype, NodataValue};
 use crate::error::LpcodecError;
 use crate::nd::{
-    EncodeConfig, EncodeStats, encode_array, encode_array_heteroscedastic,
-    encode_array_noise_sigma_map,
+    Effort, EncodeConfig, EncodeStats, encode_array, encode_array_heteroscedastic,
+    encode_array_noise_sigma_map, reencode_preserving_dither,
 };
 use crate::order::{DimPlan, OrderStrategy};
 use crate::quant::Tolerance;
@@ -3633,6 +3633,82 @@ pub(crate) fn audit_e2e_heteroscedastic_and_sigma_map(
     }
 
     (dec_het, dec_sig)
+}
+
+/// 14. End-to-end zero-additional-error recompression sentinel (`reencode_preserving_dither`):
+/// proves using ONLY public APIs (`decode_array`, `EncodeConfig::with_effort`, and
+/// `reencode_preserving_dither`) with `.unwrap()` on EVERY call that:
+/// 1. For ANY valid `LPCodec1` chunk (lossless, `0xA6` dithered, or heteroscedastic) with
+///    `orig_bytes.len() < u32::MAX`, `reencode_preserving_dither` with `EncodeConfig::with_effort(effort)`
+///    succeeds unconditionally (`unwrap()`) and `decode_array` (`unwrap()`) recovers the EXACT
+///    original `(dtype, shape, data)` bit-for-bit (`re_dec.data@ == orig_dec.data@`, `0` additional error)!
+/// 2. For ANY caller `EncodeConfig` (`any_cfg`, including explicit `Tolerance` or `LPCodec-Micro`
+///    sub-chunk merging), whenever `reencode_preserving_dither` returns `Ok`, `decode_array` (`unwrap()`)
+///    is guaranteed to succeed and recover `dec_any.data@ == orig_dec.data@` (`0` additional error)!
+pub(crate) fn audit_e2e_reencode_zero_additional_error(
+    encoded: &[u8],
+    max_elements: usize,
+    effort: Effort,
+    any_cfg: &EncodeConfig,
+) -> (res: (DecodedArray, Vec<u8>, EncodeStats, DecodedArray, Option<DecodedArray>))
+    requires
+        crate::decoder::spec_decode_array(encoded@, max_elements).is_some(),
+        ({
+            let (_dt, shape_seq, orig_bytes) =
+                crate::decoder::spec_decode_array(encoded@, max_elements).unwrap();
+            orig_bytes.len() <= (usize::MAX / 16) as nat
+                && orig_bytes.len() < u32::MAX as nat
+                && 153 + 5 * audit_shape_prod(shape_seq) + orig_bytes.len() <= (usize::MAX / 8) as nat
+        }),
+    ensures
+        ({
+            let (orig_dec, _reencoded, _re_stats, re_dec, opt_any_dec) = res;
+            re_dec.dtype == orig_dec.dtype
+            && re_dec.shape@ == orig_dec.shape@
+            && re_dec.data@ == orig_dec.data@
+            && (forall|i: int| #![trigger audit_le_elem_u64(re_dec.data@, orig_dec.dtype, i)]
+                0 <= i < audit_shape_prod(orig_dec.shape@) as int ==>
+                    audit_le_elem_u64(re_dec.data@, orig_dec.dtype, i)
+                        == audit_le_elem_u64(orig_dec.data@, orig_dec.dtype, i))
+            && match opt_any_dec {
+                Some(dec_any) => {
+                    dec_any.dtype == orig_dec.dtype
+                    && dec_any.shape@ == orig_dec.shape@
+                    && dec_any.data@ == orig_dec.data@
+                }
+                None => true,
+            }
+        }),
+{
+    let orig_dec = decode_array(encoded, max_elements).unwrap();
+    let re_cfg = EncodeConfig::with_effort(effort);
+    proof {
+        crate::decoder::lemma_spec_decode_array_props(encoded@, max_elements);
+        assert(orig_dec.shape@.subrange(0, orig_dec.shape@.len() as int) =~= orig_dec.shape@);
+        lemma_audit_shape_prod_eq(orig_dec.shape@, orig_dec.shape@.len() as int);
+    }
+    let (reencoded, re_stats) = reencode_preserving_dither(encoded, max_elements, &re_cfg).unwrap();
+    proof {
+        crate::decoder::lemma_spec_decode_array_props(encoded@, max_elements);
+        let ne_n = crate::dtype::shape_prod_spec(orig_dec.shape@, orig_dec.shape@.len() as int);
+        assert(ne_n <= max_elements as nat);
+    }
+    let re_dec = decode_array(reencoded.as_slice(), max_elements).unwrap();
+
+    let opt_any_dec: Option<DecodedArray> = match reencode_preserving_dither(encoded, max_elements, any_cfg) {
+        Ok((re_any, _)) => {
+            proof {
+                crate::decoder::lemma_spec_decode_array_props(encoded@, max_elements);
+                let ne_n = crate::dtype::shape_prod_spec(orig_dec.shape@, orig_dec.shape@.len() as int);
+                assert(ne_n <= max_elements as nat);
+            }
+            let dec_any = decode_array(re_any.as_slice(), max_elements).unwrap();
+            Some(dec_any)
+        }
+        Err(_) => None,
+    };
+
+    (orig_dec, reencoded, re_stats, re_dec, opt_any_dec)
 }
 
 } // verus!

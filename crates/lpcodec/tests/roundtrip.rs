@@ -2263,8 +2263,8 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
 #[test]
 fn multigen_seed_replay_and_reencode_preserving_dither() {
     use lpcodec::{
-        DitherMode, Effort, OrderStrategy, SubchunkDither, encode_array_with_subchunk_dither,
-        parse_chunk_directory, reencode_preserving_dither,
+        DitherMode, Effort, OrderStrategy, SubchunkDither, encode_array_noise_sigma_map,
+        encode_array_with_subchunk_dither, parse_chunk_directory, reencode_preserving_dither,
     };
 
     // 1. FloatAbs Auto-dithered chunk with a `< 36 B` edge remainder tile (`66` elements, `sc = [64]`):
@@ -2384,5 +2384,27 @@ fn multigen_seed_replay_and_reencode_preserving_dither() {
     let (enc_gw, st_gw) = reencode_preserving_dither(&enc_mcu, 200, &cfg_mcu).unwrap();
     assert_eq!(st_gw.subchunk_shape, vec![10, 20]);
     assert_eq!(decode_array(&enc_gw, 200).unwrap().data, dec_mcu.data);
+
+    // 5. Coarser tolerance on an undithered chunk is rejected rather than silently introducing drift:
+    cfg_mcu.tolerance = Tolerance::Absolute { max_error: 25.0 };
+    assert!(reencode_preserving_dither(&enc_mcu, 200, &cfg_mcu).is_err());
+
+    // 6. Parameter-free (`Tolerance::Lossless` default) `reencode_preserving_dither` on a
+    //    heteroscedastic `noise_sigma_map` chunk upgrades `Fast -> Best` while keeping the `0xA6`
+    //    lossy footprint AND introducing 0 additional error without needing `sigma` again!
+    let mut het_sigma = Vec::with_capacity(66 * 8);
+    for i in 0..66usize {
+        let sig = if i < 32 { 0.02f64 } else { 0.40f64 };
+        het_sigma.extend_from_slice(&sig.to_bits().to_le_bytes());
+    }
+    let mut cfg_het_fast = EncodeConfig::with_effort(Effort::Fast);
+    cfg_het_fast.subchunk_shape = Some(vec![32]);
+    let (enc_het1, _) =
+        encode_array_noise_sigma_map(&f_bytes, Dtype::F32, &[66], &cfg_het_fast, &het_sigma, 1.0)
+            .unwrap();
+    let dec_het1 = decode_array(&enc_het1, 66).unwrap();
+    let (enc_het2, _) =
+        reencode_preserving_dither(&enc_het1, 66, &EncodeConfig::with_effort(Effort::Best)).unwrap();
+    assert_eq!(decode_array(&enc_het2, 66).unwrap().data, dec_het1.data);
 }
 

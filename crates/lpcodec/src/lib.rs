@@ -63,7 +63,7 @@ pub use nd::{
 pub use nd::{
     lemma_encode_decode_lossless_roundtrip, valid_encode_input,
     valid_heteroscedastic_encode_input, valid_lossless_encode_input,
-    valid_noise_sigma_map_encode_input,
+    valid_noise_sigma_map_encode_input, valid_reencode_input,
 };
 pub use order::{DimPlan, OrderStrategy, compute_strides_checked};
 pub use quant::{

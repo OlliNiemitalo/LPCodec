@@ -8,7 +8,7 @@ Formally verified, FPU-free, zero-dependency Rust core implementing the frozen *
 - **12 scalar scientific dtypes:** `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `F16`, `BF16`, `F32`, `F64`.
 - **Lossless, accuracy-bounded & zero-degradation recompression modes:** Bit-exact `Lossless`, `Absolute`, `Relative` (`keepbits`, `relative_max_error`, `relative_db`), `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma`, heteroscedastic per-element maps (`encode_array_heteroscedastic`, `encode_array_noise_sigma_map`), and wire-compatible dither-seed replay (`reencode_preserving_dither`, `encode_array_with_subchunk_dither`, `ChunkDirectory::subchunk_dither_keys`).
 - **Sub-chunk partial decoding & deterministic parallelism:** Byte-aligned sub-chunks with a compact byte-length directory enable coordinate-list (`plan_partial_decode` / `gather_partial_decode_with_threads`) and axis-aligned box (`plan_box_partial_decode` / `gather_box_partial_decode_with_threads`) partial chunk reads, with byte-identical output across thread counts.
-- **Deductively verified in Verus (`2,843 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
+- **Deductively verified in Verus (`2,876 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
 
 ## Quick Start
 

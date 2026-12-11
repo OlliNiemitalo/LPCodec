@@ -405,6 +405,19 @@ def test_dither_key_inspection_and_zero_degradation_reencode() -> None:
     assert st_gw.subchunk_shape == [16, 16]
     assert np.array_equal(decode(enc_gw), dec_mcu)
 
+    # Coarser tolerance on an undithered chunk must raise ValueError rather than silently drifting:
+    with pytest.raises(ValueError, match="reencode tolerance would alter decoded values"):
+        lpcodec.reencode(enc_mcu, effort="best", tolerance=Tolerance.absolute(25))
+
+    # Parameter-free reencode (`tolerance=None`) on a heteroscedastic `noise_sigma_map` chunk
+    # preserves exact 0xA6 quantized values (`0` additional error) without needing `noise_sigma_map`:
+    sigma_map = np.where(np.arange(66) < 32, 0.02, 0.40).astype(np.float64)
+    enc_het_fast = encode(arr, effort="fast", noise_sigma_map=sigma_map, subchunk_shape=(32,))
+    dec_het_fast = decode(enc_het_fast)
+    enc_het_best = lpcodec.reencode(enc_het_fast, effort="best")
+    assert np.array_equal(decode(enc_het_best), dec_het_fast)
+
+
 
 
 

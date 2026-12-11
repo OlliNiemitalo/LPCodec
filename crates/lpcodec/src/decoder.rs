@@ -1254,6 +1254,147 @@ impl ChunkDirectory {
         }
         Ok(plan)
     }
+
+    pub(crate) fn has_any_dithered_subchunk(&self, encoded: &[u8]) -> (res: bool) {
+        match self.subchunk_dither_keys(encoded) {
+            Ok(keys) => {
+                let mut i: usize = 0;
+                while i < keys.len()
+                    invariant
+                        0 <= i <= keys@.len(),
+                    decreases keys@.len() - i,
+                {
+                    if keys[i].is_some() {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn subchunk_slice_opt<'a>(
+        &self,
+        encoded: &'a [u8],
+        tile_idx: usize,
+    ) -> (res: Option<&'a [u8]>) {
+        let n_sc = self.sc_lens.len();
+        if tile_idx >= n_sc || self.data_offset > encoded.len() {
+            return None;
+        }
+        if n_sc == 1 && self.sc_lens[0] == 0 {
+            return Some(&encoded[self.data_offset..]);
+        }
+        if tile_idx >= self.sc_prefix_sums.len() {
+            return None;
+        }
+        let ps = self.sc_prefix_sums[tile_idx];
+        let sc_len = self.sc_lens[tile_idx];
+        if ps > encoded.len() - self.data_offset {
+            return None;
+        }
+        let s0 = self.data_offset + ps;
+        if sc_len > encoded.len() - s0 {
+            return None;
+        }
+        Some(&encoded[s0..s0 + sc_len])
+    }
+}
+
+pub(crate) proof fn lemma_parse_chunk_header_shape_bounds(encoded: Seq<u8>, max_elements: usize)
+    requires
+        parse_chunk_header_spec(encoded, max_elements).is_some(),
+    ensures
+        ({
+            let hdr = parse_chunk_header_spec(encoded, max_elements).unwrap();
+            hdr.shape.len() <= 15
+            && hdr.sc_shape.len() == hdr.shape.len()
+            && hdr.num_elems <= max_elements
+            && hdr.num_elems as nat == shape_prod_spec(hdr.shape, hdr.shape.len() as int)
+            && is_valid_perm(hdr.perm, hdr.shape.len())
+            && (hdr.shape.len() == 0 ==> hdr.groups.len() == 0)
+            && (forall|i: int| 0 <= i < hdr.groups.len() ==> #[trigger] hdr.groups[i] >= 1)
+            && crate::order::groups_sum(hdr.groups, 0) == hdr.shape.len()
+            && (forall|d: int| 0 <= d < hdr.shape.len() ==> #[trigger] hdr.shape[d] <= u32::MAX as usize)
+            && (forall|d: int| 0 <= d < hdr.sc_shape.len() ==> #[trigger] hdr.sc_shape[d] <= u32::MAX as usize)
+            && (hdr.num_elems > 0 ==> forall|d: int| 0 <= d < hdr.sc_shape.len() ==> #[trigger] hdr.sc_shape[d] >= 1)
+        }),
+{
+    reveal(parse_chunk_header_spec);
+    reveal(parse_chunk_meta_spec);
+    let bb = bytes_bits(encoded);
+    lemma_bytes_bits(encoded);
+    crate::bitstream::lemma_wbits_bound(bb, 68, 4);
+    vstd::arithmetic::power2::lemma2_to64();
+    let (meta, _p_after) = parse_chunk_meta_spec(encoded, max_elements).unwrap();
+    let hdr = parse_chunk_header_spec(encoded, max_elements).unwrap();
+    let ndim = wbits(bb, 68, 4);
+    let (_nd, p_shape) = parse_nodata_spec(bb, meta.dtype).unwrap();
+    let p_sc = p_shape + 32 * (ndim as int);
+    lemma_read_packed_usizes_opt_len(bb, p_shape, ndim, 32);
+    lemma_read_packed_usizes_opt_len(bb, p_sc, ndim, 32);
+    assert(hdr.shape == meta.shape
+        && hdr.sc_shape == meta.sc_shape
+        && hdr.nodata == meta.nodata
+        && hdr.perm == meta.perm
+        && hdr.groups == meta.groups
+        && hdr.num_elems == meta.num_elems);
+    assert(vstd::arithmetic::power2::pow2(32) == 0x1_0000_0000nat);
+    assert(u32::MAX as usize >= 0xFFFF_FFFFusize);
+    assert forall|d: int| 0 <= d < hdr.shape.len() implies #[trigger] hdr.shape[d] <= u32::MAX as usize by {
+        lemma_read_packed_usizes_opt_at(bb, p_shape, ndim, 32, d as nat);
+        crate::bitstream::lemma_wbits_bound(bb, p_shape + d * 32, 32);
+        assert((hdr.shape[d] as nat) < 0x1_0000_0000nat);
+    };
+    assert forall|d: int| 0 <= d < hdr.sc_shape.len() implies #[trigger] hdr.sc_shape[d] <= u32::MAX as usize by {
+        lemma_read_packed_usizes_opt_at(bb, p_sc, ndim, 32, d as nat);
+        crate::bitstream::lemma_wbits_bound(bb, p_sc + d * 32, 32);
+        assert((hdr.sc_shape[d] as nat) < 0x1_0000_0000nat);
+    };
+}
+
+pub(crate) proof fn lemma_spec_decode_array_props(encoded: Seq<u8>, max_elements: usize)
+    requires
+        spec_decode_array(encoded, max_elements).is_some(),
+    ensures
+        parse_chunk_header_spec(encoded, max_elements).is_some(),
+        ({
+            let (dtype, shape_seq, orig_bytes) = spec_decode_array(encoded, max_elements).unwrap();
+            let hdr = parse_chunk_header_spec(encoded, max_elements).unwrap();
+            hdr.dtype == dtype
+            && hdr.shape == shape_seq
+            && shape_seq.len() <= 15
+            && hdr.sc_shape.len() == shape_seq.len()
+            && hdr.num_elems <= max_elements
+            && hdr.num_elems as nat == shape_prod_spec(shape_seq, shape_seq.len() as int)
+            && orig_bytes.len() == (hdr.num_elems as nat) * (dtype.byte_width_spec() as nat)
+            && orig_bytes.len() <= isize::MAX as nat
+            && (forall|d: int| 0 <= d < shape_seq.len() ==> #[trigger] shape_seq[d] <= u32::MAX as usize)
+            && (forall|d: int| 0 <= d < hdr.sc_shape.len() ==> #[trigger] hdr.sc_shape[d] <= u32::MAX as usize)
+            && (hdr.num_elems > 0 ==> forall|d: int| 0 <= d < hdr.sc_shape.len() ==> #[trigger] hdr.sc_shape[d] >= 1)
+        }),
+{
+    reveal(spec_decode_array);
+    lemma_parse_chunk_header_shape_bounds(encoded, max_elements);
+    let hdr = parse_chunk_header_spec(encoded, max_elements).unwrap();
+    reveal(parse_chunk_header_spec);
+    reveal(parse_chunk_meta_spec);
+    if hdr.num_elems == 0 {
+        assert(0nat * (hdr.dtype.byte_width_spec() as nat) == 0nat) by (nonlinear_arith);
+    } else {
+        let clamped_sc = crate::tile_proof::clamped_sc_spec(hdr.shape, hdr.sc_shape);
+        let grid = crate::tile_proof::grid_dims_spec(hdr.shape, hdr.sc_shape);
+        let def_nd = crate::lp_encode::default_nodata_bits_spec(hdr.dtype, hdr.nodata);
+        let tile_raws = decode_all_subchunks_spec(
+            encoded, hdr.data_offset, hdr.sc_lens, hdr.shape, grid, clamped_sc,
+            hdr.perm, hdr.groups, hdr.dtype, hdr.nodata, def_nd,
+            Seq::empty(), 0,
+        ).unwrap();
+        let elems = global_elems_seq_spec(tile_raws, hdr.shape, grid, clamped_sc, hdr.num_elems);
+        crate::tile_proof::lemma_u64_elems_to_le_bytes_len(elems, hdr.dtype);
+    }
 }
 
 #[inline]

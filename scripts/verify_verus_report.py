@@ -6,7 +6,7 @@ Checks that:
    and the exact pinned item count `EXPECTED_VERIFIED_COUNT` (so any silently dropped or unverified
    item immediately fails CI).
 2. Every function recorded across all modules in `smt-run-module-times` succeeded (`success == true`).
-3. Module `theorem_audit` ran in Verus SMT verification with all 13 independent public-API sentinels
+3. Module `theorem_audit` ran in Verus SMT verification with all 14 independent public-API sentinels
    succeeded (`success == true`).
 4. All 34 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
    appear in `smt-run-module-times` with `success == true`.
@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 2843
+EXPECTED_VERIFIED_COUNT = 2876
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -34,6 +34,7 @@ REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_corrupt_input_decoder_no_panic",
     "lpcodec::theorem_audit::audit_e2e_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_box_partial_decode",
+    "lpcodec::theorem_audit::audit_e2e_reencode_zero_additional_error",
 )
 
 REQUIRED_PUBLIC_ENTRYPOINTS = (
