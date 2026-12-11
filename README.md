@@ -4,7 +4,7 @@
 
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** **`LPCodec1` [`v0.1.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.1.0) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,876 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
+> **Status:** **`LPCodec1` [`v0.2.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.2.0) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,876 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
 
 ---
 

@@ -576,14 +576,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lpcodec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "lpcodec-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lpcodec",
  "lpcodec-lab",
@@ -596,39 +596,39 @@ dependencies = [
 
 [[package]]
 name = "lpcodec-capi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lpcodec",
 ]
 
 [[package]]
 name = "lpcodec-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lpcodec",
 ]
 
 [[package]]
 name = "lpcodec-lab"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "lpcodec-micro"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lpcodec",
 ]
 
 [[package]]
 name = "lpcodec-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lpcodec",
 ]
 
 [[package]]
 name = "lpcodec-zarrs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "inventory",
  "lpcodec",

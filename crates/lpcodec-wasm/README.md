@@ -56,7 +56,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
 cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
 ```
 
-Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.1.0.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
+Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.2.0.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
 
 ## License
 

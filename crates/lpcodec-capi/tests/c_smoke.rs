@@ -10,8 +10,13 @@ const C99_TEST_PROGRAM: &str = r#"
 #include <stdio.h>
 #include <string.h>
 
+#define LPC_STR_(x) #x
+#define LPC_STR(x) LPC_STR_(x)
+#define LPC_EXPECTED_VER \
+    LPC_STR(LPCODEC_VERSION_MAJOR) "." LPC_STR(LPCODEC_VERSION_MINOR) "." LPC_STR(LPCODEC_VERSION_PATCH)
+
 int main(void) {
-    assert(strcmp(lpcodec_version(), "0.1.0") == 0);
+    assert(strcmp(lpcodec_version(), LPC_EXPECTED_VER) == 0);
     assert(lpcodec_dtype_byte_width(LPCODEC_DTYPE_I16) == 2);
     assert(lpcodec_dtype_byte_width(LPCODEC_DTYPE_F64) == 8);
 

@@ -17,4 +17,4 @@ name = "lpcodec"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-lpcodec_core = { package = "lpcodec", version = "0.1.0", path = "../lpcodec" }
+lpcodec_core = { package = "lpcodec", version = "0.2.0", path = "../lpcodec" }

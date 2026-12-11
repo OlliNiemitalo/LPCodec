@@ -17,4 +17,4 @@ name = "lpcodec"
 path = "src/main.rs"
 
 [dependencies]
-lpcodec = { version = "0.1.0", path = "../lpcodec" }
+lpcodec = { version = "0.2.0", path = "../lpcodec" }

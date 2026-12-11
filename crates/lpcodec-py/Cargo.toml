@@ -1,6 +1,6 @@
 [package]
 name = "lpcodec-py"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "CC0-1.0"
@@ -16,5 +16,5 @@ name = "_lpcodec"
 crate-type = ["cdylib"]
 
 [dependencies]
-lpcodec = { version = "0.1.0", path = "../lpcodec" }
+lpcodec = { version = "0.2.0", path = "../lpcodec" }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }

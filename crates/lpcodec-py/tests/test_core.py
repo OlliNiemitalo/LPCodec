@@ -274,8 +274,11 @@ def test_box_partial_decode_and_memoryview_encode() -> None:
 
 def test_package_version_and_py_typed_marker() -> None:
     from pathlib import Path
+    import tomllib
 
-    assert isinstance(lpcodec.__version__, str) and lpcodec.__version__ == "0.1.0"
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    expected_ver = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert isinstance(lpcodec.__version__, str) and lpcodec.__version__ == expected_ver
     pkg_dir = Path(lpcodec.__file__).resolve().parent
     assert (pkg_dir / "py.typed").is_file()
 

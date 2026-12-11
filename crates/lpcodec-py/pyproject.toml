@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "lpcodec"
-version = "0.1.0"
+version = "0.2.0"
 description = "Formally verified multi-dimensional linear-predictive array codec (LPCodec1) for NumPy, numcodecs, and Zarr v3"
 readme = "README.md"
 license = "CC0-1.0"
