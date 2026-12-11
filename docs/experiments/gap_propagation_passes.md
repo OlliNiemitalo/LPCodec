@@ -18,8 +18,8 @@ In LPCodec's differentiate-at-most-once N-D cascade, missing-data (`nodata` / `N
    - Free-running integrates predicted deltas into the latent level (`level += pred_delta` on every `nodata` step).
    - Across wide structural boundaries (continents, bathymetry walls, clouds, sensor limbs), extrapolating pre-gap velocity ramps `level` away from the coastal/edge value and overshoots upon re-entry (`ZeroReset` instead holds `level` constant at the last valid sample — zero-velocity hold — and suppresses storing the gap jump into `d1`).
 2. **Non-Differenced Residual Passes (`Ar2State`, Passes $p \ge 1$):**
-   - Inputs are **already zero-mean** Pass-$(p-1)$ residuals, and $(c_1, c_2)$ is clamped inside the Q4 asymptotic stability triangle (damping $(16, 0) \to (15, 0)$ with truncation toward zero during free-runs).
-   - Consequently, `Ar2State` **cannot ramp or diverge across long gaps**: free-running decays exponentially to `(0, 0)` within a few steps, while preserving 2-step correlation $\hat{x}_t \approx (c_1^2 + c_2)x_{t-2} + c_1 c_2 x_{t-3}$ across short 1–2 sample speckles and avoiding 2nd-sample overshoot when $c_1 > 16, c_2 < 0$ (where `ZeroReset` has `(x1 = x_t, x2 = 0)` and predicts $\frac{c_1}{16}x_t$ instead of the stationary 1-lag correlation $\frac{c_1}{16 - c_2}x_t$).
+   - Inputs are **already zero-mean** Pass-$`(p-1)`$ residuals, and $(c_1, c_2)$ is clamped inside the Q4 asymptotic stability triangle (damping $(16, 0) \to (15, 0)$ with truncation toward zero during free-runs).
+   - Consequently, `Ar2State` **cannot ramp or diverge across long gaps**: free-running decays exponentially to `(0, 0)` within a few steps, while preserving 2-step correlation $`\hat{x}_t \approx (c_1^2 + c_2)x_{t-2} + c_1 c_2 x_{t-3}`$ across short 1–2 sample speckles and avoiding 2nd-sample overshoot when $c_1 > 16, c_2 < 0$ (where `ZeroReset` has `(x1 = x_t, x2 = 0)` and predicts $\frac{c_1}{16}x_t$ instead of the stationary 1-lag correlation $\frac{c_1}{16 - c_2}x_t$).
 
 Earlier `LPCodec0` ablations coupled both pass types under a single global `ShadowMode`. To isolate each mechanism cleanly, `lpcodec-lab` evaluates all **8** factorial/hybrid modes under `LPCodec1`-matched settings (`Q4`, `k_min = 0`, `AdaptiveSignMagFast`, `enable_rice = true`, `mag_corr_probe = true`):
 
@@ -34,13 +34,13 @@ Earlier `LPCodec0` ablations coupled both pass types under a single global `Shad
 | `FreeRunKalman` (`BothKlm`) | Free-run + $1/(G+1)$ damp | Free-run + Kalman re-entry | `i128` on both |
 | `ShortGapKalman` (`Gap<=2K`) | Free-run for $G \le 2$; snap back to `pre_gap_level` at $G \ge 3$ | Free-run + Kalman for $G \le 2$; `(0,0)` at $G \ge 3$ | `i128` |
 
-*(Bit deltas $\Delta\%$ below are measured on exact sub-chunk bits `total_bits - chunk_hdr_bits`, eliminating any chunk-header tag-width bias; negative values mean smaller output / better compression.)*
+*(Bit deltas $`\Delta\%`$ below are measured on exact sub-chunk bits `total_bits - chunk_hdr_bits`, eliminating any chunk-header tag-width bias; negative values mean smaller output / better compression.)*
 
 ---
 
 ## 2. Part A: Real `nodata` Corpus (22 Datasets — Structural Masks)
 
-| Dataset | `nodata` | $G \in \{1,2\}$ | Mean $G$ | `ZeroReset` | `DelOnly` | **`ResFree`** | **`ResKalm`** | `ResHold` | `BothDmp` | `BothKlm` | `Gap<=2K` |
+| Dataset | `nodata` | $`G \in \{1,2\}`$ | Mean $G$ | `ZeroReset` | `DelOnly` | **`ResFree`** | **`ResKalm`** | `ResHold` | `BothDmp` | `BothKlm` | `Gap<=2K` |
 | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `jason3_range_ocean_1d` | 24.4% | — | — | `2.471x` | `+0.08%` | `0.00%` | `0.00%` | `0.00%` | `+0.08%` | `+0.08%` | `+0.05%` |
 | `chime_frb_waterfall_2d` | 55.4% | 28.2% | 21.9 | `2.612x` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
@@ -69,9 +69,9 @@ Earlier `LPCodec0` ablations coupled both pass types under a single global `Shad
 
 ## 3. Part B: Controlled Speckled-Dropout Sweep (`5%`, `15%`, `30%` Random Interior Dropouts)
 
-When missing samples arise from **isolated random 1–2 pixel dropouts inside smooth fields** (`80%–99.8%` of secondary-axis gaps have length $G \in \{1, 2\}$, modeling packet loss, cosmic-ray hits, or dead detector pixels rather than coastlines/clouds):
+When missing samples arise from **isolated random 1–2 pixel dropouts inside smooth fields** (`80%–99.8%` of secondary-axis gaps have length $`G \in \{1, 2\}`$, modeling packet loss, cosmic-ray hits, or dead detector pixels rather than coastlines/clouds):
 
-| Dataset | Drop% | $G \in \{1,2\}$ | `ZeroReset` | `DelOnly` | **`ResFree`** | **`ResKalm`** | `ResHold` | `BothDmp` | `BothKlm` | **`Gap<=2K`** |
+| Dataset | Drop% | $`G \in \{1,2\}`$ | `ZeroReset` | `DelOnly` | **`ResFree`** | **`ResKalm`** | `ResHold` | `BothDmp` | `BothKlm` | **`Gap<=2K`** |
 | :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `cmip6_ocean_thetao_4d` | 5% | 91.1% | `2.831x` | `-2.33%` | `-0.26%` | `-0.27%` | `-0.01%` | `-2.73%` | `-2.75%` | **`-2.79%`** |
 | `cmip6_ocean_thetao_4d` | 15% | 94.3% | `2.953x` | `-2.78%` | `-0.27%` | `-0.28%` | `0.00%` | `-3.00%` | **`-3.01%`** | `-2.99%` |
@@ -103,4 +103,4 @@ When missing samples arise from **isolated random 1–2 pixel dropouts inside sm
    - When missing pixels occur as isolated 1–2 voxel dropouts *inside* smooth continuous fields (`5%–30%` random dropout), continuing Pass-0 slope (`-0.4%` to `-6.8%`) and free-running non-differenced `Ar2State` passes (`-0.2%` to `-0.7%` additional) both win consistently (`-0.7%` to **`-7.29%`** combined).
    - On noisy integer fMRI (`openneuro_fmri_bold_4d`), zero-division `ResidualOnlyHoldReentry` (`x2 <- sample` when $c_1 > 0, c_2 < 0$) outperforms `ResidualOnlyFreeRun` (`-0.14%..-0.18%` vs. `+0.10%..+0.15%`).
 3. **Candidate `LPCodec2` design (`ShortGapKalman` / 1-bit adaptive sub-chunk toggle):**
-   - `ShortGapKalman` (free-running only while `gap <= 2`, then snapping back to `pre_gap_level` / `(0, 0)` as soon as `gap >= 3`) captures nearly the full speckled-dropout gain — and on mixed bathymetry + speckle (`cmip6_bitround` + 5% dropout, **`-6.52%`**) actually **beats** unbounded `BothKlm` (`-6.38%`) — while keeping real-archive boundary overhead near zero (`+0.006%`). Gating `ShortGapKalman` vs. `ZeroReset` behind a 1-bit per-subchunk flag would guarantee $\le 0\%$ regression on boundary masks while unlocking up to `7%` savings on speckled telemetry/detector arrays.
+   - `ShortGapKalman` (free-running only while `gap <= 2`, then snapping back to `pre_gap_level` / `(0, 0)` as soon as `gap >= 3`) captures nearly the full speckled-dropout gain — and on mixed bathymetry + speckle (`cmip6_bitround` + 5% dropout, **`-6.52%`**) actually **beats** unbounded `BothKlm` (`-6.38%`) — while keeping real-archive boundary overhead near zero (`+0.006%`). Gating `ShortGapKalman` vs. `ZeroReset` behind a 1-bit per-subchunk flag would guarantee $`\le 0\%`$ regression on boundary masks while unlocking up to `7%` savings on speckled telemetry/detector arrays.

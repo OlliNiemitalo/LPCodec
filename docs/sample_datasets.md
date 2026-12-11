@@ -427,7 +427,7 @@ De-dispersed radio time-frequency waterfall across the central 500–700 MHz ban
 
 ![jwst_smacs0723_nircam_3d](images/samples/jwst_smacs0723_nircam_3d.png)
 
-Co-registered 3-filter long-wavelength NIRCam cutout of the **JWST First Deep Field** galaxy cluster SMACS 0723 (`MJy/sr`). Over 85% of pixels sit on a low-variance zodiacal sky-background noise floor (`~0.12–0.25 MJy/sr`, $\sigma_{\text{sky}} \approx 0.002\text{ MJy/sr}$), punctuated by gravitationally lensed galaxy arcs and $>1.7\times 10^5 \sigma_{\text{sky}}$ foreground stars (`373.7 MJy/sr`) with 6-point diffraction spikes — the canonical astronomical regime for both heavy-tailed lossless coding and `fpack`-style sky-$\sigma$ quantization.
+Co-registered 3-filter long-wavelength NIRCam cutout of the **JWST First Deep Field** galaxy cluster SMACS 0723 (`MJy/sr`). Over 85% of pixels sit on a low-variance zodiacal sky-background noise floor (`~0.12–0.25 MJy/sr`, $\sigma_{\text{sky}} \approx 0.002\text{ MJy/sr}$), punctuated by gravitationally lensed galaxy arcs and $>1.7\times 10^5 \sigma_{\text{sky}}$ foreground stars (`373.7 MJy/sr`) with 6-point diffraction spikes — the canonical astronomical regime for both heavy-tailed lossless coding and `fpack`-style sky-$`\sigma`$ quantization.
 
 #### `jwst_stephans_quintet_ifu_3d`
 - **Array**: `3D (1050 × 43 × 47)` `[wavelength, y, x]`, `float32` (8.09 MB), `nodata=NaN` (44.8% missing).

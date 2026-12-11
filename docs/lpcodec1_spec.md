@@ -24,8 +24,8 @@
 2. `dtype_id` (4 bits):
    - `0=I8, 1=U8, 2=I16, 3=U16, 4=I32, 5=U32, 6=I64, 7=U64` (integers)
    - `8=F32, 9=F64, 10=F16 (binary16), 11=BF16 (bfloat16)` (bit-exact IEEE 754 floats)
-   - Word width $W \in \{8, 16, 32, 64\}$; `12..=15` are invalid/reserved and MUST be rejected.
-3. `ndim` (4 bits): number of dimensions $n \in \{0, \dots, 15\}$.
+   - Word width $`W \in \{8, 16, 32, 64\}`$; `12..=15` are invalid/reserved and MUST be rejected.
+3. `ndim` (4 bits): number of dimensions $`n \in \{0, \dots, 15\}`$.
 4. `nodata_kind` (2 bits):
    - `0`: `None`
    - `1`: `Bits` followed by $W$ bits (`nodata_bits`)
@@ -73,16 +73,16 @@ Each sub-chunk begins with a 2-bit `sc_mode` (low 2 bits of byte `0`):
      - Prefix-coded float mapping mode (`is_ext` 1 bit, followed by `ext_kind` 1 bit when `is_ext == 1`):
        - `0` (`TotalOrderTzSqueeze`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, MUST be $\le M$), `e_min` (`5` bits for `F16`, `8` bits for `BF16`/`F32`, `11` bits for `F64`); effective width $W_{\text{eff}} = W - \text{tz}$. Used both for lossless floats and `Tolerance::Relative { keepbits }`.
        - `10` (`DecimalScale`): `scale_bits` ($W$ bits), `eff_width - 1` (6 bits, $W_{\text{eff}} \in 1..=64$), `all_ulp_zero` (1 bit). Used both for bit-exact decimal-scaled floats and `Tolerance::Absolute { max_error }`.
-       - `11` (`SignSplitCenteredMag`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, MUST be $\le M$), effective width $W_{\text{eff}} = W - 1 - \text{tz} \in \{5, \dots, 63\}$, `mag_ref` ($W_{\text{eff}}$ bits). Separates the IEEE 754 sign bit from the shifted unsigned magnitude `mag_s = (raw & ((1 << (W - 1)) - 1)) >> tz` and centers `mag_s` modulo $2^{W_{\text{eff}}}$ around `mag_ref`. Used both for lossless zero-crossing floats (e.g., complex SAR/MRI) and `Tolerance::Relative { keepbits }`.
+       - `11` (`SignSplitCenteredMag`): `tz` (`4` bits for `F16`, `3` bits for `BF16`, `5` bits for `F32`, `6` bits for `F64`, MUST be $\le M$), effective width $`W_{\text{eff}} = W - 1 - \text{tz} \in \{5, \dots, 63\}`$, `mag_ref` ($W_{\text{eff}}$ bits). Separates the IEEE 754 sign bit from the shifted unsigned magnitude `mag_s = (raw & ((1 << (W - 1)) - 1)) >> tz` and centers `mag_s` modulo $2^{W_{\text{eff}}}$ around `mag_ref`. Used both for lossless zero-crossing floats (e.g., complex SAR/MRI) and `Tolerance::Relative { keepbits }`.
      - Immediately following the mode fields above, if `has_nodata && nodata == FloatNaN`: `all_nans_canonical` (1 bit); if `0`, raw $W$-bit payloads for each `!nodata_valid[i]` in permuted raster order.
      - If `DecimalScale && !all_ulp_zero`: `k_ulp` ($\lceil \log_2 W \rceil$ bits, $< W$), followed by signed subexponential ULP corrections `ulp_err[i]` (width $W$, param `k_ulp`) for each `valid[i]`.
      - If `SignSplitCenteredMag`: `float_signs = decode_mask(N, eff_shape)` ($N$-element boolean sign mask over `eff_shape`; positions with `!valid[i]` are ignored during value reconstruction).
    - **When `dtype` is integer (`I8`..`U64`)**:
      - `has_int_step` (1 bit):
        - `0`: lossless (`int_step = 1`, $W_{\text{eff}} = W$).
-       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting `u64` overflow), and deterministically derive $W_{\text{eff}} \in \{1, \dots, W\}$ via `int_quant_eff_width(dtype, int_step)`:
-         - **Signed (`I8`..`I64`)**: let $H = 2^{W-1}$, $q_{\max}^{-} = \lfloor (H + \lfloor s/2 \rfloor) / s \rfloor$, $q_{\max}^{+} = \lfloor (H - 1 + \lfloor s/2 \rfloor) / s \rfloor$ (where $s = \text{int\_step}$), setting $W_{\text{eff}} = 1$ if $q_{\max}^{-} = 0$, else $\max(\text{ubd}(q_{\max}^{-} - 1) + 1,\ \text{if } q_{\max}^{+} = 0 \text{ then } 1 \text{ else } \text{ubd}(q_{\max}^{+}) + 1)$ clamped to $1..=W$. Decode reconstructs $\operatorname{clamp}(q \cdot s,\ -H,\ H - 1)$ (`0 -> 0` exact).
-         - **Unsigned (`U8`..`U64`)**: let $U_{\max} = 2^W - 1$, $q_{\max} = \lfloor (U_{\max} + \lfloor s/2 \rfloor) / s \rfloor$, and $m = \lfloor q_{\max} / 2 \rfloor$, setting $W_{\text{eff}} = \max(1, \text{ubd}(q_{\max}))$ clamped to $1..=W$. Decode reconstructs $q_u = \operatorname{clamp}(q + m,\ 0,\ q_{\max})$ and $\min(q_u \cdot s,\ U_{\max})$ (`0 -> 0` exact). *(Encoder note: whenever an odd step $s_0$ would yield a Mersenne $q_{\max} = 2^b - 1$, the encoder steps down to the largest odd $s \le s_0$ with $q_{\max}(s) \ge 2^b$ so $q = q_u - m \in [-m, q_{\max} - m] \subseteq [-2^{W_{\text{eff}}-1}, 2^{W_{\text{eff}}-1}-1]$ never overflows two's complement.)*
+       - `1`: read `int_step_m2` via unsigned subexponential (`width = W`, `k = min(2, W - 1)`), setting `int_step = int_step_m2 + 2` ($\ge 2$, rejecting `u64` overflow), and deterministically derive $`W_{\text{eff}} \in \{1, \dots, W\}`$ via `int_quant_eff_width(dtype, int_step)`:
+         - **Signed (`I8`..`I64`)**: let $H = 2^{W-1}$, $q_{\max}^{-} = \lfloor (H + \lfloor s/2 \rfloor) / s \rfloor$, $q_{\max}^{+} = \lfloor (H - 1 + \lfloor s/2 \rfloor) / s \rfloor$ (where $`s = \text{int\_step}`$), setting $W_{\text{eff}} = 1$ if $q_{\max}^{-} = 0$, else $\max(\text{ubd}(q_{\max}^{-} - 1) + 1,\ \text{if } q_{\max}^{+} = 0 \text{ then } 1 \text{ else } \text{ubd}(q_{\max}^{+}) + 1)$ clamped to $1..=W$. Decode reconstructs $`\mathrm{clamp}(q \cdot s,\ -H,\ H - 1)`$ (`0 -> 0` exact).
+         - **Unsigned (`U8`..`U64`)**: let $U_{\max} = 2^W - 1$, $q_{\max} = \lfloor (U_{\max} + \lfloor s/2 \rfloor) / s \rfloor$, and $m = \lfloor q_{\max} / 2 \rfloor$, setting $W_{\text{eff}} = \max(1, \text{ubd}(q_{\max}))$ clamped to $1..=W$. Decode reconstructs $`q_u = \mathrm{clamp}(q + m,\ 0,\ q_{\max})`$ and $\min(q_u \cdot s,\ U_{\max})$ (`0 -> 0` exact). *(Encoder note: whenever an odd step $`s_0`$ would yield a Mersenne $`q_{\max} = 2^b - 1`$, the encoder steps down to the largest odd $`s \le s_0`$ with $`q_{\max}(s) \ge 2^b`$ so $`q = q_u - m \in [-m, q_{\max} - m] \subseteq [-2^{W_{\text{eff}}-1}, 2^{W_{\text{eff}}-1}-1]`$ never overflows two's complement.)*
 3. **Pass headers (`p = 0..m`)**:
    Maintain deterministic undifferentiated validity `cur_undiff_valid` (initially `Some(valid)`) and list `diff_layers`. For each pass `p` with `L_p >= 2` (passes with `L_p <= 1` emit 0 bits):
    - If `p + 1 == m && L_p <= 16 && !diff_layers.is_empty()`: `is_channel` (1 bit).
@@ -121,15 +121,15 @@ Each sub-chunk begins with a 2-bit `sc_mode` (low 2 bits of byte `0`):
 
 ## 6. Bounded Subexponential Codes
 
-For width $W \in \{1, \dots, 64\}$ and parameter $k \in \{0, \dots, W - 1\}$:
+For width $`W \in \{1, \dots, 64\}`$ and parameter $`k \in \{0, \dots, W - 1\}`$:
 - Read truncated unary prefix `u = read_unary_ones_capped(W - k)` (up to $W - k$ ones; if $< W - k$ ones, consumes terminating `0`; if $W - k$ ones, no terminating `0`).
 - **Signed**: if `u == 0`, return `0` when `k == 0`, else `sign_extend(read_bits(k), k)`. If `u >= 1`, let $d = k + u$; if $d = 1$ return `-1`; else read `suffix = read_bits(d - 1)`, set `sign_bit = ((suffix >> (d - 2)) & 1) ^ 1`, return `sign_extend(suffix | (sign_bit << (d - 1)), d)`.
 - **Unsigned**: if `u == 0`, return `read_bits(k)`. If `u >= 1`, let $d = k + u$, return `(1 << (d - 1)) | read_bits(d - 1)`.
 
 ## 7. Escape-Bounded Signed Golomb–Rice Code (`use_rice = 1`)
 
-For width $W \in \{1, \dots, 64\}$, parameter $k \in \{0, \dots, W - 1\}$, and `RICE_ESCAPE_CAP = 16`:
-- Bijective zig-zag map: $z(x) = ((x \ll 1) \oplus (x \gg 63))$ as `u64` (maps $[-2^{W-1}, 2^{W-1}-1] \leftrightarrow [0, 2^W - 1]$); inverse $x(z) = (z \gg 1) \oplus -(z \mathbin{\&} 1)$.
+For width $`W \in \{1, \dots, 64\}`$, parameter $`k \in \{0, \dots, W - 1\}`$, and `RICE_ESCAPE_CAP = 16`:
+- Bijective zig-zag map: $z(x) = ((x \ll 1) \oplus (x \gg 63))$ as `u64` (maps $[-2^{W-1}, 2^{W-1}-1] \leftrightarrow [0, 2^W - 1]$); inverse $`x(z) = (z \gg 1) \oplus -(z \mathbin{\&} 1)`$.
 - Read truncated unary prefix `u = read_unary_ones_capped(16)`:
   - If `u < 16`: read `rem = read_bits(k)`, set $z = (u \ll k) \mid \text{rem}$ (rejecting $z \ge 2^W$ when $W < 64$), return $x(z)$.
   - If `u == 16`: read raw `z = read_bits(W)` (escape — no terminating `0` bit), return $x(z)$.
@@ -143,7 +143,7 @@ When `sc_bytes[0] == 0xA6` (`SC_TAG_DITHERED`), the sub-chunk has length $\ge 37
 3. `aux` (`1` byte):
    - `kind == 0`: `q_id` (`0=I8, 1=I16, 2=I32, 3=I64`). Requires integer `dtype`.
    - `kind == 1`: `(q_id << 4) | b_bits` (`q_id <= 3`, $1 \le b_{\text{bits}} \le 12$). Requires float `dtype`.
-   - `kind == 2`: `drop_dith` ($1 \le \text{drop\_dith} < M$). Requires float `dtype`.
+   - `kind == 2`: `drop_dith` ($`1 \le \text{drop\_dith} < M`$). Requires float `dtype`.
 4. `pt_mode` (`1` byte): `0` = single shared passthrough word `pt_hdr`, `1` = explicit passthrough slice of `pt_hdr` raw $W$-bit words immediately following byte `36` (`pt_mode == 0` required for `kind == 2`; `pt_mode > 1` rejected).
 5. `sc_key[0..4]` (`16` bytes, four little-endian `u32` words): 128-bit sub-chunk `Threefry-4x32-12` key.
 6. `param_u64` (`8` bytes, little-endian `u64`):
@@ -157,14 +157,14 @@ When `sc_bytes[0] == 0xA6` (`SC_TAG_DITHERED`), the sub-chunk has length $\ge 37
 
 ### `Threefry-4x32-12` Keystream
 
-For each **unpermuted** sub-chunk index $i \in \{0, \dots, N - 1\}$, compute `[out0, out1, out2, out3] = Threefry-4x32-12(sc_key, [blk_lo, blk_hi, 0, 0])` where `blk = i >> 1` (`blk_lo = blk as u32`, `blk_hi = (blk >> 32) as u32`), using Random123 parity constant `ks4 = ks0 ^ ks1 ^ ks2 ^ ks3 ^ 0x1BD1_1BDA` and standard 12-round `Threefry-4x32` rotation schedule `[(10,26), (11,21), (13,27), (23,5)]`, `[(6,20), (17,11), (25,10), (18,20)]`, `[(10,26), (11,21), (13,27), (23,5)]` with key injections after rounds 0, 4, 8, and 12 (Salmon et al., SC 2011). The 64-bit word $r_i$ is `out0 | (out1 << 32)` for even $i$ and `out2 | (out3 << 32)` for odd $i$.
+For each **unpermuted** sub-chunk index $`i \in \{0, \dots, N - 1\}`$, compute `[out0, out1, out2, out3] = Threefry-4x32-12(sc_key, [blk_lo, blk_hi, 0, 0])` where `blk = i >> 1` (`blk_lo = blk as u32`, `blk_hi = (blk >> 32) as u32`), using Random123 parity constant `ks4 = ks0 ^ ks1 ^ ks2 ^ ks3 ^ 0x1BD1_1BDA` and standard 12-round `Threefry-4x32` rotation schedule `[(10,26), (11,21), (13,27), (23,5)]`, `[(6,20), (17,11), (25,10), (18,20)]`, `[(10,26), (11,21), (13,27), (23,5)]` with key injections after rounds 0, 4, 8, and 12 (Salmon et al., SC 2011). The 64-bit word $r_i$ is `out0 | (out1 << 32)` for even $i$ and `out2 | (out3 << 32)` for odd $i$.
 
 ### Reconstruction
 
 - **`kind == 0` (`IntAbs`) & `kind == 1` (`FloatAbs`)**: decode the inner core sub-chunk (`sc_bytes[36 + pt_bytes_len..]`, using core modes `0..=3` only — nested `0xA6` is invalid) as `q_dtype` with sentinel `nodata = Bits(-2^(W_q - 1))`. Where `q_raw[i] == sentinel`, emit `pt_default` (`pt_mode == 0`) or the next little-endian $W$-bit word from `pt_slice` (`pt_mode == 1`; exact consumption of all $P$ words is required). Otherwise let $q_i$ be the signed `q_dtype` integer:
-  - `kind == 0`: let $d_i = \lfloor (r_i \cdot \text{step}) / 2^{64} \rfloor - \lfloor \text{step}/2 \rfloor \in [-\lfloor\text{step}/2\rfloor, +\lfloor\text{step}/2\rfloor]$ (`dither_int_mulhi64`). Reconstruct $\operatorname{clamp}(q_i \cdot \text{step} - d_i)$ (with $q_i$ clamped to $\pm(\lfloor 2^{W-1}/\text{step}\rfloor + 2)$ for signed integers, or centered by $m = \lfloor q_{\max}/2 \rfloor$ and $q_u = q_i + m$ clamped to $[-2, q_{\max} + 2]$ for unsigned integers).
-  - `kind == 1`: clamp $q_i$ to $[-2^{48}, +2^{48}]$, let $u_i = 2(r_i \mathbin{\&} (2^B - 1)) + 1 - 2^B \in [-(2^B - 1), +(2^B - 1)]$, and reconstruct `soft_ieee_mul_i64((qc << (B + 1)) - u_i, scale_sub_bits, dtype)` (100% FPU-free single IEEE 754 round-to-nearest-even).
-- **`kind == 2` (`FloatRel`)**: decode the inner core sub-chunk (`sc_bytes[36..]`) as `dtype` (`nodata`), passing through `nodata` and exponents $e < 2$ or $e + 1 \ge e_{\max}$, and otherwise computing $s_{\text{hat}} = (2^M + \text{mant}) + 2^{\text{drop}-1} - ((r_i \mathbin{\&} (2^{\text{drop}} - 1)) + ((r_i \gg 56) \mathbin{\&} 1))$ in pure integer arithmetic with exact octave-underflow (`s_hat < 2^M -> exp - 1, (s_hat << 1) & mant_mask`) and octave-overflow (`s_hat >= 2^(M+1) -> exp + 1, (s_hat >> 1) & mant_mask`) normalization.
+  - `kind == 0`: let $d_i = \lfloor (r_i \cdot \text{step}) / 2^{64} \rfloor - \lfloor \text{step}/2 \rfloor \in [-\lfloor\text{step}/2\rfloor, +\lfloor\text{step}/2\rfloor]$ (`dither_int_mulhi64`). Reconstruct $\mathrm{clamp}(q_i \cdot \text{step} - d_i)$ (with $q_i$ clamped to $\pm(\lfloor 2^{W-1}/\text{step}\rfloor + 2)$ for signed integers, or centered by $m = \lfloor q_{\max}/2 \rfloor$ and $q_u = q_i + m$ clamped to $[-2, q_{\max} + 2]$ for unsigned integers).
+  - `kind == 1`: clamp $q_i$ to $[-2^{48}, +2^{48}]$, let $`u_i = 2(r_i \mathbin{\&} (2^B - 1)) + 1 - 2^B \in [-(2^B - 1), +(2^B - 1)]`$, and reconstruct `soft_ieee_mul_i64((qc << (B + 1)) - u_i, scale_sub_bits, dtype)` (100% FPU-free single IEEE 754 round-to-nearest-even).
+- **`kind == 2` (`FloatRel`)**: decode the inner core sub-chunk (`sc_bytes[36..]`) as `dtype` (`nodata`), passing through `nodata` and exponents $e < 2$ or $e + 1 \ge e_{\max}$, and otherwise computing $`s_{\text{hat}} = (2^M + \text{mant}) + 2^{\text{drop}-1} - ((r_i \mathbin{\&} (2^{\text{drop}} - 1)) + ((r_i \gg 56) \mathbin{\&} 1))`$ in pure integer arithmetic with exact octave-underflow (`s_hat < 2^M -> exp - 1, (s_hat << 1) & mant_mask`) and octave-overflow (`s_hat >= 2^(M+1) -> exp + 1, (s_hat >> 1) & mant_mask`) normalization.
 
 *(Encoder note on `±Inf` under `nodata == FloatNaN`)*: In both `Lossless` and bounded-error modes, when `nodata == FloatNaN` the encoder masks all non-finite values (`NaN` and `±Inf`) in `nodata_valid` and records exact `±Inf` / non-canonical `NaN` bit patterns in `nan_payloads` (`all_nans_canonical = 0`), coasting the predictor across `±Inf` singularities with `ZeroReset` velocity while preserving `+Inf` and `-Inf` bit-for-bit.
 

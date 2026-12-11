@@ -16,8 +16,8 @@ cargo run --release -p lpcodec-bench -- --mode dither-rng
 
 **However, applying a deterministic staircase $Q_\Delta(\cdot)$ to a spatially, temporally, or spectrally correlated field $x_t$ still introduces severe analytical artifacts** whenever local sample-to-sample innovations fall near or below the quantization step $\Delta$:
 
-1. **Autocorrelated quantization error ($\operatorname{Cov}(e_t, e_{t+\tau}) \neq 0$):**
-   Expanding the deterministic uniform rounding error $e_t = Q_\Delta(x_t) - x_t$ in its Fourier sawtooth series (Widrow 1961; Gray 1990), lag-$\tau$ error covariance is governed by the joint characteristic function $\Phi_{x_t, x_{t+\tau}}(2\pi m_1/\Delta, -2\pi m_2/\Delta)$.
+1. **Autocorrelated quantization error ($`\mathrm{Cov}(e_t, e_{t+\tau}) \neq 0`$):**
+   Expanding the deterministic uniform rounding error $e_t = Q_\Delta(x_t) - x_t$ in its Fourier sawtooth series (Widrow 1961; Gray 1990), lag-$`\tau`$ error covariance is governed by the joint characteristic function $\Phi_{x_t, x_{t+\tau}}(2\pi m_1/\Delta, -2\pi m_2/\Delta)$.
    - When the input already contains **additive i.i.d. white** thermal noise of standard deviation $\sigma_n$ with $\Delta \le 1.0\sigma_n$, the physical noise self-dithers the quantizer ($\exp(-2\pi^2 \sigma_n^2 / \Delta^2) \approx 5\times 10^{-35}$ at $\Delta = 0.5\sigma_n$ and $2.7\times 10^{-9}$ at $\Delta = 1.0\sigma_n$).
    - **Where self-dithering fails in scientific data:** PDE solver / reanalysis / assimilated grids (`cmip6_ocean_thetao_4d`, `noaa_ssh_sla_3d`, `wb2_ifs_ens_5d`, `tropomi_co_ak_3d`, `tropomi_co_qa_2d`), PSF-smoothed or apodized instruments, pre-gate floors (`jason3_waveforms_2d`), bit-groomed inputs, and coarser tolerances ($\Delta \ge 1.5\sigma_n$). In CMIP6 abyssal ocean (`z = 26..39`), even conservative `0.5σ` (`0.001 °C`) produces temporal error autocorrelation **`AC1(t) = +0.090`**, rising to **`+0.153` at `1.0σ`** and **`+0.454` at `0.01 K`**.
 2. **Zero-gradient terracing (`∇x_hat == 0`):**
@@ -33,19 +33,21 @@ cargo run --release -p lpcodec-bench -- --mode dither-rng
 
 In one-way mastering channels such as 16-bit audio (cf. Lipshitz, Wannamaker & Vanderkooy 1991; Wannamaker et al. 2000; [Niemitalo, DSP.SE #47196](https://dsp.stackexchange.com/a/47196/15347)), the receiver does not subtract the dither:
 - **Noise-floor & $L_\infty$ bound penalty:** Non-subtractive RPDF decouples only the 1st error moment while doubling MSE ($2\times \frac{\Delta^2}{12}$, $+3.0\text{ dB}$) and doubling worst-case error ($\Delta$). Non-subtractive TPDF decouples the 1st and 2nd moments (higher moments remain signal-dependent) while **tripling MSE** ($3\times \frac{\Delta^2}{12} = \frac{\Delta^2}{4}$, **$+4.77\text{ dB}$**) and **tripling worst-case error** ($1.5\Delta$). Respecting a strict pointwise `Tolerance::Absolute { max_error }` bound with TPDF therefore requires shrinking $\Delta \to \Delta/3$, costing $+\log_2 3 \approx \mathbf{+1.585\text{ bits/sample}}$ (`+43%–47%` file size in Table 1).
-- **Noise shaping ($H(z) = 1 - H_{\text{Filter}}(z)$) creates autocorrelation:** By Bode's sensitivity integral ($\frac{1}{2\pi}\int_{-\pi}^\pi \ln|H(e^{j\omega})|\,d\omega = 0$ for monic causal $H$), suppressing quantization noise in one frequency band pushes amplified, **autocorrelated** noise into another band (typically high wavenumbers), which is psychoacoustically inaudible above 18 kHz in audio but directly corrupts scientific finite-difference gradients $\nabla\hat{x}$ and high-wavenumber power spectra.
+- **Noise shaping ($`H(z) = 1 - H_{\text{Filter}}(z)`$) creates autocorrelation:** By Bode's sensitivity integral ($`\frac{1}{2\pi}\int_{-\pi}^\pi \ln|H(e^{j\omega})|\,d\omega = 0`$ for monic causal $H$), suppressing quantization noise in one frequency band pushes amplified, **autocorrelated** noise into another band (typically high wavenumbers), which is psychoacoustically inaudible above 18 kHz in audio but directly corrupts scientific finite-difference gradients $\nabla\hat{x}$ and high-wavenumber power spectra.
 
 ### 2.2 Subtractive RPDF Dither = Randomly Shifted Quantization Lattice
 
-In data compression, **both encoder and decoder can share a deterministic pseudorandom generator** seeded from the chunk header (Roberts 1962; Schuchman 1964). Drawing i.i.d. rectangular dither $U_i \sim \operatorname{Uniform}[-\Delta/2, +\Delta/2)$:
+In data compression, **both encoder and decoder can share a deterministic pseudorandom generator** seeded from the chunk header (Roberts 1962; Schuchman 1964). Drawing i.i.d. rectangular dither $U_i \sim \mathrm{Uniform}[-\Delta/2, +\Delta/2)$:
 
-$$q_i = \operatorname{round}\!\left(\frac{x_i + U_i}{\Delta}\right), \qquad \hat{x}_i = q_i \Delta - U_i$$
+```math
+q_i = \mathrm{round}\!\left(\frac{x_i + U_i}{\Delta}\right), \qquad \hat{x}_i = q_i \Delta - U_i
+```
 
 is algebraically identical to quantizing $x_i$ onto the randomly shifted lattice $\Delta\mathbb{Z} - U_i$. By **Schuchman's theorem (1964)**, for **any** fixed deterministic input array $\mathbf{x} = (x_1, \dots, x_N)$:
 
-1. **Exact full-distribution independence with single RPDF (not TPDF):** Conditional on $\mathbf{x}$, the error vector $\boldsymbol{\varepsilon} = \hat{\mathbf{x}} - \mathbf{x}$ is **mutually independent i.i.d. $\operatorname{Uniform}[-\Delta/2, +\Delta/2)$** — **all** moments and all lag-$\tau$ joint distributions are independent of $\mathbf{x}$.
-2. **Zero MSE inflation (`0.00 dB`):** $\mathbb{E}[\varepsilon_i \mid \mathbf{x}] = 0$ and $\operatorname{Var}(\varepsilon_i \mid \mathbf{x}) = \frac{\Delta^2}{12}$.
-3. **Zero $L_\infty$ bound loosening (PRNG-agnostic soundness):** Because $+U_i$ is subtracted back out, $|\hat{x}_i - x_i| = |\Delta\operatorname{round}((x_i + U_i)/\Delta) - (x_i + U_i)| \le \frac{\Delta}{2} = \text{max\_error}$ holds **deterministically for every $x_i$ and every $U_i$**, independent of PRNG quality.
+1. **Exact full-distribution independence with single RPDF (not TPDF):** Conditional on $\mathbf{x}$, the error vector $\boldsymbol{\varepsilon} = \hat{\mathbf{x}} - \mathbf{x}$ is **mutually independent i.i.d. $\mathrm{Uniform}[-\Delta/2, +\Delta/2)$** — **all** moments and all lag-$`\tau`$ joint distributions are independent of $\mathbf{x}$.
+2. **Zero MSE inflation (`0.00 dB`):** $\mathbb{E}[\varepsilon_i \mid \mathbf{x}] = 0$ and $\mathrm{Var}(\varepsilon_i \mid \mathbf{x}) = \frac{\Delta^2}{12}$.
+3. **Zero $L_\infty$ bound loosening (PRNG-agnostic soundness):** Because $+U_i$ is subtracted back out, $`|\hat{x}_i - x_i| = |\Delta\mathrm{round}((x_i + U_i)/\Delta) - (x_i + U_i)| \le \frac{\Delta}{2} = \text{max\_error}`$ holds **deterministically for every $x_i$ and every $U_i$**, independent of PRNG quality.
 4. **Unbiased autocovariances, cross-covariances & $1/\sqrt{M}$ averaging:**
    - $R_{\hat{x}\hat{x}}(\tau) = R_{xx}(\tau)$ for **every non-zero lag $\tau \neq \mathbf{0}$** (without even needing to know $\Delta$).
    - Regional / temporal / aperture means over $M$ samples have zero bias and RMSE $\frac{\Delta}{\sqrt{12 M}}$.
@@ -57,12 +59,14 @@ is algebraically identical to quantizing $x_i$ onto the randomly shifted lattice
 
 By **Zamir & Feder (1992, 1996)** (*Entropy-Constrained Dithered Quantization*), the minimum lossless bitrate of $\mathbf{q}$ given shared dither $\mathbf{U}$ is the additive uniform-noise channel mutual information:
 
-$$\frac{1}{N} H(\mathbf{q} \mid \mathbf{U}) = \frac{1}{N} I(\mathbf{X}; \mathbf{X} + \mathbf{Z}), \qquad Z_i \stackrel{\text{i.i.d.}}{\sim} \operatorname{Uniform}[-\Delta/2, +\Delta/2).$$
+```math
+\frac{1}{N} H(\mathbf{q} \mid \mathbf{U}) = \frac{1}{N} I(\mathbf{X}; \mathbf{X} + \mathbf{Z}), \qquad Z_i \stackrel{\text{i.i.d.}}{\sim} \mathrm{Uniform}[-\Delta/2, +\Delta/2).
+```
 
-Comparing **dither-blind coding** ($H(\mathbf{q})$ via unmodified `LPCodecD`) vs. **dither-aware coding** (approximating $H(\mathbf{q} \mid \mathbf{U})$):
+Comparing **dither-blind coding** ($H(\mathbf{q})$ via unmodified `LPCodecD`) vs. **dither-aware coding** (approximating $`H(\mathbf{q} \mid \mathbf{U})`$):
 
 - **Noise-calibrated regime ($\Delta \le 1.0\sigma_{\text{innov}}$, i.e., `0.5σ` and `1.0σ`):** Signal+noise innovation variance $\sigma_r^2 \ge \Delta^2$ already dominates the extra $\Delta^2/12$ dither term inside $q_i$, costing $\Delta R \approx \frac{1}{2}\log_2(1 + \frac{c_{\text{LP}}/12}{\sigma_r^2 + c_{\text{LP}}/12}) \approx \mathbf{0.01\text{–}0.08\text{ bits/sample}}$ (`+0.5%` to `+1.5%` corpus size) with **zero changes to `LPCodecD`'s inner cascade**.
-- **Ultra-smooth PDE regime ($\sigma_{\text{innov}} \ll \Delta$):** To represent an off-grid plateau $x_t \equiv (k + f)\Delta$ unbiasedly, $q_t$ must toggle between $k$ and $k + \operatorname{sign}(f)$ with duty cycle $|f|$ at the exact indices where $U_t$ crosses $(\frac{1}{2} - f)\Delta$. A dither-blind predictor sees uncompressible Bernoulli($|f|$) chatter ($\sim 1.0\text{–}1.5\text{ b/smp}$), whereas a **causal EMA smoother on the dither-cleaned state $\tilde{x}_\tau = q_\tau - u_\tau$** (`SubDith-Pass0EMA`, a 1-shift integer Local-Level Kalman filter predicting $\hat{q}_t = \operatorname{round}(\hat{\mu}_t + u_t)$) predicts the exact chatter transitions from the known $u_t$ (`1.46 -> 1.09 b/smp` on smooth PDE `S1`, and `+1.52% -> +0.23%` across the 36-dataset corpus at `1.0σ`).
+- **Ultra-smooth PDE regime ($\sigma_{\text{innov}} \ll \Delta$):** To represent an off-grid plateau $x_t \equiv (k + f)\Delta$ unbiasedly, $q_t$ must toggle between $k$ and $k + \mathrm{sign}(f)$ with duty cycle $|f|$ at the exact indices where $U_t$ crosses $(\frac{1}{2} - f)\Delta$. A dither-blind predictor sees uncompressible Bernoulli($|f|$) chatter ($\sim 1.0\text{–}1.5\text{ b/smp}$), whereas a **causal EMA smoother on the dither-cleaned state $`\tilde{x}_\tau = q_\tau - u_\tau`$** (`SubDith-Pass0EMA`, a 1-shift integer Local-Level Kalman filter predicting $`\hat{q}_t = \mathrm{round}(\hat{\mu}_t + u_t)`$) predicts the exact chatter transitions from the known $u_t$ (`1.46 -> 1.09 b/smp` on smooth PDE `S1`, and `+1.52% -> +0.23%` across the 36-dataset corpus at `1.0σ`).
 - **Why correlated / block-constant dither (`TileShift`) does not substitute:** Making $U_t$ spatially smooth (or constant per sub-chunk) eliminates bitrate overhead (`0.41 b/smp` on `S1`) and removes cross-chunk bias, **but leaves within-chunk error autocorrelation (`+0.713`) and zero-gradient terracing (`93.2%`) untouched**.
 
 ---
@@ -118,7 +122,7 @@ Any single unkeyed 64-bit bijection $f(s_m + i\gamma \bmod 2^{64})$ (such as `Sp
 
 1. **Window-overlap birthday bound:** Across $M$ sub-chunks of length $L = 2^{14}$ (`16,384` elements), the expected number of sub-chunk pairs with overlapping dither windows is $\binom{M}{2}\frac{2L}{2^{64}} \approx \frac{M^2 L}{2^{64}}$. At **1 TB** of `float32` ($M = 2^{24}$ sub-chunks), window-overlap probability already reaches **`22.1%`** (`~25` colliding sub-chunk pairs in 10 TB).
 2. **Additive / bit-field collision traps:** Packing `(tile_id, row_id, elem_id)` into a single 64-bit integer forces narrow bit-fields that overflow on large 64-bit arrays, while `key_B = key_A + k * gamma` produces an exact $k$-shifted copy of stream $A$.
-3. **Chunk-header birthday bound at petabyte scale:** In a 1 PB Zarr store ($C \approx 2^{30}$ 1-MB chunks), a 64-bit chunk seed has a $1 - \exp(-2^{60}/2^{65}) \approx \mathbf{3.1\%}$ probability that two entire Zarr chunks share identical dither streams; widening the chunk header key to **128 bits (`16 bytes` per Zarr chunk, `< 0.001%` overhead)** lowers this to **$2^{-69} \approx 1.7 \times 10^{-21}$**.
+3. **Chunk-header birthday bound at petabyte scale:** In a 1 PB Zarr store ($C \approx 2^{30}$ 1-MB chunks), a 64-bit chunk seed has a $`1 - \exp(-2^{60}/2^{65}) \approx \mathbf{3.1\%}`$ probability that two entire Zarr chunks share identical dither streams; widening the chunk header key to **128 bits (`16 bytes` per Zarr chunk, `< 0.001%` overhead)** lowers this to **$2^{-69} \approx 1.7 \times 10^{-21}$**.
 
 ### 5.2 Head-to-Head CBRNG Benchmark (`64M` 16-bit Dither Samples, Official Random123 KAT Verified)
 
@@ -172,7 +176,7 @@ Auditing all 36 real datasets (`--mode dither-rng`) exposed four quantizer-level
    - **Fix:** Choose `scale_bits` as a **pure data-independent function of `(dtype, max_error)`** (e.g. `2 * max_error * (1 - 2^-8)`), making $\Delta$ **100% identical across all sub-chunks AND all Zarr chunks** (`1.00×` sky RMSE, `Seam BGER = 1.006`), and let `DecimalScale`'s existing verified `ulp_errs` side-stream emit `±1` ULP corrections on rare extreme-magnitude star pixels where `ulp(x) > 2 * max_error - scale`.
 2. **Per-subchunk lossless fallback (`b_bytes <= ll_bytes`) & on-grid `SC_MODE_CONSTANT` variance cliffs (`Demo A`):**
    - When an adjacent sub-chunk falls back to lossless (`RMSE = 0`) or emits undithered `SC_MODE_CONSTANT` on an on-grid plateau ($x \equiv k\Delta \implies q_i \equiv k$ for all $U_i \in (-\Delta/2, +\Delta/2)$!), local error variance jumps discontinuously from `0` to $\Delta^2 / 12$ across the tile edge (`TileCVU = 0.059`, `BGER_Un = 1.126`, `SeamACU = +0.170` on `tropomi_co_qa_2d`; `TileCVU = 0.050`, `BGER_Un = 1.049` on `jason3_waveforms_2d`).
-   - **Fix:** When `has_dither = 1`, constant-$q$ sub-chunks still subtract $U_i$ on decode (`SC_MODE_LP` with 2-bit `all_zero` layers costs only ~12 bytes/tile!), reducing `TileCV` **`8.4×–16×`** (`0.059 -> 0.006` on `tropomi_co_qa_2d`, `0.050 -> 0.003` on `jason3_waveforms_2d`, `0.049 -> 0.010` on `cmip6_ocean_thetao_4d`, `0.025 -> 0.005` on `sdo_hmi_bvec_4d`) and holding `BGER = 0.999–1.002` across 3D/4D seams.
+   - **Fix:** When `has_dither = 1`, constant-$`q`$ sub-chunks still subtract $U_i$ on decode (`SC_MODE_LP` with 2-bit `all_zero` layers costs only ~12 bytes/tile!), reducing `TileCV` **`8.4×–16×`** (`0.059 -> 0.006` on `tropomi_co_qa_2d`, `0.050 -> 0.003` on `jason3_waveforms_2d`, `0.049 -> 0.010` on `cmip6_ocean_thetao_4d`, `0.025 -> 0.005` on `sdo_hmi_bvec_4d`) and holding `BGER = 0.999–1.002` across 3D/4D seams.
 3. **51%-vs-49% `dominant_bg` sub-chunk majority-vote seam (`Demo B`):**
    - Skipping dither only when a sub-chunk crosses `find_dominant_background`'s `>50%` threshold leaves `0` pixels exact in a `51%`-zero tile (`+0.00 DN`) while dithering and clamping `0` in an adjacent `49%`-zero `U16` tile (**`+4.19 DN` rectangular tile step** at `step = 33`).
    - **Fix:** Gate `SUBTRACTIVE_DITHER_2` by a **chunk-wide value predicate** (`x == 0`, matching `fpack`), never by per-subchunk majority frequency (`+0.00 DN` on both tiles, `SeamAC` `+0.058 -> -0.001` on `goes18_abi_rrqpe_3d`).
@@ -186,7 +190,7 @@ Auditing all 36 real datasets (`--mode dither-rng`) exposed four quantizer-level
 1. **Chunk Header (`16 bytes` when `has_dither = 1`, `0 bytes` per sub-chunk):**
    - 1-bit `has_dither` flag + 128-bit `dither_key: [u32; 4]`; CBRNG is `threefry4x32_12(dither_key, [blk_lo, blk_hi, tile_lo, tile_hi])` indexed by `blk = i_local >> 3`, `lane = i_local & 7` in **unpermuted** sub-chunk order `i_local in 0..N`.
 2. **Chunk- & Sub-Chunk-Invariant Value Reconstruction (zero FPU, PRNG-agnostic Verus soundness):**
-   - **Exact-zero / unsigned-rail protection (`SUBTRACTIVE_DITHER_2`):** Value-predicate invariant (`raw == 0` when `preserve_zero = 1` in chunk header; plus skipping dither within `k = floor(s/2)` of unsigned `[0, U_max]` rails). Always subtract dither even on constant-$q$ sub-chunks.
+   - **Exact-zero / unsigned-rail protection (`SUBTRACTIVE_DITHER_2`):** Value-predicate invariant (`raw == 0` when `preserve_zero = 1` in chunk header; plus skipping dither within `k = floor(s/2)` of unsigned `[0, U_max]` rails). Always subtract dither even on constant-$`q`$ sub-chunks.
    - **Integer `Tolerance::Absolute` (`int_step = s = 2k + 1`):** `d_i = dither_int_mulhi64(r64, s) in [-k, +k]`; `|q_i * s - (x_i + d_i)| <= s / 2 <= max_error` holds deterministically for every `r64: u64` (`eff_width` uses `H + 2*(s/2)` when `has_dither = 1`).
    - **Float `Tolerance::Absolute` (`DecimalScale`):** Choose data-independent `scale_bits` from `(dtype, max_error)`, extract $B \le 12$ bits `d_i` (`u_i = 2*d_i + 1 - 2^B`), reconstruct via single-round `soft_ieee_mul_i64((q_i << (B + 1)) - u_i, scale_sub_bits, dtype)` + existing `ulp_errs` on extreme outliers.
    - **Float `Tolerance::Relative { keepbits: p }` (opt-in):** Linear-significand dither `(s_0 + d_i) >> (M - p)` (`tz` strips zeroed wire bits; 1-octave normalization on decode).

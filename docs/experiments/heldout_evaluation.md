@@ -115,7 +115,7 @@ All `823,743` rows come from a single Plantower PMS5003/7003 particulate matter 
 1. **Hidden non-unit integer scaling (`GCD > 1`) in three columns:**
    - `KafkaTimestamp` (`int64`, Parquet `timestamp[ns]`): **100% of values are exact multiples of `1,000,000`** (`gcd = 10⁶`). Kafka records millisecond timestamps, so storing them as nanoseconds pads every sample with $\log_2(10^6) \approx 19.93$ redundant low-order bits.
    - `timestamp` (`int64`, Parquet `timestamp[ns]`): **100% of values are exact multiples of `1,000`** (`gcd = 10³`, native microsecond resolution), wasting $\log_2(10^3) \approx 9.97$ bits/sample.
-   - `p_0_3` (`int16`, count of particles $\ge 0.3\,\mu\text{m}$): **100% of values are exact multiples of `3`** (`gcd = 3`), wasting $\log_2(3) \approx 1.58$ bits/sample.
+   - `p_0_3` (`int16`, count of particles $`\ge 0.3\,\mu\text{m}`$): **100% of values are exact multiples of `3`** (`gcd = 3`), wasting $\log_2(3) \approx 1.58$ bits/sample.
    - **All other 11 sensor columns** (`pm_1`, `pm_2_5`, `pm_10`, `pm_1_atmosphere`, `pm_2_5_atmosphere`, `pm_10_atmosphere`, `p_0_5`, `p_1_0`, `p_2_5`, `p_5_0`, `p_10`) have both `gcd(x) = 1` and `gcd(Δx) = 1` — no constant multiplier exists even with an additive offset.
 2. **Trimodal `~870 ms` sensor sub-tick cadence:**
    - First differences of `KafkaTimestamp` cluster tightly around three multiples of the PMS5003's internal `~870.8 ms` measurement cycle: **`79.1%`** at 3 ticks (`~2,612 ms`), **`10.3%`** at 1 tick (`~848–918 ms`), and **`9.8%`** at 2 ticks (`~1,694–1,765 ms`, with pairs summing to `847 + 1765 = 2,612 ms`). In fast-change mode, the sensor emits an early 1-tick report followed by the remaining 2-tick interval.
@@ -156,7 +156,7 @@ In addition to CF `scale_factor` / `add_offset` array attributes, the Zarr v3 ex
 
 | Mechanism | Encoding (`in → stored`) | Decoding (`stored → out`) | `LPCodec` Physical-Error Helper |
 | :--- | :--- | :--- | :--- |
-| **CF Conventions (`attributes`)** | $q = \mathrm{round}((x - \text{add\_offset}) / \text{scale\_factor})$ | $x = q \cdot \text{scale\_factor} + \text{add\_offset}$ | `Tolerance::from_cf_physical_error(err, scale_factor)` |
+| **CF Conventions (`attributes`)** | $`q = \mathrm{round}((x - \text{add\_offset}) / \text{scale\_factor})`$ | $`x = q \cdot \text{scale\_factor} + \text{add\_offset}`$ | `Tolerance::from_cf_physical_error(err, scale_factor)` |
 | **Zarr `scale_offset` (`codecs`)** | $q = (x - \text{offset}) \cdot \text{scale}$ *(+ `cast_value`)* | $x = q / \text{scale} + \text{offset}$ | `Tolerance::from_scale_offset_error(err, scale)` |
 | **Native `LPCodec1` (`lpcodec`)** | FPU-free `DecimalScale` or `Tolerance::Absolute` | `soft_ieee_mul_i64` (+ ULP fixup or `SC_TAG_DITHERED`) | `Tolerance::absolute(err)` / `from_noise_sigma` |
 

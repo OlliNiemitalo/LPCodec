@@ -76,6 +76,6 @@ Default `LPCodec0` configuration: `Q4` (`coef_shift = 4`), `k_min = 0`, `ShadowM
 - **Minimum $k$:** `k_min = 0` vs. legacy C++ `k_min = 7` lifts weighted ratio from `1.966x` $\to$ `2.189x` (`2.421x` $\to$ `2.762x` geomean).
 - **Coefficient precision:** `Q4` (`COEF_DIVISOR = 16`) matches or edges `Q5`, `Q6`, and `Q8` across all 30 datasets (`2.189x` vs. `2.186x`).
 - **Missing-data gap propagation (`ShadowMode`):** `ZeroReset` matches or beats `FreeRunDamped` and `FreeRunKalman` on 17/18 `nodata` datasets (`+8%` decode speed, zero `i128` divisions).
-- **Steady-state Kalman / ARMA(2,$q$) (`--mode kalman`):** `MA1(Q4)` saves `-0.48%` weighted bytes (`2.196x` $\to$ `2.206x`) at `3×` slower encode (`24.1` $\to$ `8.1 MB/s`), and `MA2(Q4)` adds `0.00%` over `MA1(Q4)`. Closed for `LPCodec1`.
+- **Steady-state Kalman / ARMA(2,$`q`$) (`--mode kalman`):** `MA1(Q4)` saves `-0.48%` weighted bytes (`2.196x` $\to$ `2.206x`) at `3×` slower encode (`24.1` $\to$ `8.1 MB/s`), and `MA2(Q4)` adds `0.00%` over `MA1(Q4)`. Closed for `LPCodec1`.
 - **Float modes:** `TotalOrderTz` lifts `BitRound(11)` ocean temperature `2.95x` $\to$ `10.99x`; `E_min` squeeze lifts zero-crossing `wb2_ifs_ens_5d` `1.16x` $\to$ `1.24x`; FPU-free `TotalOrderDecimal` (`soft_ieee_mul_i64`) lifts `noaa_ssh_sla_3d` `1.32x` $\to$ `7.71x` bit-exactly.
 - **Sparse-zero & dominant-background (`sparse_zero` + `dominant_bg`):** Lifts `goes18_abi_rrqpe_3d` `2.29x` $\to$ `3.63x` and `hls_s30_fmask_3d` `4.91x` $\to$ `10.25x` (`0.78` b/el) without backward V2V tables.

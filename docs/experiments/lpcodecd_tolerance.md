@@ -22,8 +22,8 @@ All bounded-error modes reuse `LPCodecD`'s **100% FPU-free, deterministic intege
 
 Each dataset's tolerance is calibrated to its primary-source physical / instrument noise standard deviation $\sigma$ (or in-file uncertainty variable such as CrIS `ES_NEdNLW`/`ES_NEdNSW`, Cloudnet `Z_error`/`beta_error`, TROPOMI `carbonmonoxide_total_column_precision`, CF `scale_factor`, or NIfTI coil noise):
 
-- **Conservative (`0.5σ` step):** quantization step $\Delta = 0.5\sigma$ (`max_error = 0.25σ`), adding $\Delta^2 / 12 = \sigma^2 / 48$ ($\approx +1.0\%$ to RMS noise). Categorical masks (`hls_s30_fmask_3d`), already noise-matched arrays (`jason3_altitude_1d`, `goes18_abi_radm_4d`), already bit-groomed arrays (`cmip6_ocean_thetao_bitround_4d`), and pre-quantized `int8` embeddings (`tessera_embeddings_4d`) stay **`Tolerance::Lossless`** at `0.5σ`.
-- **Moderate (`1.0σ` step):** quantization step $\Delta = 1.0\sigma$ (`max_error = 0.50σ`), adding $\Delta^2 / 12 = \sigma^2 / 12$ ($\approx +4.1\%$ to RMS noise).
+- **Conservative (`0.5σ` step):** quantization step $\Delta = 0.5\sigma$ (`max_error = 0.25σ`), adding $\Delta^2 / 12 = \sigma^2 / 48$ ($`\approx +1.0\%`$ to RMS noise). Categorical masks (`hls_s30_fmask_3d`), already noise-matched arrays (`jason3_altitude_1d`, `goes18_abi_radm_4d`), already bit-groomed arrays (`cmip6_ocean_thetao_bitround_4d`), and pre-quantized `int8` embeddings (`tessera_embeddings_4d`) stay **`Tolerance::Lossless`** at `0.5σ`.
+- **Moderate (`1.0σ` step):** quantization step $\Delta = 1.0\sigma$ (`max_error = 0.50σ`), adding $\Delta^2 / 12 = \sigma^2 / 12$ ($`\approx +4.1\%`$ to RMS noise).
 
 Every single element of all 30 decoded arrays is verified in `--mode tolerance` against exact `nodata`/`NaN`/`±Inf` identity and `|x_hat - x| <= bound`.
 

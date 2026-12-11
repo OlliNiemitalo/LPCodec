@@ -59,19 +59,19 @@ All `LPCodecD` variants are **100% bit-exact round-trip verified** (`decode(enco
    For circularly symmetric zero-mean complex data $z = x + i y$ with $x, y \sim \mathcal{N}(0, \sigma^2)$, `H(sign) = 1.000` bit, the $M$-bit mantissa (`23` or `52` bits) is uniform noise, and nearly all lossless compressibility sits in the narrow ~5-octave exponent distribution (`H(exp) = 2.963b` out of `8b` on `umbra`; `3.008b` out of `11b` on `mri_kspace`). That puts the **zero-prediction i.i.d. `(sign, exp)` + raw-mantissa Shannon bound** at **`26.963 b/c` (`1.187x`)** on `umbra_sar_slc_2d` and **`56.008 b/c` (`1.143x`)** on `mri_kspace_complex_3d` — explaining why `PcoInt` == `PcoSpl` and why `ByteShuffle + Zstd3` (`1.17x` / `1.13x`) is right behind them.
 
 3. **Why `TotalOrderTzSqueeze` + `Subexp/Rice` loses `~2.1` bits/component (and why tANS on bit-depths only recovers half of it):**
-   Although $p(x)$ is unimodal around $x = 0$ in physical space, IEEE 754 ULP spacing shrinks exponentially near zero ($\operatorname{ULP}(x) \propto 2^e \approx |x|$). Under the integer `totalOrder` bijection $u = \pm((e - e_{\min})2^M + m)$, the probability **per representable float bit-pattern** is:
+   Although $p(x)$ is unimodal around $x = 0$ in physical space, IEEE 754 ULP spacing shrinks exponentially near zero ($\mathrm{ULP}(x) \propto 2^e \approx |x|$). Under the integer `totalOrder` bijection $u = \pm((e - e_{\min})2^M + m)$, the probability **per representable float bit-pattern** is:
 
-   $$P(u) = p(x(u)) \cdot \operatorname{ULP}(x(u)) \propto |x| \, e^{-x^2 / (2\sigma^2)}$$
+   $$P(u) = p(x(u)) \cdot \mathrm{ULP}(x(u)) \propto |x| \thinspace e^{-x^2 / (2\sigma^2)}$$
 
    which **vanishes at $u = 0$** and peaks in **two detached lobes** at $|x| \approx \sigma$, i.e. $u \approx \pm(e_{\text{typ}} - e_{\min})2^M$ (`±14·2^M` on 16K sub-chunks of `umbra` and `mri_kspace`, leaving `[-10·2^M, +10·2^M]` >99% empty). Evaluating alternative entropy coders on the **exact** `LPCodecD` residuals isolates two distinct ~1.05 b/c penalties:
 
    | Coder / Float Mapping | `umbra_sar_slc_2d` (`f32`) | `mri_kspace_complex_3d` (`f64`) | Mechanism |
    | :--- | :---: | :---: | :--- |
    | `TotalOrder+e_min` + LP + `Subexp/Rice16` (`LPCodecD`) | `29.20 b/c` (`1.096x`) | `58.12 b/c` (`1.101x`) | Zero-centered monotonic code must pick $k \approx 27\text{–}28$ ($56\text{–}57$), assigning shortest codewords to the empty crater around `0`. |
-   | Same residuals + `DepthHuff` (with table header) | `28.55 b/c` (`1.121x`) | `57.45 b/c` (`1.114x`) | Concentrates prefix weight on $d \in \{27, 28, 29\}$ (`{56, 57, 58}`), saving `~0.65 b/c`. |
+   | Same residuals + `DepthHuff` (with table header) | `28.55 b/c` (`1.121x`) | `57.45 b/c` (`1.114x`) | Concentrates prefix weight on $`d \in \{27, 28, 29\}`$ (`{56, 57, 58}`), saving `~0.65 b/c`. |
    | Same residuals + **`DepthH0`** (0-hdr tANS bound on depths) | `28.15 b/c` (`1.137x`) | `57.06 b/c` (`1.122x`) | **Still `~1.1 b/c` worse than `Pcodec`:** zero-anchored bucket $d = 28$ (`[8·2^M, 16·2^M)`) emits a fixed `27`-bit (`56`-bit) suffix spanning 8 octaves for a ~2–3-octave lobe. |
    | `Pcodec-8` (`Bin { lower, offset_bits, weight }` + tANS) | `27.01 b/c` (`1.185x`) | `56.01 b/c` (`1.143x`) | Arbitrary non-zero `lower` places `2^22–2^23`-wide bins directly on the two lobes and `0` weight on the empty chasm. |
-   | **`Sign` (`mask.rs`) + `(mag_s - mag_median)` + ND LP + `Subexp/Rice16`** | **`26.84 b/c` (`1.192x`)** | **`55.79 b/c` (`1.147x`)** | **Monotone probability rearrangement + envelope LP:** centers $|x| \approx \sigma$ at `0` and predicts smooth log-magnitude `mag_s`, beating both `Pcodec` and the i.i.d. bound with zero tANS tables. |
+   | **`Sign` (`mask.rs`) + `(mag_s - mag_median)` + ND LP + `Subexp/Rice16`** | **`26.84 b/c` (`1.192x`)** | **`55.79 b/c` (`1.147x`)** | **Monotone probability rearrangement + envelope LP:** centers $`\lvert x \rvert \approx \sigma`$ at `0` and predicts smooth log-magnitude `mag_s`, beating both `Pcodec` and the i.i.d. bound with zero tANS tables. |
 
 ---
 
@@ -93,7 +93,7 @@ Noise floor $\hat{\sigma}$ is estimated per dataset as the mean of Re/Im 2nd-dif
 
 ## 4. Predictor Ablation: Real AR(2) vs. Single-Complex-Pole AR(1)
 
-To test replacing LPCodec's 2-parameter real AR(2) predictor $(c_1, c_2) \in \mathbb{R}^2$ with a **2-parameter single-complex-pole AR(1)** predictor $\hat{z}_k = c \cdot z_{k-1}$ where $c = a + i b \in \mathbb{C}$ (same parameter count, trivial disk stability $a^2 + b^2 < D^2$, 1×1 scalar complex normal equation, optional delta pass), we ran two controlled evaluations across all 3 complex datasets:
+To test replacing LPCodec's 2-parameter real AR(2) predictor $(c_1, c_2) \in \mathbb{R}^2$ with a **2-parameter single-complex-pole AR(1)** predictor $`\hat{z}_k = c \cdot z_{k-1}`$ where $c = a + i b \in \mathbb{C}$ (same parameter count, trivial disk stability $a^2 + b^2 < D^2$, 1×1 scalar complex normal equation, optional delta pass), we ran two controlled evaluations across all 3 complex datasets:
 
 ### 4.1 Sub-Chunked Linear-Space Cascade (Q4 Fixed-Point, Exact Best of `Subexp`/`Rice+Esc16`)
 

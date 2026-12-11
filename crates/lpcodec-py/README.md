@@ -68,12 +68,14 @@ sub = zarr.open_array(store=store, mode="r")[4:8, 16:32, 16:32]
 
 ### 1. `Tolerance.from_noise_sigma(noise_sigma, step_over_sigma)` Semantics
 
-`step_over_sigma` (also accepted as keyword alias `factor`) sets the uniform quantization step $\Delta = \text{step\_over\_sigma} \cdot \sigma$, giving the deductively proved worst-case pointwise bound:
+`step_over_sigma` (also accepted as keyword alias `factor`) sets the uniform quantization step $`\Delta = \text{step\_over\_sigma} \cdot \sigma`$, giving the deductively proved worst-case pointwise bound:
 
-$$\text{max\_error} = \lfloor 0.5 \cdot \text{step\_over\_sigma} \cdot \sigma \rfloor_{\text{f64}}, \qquad |\hat{x} - x| \le 0.5 \cdot \text{step\_over\_sigma} \cdot \sigma.$$
+```math
+\text{max\_error} = \lfloor 0.5 \cdot \text{step\_over\_sigma} \cdot \sigma \rfloor_{\text{f64}}, \qquad |\hat{x} - x| \le 0.5 \cdot \text{step\_over\_sigma} \cdot \sigma.
+```
 
-- `Tolerance.from_noise_sigma(sigma, 1.0)` $\implies \Delta = 1.0\sigma$, worst-case $|\hat{x} - x| \le 0.50\sigma$ ($\approx +4.1\%$ RMS total uncertainty inflation).
-- `Tolerance.from_noise_sigma(sigma, 0.5)` $\implies \Delta = 0.5\sigma$, worst-case $|\hat{x} - x| \le 0.25\sigma$ ($\approx +1.0\%$ RMS total uncertainty inflation).
+- `Tolerance.from_noise_sigma(sigma, 1.0)` $\implies \Delta = 1.0\sigma$, worst-case $|\hat{x} - x| \le 0.50\sigma$ ($`\approx +4.1\%`$ RMS total uncertainty inflation).
+- `Tolerance.from_noise_sigma(sigma, 0.5)` $\implies \Delta = 0.5\sigma$, worst-case $|\hat{x} - x| \le 0.25\sigma$ ($`\approx +1.0\%`$ RMS total uncertainty inflation).
 
 ### 2. Heteroscedastic Per-Subchunk Uncertainty (`noise_sigma_map` / `max_error_map`)
 
