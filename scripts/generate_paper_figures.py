@@ -211,6 +211,7 @@ def build_fig_heldout() -> None:
         ("PCodec-8", "pcodec_8_1t", "#386cb0"),
         ("Blosc2-Shf", "blosc2_zstd3_shf_1t", "#7570b3"),
         ("Zstd-3", "zstd_3_1t", "#666666"),
+        ("ZFP-Rev", "zfp_rev_1t", "#0284c7"),
         ("FLAC", "flac_1t", "#d95f02"),
         ("CCSDS 123", "ccsds123_1t", "#8c2d19"),
         ("PNG-6", "png_6_1t", "#e7298a"),
@@ -296,6 +297,8 @@ def build_fig_heldout() -> None:
 
 def build_fig_lossy_vs_bitdepth() -> None:
     d = json.loads((EXP_DIR / "lossy_vs_bitdepth.json").read_text())
+    eb = json.loads((EXP_DIR / "error_bounded_codecs.json").read_text())
+    eb_rd = eb.get("rd_curves", {})
     by_name = {r["name"]: r for r in d["comparisons"]}
     rd = d["rd_curves"]
     f16d = {r["name"]: r for r in d["f16_dither_study"]["datasets"]}
@@ -391,19 +394,24 @@ def build_fig_lossy_vs_bitdepth() -> None:
 
         ax.plot(
             [p["max_abs_err"] for p in abs_c], [p["ratio"] for p in abs_c],
-            "-o", color="#0b6e4f", lw=1.8, ms=5.2, label="LPCodec1 Absolute(max_err)", zorder=5,
+            "-o", color="#0b6e4f", lw=1.9, ms=5.0, label="LPCodec1 Absolute", zorder=6,
         )
         ax.plot(
             [p["max_abs_err"] for p in rel_c], [p["ratio"] for p in rel_c],
-            "--s", color="#2563eb", lw=1.4, ms=4.5, label="LPCodec1 Relative(keepbits)", zorder=4,
+            "--s", color="#2563eb", lw=1.35, ms=4.2, label="LPCodec1 Relative", zorder=5,
         )
-        ax.scatter([f16_p["max_abs_err"]], [f16_p["blosc2_shf_ratio"]], c="#7570b3", marker="^", s=68, zorder=6, label="f16 + Blosc2-Shf")
-        ax.scatter([f16_p["max_abs_err"]], [f16_p["lpcodec1_f16_ratio"]], c="#d97706", marker="D", s=62, zorder=6, label="f16 + LPCodec1")
-        ax.scatter([bf16_p["max_abs_err"]], [bf16_p["blosc2_shf_ratio"]], c="#dc2626", marker="v", s=68, zorder=6, label="bf16 + Blosc2-Shf")
-        ax.set_xlabel(f"Worst-Case Error |x̂ − x|_max ({unit}, log)")
+        if ds_key in eb_rd:
+            ec = eb_rd[ds_key]
+            ax.plot([p["eb"] for p in ec["sz3_abs"]], [p["ratio"] for p in ec["sz3_abs"]], "-^", color="#ea580c", lw=1.35, ms=4.2, label="SZ3 3.4 ABS", zorder=4)
+            ax.plot([p["eb"] for p in ec["sz2_abs"]], [p["ratio"] for p in ec["sz2_abs"]], ":d", color="#9333ea", lw=1.35, ms=4.2, label="SZ2 2.1 ABS", zorder=4)
+            ax.plot([p["eb"] for p in ec["mgard_abs"]], [p["ratio"] for p in ec["mgard_abs"]], "-.P", color="#0284c7", lw=1.25, ms=4.5, label="MGARD 1.7 ABS", zorder=3)
+            ax.plot([p["eb"] for p in ec["zfp_abs"]], [p["ratio"] for p in ec["zfp_abs"]], ":x", color="#64748b", lw=1.25, ms=4.5, label="ZFP 1.0 ABS", zorder=3)
+        ax.scatter([f16_p["max_abs_err"]], [f16_p["blosc2_shf_ratio"]], c="#7570b3", marker="^", s=62, zorder=7, label="f16 + Blosc2-Shf")
+        ax.scatter([bf16_p["max_abs_err"]], [bf16_p["blosc2_shf_ratio"]], c="#dc2626", marker="v", s=62, zorder=7, label="bf16 + Blosc2-Shf")
+        ax.set_xlabel(f"Error Bound / Max |x̂ − x| ({unit}, log)")
         ax.set_ylabel("Compression Ratio")
         ax.set_title(title_str, fontweight="bold")
-        ax.legend(loc="upper left", frameon=True, framealpha=0.9, fontsize=6.9)
+        ax.legend(loc="upper left", ncol=2, frameon=True, framealpha=0.92, fontsize=6.2)
 
     fig.tight_layout()
     fig.savefig(PAPER_DIR / "fig_lossy_vs_bitdepth.pdf")
@@ -412,6 +420,7 @@ def build_fig_lossy_vs_bitdepth() -> None:
 
 def build_fig_noise_moments_psd() -> None:
     d = json.loads((EXP_DIR / "noise_moments_psd.json").read_text())
+    eb_pde = json.loads((EXP_DIR / "error_bounded_codecs.json").read_text())["pde_2d_study"]
     cond = d["conditional_moments"]
     pde = d["pde_2d"]
     f = np.array(cond["f_grid"])
@@ -446,34 +455,45 @@ def build_fig_noise_moments_psd() -> None:
     ax.set_title("(b) 4th-Moment Modulation (Even TPDF Couples to x)", fontweight="bold")
     ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.3)
 
-    # (c) 1D Wavenumber Error PSD S_ee(k) on 512x512 smooth PDE field
+    # (c) Normalized 1D Wavenumber Error PSD S_ee(k) / mean(S_ee) (mean = 1.0)
     ax = axes[1, 0]
     style_ax(ax)
     ax.set_yscale("log")
     wn = np.arange(1, 65) * 4
-    ideal_psd = (pde["delta"] ** 2) / 12.0
-    ax.plot(wn, pde["undithered"]["psd64"], "-", color="#dc2626", lw=1.5, label=f"Undithered (AC1={pde['undithered']['ac1']:+.2f}, terr=93.5%)")
-    ax.plot(wn, pde["nonsub_tpdf_bound_safe"]["psd64"], ":", color="#7c3aed", lw=1.5, label="Bound-safe Non-Sub TPDF (Δ/3)")
-    ax.plot(wn, pde["subtractive_rpdf"]["psd64"], "-", color="#0b6e4f", lw=2.0, label=f"LPCodec1 Subtractive RPDF (AC1={pde['subtractive_rpdf']['ac1']:+.3f})")
-    ax.axhline(ideal_psd, color="#334155", linestyle="--", lw=1.0, label="White Uniform Floor Δ²/12")
+    def norm_p(seq: list[float]) -> np.ndarray:
+        a = np.array(seq, dtype=np.float64)
+        return a / np.mean(a)
+    ax.plot(wn, norm_p(eb_pde["sz3_abs"]["psd64"]), "-.", color="#ea580c", lw=1.4, label=f"SZ3 3.4 (RMSE={eb_pde['sz3_abs']['rmse']*1e3:.2f}mK, AC1={eb_pde['sz3_abs']['ac1']:+.2f})")
+    ax.plot(wn, norm_p(eb_pde["mgard_abs"]["psd64"]), "--", color="#0284c7", lw=1.35, label=f"MGARD 1.7 (RMSE={eb_pde['mgard_abs']['rmse']*1e3:.2f}mK, AC1={eb_pde['mgard_abs']['ac1']:+.2f})")
+    ax.plot(wn, norm_p(eb_pde["zfp_abs"]["psd64"]), ":", color="#64748b", lw=1.35, label=f"ZFP 1.0 (RMSE={eb_pde['zfp_abs']['rmse']*1e3:.2f}mK, 4×4 seams)")
+    ax.plot(wn, norm_p(pde["undithered"]["psd64"]), "-", color="#dc2626", lw=1.5, label=f"LP1 Undith (RMSE={pde['undithered']['rmse']*1e3:.2f}mK, AC1={pde['undithered']['ac1']:+.2f})")
+    ax.plot(wn, norm_p(pde["subtractive_rpdf"]["psd64"]), "-", color="#0b6e4f", lw=2.1, label=f"LP1 SubDith (RMSE={pde['subtractive_rpdf']['rmse']*1e3:.2f}mK, AC1={pde['subtractive_rpdf']['ac1']:+.3f})")
+    ax.axhline(1.0, color="#334155", linestyle="--", lw=1.0, label="Unit-Mean White Reference (≡ 1.0)")
+    ax.set_ylim(2e-3, 2.5e3)
     ax.set_xlabel("Spatial Wavenumber Bin k (cycles / 512 px)")
-    ax.set_ylabel("Error Power Spectral Density  S_ee(k)  (log)")
-    ax.set_title("(c) Error Spectrum Whitening (2D Smooth Geophysical Field)", fontweight="bold")
-    ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.1)
+    ax.set_ylabel("Normalized Error PSD  S_ee(k) / S̄_ee  (log)")
+    ax.set_title("(c) Normalized Error Spectrum (mean = 1.0)", fontweight="bold")
+    ax.legend(loc="upper right", frameon=True, framealpha=0.93, fontsize=6.3)
 
-    # (d) Multi-scale Regional Box-Averaging Error RMSE vs M = b^2
+    # (d) Normalized Multi-scale Regional Box-Averaging Error RMSE(M) / RMSE(1) vs 1 / sqrt(M)
     ax = axes[1, 1]
     style_ax(ax)
     ax.set_xscale("log")
     ax.set_yscale("log")
-    m_vals = pde["box_M"]
-    ax.plot(m_vals, pde["undithered"]["box_rmse"], "-s", color="#dc2626", lw=1.7, ms=5, label="Undithered staircase (O(Δ) bias floor)")
-    ax.plot(m_vals, pde["subtractive_rpdf"]["box_rmse"], "-o", color="#0b6e4f", lw=2.0, ms=5, label="LPCodec1 Subtractive RPDF")
-    ax.plot(m_vals, pde["ideal_box_rmse"], "--", color="#334155", lw=1.2, label="Unbiased Theory  Δ / √(12 M)")
+    m_vals = np.array(pde["box_M"], dtype=np.float64)
+    def norm_b(seq: list[float]) -> np.ndarray:
+        a = np.array(seq, dtype=np.float64)
+        return a / a[0]
+    ax.plot(m_vals, norm_b(eb_pde["sz3_abs"]["box_rmse"]), "-.^", color="#ea580c", lw=1.45, ms=4.5, label="SZ3 3.4 ABS (18× excess at 64²)")
+    ax.plot(m_vals, norm_b(eb_pde["zfp_abs"]["box_rmse"]), ":x", color="#64748b", lw=1.4, ms=4.8, label="ZFP 1.0 ABS (17× excess at 64²)")
+    ax.plot(m_vals, norm_b(eb_pde["mgard_abs"]["box_rmse"]), "--P", color="#0284c7", lw=1.4, ms=4.5, label="MGARD 1.7 ABS (16× excess at 64²)")
+    ax.plot(m_vals, norm_b(pde["undithered"]["box_rmse"]), "-s", color="#dc2626", lw=1.55, ms=4.5, label="LP1 Undithered (4.4× excess)")
+    ax.plot(m_vals, norm_b(pde["subtractive_rpdf"]["box_rmse"]), "-o", color="#0b6e4f", lw=2.1, ms=5.0, label="LP1 Subtractive RPDF (exact 1/√M)")
+    ax.plot(m_vals, 1.0 / np.sqrt(m_vals), "--", color="#334155", lw=1.15, label="Unbiased Theory  1 / √M")
     ax.set_xlabel("Averaging Window Sample Count  M = b²  (log)")
-    ax.set_ylabel("Regional-Mean Error RMSE (K, log)")
-    ax.set_title("(d) Unbiased 1/√M Regional & Temporal Averaging", fontweight="bold")
-    ax.legend(loc="lower left", frameon=True, framealpha=0.92, fontsize=7.2)
+    ax.set_ylabel("Normalized Box-Mean  RMSE(M) / RMSE(1)")
+    ax.set_title("(d) Regional-Mean Averaging vs. 1/√M", fontweight="bold")
+    ax.legend(loc="lower left", frameon=True, framealpha=0.92, fontsize=6.5)
 
     fig.tight_layout()
     fig.savefig(PAPER_DIR / "fig_noise_moments_psd.pdf")

@@ -106,7 +106,39 @@ def main() -> int:
         print("\n".join(errors), file=sys.stderr)
         return 1
 
-    print(f"Release version check OK: all {len(observed)} version sources match {canonical!r}.")
+    # Also enforce that Verus verified-item counts in documentation match EXPECTED_VERIFIED_COUNT
+    verus_script = (ROOT / "scripts/verify_verus_report.py").read_text(encoding="utf-8")
+    m_verus = re.search(r"^EXPECTED_VERIFIED_COUNT\s*=\s*(\d+)\s*$", verus_script, flags=re.MULTILINE)
+    if not m_verus:
+        print("ERROR: missing EXPECTED_VERIFIED_COUNT in scripts/verify_verus_report.py", file=sys.stderr)
+        return 1
+    expected_cnt = int(m_verus.group(1))
+    expected_phrase = f"{expected_cnt:,} verified, 0 errors"
+    doc_files = (
+        "README.md",
+        "docs/verification.md",
+        "crates/lpcodec/README.md",
+        "docs/experiments/heldout_evaluation.md",
+        "AGENTS.md",
+    )
+    count_errors: list[str] = []
+    for rel_doc in doc_files:
+        doc_text = (ROOT / rel_doc).read_text(encoding="utf-8")
+        found = re.findall(r"\b\d{1,3}(?:,\d{3})*\s+verified,\s*0\s+errors\b", doc_text)
+        if not found:
+            count_errors.append(f"  - {rel_doc}: missing '{expected_phrase}'")
+        for phrase in found:
+            if phrase != expected_phrase:
+                count_errors.append(f"  - {rel_doc}: found stale '{phrase}', expected '{expected_phrase}'")
+    if count_errors:
+        print("ERROR: Verus verified-item count mismatch across documentation:", file=sys.stderr)
+        print("\n".join(count_errors), file=sys.stderr)
+        return 1
+
+    print(
+        f"Release version & Verus doc-count check OK: all {len(observed)} version sources match "
+        f"{canonical!r} and all {len(doc_files)} docs match '{expected_phrase}'."
+    )
     return 0
 
 

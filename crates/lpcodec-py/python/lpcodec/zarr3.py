@@ -113,10 +113,33 @@ def _claim_zarr_threads(explicit_num_threads: int | None) -> Iterator[int]:
             _RESERVED_WORKER_THREADS -= claimed
 
 
-def _zdtype_to_lpcodec(zdtype: ZDType[Any, Any]) -> str:
-    """Resolve a Zarr v3 ZDType to an LPCodec dtype string."""
-    native = zdtype.to_native_dtype()
-    return numpy_dtype_to_lpcodec(native)
+def _zdtype_to_lpcodec_ext(zdtype: ZDType[Any, Any]) -> tuple[str, bool]:
+    """Resolve a Zarr v3 ZDType to `(lpcodec_dtype, is_complex)`."""
+    native = np.dtype(zdtype.to_native_dtype())
+    if native.name == "complex64":
+        return ("float32", True)
+    if native.name == "complex128":
+        return ("float64", True)
+    return (numpy_dtype_to_lpcodec(native), False)
+
+
+def _map_complex_fill_value(lp_dtype: str, fill_value: Any, nodata_mode: str) -> tuple[str, int]:
+    if nodata_mode == "none":
+        return ("none", 0)
+    if nodata_mode == "nan_only" or fill_value is None:
+        return ("float_nan", 0) if nodata_mode == "nan_only" else ("none", 0)
+    if nodata_mode != "fill_value":
+        validate_nodata_mode(nodata_mode)
+    c_dt = np.dtype("<c8") if lp_dtype == "float32" else np.dtype("<c16")
+    f_dt = np.dtype("<f4") if lp_dtype == "float32" else np.dtype("<f8")
+    comp = np.asarray(fill_value, dtype=c_dt).reshape(1).view(f_dt)
+    if np.isnan(comp[0]) or np.isnan(comp[1]):
+        return ("float_nan", 0)
+    re_bits = int.from_bytes(comp[0:1].tobytes(), "little")
+    im_bits = int.from_bytes(comp[1:2].tobytes(), "little")
+    if re_bits == im_bits:
+        return ("bits", re_bits)
+    return ("none", 0)
 
 
 def _is_full_chunk_selection(selection: Any, chunk_shape: tuple[int, ...]) -> bool:
@@ -423,15 +446,20 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         dtype: ZDType[Any, Any],
         chunk_grid: Any,
     ) -> None:
-        _zdtype_to_lpcodec(dtype)
+        _lp_dt, is_complex = _zdtype_to_lpcodec_ext(dtype)
         ndim = len(shape)
-        if ndim > 15:
-            raise ValueError(f"LPCodec supports at most 15 dimensions, got {ndim}")
-        if self.subchunk_shape is not None and len(self.subchunk_shape) != ndim:
+        max_ndim = 14 if is_complex else 15
+        if ndim > max_ndim:
+            raise ValueError(f"LPCodec supports at most {max_ndim} dimensions for {dtype}, got {ndim}")
+        if self.subchunk_shape is not None and len(self.subchunk_shape) not in (
+            (ndim, ndim + 1) if is_complex else (ndim,)
+        ):
             raise ValueError(
                 f"subchunk_shape length {len(self.subchunk_shape)} != array ndim {ndim}"
             )
-        if self.dim_order is not None and len(self.dim_order) != ndim:
+        if self.dim_order is not None and len(self.dim_order) not in (
+            (ndim, ndim + 1) if is_complex else (ndim,)
+        ):
             raise ValueError(
                 f"dim_order length {len(self.dim_order)} != array ndim {ndim}"
             )
@@ -441,27 +469,59 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
 
     def _encode_sync(self, chunk_array: NDBuffer, chunk_spec: ArraySpec) -> Buffer:
         arr = np.asarray(chunk_array.as_ndarray_like())
-        le_raw, lp_dtype, shape = array_to_le_bytes(arr)
-        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
-        if lp_dtype != expected_dtype:
-            raise ValueError(
-                f"Chunk array dtype {lp_dtype!r} != chunk_spec dtype {expected_dtype!r}"
-            )
+        expected_dtype, is_complex = _zdtype_to_lpcodec_ext(chunk_spec.dtype)
         expected_shape = tuple(int(s) for s in chunk_spec.shape)
-        if shape != expected_shape:
-            # `zarr.codecs.numcodecs.*` ArrayArrayCodecs (e.g. `FixedScaleOffset`, `BitRound`)
-            # pass C-contiguous chunks through `numcodecs.abc.Codec.encode()`, which flattens
-            # N-D chunks into a 1D `(N,)` ndarray while preserving `chunk_spec.shape`.
-            expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
-            if len(shape) == 1 and shape[0] == expected_elems:
-                shape = expected_shape
-            else:
+        if is_complex:
+            le_c_dt = np.dtype("<c8") if expected_dtype == "float32" else np.dtype("<c16")
+            le_f_dt = np.dtype("<f4") if expected_dtype == "float32" else np.dtype("<f8")
+            arr_c = np.ascontiguousarray(arr, dtype=le_c_dt)
+            if arr_c.shape != expected_shape:
+                expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+                if arr_c.ndim == 1 and arr_c.shape[0] == expected_elems:
+                    arr_c = arr_c.reshape(expected_shape)
+                else:
+                    raise ValueError(
+                        f"Chunk array shape {arr_c.shape} != chunk_spec shape {chunk_spec.shape}"
+                    )
+            comp_shape = (*expected_shape, 2)
+            le_raw = arr_c.view(le_f_dt).reshape(-1).view(np.uint8).data
+            lp_dtype = expected_dtype
+            shape = comp_shape
+            nodata_kind, nodata_bits = _map_complex_fill_value(
+                lp_dtype, chunk_spec.fill_value, self.nodata_mode
+            )
+            sc_list = (
+                [*self.subchunk_shape, 2]
+                if (self.subchunk_shape is not None and len(self.subchunk_shape) == len(expected_shape))
+                else (list(self.subchunk_shape) if self.subchunk_shape is not None else None)
+            )
+            order_list = (
+                [*self.dim_order, len(expected_shape)]
+                if (self.dim_order is not None and len(self.dim_order) == len(expected_shape))
+                else (list(self.dim_order) if self.dim_order is not None else None)
+            )
+            target_elems = self.subchunk_target_elems * 2
+        else:
+            le_raw, lp_dtype, shape = array_to_le_bytes(arr)
+            if lp_dtype != expected_dtype:
                 raise ValueError(
-                    f"Chunk array shape {shape} != chunk_spec shape {chunk_spec.shape}"
+                    f"Chunk array dtype {lp_dtype!r} != chunk_spec dtype {expected_dtype!r}"
                 )
-        nodata_kind, nodata_bits = map_fill_value_to_nodata_args(
-            lp_dtype, chunk_spec.fill_value, self.nodata_mode
-        )
+            if shape != expected_shape:
+                expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+                if len(shape) == 1 and shape[0] == expected_elems:
+                    shape = expected_shape
+                else:
+                    raise ValueError(
+                        f"Chunk array shape {shape} != chunk_spec shape {chunk_spec.shape}"
+                    )
+            nodata_kind, nodata_bits = map_fill_value_to_nodata_args(
+                lp_dtype, chunk_spec.fill_value, self.nodata_mode
+            )
+            sc_list = list(self.subchunk_shape) if self.subchunk_shape is not None else None
+            order_list = list(self.dim_order) if self.dim_order is not None else None
+            target_elems = self.subchunk_target_elems
+
         tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
         dith_mode, dith_key = self.dither.to_rust_args()
         with _claim_zarr_threads(self.num_threads) as threads:
@@ -476,9 +536,9 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                 tolerance_keepbits=tol_kb,
                 nodata_kind=nodata_kind,
                 nodata_bits=nodata_bits,
-                subchunk_target_elems=self.subchunk_target_elems,
-                subchunk_shape=list(self.subchunk_shape) if self.subchunk_shape is not None else None,
-                dim_order=list(self.dim_order) if self.dim_order is not None else None,
+                subchunk_target_elems=target_elems,
+                subchunk_shape=sc_list,
+                dim_order=order_list,
                 dither_mode=dith_mode,
                 dither_key=dith_key,
                 preserve_signed_zero=self.preserve_signed_zero,
@@ -489,8 +549,9 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         return chunk_spec.prototype.buffer.from_bytes(encoded)
 
     def _decode_sync(self, chunk_bytes: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
-        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
-        expected_shape = tuple(int(s) for s in chunk_spec.shape)
+        expected_dtype, is_complex = _zdtype_to_lpcodec_ext(chunk_spec.dtype)
+        logical_shape = tuple(int(s) for s in chunk_spec.shape)
+        expected_shape = (*logical_shape, 2) if is_complex else logical_shape
         expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
         raw_encoded = chunk_bytes.to_bytes()
         with _claim_zarr_threads(self.num_threads) as threads:
@@ -508,7 +569,12 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                 f"Zarr metadata expects {expected_shape}"
             )
         target_dt = chunk_spec.dtype.to_native_dtype()
-        arr = le_bytes_to_array(raw_le, decoded_dtype, expected_shape, target_dtype=target_dt)
+        if is_complex:
+            le_c_dt = np.dtype("<c8") if expected_dtype == "float32" else np.dtype("<c16")
+            arr_c = np.frombuffer(raw_le, dtype=le_c_dt).reshape(logical_shape)
+            arr = arr_c.astype(target_dt, copy=True) if arr_c.dtype != target_dt else arr_c.copy()
+        else:
+            arr = le_bytes_to_array(raw_le, decoded_dtype, expected_shape, target_dtype=target_dt)
         return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
 
     async def _encode_single(self, chunk_array: NDBuffer, chunk_spec: ArraySpec) -> Buffer | None:
@@ -584,13 +650,14 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         selection: Any,
         chunk_spec: ArraySpec,
     ) -> NDBuffer | None:
-        expected_dtype = _zdtype_to_lpcodec(chunk_spec.dtype)
-        expected_shape = tuple(int(s) for s in chunk_spec.shape)
-        expected_elems = int(np.prod(expected_shape, dtype=np.int64)) if expected_shape else 1
+        expected_dtype, is_complex = _zdtype_to_lpcodec_ext(chunk_spec.dtype)
+        logical_shape = tuple(int(s) for s in chunk_spec.shape)
+        comp_shape = (*logical_shape, 2) if is_complex else logical_shape
+        expected_elems = int(np.prod(comp_shape, dtype=np.int64)) if comp_shape else 1
         target_dt = chunk_spec.dtype.to_native_dtype()
 
         # Fast path: full-chunk selection -> single read + full decode (no directory overhead).
-        if _is_full_chunk_selection(selection, expected_shape):
+        if _is_full_chunk_selection(selection, logical_shape):
             buf = await byte_getter.get(chunk_spec.prototype)
             if buf is None:
                 return None
@@ -598,12 +665,16 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
 
         # Fast path: unit-step slice / scalar box selection (`O(num_intersecting_tiles)` planning
         # + contiguous row-segment gathering, zero per-element coordinate allocation or sorting).
-        box_info = _selection_to_box_and_shape(selection, expected_shape)
+        box_info = _selection_to_box_and_shape(selection, logical_shape)
         coords_and_shape: tuple[np.ndarray[Any, Any], tuple[int, ...]] | None = None
         if box_info is not None:
-            box_start, box_shape, out_shape, num_reqs = box_info
+            box_start, box_shape, out_shape, logical_reqs = box_info
+            if is_complex:
+                box_start = [*box_start, 0]
+                box_shape = [*box_shape, 2]
+            num_reqs = logical_reqs * (2 if is_complex else 1)
         else:
-            coords_and_shape = _selection_to_coords_and_shape(selection, expected_shape)
+            coords_and_shape = _selection_to_coords_and_shape(selection, logical_shape)
             if coords_and_shape is None:
                 # Exotic selection fallback: decode full chunk and apply NumPy indexing.
                 buf = await byte_getter.get(chunk_spec.prototype)
@@ -615,7 +686,15 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                     np.ascontiguousarray(sliced)
                 )
             coords, out_shape = coords_and_shape
-            num_reqs = int(coords.shape[0])
+            if is_complex and coords.shape[0] > 0:
+                n_log = coords.shape[0]
+                c_exp = np.empty((n_log * 2, coords.shape[1] + 1), dtype=np.uint64)
+                c_exp[0::2, :-1] = coords
+                c_exp[0::2, -1] = 0
+                c_exp[1::2, :-1] = coords
+                c_exp[1::2, -1] = 1
+                coords_and_shape = (c_exp, out_shape)
+            num_reqs = int(coords_and_shape[0].shape[0])
 
         # Fall back to full decode if request exceeds planner cap (still preserves exact semantics).
         if num_reqs > MAX_PARTIAL_DECODE_REQS:
@@ -627,7 +706,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             return chunk_spec.prototype.nd_buffer.from_ndarray_like(np.ascontiguousarray(sliced))
 
         dir_res = await self._fetch_directory_prefix(
-            byte_getter, chunk_spec, expected_elems, expected_dtype, expected_shape
+            byte_getter, chunk_spec, expected_elems, expected_dtype, comp_shape
         )
         if dir_res is None:
             return None
@@ -728,7 +807,12 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             out_le = await asyncio.to_thread(
                 self._gather_coords_sync, directory, coord_plan, tile_bytes_list
             )
-        arr = le_bytes_to_array(out_le, expected_dtype, out_shape, target_dtype=target_dt)
+        if is_complex:
+            le_c_dt = np.dtype("<c8") if expected_dtype == "float32" else np.dtype("<c16")
+            arr_c = np.frombuffer(out_le, dtype=le_c_dt).reshape(out_shape)
+            arr = arr_c.astype(target_dt, copy=True) if arr_c.dtype != target_dt else arr_c
+        else:
+            arr = le_bytes_to_array(out_le, expected_dtype, out_shape, target_dtype=target_dt)
         return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
 
 

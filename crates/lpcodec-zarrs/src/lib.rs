@@ -106,7 +106,11 @@ pub enum LpcodecToleranceConfig {
     /// (`out = (in - offset) * scale`, `in = out / scale + offset`; reciprocal of CF `scale_factor`).
     ScaleOffsetError { phys_max_error: f64, scale: f64 },
     /// Noise-floor calibrated absolute tolerance `max_error = 0.5 * factor * noise_sigma` (`Δ = factor * noise_sigma`).
-    NoiseSigma { noise_sigma: f64, factor: f64 },
+    NoiseSigma {
+        noise_sigma: f64,
+        #[serde(alias = "step_over_sigma")]
+        factor: f64,
+    },
 }
 
 impl LpcodecToleranceConfig {
@@ -335,9 +339,15 @@ impl LpcodecCodec {
     fn build_encode_config(
         &self,
         dtype: Dtype,
-        ndim: usize,
+        is_complex: bool,
+        logical_ndim: usize,
         fill_value: &FillValue,
     ) -> Result<EncodeConfig, CodecError> {
+        let comp_ndim = if is_complex {
+            logical_ndim + 1
+        } else {
+            logical_ndim
+        };
         let mut cfg = EncodeConfig::with_effort(self.config.effort.into());
         cfg.tolerance = if !self.config.preserve_signed_zero && dtype.is_float() {
             match self.tolerance {
@@ -352,22 +362,52 @@ impl LpcodecCodec {
         cfg.preserve_signed_zero = Some(self.config.preserve_signed_zero);
         cfg.preserve_zero_in_lossy = self.config.preserve_zero_in_lossy;
         cfg.exact_special_bits = self.config.exact_special_bits;
-        cfg.subchunk_target_elems = self.config.subchunk_target_elems;
-        cfg.subchunk_shape = self.config.subchunk_shape.clone();
-        cfg.nodata = map_fill_value_to_nodata(dtype, fill_value, self.config.nodata_mode)?;
+        cfg.subchunk_target_elems = if is_complex {
+            self.config.subchunk_target_elems.saturating_mul(2)
+        } else {
+            self.config.subchunk_target_elems
+        };
+        cfg.subchunk_shape = match self.config.subchunk_shape {
+            Some(ref sc) if is_complex && sc.len() == logical_ndim => {
+                let mut v = sc.clone();
+                v.push(2);
+                Some(v)
+            }
+            ref other => other.clone(),
+        };
+        cfg.nodata =
+            map_fill_value_to_nodata_ext(dtype, is_complex, fill_value, self.config.nodata_mode)?;
         if let Some(ref perm) = self.config.dim_order {
-            let plan = DimPlan::from_perm(perm.clone())
+            let expanded_perm = if is_complex && perm.len() == logical_ndim {
+                let mut v = perm.clone();
+                v.push(logical_ndim);
+                v
+            } else {
+                perm.clone()
+            };
+            let plan = DimPlan::from_perm(expanded_perm)
                 .map_err(|e| CodecError::Other(format!("invalid dim_order: {e}")))?;
-            if plan.perm().len() != ndim {
+            if plan.perm().len() != comp_ndim {
                 return Err(CodecError::Other(format!(
                     "dim_order length {} does not match chunk dimensionality {}",
                     plan.perm().len(),
-                    ndim
+                    comp_ndim
                 )));
             }
             cfg.order_strategy = OrderStrategy::Fixed(plan);
         }
         Ok(cfg)
+    }
+}
+
+/// Map a `zarrs::array::DataType` to `(lpcodec::Dtype, is_complex)`.
+pub fn zarrs_to_lpcodec_dtype_ext(data_type: &DataType) -> Result<(Dtype, bool), CodecError> {
+    if data_type == &data_type::complex64() {
+        Ok((Dtype::F32, true))
+    } else if data_type == &data_type::complex128() {
+        Ok((Dtype::F64, true))
+    } else {
+        Ok((zarrs_to_lpcodec_dtype(data_type)?, false))
     }
 }
 
@@ -402,6 +442,43 @@ pub fn zarrs_to_lpcodec_dtype(data_type: &DataType) -> Result<Dtype, CodecError>
             data_type.clone(),
             LPCODEC_V3_NAME.to_string(),
         ))
+    }
+}
+
+fn map_fill_value_to_nodata_ext(
+    dtype: Dtype,
+    is_complex: bool,
+    fill_value: &FillValue,
+    mode: LpcodecNodataMode,
+) -> Result<NodataValue, CodecError> {
+    if !is_complex {
+        return map_fill_value_to_nodata(dtype, fill_value, mode);
+    }
+    match mode {
+        LpcodecNodataMode::None => Ok(NodataValue::None),
+        LpcodecNodataMode::NanOnly => Ok(NodataValue::FloatNaN),
+        LpcodecNodataMode::FillValue => {
+            let bytes = fill_value.as_ne_bytes();
+            let bw = dtype.byte_width();
+            if bytes.len() != 2 * bw {
+                return Err(CodecError::Other(format!(
+                    "complex fill_value byte width {} != 2 * component byte width {}",
+                    bytes.len(),
+                    2 * bw
+                )));
+            }
+            let re_le = native_bytes_to_le_u64(&bytes[..bw]);
+            let im_le = native_bytes_to_le_u64(&bytes[bw..]);
+            if NodataValue::FloatNaN.is_nodata_raw(dtype, re_le)
+                || NodataValue::FloatNaN.is_nodata_raw(dtype, im_le)
+            {
+                Ok(NodataValue::FloatNaN)
+            } else if re_le == im_le {
+                Ok(NodataValue::Bits(re_le))
+            } else {
+                Ok(NodataValue::None)
+            }
+        }
     }
 }
 
@@ -568,9 +645,10 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         data_type: &DataType,
         _fill_value: &FillValue,
     ) -> Result<BytesRepresentation, CodecError> {
-        let dtype = zarrs_to_lpcodec_dtype(data_type)?;
-        let num_elems = shape.num_elements_u64();
-        let ndim = shape.len() as u64;
+        let (dtype, is_complex) = zarrs_to_lpcodec_dtype_ext(data_type)?;
+        let comp_factor = if is_complex { 2u64 } else { 1u64 };
+        let num_elems = shape.num_elements_u64().saturating_mul(comp_factor);
+        let ndim = (shape.len() as u64).saturating_add(if is_complex { 1 } else { 0 });
         // Conservative strict upper bound: chunk header + u32 subchunk directory + 1 mode byte/sc + raw bytes.
         let max_sc = num_elems.max(1);
         let raw_bytes = num_elems.saturating_mul(dtype.byte_width() as u64);
@@ -590,15 +668,25 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         fill_value: &FillValue,
         options: &CodecOptions,
     ) -> Result<ArrayBytesRaw<'a>, CodecError> {
-        let dtype = zarrs_to_lpcodec_dtype(data_type)?;
+        let (dtype, is_complex) = zarrs_to_lpcodec_dtype_ext(data_type)?;
         let raw = bytes.into_fixed()?;
         let le_bytes = ne_to_le_cow(raw, dtype.byte_width());
-        let usize_shape: Vec<usize> = shape
+        let logical_ndim = shape.len();
+        if is_complex && logical_ndim > 14 {
+            return Err(CodecError::Other(
+                "complex LPCodec arrays support at most 14 logical dimensions".into(),
+            ));
+        }
+        let mut usize_shape: Vec<usize> = shape
             .iter()
             .map(|d| usize::try_from(d.get()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
-        let mut enc_cfg = self.build_encode_config(dtype, usize_shape.len(), fill_value)?;
+        if is_complex {
+            usize_shape.push(2);
+        }
+        let mut enc_cfg =
+            self.build_encode_config(dtype, is_complex, logical_ndim, fill_value)?;
         enc_cfg.num_threads = options.concurrent_target().max(1);
         let (encoded, _stats) = encode_array(&le_bytes, dtype, &usize_shape, &enc_cfg)
             .map_err(|e| CodecError::Other(format!("lpcodec encode error: {e}")))?;
@@ -613,8 +701,13 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         _fill_value: &FillValue,
         options: &CodecOptions,
     ) -> Result<ArrayBytes<'a>, CodecError> {
-        let dtype = zarrs_to_lpcodec_dtype(data_type)?;
-        let expected_elems = usize::try_from(shape.num_elements_u64())
+        let (dtype, is_complex) = zarrs_to_lpcodec_dtype_ext(data_type)?;
+        let comp_factor = if is_complex { 2u64 } else { 1u64 };
+        let expected_elems_u64 = shape
+            .num_elements_u64()
+            .checked_mul(comp_factor)
+            .ok_or_else(|| CodecError::Other("chunk element count overflow".into()))?;
+        let expected_elems = usize::try_from(expected_elems_u64)
             .map_err(|_| CodecError::Other("chunk element count exceeds usize".into()))?;
         let threads = options.concurrent_target().max(1);
         let decoded = decode_array_with_threads(&bytes, expected_elems, threads)
@@ -625,11 +718,14 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
                 decoded.dtype, dtype
             )));
         }
-        let expected_shape: Vec<usize> = shape
+        let mut expected_shape: Vec<usize> = shape
             .iter()
             .map(|d| usize::try_from(d.get()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
+        if is_complex {
+            expected_shape.push(2);
+        }
         if decoded.shape != expected_shape {
             return Err(CodecError::Other(format!(
                 "lpcodec shape mismatch: chunk has {:?}, Zarr metadata expects {:?}",
@@ -650,13 +746,22 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         fill_value: &FillValue,
         options: &CodecOptions,
     ) -> Result<Arc<dyn ArrayPartialDecoderTraits>, CodecError> {
-        let dtype = zarrs_to_lpcodec_dtype(data_type)?;
-        let expected_shape: Vec<usize> = shape
+        let (dtype, is_complex) = zarrs_to_lpcodec_dtype_ext(data_type)?;
+        let logical_ndim = shape.len();
+        let mut expected_shape: Vec<usize> = shape
             .iter()
             .map(|d| usize::try_from(d.get()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
-        let expected_elems = usize::try_from(shape.num_elements_u64())
+        if is_complex {
+            expected_shape.push(2);
+        }
+        let comp_factor = if is_complex { 2u64 } else { 1u64 };
+        let expected_elems_u64 = shape
+            .num_elements_u64()
+            .checked_mul(comp_factor)
+            .ok_or_else(|| CodecError::Other("chunk element count overflow".into()))?;
+        let expected_elems = usize::try_from(expected_elems_u64)
             .map_err(|_| CodecError::Other("chunk element count exceeds usize".into()))?;
         let fetched_dir =
             fetch_chunk_directory(&*input_handle, expected_elems, dtype, &expected_shape, options)?;
@@ -669,7 +774,8 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             data_type: data_type.clone(),
             fill_value: fill_value.clone(),
             dtype,
-            ndim: expected_shape.len(),
+            is_complex,
+            ndim: logical_ndim,
             dir,
             cached_full,
         }))
@@ -777,6 +883,7 @@ pub struct LpcodecPartialDecoder {
     data_type: DataType,
     fill_value: FillValue,
     dtype: Dtype,
+    is_complex: bool,
     ndim: usize,
     dir: Option<ChunkDirectory>,
     /// Populated when the chunk was smaller than the prefix probe and fetched in full.
@@ -871,8 +978,12 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         }
 
         let bw = self.dtype.byte_width();
-        let out_elems = usize::try_from(indexer.len())
+        let comp_factor = if self.is_complex { 2usize } else { 1usize };
+        let logical_elems = usize::try_from(indexer.len())
             .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
+        let out_elems = logical_elems
+            .checked_mul(comp_factor)
+            .ok_or_else(|| CodecError::Other("partial decode component count overflow".into()))?;
         if out_elems > (isize::MAX as usize) / bw {
             return Err(CodecError::Other(
                 "partial decode output exceeds layout limit".into(),
@@ -899,20 +1010,20 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         }
 
         let threads = options.concurrent_target().max(1);
-        let ndim = dir.shape().len();
+        let dir_ndim = dir.shape().len();
 
         // Fast path for contiguous axis-aligned `ArraySubset` slices (`O(num_intersecting_tiles)`
         // planning + contiguous row-segment gathering, zero per-element coordinate allocation/sorting).
         if let Some(subset) = indexer.as_array_subset() {
             let start_cow = subset.start();
             let shape_cow = subset.shape();
-            if start_cow.len() != ndim || shape_cow.len() != ndim {
+            if start_cow.len() != self.ndim || shape_cow.len() != self.ndim {
                 return Err(CodecError::Other(
                     "array subset dimensionality mismatch".into(),
                 ));
             }
-            let mut box_start = Vec::with_capacity(ndim);
-            let mut box_shape = Vec::with_capacity(ndim);
+            let mut box_start = Vec::with_capacity(dir_ndim);
+            let mut box_shape = Vec::with_capacity(dir_ndim);
             for (&s_u64, &len_u64) in start_cow.iter().zip(shape_cow.iter()) {
                 let s = usize::try_from(s_u64)
                     .map_err(|_| CodecError::Other(format!("subset start {s_u64} exceeds usize")))?;
@@ -920,6 +1031,10 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
                     .map_err(|_| CodecError::Other(format!("subset len {len_u64} exceeds usize")))?;
                 box_start.push(s);
                 box_shape.push(len);
+            }
+            if self.is_complex {
+                box_start.push(0);
+                box_shape.push(2);
             }
             let plan = plan_box_partial_decode(dir, &box_start, &box_shape)
                 .map_err(|e| CodecError::Other(format!("lpcodec box partial decode plan error: {e}")))?;
@@ -930,7 +1045,7 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         }
 
         let coords_cap = out_elems
-            .checked_mul(ndim)
+            .checked_mul(dir_ndim)
             .ok_or_else(|| CodecError::Other("coordinate buffer length overflow".into()))?;
         if std::alloc::Layout::array::<usize>(coords_cap).is_err() {
             return Err(CodecError::Other(
@@ -940,21 +1055,32 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
         let mut coords_flat = Vec::with_capacity(coords_cap);
         let mut count = 0usize;
         for coord_u64 in indexer.iter_indices() {
-            if coord_u64.len() != ndim {
+            if coord_u64.len() != self.ndim {
                 return Err(CodecError::Other(
                     "indexer yielded coordinate with wrong dimensionality".into(),
                 ));
             }
-            for &c_u64 in &coord_u64 {
-                let c = usize::try_from(c_u64)
-                    .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
-                coords_flat.push(c);
+            if self.is_complex {
+                for comp in 0..2usize {
+                    for &c_u64 in &coord_u64 {
+                        let c = usize::try_from(c_u64)
+                            .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
+                        coords_flat.push(c);
+                    }
+                    coords_flat.push(comp);
+                }
+            } else {
+                for &c_u64 in &coord_u64 {
+                    let c = usize::try_from(c_u64)
+                        .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
+                    coords_flat.push(c);
+                }
             }
             count += 1;
         }
-        if count != out_elems {
+        if count != logical_elems {
             return Err(CodecError::Other(format!(
-                "indexer yielded {count} coordinates but reported len {out_elems}"
+                "indexer yielded {count} coordinates but reported len {logical_elems}"
             )));
         }
 

@@ -241,6 +241,61 @@ z[:] = arr_np
       const pySub = await getSubchunkBox(pyArr, [0, 0, 0], [2, 6, 6], [2, 6, 6]);
       assert.equal(pySub.tilesFetched, 1);
       assert.ok(Math.abs(pySub.data[pySub.data.length - 1] - expectedLast) <= 0.2 + 1e-5);
+
+      // 2c. Reverse direction: `zarrita` writes Zarr v3 store (with `step_over_sigma`,
+      //     `seeded_with_relative` dither, oversized TypedArray backing view, and hex NaN) -> Python reads!
+      const jsStoreDir = path.join(tmpDir, "from_zarrita.zarr");
+      await fs.mkdir(jsStoreDir, { recursive: true });
+      const rwFsStore = {
+        async get(k) {
+          try {
+            return new Uint8Array(await fs.readFile(path.join(jsStoreDir, k)));
+          } catch {
+            return undefined;
+          }
+        },
+        async set(k, val) {
+          const full = path.join(jsStoreDir, k);
+          await fs.mkdir(path.dirname(full), { recursive: true });
+          await fs.writeFile(full, val);
+        },
+      };
+      const jsArr = await zarr.create(rwFsStore, {
+        shape: [4, 8, 8],
+        chunkShape: [4, 8, 8],
+        dtype: "float32",
+        fillValue: Number.NaN,
+        codecs: [
+          {
+            name: LPCODEC_V3_NAME,
+            configuration: {
+              effort: "default",
+              tolerance: { mode: "relative_keepbits", keepbits: 10 },
+              dither: { mode: "seeded_with_relative", key: [11, 22, 33, 44] },
+              subchunk_shape: [2, 4, 4],
+            },
+          },
+        ],
+      });
+      // Oversized backing ArrayBuffer view (tests exact total*BYTES_PER_ELEMENT slicing!)
+      const backing = new Float32Array(4 * 8 * 8 + 32);
+      const view = backing.subarray(8, 8 + 4 * 8 * 8);
+      for (let i = 0; i < view.length; i++) view[i] = i === 0 ? Number.NaN : 100.0 + i * 0.5;
+      await zarr.set(jsArr, null, { data: view, shape: [4, 8, 8], stride: [64, 8, 1] });
+
+      execFileSync(pyBin, [
+        "-c",
+        `
+import numpy as np, zarr
+arr = zarr.open_array(store=${JSON.stringify(jsStoreDir)}, mode="r")[:]
+assert arr.shape == (4, 8, 8)
+assert np.isnan(arr[0, 0, 0])
+exp = (100.0 + np.arange(256, dtype=np.float32) * 0.5).reshape(4, 8, 8)
+fin = np.isfinite(arr)
+rel = np.max(np.abs(arr[fin] - exp[fin]) / np.abs(exp[fin]))
+assert rel <= (1.0 / 2049.0) + 1e-6, f"rel err too high: {rel}"
+`,
+      ]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

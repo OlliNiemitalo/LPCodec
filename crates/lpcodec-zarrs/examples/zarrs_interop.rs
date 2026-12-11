@@ -278,6 +278,75 @@ fn run_write(store_dir: &Path, expected_dir: &Path) {
         });
     }
 
+    // 4. Complex arrays (`complex64` & `complex128`) with multi-subchunk partial decoding.
+    for (cname, dt, bw_comp, fv) in [
+        (
+            "complex64",
+            data_type::complex64(),
+            4usize,
+            FillValue::from([f32::NAN.to_ne_bytes(), f32::NAN.to_ne_bytes()].concat()),
+        ),
+        (
+            "complex128",
+            data_type::complex128(),
+            8usize,
+            FillValue::from([f64::NAN.to_ne_bytes(), f64::NAN.to_ne_bytes()].concat()),
+        ),
+    ] {
+        let path = format!("/cplx_{cname}");
+        let shape = vec![16u64, 24u64];
+        let cfg = LpcodecCodecConfiguration {
+            effort: LpcodecEffortConfig::Default,
+            tolerance: LpcodecToleranceConfig::Lossless,
+            nodata_mode: LpcodecNodataMode::FillValue,
+            subchunk_target_elems: 64,
+            subchunk_shape: Some(vec![8, 12]),
+            dim_order: Some(vec![1, 0]),
+            ..Default::default()
+        };
+        let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+        let array = ArrayBuilder::new(shape.clone(), shape.clone(), dt, fv.clone())
+            .array_to_bytes_codec(codec)
+            .build(store.clone(), &path)
+            .unwrap();
+        array.store_metadata().unwrap();
+
+        let n = (shape[0] * shape[1]) as usize;
+        let mut raw = Vec::with_capacity(n * 2 * bw_comp);
+        for i in 0..n {
+            if i % 17 == 0 {
+                raw.extend_from_slice(fv.as_ne_bytes());
+            } else if bw_comp == 4 {
+                let re = ((i as f32) * 0.125).cos() * 10.0;
+                let im = ((i as f32) * 0.125).sin() * 10.0;
+                raw.extend_from_slice(&re.to_le_bytes());
+                raw.extend_from_slice(&im.to_le_bytes());
+            } else {
+                let re = ((i as f64) * 0.125).cos() * 100.0;
+                let im = ((i as f64) * 0.125).sin() * 100.0;
+                raw.extend_from_slice(&re.to_le_bytes());
+                raw.extend_from_slice(&im.to_le_bytes());
+            }
+        }
+        array
+            .store_chunk(&[0, 0], zarrs::array::ArrayBytes::from(raw.clone()))
+            .unwrap();
+
+        let raw_file = format!("cplx_{cname}.bin");
+        fs::write(expected_dir.join(&raw_file), &raw).unwrap();
+        specs.push(InteropArraySpec {
+            path,
+            dtype: cname.to_string(),
+            shape,
+            raw_file,
+            subset_starts: Some(vec![4, 6]),
+            subset_ends: Some(vec![12, 18]),
+            subset_raw_file: None,
+            abs_tol: None,
+            rel_tol: None,
+        });
+    }
+
     let manifest_json = serde_json::to_string_pretty(&specs).unwrap();
     fs::write(expected_dir.join("manifest.json"), manifest_json).unwrap();
 }

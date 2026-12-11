@@ -322,3 +322,172 @@ int main(int argc, char **argv) {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn c99_all_dtypes_predictors_rails_and_mersenne_steps_verified_decode() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+    let tmp_dir = std::env::temp_dir().join(format!("lpcodec_micro_c99_matrix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_src = tmp_dir.join("matrix.c");
+    let c_bin = tmp_dir.join("matrix_bin");
+    let out_dir = tmp_dir.join("chunks");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let code = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <limits.h>
+#include "lpcodec_micro.h"
+
+static void put_le(uint8_t *dst, uint32_t v, size_t bw) {
+    for (size_t b = 0; b < bw; b++) dst[b] = (uint8_t)((v >> (8u * b)) & 0xFFu);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    const char *dir = argv[1];
+    const uint32_t steps_list[3] = { 1u, 17u, 64u };
+    const uint32_t ch_list[3]    = { 1u, 3u, 8u };
+    const uint32_t step_params[4] = { 1u, 3u, 15u, 255u };
+
+    int32_t scratch[64 * 8];
+    uint8_t raw[64 * 8 * 4];
+    uint8_t enc[128 + sizeof(raw)];
+    uint32_t case_id = 0u;
+
+    for (int dt = 0; dt <= 5; dt++) {
+        size_t bw = (dt <= 1) ? 1u : ((dt <= 3) ? 2u : 4u);
+        for (int si = 0; si < 3; si++) {
+            for (int ci = 0; ci < 3; ci++) {
+                uint32_t steps = steps_list[si];
+                uint32_t ch = ch_list[ci];
+                uint32_t n = steps * ch;
+                /* Include rail extremes (0, INT_MIN, INT_MAX, UINT_MAX) + smooth ramp + jitter */
+                for (uint32_t i = 0; i < n; i++) {
+                    uint32_t u = 0u;
+                    if (i == 0u)      u = 0u;
+                    else if (i == 1u) u = (bw == 1u) ? 0x80u : ((bw == 2u) ? 0x8000u : 0x80000000u);
+                    else if (i == 2u) u = (bw == 1u) ? 0x7Fu : ((bw == 2u) ? 0x7FFFu : 0x7FFFFFFFu);
+                    else if (i == 3u) u = (bw == 1u) ? 0xFFu : ((bw == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
+                    else              u = (i * 197u + 0x12345678u);
+                    put_le(raw + (size_t)i * bw, u, bw);
+                }
+                for (int pred = 0; pred <= 2; pred++) {
+                    for (int st_i = 0; st_i < 4; st_i++) {
+                        lpc_micro_cfg_t cfg;
+                        cfg.predictor = (lpc_micro_pred_t)pred;
+                        cfg.int_step = step_params[st_i];
+                        cfg.per_channel_k = (ch > 1u && (pred & 1)) ? 1 : 0;
+                        int len = lpc_micro_encode_chunk(
+                            raw, (lpc_micro_dtype_t)dt, steps, ch, &cfg, scratch, enc, sizeof(enc)
+                        );
+                        if (len <= 0) return 2;
+                        char path_enc[512], path_raw[512];
+                        snprintf(path_enc, sizeof(path_enc), "%s/c_%u_%d_%u_%u_%u.lpc",
+                                 dir, case_id, dt, steps, ch, cfg.int_step);
+                        snprintf(path_raw, sizeof(path_raw), "%s/c_%u.raw", dir, case_id);
+                        FILE *fe = fopen(path_enc, "wb");
+                        FILE *fr = fopen(path_raw, "wb");
+                        if (!fe || !fr) return 3;
+                        if (fwrite(enc, 1u, (size_t)len, fe) != (size_t)len) return 4;
+                        if (fwrite(raw, 1u, (size_t)n * bw, fr) != (size_t)n * bw) return 5;
+                        fclose(fe);
+                        fclose(fr);
+                        case_id++;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+"#;
+    std::fs::write(&c_src, code).unwrap();
+
+    let status = Command::new("gcc")
+        .args([
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+            include_dir.to_str().unwrap(),
+            c_src.to_str().unwrap(),
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("gcc must be available");
+    assert!(status.success(), "C99 UBSan compilation of lpcodec_micro.h failed");
+
+    let run = Command::new(&c_bin).arg(&out_dir).status().unwrap();
+    assert!(run.success(), "C99 UBSan execution failed (undefined behavior or encode error)");
+
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&out_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) != Some("lpc") {
+            continue;
+        }
+        let stem = p.file_stem().unwrap().to_str().unwrap();
+        let parts: Vec<&str> = stem.split('_').collect();
+        let case_id: usize = parts[1].parse().unwrap();
+        let dt_id: usize = parts[2].parse().unwrap();
+        let steps: usize = parts[3].parse().unwrap();
+        let ch: usize = parts[4].parse().unwrap();
+        let int_step: u64 = parts[5].parse().unwrap();
+        let max_err = int_step / 2;
+
+        let raw_path = out_dir.join(format!("c_{case_id}.raw"));
+        let raw = std::fs::read(&raw_path).unwrap();
+        let encoded = std::fs::read(&p).unwrap();
+        let dec = decode_array(&encoded, steps * ch).unwrap();
+        let expected_shape = if ch == 1 { vec![steps] } else { vec![steps, ch] };
+        assert_eq!(dec.shape, expected_shape);
+
+        if int_step == 1 {
+            assert_eq!(dec.data, raw, "lossless mismatch on {stem}");
+        } else {
+            for i in 0..(steps * ch) {
+                let (orig_v, got_v): (i64, i64) = match dt_id {
+                    0 => (raw[i] as i8 as i64, dec.data[i] as i8 as i64),
+                    1 => (raw[i] as i64, dec.data[i] as i64),
+                    2 => (
+                        i16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]) as i64,
+                        i16::from_le_bytes([dec.data[2 * i], dec.data[2 * i + 1]]) as i64,
+                    ),
+                    3 => (
+                        u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]) as i64,
+                        u16::from_le_bytes([dec.data[2 * i], dec.data[2 * i + 1]]) as i64,
+                    ),
+                    4 => (
+                        i32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+                        i32::from_le_bytes(dec.data[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+                    ),
+                    5 => (
+                        u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+                        u32::from_le_bytes(dec.data[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+                    ),
+                    _ => unreachable!(),
+                };
+                let diff = (got_v - orig_v).unsigned_abs();
+                assert!(
+                    diff <= max_err,
+                    "C99 bound violated on {stem}[{i}]: orig={orig_v}, got={got_v}, max_err={max_err}"
+                );
+                if orig_v == 0 {
+                    assert_eq!(got_v, 0, "0 -> 0 violated on {stem}");
+                }
+            }
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 6 * 3 * 3 * 3 * 4);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

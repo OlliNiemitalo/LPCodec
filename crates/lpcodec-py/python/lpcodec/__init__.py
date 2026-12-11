@@ -95,6 +95,34 @@ def encode_with_stats(
             "Specify either 'tolerance' or heteroscedastic 'max_error_map'/'noise_sigma_map', not both"
         )
     arr = np.asarray(array)
+    if arr.dtype == np.complex64 or arr.dtype == np.dtype("<c8") or arr.dtype == np.dtype(">c8"):
+        arr_c = np.ascontiguousarray(arr, dtype="<c8")
+        logical_shape = tuple(int(s) for s in arr_c.shape)
+        if len(logical_shape) > 14:
+            raise ValueError("complex64 arrays support at most 14 logical dimensions")
+        arr = arr_c.view("<f4").reshape((*logical_shape, 2))
+        if subchunk_shape is not None and len(subchunk_shape) == len(logical_shape):
+            subchunk_shape = (*tuple(int(x) for x in subchunk_shape), 2)
+        if dim_order is not None and len(dim_order) == len(logical_shape):
+            dim_order = (*tuple(int(x) for x in dim_order), len(logical_shape))
+        if nodata is not None and isinstance(nodata, (complex, np.complexfloating)):
+            nodata = "nan" if ( np.isnan(nodata.real) or np.isnan(nodata.imag) ) else (
+                float(nodata.real) if nodata.real == nodata.imag else None
+            )
+    elif arr.dtype == np.complex128 or arr.dtype == np.dtype("<c16") or arr.dtype == np.dtype(">c16"):
+        arr_c = np.ascontiguousarray(arr, dtype="<c16")
+        logical_shape = tuple(int(s) for s in arr_c.shape)
+        if len(logical_shape) > 14:
+            raise ValueError("complex128 arrays support at most 14 logical dimensions")
+        arr = arr_c.view("<f8").reshape((*logical_shape, 2))
+        if subchunk_shape is not None and len(subchunk_shape) == len(logical_shape):
+            subchunk_shape = (*tuple(int(x) for x in subchunk_shape), 2)
+        if dim_order is not None and len(dim_order) == len(logical_shape):
+            dim_order = (*tuple(int(x) for x in dim_order), len(logical_shape))
+        if nodata is not None and isinstance(nodata, (complex, np.complexfloating)):
+            nodata = "nan" if ( np.isnan(nodata.real) or np.isnan(nodata.imag) ) else (
+                float(nodata.real) if nodata.real == nodata.imag else None
+            )
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
     err_map_bytes = (
         error_map_to_f64_le_bytes(max_error_map, shape, "max_error_map")
@@ -194,14 +222,28 @@ def decode(
     *,
     max_elements: int | None = None,
     num_threads: int = 0,
+    as_complex: bool = False,
 ) -> np.ndarray[Any, Any]:
-    """Decode an `LPCodec1` chunk buffer into a NumPy ndarray."""
+    """Decode an `LPCodec1` chunk buffer into a NumPy ndarray.
+
+    Pass `as_complex=True` when decoding a trailing `(..., 2)` `float32`/`float64` chunk as
+    `complex64`/`complex128`.
+    """
     threads = validate_num_threads(num_threads)
-    if max_elements is None:
+    eff_max = max_elements * 2 if (as_complex and max_elements is not None) else max_elements
+    if eff_max is None:
         lp_dtype, shape, raw_le = decode_bytes(encoded, num_threads=threads)
     else:
-        lp_dtype, shape, raw_le = decode_bytes(encoded, max_elements, num_threads=threads)
-    return le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
+        lp_dtype, shape, raw_le = decode_bytes(encoded, eff_max, num_threads=threads)
+    out = le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
+    if as_complex:
+        if len(shape) == 0 or shape[-1] != 2 or lp_dtype not in ("float32", "float64"):
+            raise ValueError(
+                f"as_complex=True requires a trailing (..., 2) float32/float64 chunk, got {lp_dtype} {tuple(shape)}"
+            )
+        cplx_dt = np.complex64 if lp_dtype == "float32" else np.complex128
+        return np.ascontiguousarray(out).view(cplx_dt).reshape(tuple(shape[:-1]))
+    return out
 
 
 def parse_chunk_directory(

@@ -15,6 +15,19 @@ import {
 
 const FLOAT_DTYPES = new Set(["float16", "bfloat16", "float32", "float64"]);
 
+function isFloatNanBits(dtype, bits) {
+  if (dtype === "float16") return (bits & 0x7c00n) === 0x7c00n && (bits & 0x03ffn) !== 0n;
+  if (dtype === "bfloat16") return (bits & 0x7f80n) === 0x7f80n && (bits & 0x007fn) !== 0n;
+  if (dtype === "float32") return (bits & 0x7f800000n) === 0x7f800000n && (bits & 0x007fffffn) !== 0n;
+  if (dtype === "float64") {
+    return (
+      (bits & 0x7ff0000000000000n) === 0x7ff0000000000000n &&
+      (bits & 0x000fffffffffffffn) !== 0n
+    );
+  }
+  return false;
+}
+
 function mapZarritaFillValueToNodata(dataType, fillValue, nodataMode = "fill_value") {
   if (nodataMode === "none") return null;
   if (nodataMode === "nan_only") {
@@ -25,7 +38,15 @@ function mapZarritaFillValueToNodata(dataType, fillValue, nodataMode = "fill_val
   }
   if (fillValue === null || fillValue === undefined) return null;
   if (typeof fillValue === "number" && Number.isNaN(fillValue)) return "nan";
-  if (fillValue === "NaN") return "nan";
+  if (typeof fillValue === "string") {
+    if (fillValue === "NaN") return "nan";
+    if (fillValue === "Infinity") return Infinity;
+    if (fillValue === "-Infinity") return -Infinity;
+    if (/^0x[0-9a-fA-F]+$/.test(fillValue) && FLOAT_DTYPES.has(dataType)) {
+      const bits = BigInt(fillValue);
+      return isFloatNanBits(dataType, bits) ? "nan" : { kind: "bits", bits };
+    }
+  }
   return fillValue;
 }
 
@@ -40,10 +61,11 @@ function isCContiguous(shape, stride) {
 
 function packContiguousChunkData(chunk) {
   const { data, shape, stride } = chunk;
-  if (isCContiguous(shape, stride)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
   const total = shape.reduce((a, b) => a * b, 1);
+  if (isCContiguous(shape, stride)) {
+    const exactBytes = total * data.BYTES_PER_ELEMENT;
+    return new Uint8Array(data.buffer, data.byteOffset, exactBytes);
+  }
   const Ctr = data.constructor;
   const out = new Ctr(total);
   const ndim = shape.length;

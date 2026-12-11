@@ -17,8 +17,10 @@ Prebuilt standalone binaries for Linux, macOS, and Windows are also attached to 
 lpcodec encode temperature.npy -o temperature.lpc --nodata nan --stats
 lpcodec decode temperature.lpc -o restored.npy
 
-# Accuracy-bounded compression with Threefry-4x32-12 subtractive dithering
+# Accuracy-bounded compression (Absolute, Relative fractional/dB/keepbits, or CF physical error)
 lpcodec encode radiance.npy -o radiance.lpc --abs-error 0.01 --dither auto
+lpcodec encode lidar_beta.npy -o lidar_beta.lpc --nodata nan --rel-error 1e-3 --dither auto-with-relative
+lpcodec encode pressure.npy -o pressure.lpc --keepbits 10
 
 # Fast header/directory inspection without decoding payload bytes
 lpcodec inspect temperature.lpc --json

@@ -39,6 +39,14 @@ const encoded = await encode(samples, "float32", [64, 64], {
 
 const decoded = await decode(encoded);
 // decoded.data -> Float32Array(4096), decoded.shape -> [64, 64]
+
+// Pointwise relative error (e.g. 10 mantissa keepbits = float16 precision without 5-bit exponent overflow,
+// or `{ mode: "relative_max_error", max_rel_error: 1e-3 }` / `{ mode: "relative_db", max_error_db: 0.05 }`):
+const relEncoded = await encode(samples, "float32", [64, 64], {
+  nodata: "nan",
+  tolerance: { mode: "relative_keepbits", keepbits: 10 },
+  dither: "auto_with_relative",
+});
 ```
 
 ## Building from Source

@@ -11,7 +11,7 @@ To evaluate **`LPCodec1`** without development-corpus overfitting, all 16 benchm
 - **FLAC (Xiph.org CC-BY 48 kHz 16-bit PCM):** 60 seconds (`t = 120s..180s`) of Xiph.org's Elephants Dream 48 kHz 16-bit audio as both stereo 2D (`2,880,000 × 2` `int16`) and left-channel mono 1D (`2,880,000` `int16`).
 - **Categorical 2D Land Cover (ESA WorldCover 2021 v200):** A `4096 × 4096` `uint8` (`16.78 MB`) 10 m land-cover classification crop (`N60E024`, southern Finland) containing 9 unordered nominal class IDs (`10` tree cover `63.6%`, `40` cropland `24.9%`, `30` grassland `5.5%`, `50` built-up `3.7%`, `80` water `1.4%`, `90` wetland `0.5%`, plus shrub/bare/moss).
 
-Frozen `LPCodec1` (`b"LPCodec1"`, Verus-verified `2,769 verified, 0 errors`) was evaluated **as-is with zero code or heuristic changes**. Every codec run verified **100% bit-exact lossless round-trip reconstruction** before recording size and timing (median of 3 uncontended runs; single run when `encode + decode > 1.5s`; across 5 independent full-suite repetitions, `LPCodec1 Default` runs at `41.6 ± 0.3 / 172.2 ± 1.4 MB/s` 1T and `282.8 ± 5.6 / 943.1 ± 55.8 MB/s` MT).
+Frozen `LPCodec1` (`b"LPCodec1"`, Verus-verified `2,824 verified, 0 errors`; see [docs/verification.md](../verification.md)) was evaluated **as-is with zero code or heuristic changes**. Every codec run verified **100% bit-exact lossless round-trip reconstruction** before recording size and timing (median of 3 uncontended runs; single run when `encode + decode > 1.5s`; across 5 independent full-suite repetitions, `LPCodec1 Default` runs at `41.6 ± 0.3 / 172.2 ± 1.4 MB/s` 1T and `282.8 ± 5.6 / 943.1 ± 55.8 MB/s` MT).
 
 ### Host, Toolchain & Baseline Versions
 
@@ -25,6 +25,7 @@ Frozen `LPCodec1` (`b"LPCodec1"`, Verus-verified `2,769 verified, 0 errors`) was
   - **`FLAC`**: `soundfile 0.14.0` (`libsndfile 1.2.2` / `libFLAC`, default compression, 1T; evaluated on all 9 16-bit integer arrays, with bijective `^ 0x8000` mapping for `uint16` outside the timer)
   - **`CCSDS 123.0-B-2`**: `Daniel-BG/CCSDS-123.0-B-2` C reference (`gcc -O3`, lossless defaults `P=3`, `WIDE_NEIGHBOR_ORIENTED`, full prediction, Hybrid Entropy Coder, `depth=16`, 1T; evaluated on all 5 2D/3D 16-bit imaging arrays; note that this reference omits the ~16-byte Issue 2 file header, slightly favoring CCSDS 123.0-B-2 by `<0.001%`)
   - **`PNG`**: `imagecodecs 2026.11.11` (`libpng`, levels `6` default and `9`, 1T; evaluated on all natively applicable 2D `uint8`/`uint16` grayscale images: `esa_worldcover_2d` 8-bit and `silesia_xray_2d` 16-bit)
+  - **`ZFP`**: `imagecodecs 2026.11.11` (`zfp 1.0.1`, `ZFP_MODE_REVERSIBLE` lossless, 1T; evaluated on all natively applicable 1D–4D `int32`/`int64`/`float32`/`float64` arrays)
 
 Full raw measurements and host metadata are archived in [heldout_results.json](./heldout_results.json) and can be reproduced with [scripts/prepare_heldout.py](../../scripts/prepare_heldout.py), [scripts/bench_heldout.py](../../scripts/bench_heldout.py), and [scripts/plot_heldout.py](../../scripts/plot_heldout.py).
 
@@ -57,48 +58,49 @@ Full raw measurements and host metadata are archived in [heldout_results.json](.
 
 ### 3.2 Domain-by-Domain Summary (Compression Ratio & Decode MB/s)
 
-| Held-Out Domain (Data Source) | Size | Zstd-3 | Blosc2 ByteShf | Blosc2 BitShf | PCodec-8 | FLAC | CCSDS 123.0-B-2 | **`LPCodec1` (Default)** |
-| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **3 Hyperspectral 3D** (CCSDS suite) | 96.5 MB | `1.57x` | `1.84x` | `1.63x` | `1.97x` | `1.87x` | **`2.77x`** (`15.9 MB/s`) | `2.59x` (`145` / `611 MB/s`) |
-| **2 Silesia 16-bit Medical** (Silesia) | 18.4 MB | `1.91x` | `2.37x` | `2.40x` | `2.76x` | `2.81x` | `2.95x` (`17.7 MB/s`) | **`3.34x`** (`189` / `989 MB/s`) |
-| **5 2D/3D 16-bit Imaging** (HSI + Med) | 114.9 MB | `1.61x` | `1.91x` | `1.72x` | `2.07x` | `1.97x` | **`2.80x`** (`16.2 MB/s`) | `2.68x` (`151` / `651 MB/s`) |
-| **4 ARCO-ERA5 3D `f32`** (Blosc2 suite) | 67.1 MB | `1.56x` | `1.69x` | `1.54x` | `1.78x` | N/A | N/A | **`1.80x`** (`260` / `1,304 MB/s`) |
-| **4 Air Quality 1D** (raw Parquet) | 16.5 MB | `1.53x` | `2.71x` | `2.15x` | **`6.24x`** | N/A | N/A | `2.44x` (`357` / `1,687 MB/s`) |
-| **2 Xiph 48 kHz Audio** (Xiph/FLAC) | 17.3 MB | `1.19x` | `1.38x` | `1.33x` | `1.50x` | **`1.86x`** (`241 MB/s`) | N/A | `1.79x` (`153` / `1,246 MB/s`) |
-| **1 Land Cover 2D `u8`** (ESA WorldCover) | 16.8 MB | `19.07x` (`2,295 MB/s`) | `20.51x` (`2,001 MB/s`) | `12.86x` | **`25.77x`** (`671 MB/s`) | N/A | N/A | `18.00x` (`95` / `676 MB/s`) |
-| **2 PNG-Applicable 2D Images** (`u8`+`u16`) | 25.3 MB | `3.63x` | `4.58x` | `4.21x` | **`5.74x`** | N/A | N/A | `5.53x` (`PNG6`: `4.34x`) |
-| **4 Air Quality 1D** (CF unit-scaled) | 16.5 MB | `2.98x` | `3.99x` | `3.24x` | **`6.24x`** | N/A | N/A | `4.69x` (`366` / `1,875 MB/s`) |
-| **All 9 16-bit Integer** (FLAC-eligible) | 135.5 MB | `1.56x` | `1.84x` | `1.67x` | `2.00x` | `1.98x` (`231 MB/s`) | N/A | **`2.54x`** (`152` / `700 MB/s`) |
+| Held-Out Domain (Data Source) | Size | Zstd-3 | Blosc2 ByteShf | Blosc2 BitShf | PCodec-8 | ZFP-Rev | FLAC | CCSDS 123.0-B-2 | **`LPCodec1` (Default)** |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **3 Hyperspectral 3D** (CCSDS suite) | 96.5 MB | `1.57x` | `1.84x` | `1.63x` | `1.97x` | N/A | `1.87x` | **`2.77x`** (`15.9 MB/s`) | `2.59x` (`145` / `611 MB/s`) |
+| **2 Silesia 16-bit Medical** (Silesia) | 18.4 MB | `1.91x` | `2.37x` | `2.40x` | `2.76x` | N/A | `2.81x` | `2.95x` (`17.7 MB/s`) | **`3.34x`** (`189` / `989 MB/s`) |
+| **5 2D/3D 16-bit Imaging** (HSI + Med) | 114.9 MB | `1.61x` | `1.91x` | `1.72x` | `2.07x` | N/A | `1.97x` | **`2.80x`** (`16.2 MB/s`) | `2.68x` (`151` / `651 MB/s`) |
+| **4 ARCO-ERA5 3D `f32`** (Blosc2 suite) | 67.1 MB | `1.56x` | `1.69x` | `1.54x` | `1.78x` | `1.49x` (`203 MB/s`) | N/A | N/A | **`1.80x`** (`260` / `1,304 MB/s`) |
+| **4 Air Quality 1D** (raw Parquet) | 16.5 MB | `1.53x` | `2.71x` | `2.15x` | **`6.24x`** | `1.46x`† | N/A | N/A | `2.44x` (`357` / `1,687 MB/s`) |
+| **2 Xiph 48 kHz Audio** (Xiph/FLAC) | 17.3 MB | `1.19x` | `1.38x` | `1.33x` | `1.50x` | N/A | **`1.86x`** (`241 MB/s`) | N/A | `1.79x` (`153` / `1,246 MB/s`) |
+| **1 Land Cover 2D `u8`** (ESA WorldCover) | 16.8 MB | `19.07x` (`2,295 MB/s`) | `20.51x` (`2,001 MB/s`) | `12.86x` | **`25.77x`** (`671 MB/s`) | N/A | N/A | N/A | `18.00x` (`95` / `676 MB/s`) |
+| **2 PNG-Applicable 2D Images** (`u8`+`u16`) | 25.3 MB | `3.63x` | `4.58x` | `4.21x` | **`5.74x`** | N/A | N/A | N/A | `5.53x` (`PNG6`: `4.34x`) |
+| **4 Air Quality 1D** (CF unit-scaled) | 16.5 MB | `2.98x` | `3.99x` | `3.24x` | **`6.24x`** | `1.71x`† | N/A | N/A | `4.69x` (`366` / `1,875 MB/s`) |
+| **All 9 16-bit Integer** (FLAC-eligible) | 135.5 MB | `1.56x` | `1.84x` | `1.67x` | `2.00x` | N/A | `1.98x` (`231 MB/s`) | N/A | **`2.54x`** (`152` / `700 MB/s`) |
+| **All 6 `f32`/`i64` Arrays** (ZFP-eligible) | 80.3 MB | `1.53x` | `1.80x` | `1.62x` | **`2.02x`** | `1.49x` (`212 MB/s`) | N/A | N/A | `1.86x` (`285 MB/s` 1T) |
 
-*(Note: `LPCodec1` `Effort::Best` further lifts the 3 hyperspectral cubes to `2.64x` and the 5 imaging arrays to `2.73x`.)*
+*(Note: `LPCodec1` `Effort::Best` further lifts the 3 hyperspectral cubes to `2.64x` and the 5 imaging arrays to `2.73x`. †`ZFP-Rev` on Air Quality covers the two `i64` timestamp columns (`13.2 MB`).)*
 
 ---
 
 ## 4. Per-Array Breakdown (16 Primary Held-Out + 5 CF-Prepared Air Quality Arrays)
 
-| Dataset | Group | Shape | Dtype | Size | **`LPCodec1`** | Zstd-3 | B2 ByteShf | B2 BitShf | PCodec-8 | FLAC | CCSDS 123 | PNG-6 | `LP1` 1T E/D (MB/s) | `LP1` MT E/D (MB/s) |
-| :--- | :--- | :--- | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
-| `hsi_indian_pines_3d` | CCSDS123 | `200×145×145` | `u16` | 8.41 MB | `2.26x` | `1.52x` | `1.75x` | `1.65x` | `1.97x` | `1.97x` | **`2.46x`** | N/A | 43.4 / 136.1 | 307.5 / 782.4 |
-| `hsi_salinas_3d` | CCSDS123 | `204×512×217` | `i16` | 45.33 MB | `2.87x` | `2.11x` | `2.36x` | `1.89x` | `2.51x` | `2.18x` | **`3.34x`** | N/A | 38.5 / 139.6 | 285.9 / 651.1 |
-| `hsi_paviau_3d` | CCSDS123 | `103×610×340` | `u16` | 42.72 MB | **`2.40x`** | `1.24x` | `1.50x` | `1.42x` | `1.61x` | `1.60x` | **`2.40x`** | N/A | 41.8 / 152.8 | 271.7 / 622.3 |
-| `silesia_mr_3d` | Silesia | `19×512×512` | `u16` | 9.96 MB | **`5.28x`** | `2.81x` | `3.22x` | `3.34x` | `3.39x` | `3.54x` | `3.72x` | N/A | 56.2 / 217.3 | 381.4 / 1053.0 |
-| `silesia_xray_2d` | Silesia | `2230×1900` | `u16` | 8.47 MB | `2.33x` | `1.39x` | `1.80x` | `1.81x` | `2.26x` | `2.26x` | **`2.38x`** | `1.68x` | 55.0 / 168.1 | 378.9 / 1050.5 |
-| `era5_mslp_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | **`2.72x`** | `1.30x` | `1.91x` | `1.81x` | `2.20x` | N/A | N/A | N/A | 73.2 / 258.3 | 410.8 / 1262.9 |
-| `era5_u10_wind_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | **`1.37x`** | `1.08x` | `1.24x` | `1.14x` | `1.28x` | N/A | N/A | N/A | 36.2 / 230.0 | 234.5 / 1341.4 |
-| `era5_precip_6hr_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | `1.32x` | `1.36x` | `1.45x` | `1.30x` | **`1.49x`** | N/A | N/A | N/A | 41.0 / 269.0 | 227.4 / 1197.1 |
-| `era5_sst_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | `2.78x` | **`8.23x`** | `2.89x` | `2.48x` | `2.92x` | N/A | N/A | N/A | 64.3 / 286.3 | 389.5 / 1592.8 |
-| `pco_airq_timestamp_1d` | PCodec | `823743` | `i64` | 6.59 MB | `2.22x` | `1.26x` | `2.40x` | `1.88x` | **`4.27x`** | N/A | N/A | N/A | 181.2 / 463.2 | 923.5 / 2325.2 |
-| `pco_airq_kafkats_1d` | PCodec | `823743` | `i64` | 6.59 MB | `2.25x` | `1.48x` | `2.89x` | `2.13x` | **`14.91x`** | N/A | N/A | N/A | 191.0 / 482.3 | 839.2 / 2297.8 |
-| `pco_airq_pm25_1d` | PCodec | `823743` | `i16` | 1.65 MB | `11.25x` | `6.84x` | `9.06x` | `8.13x` | **`12.33x`** | `10.46x` | N/A | N/A | 53.4 / 169.7 | 404.3 / 1054.1 |
-| `pco_airq_p03_1d` | PCodec | `823743` | `i16` | 1.65 MB | `2.33x` | `1.94x` | `1.90x` | `1.88x` | **`3.15x`** | `2.33x` | N/A | N/A | 92.5 / 191.4 | 497.2 / 1025.8 |
-| `xiph_ed_audio_stereo_2d` | Xiph/FLAC | `2880000×2` | `i16` | 11.52 MB | `1.82x` | `1.19x` | `1.36x` | `1.33x` | `1.45x` | **`1.89x`** | N/A | N/A | 49.2 / 139.3 | 331.0 / 1138.5 |
-| `xiph_ed_audio_mono_1d` | Xiph/FLAC | `2880000` | `i16` | 5.76 MB | `1.74x` | `1.19x` | `1.41x` | `1.32x` | `1.61x` | **`1.81x`** | N/A | N/A | 81.9 / 192.5 | 541.2 / 1294.0 |
-| `esa_worldcover_2d` | Land Cover | `4096×4096` | `u8` | 16.78 MB | `18.00x` | `19.07x` | `20.51x` | `12.86x` | **`25.77x`** | N/A | N/A | `21.74x` | 15.3 / 94.4 | 136.7 / 666.7 |
-| `pco_airq_kafkats_cf_1d`* | AirQ CF | `823743` | `i64` | 6.59 MB | `7.49x` | `3.82x` | `6.41x` | `4.17x` | **`14.91x`** | N/A | N/A | N/A | 192.8 / 509.5 | 1114.1 / 2432.5 |
-| `pco_airq_timestamp_cf_1d`* | AirQ CF | `823743` | `i64` | 6.59 MB | `3.39x` | `2.42x` | `3.12x` | `2.55x` | **`4.27x`** | N/A | N/A | N/A | 191.4 / 481.5 | 1017.2 / 2306.8 |
-| `pco_airq_ingest_lag_cf_1d`* | AirQ CF | `823743` | `i32` | 3.29 MB | `2.36x` | `1.90x` | `2.46x` | `2.13x` | **`2.50x`** | N/A | N/A | N/A | 170.0 / 343.8 | 807.1 / 1731.2 |
-| `pco_airq_p03_cf_1d`* | AirQ CF | `823743` | `i16` | 1.65 MB | `3.02x` | `1.97x` | `2.03x` | `2.31x` | **`3.15x`** | `3.01x` | N/A | N/A | 91.9 / 190.0 | 487.0 / 994.1 |
-| `pco_airq_sensors_cf_2d`* | AirQ CF | `823743×12` | `i16` | 19.77 MB | **`8.21x`** | `4.49x` | `5.62x` | `4.96x` | `3.87x` | N/A | N/A | N/A | 39.5 / 196.5 | 329.9 / 1002.2 |
+| Dataset | Group | Shape | Dtype | Size | **`LPCodec1`** | Zstd-3 | B2 ByteShf | B2 BitShf | PCodec-8 | ZFP-Rev | FLAC | CCSDS 123 | PNG-6 | `LP1` 1T E/D (MB/s) | `LP1` MT E/D (MB/s) |
+| :--- | :--- | :--- | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| `hsi_indian_pines_3d` | CCSDS123 | `200×145×145` | `u16` | 8.41 MB | `2.26x` | `1.52x` | `1.75x` | `1.65x` | `1.97x` | N/A | `1.97x` | **`2.46x`** | N/A | 43.4 / 136.1 | 307.5 / 782.4 |
+| `hsi_salinas_3d` | CCSDS123 | `204×512×217` | `i16` | 45.33 MB | `2.87x` | `2.11x` | `2.36x` | `1.89x` | `2.51x` | N/A | `2.18x` | **`3.34x`** | N/A | 38.5 / 139.6 | 285.9 / 651.1 |
+| `hsi_paviau_3d` | CCSDS123 | `103×610×340` | `u16` | 42.72 MB | **`2.40x`** | `1.24x` | `1.50x` | `1.42x` | `1.61x` | N/A | `1.60x` | **`2.40x`** | N/A | 41.8 / 152.8 | 271.7 / 622.3 |
+| `silesia_mr_3d` | Silesia | `19×512×512` | `u16` | 9.96 MB | **`5.28x`** | `2.81x` | `3.22x` | `3.34x` | `3.39x` | N/A | `3.54x` | `3.72x` | N/A | 56.2 / 217.3 | 381.4 / 1053.0 |
+| `silesia_xray_2d` | Silesia | `2230×1900` | `u16` | 8.47 MB | `2.33x` | `1.39x` | `1.80x` | `1.81x` | `2.26x` | N/A | `2.26x` | **`2.38x`** | `1.68x` | 55.0 / 168.1 | 378.9 / 1050.5 |
+| `era5_mslp_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | **`2.72x`** | `1.30x` | `1.91x` | `1.81x` | `2.20x` | `1.93x` | N/A | N/A | N/A | 73.2 / 258.3 | 410.8 / 1262.9 |
+| `era5_u10_wind_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | **`1.37x`** | `1.08x` | `1.24x` | `1.14x` | `1.28x` | `1.11x` | N/A | N/A | N/A | 36.2 / 230.0 | 234.5 / 1341.4 |
+| `era5_precip_6hr_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | `1.32x` | `1.36x` | `1.45x` | `1.30x` | **`1.49x`** | `1.10x` | N/A | N/A | N/A | 41.0 / 269.0 | 227.4 / 1197.1 |
+| `era5_sst_3d` | Blosc2 | `32×512×256` | `f32` | 16.78 MB | `2.78x` | **`8.23x`** | `2.89x` | `2.48x` | `2.92x` | `2.84x` | N/A | N/A | N/A | 64.3 / 286.3 | 389.5 / 1592.8 |
+| `pco_airq_timestamp_1d` | PCodec | `823743` | `i64` | 6.59 MB | `2.22x` | `1.26x` | `2.40x` | `1.88x` | **`4.27x`** | `1.40x` | N/A | N/A | N/A | 181.2 / 463.2 | 923.5 / 2325.2 |
+| `pco_airq_kafkats_1d` | PCodec | `823743` | `i64` | 6.59 MB | `2.25x` | `1.48x` | `2.89x` | `2.13x` | **`14.91x`** | `1.51x` | N/A | N/A | N/A | 191.0 / 482.3 | 839.2 / 2297.8 |
+| `pco_airq_pm25_1d` | PCodec | `823743` | `i16` | 1.65 MB | `11.25x` | `6.84x` | `9.06x` | `8.13x` | **`12.33x`** | N/A | `10.46x` | N/A | N/A | 53.4 / 169.7 | 404.3 / 1054.1 |
+| `pco_airq_p03_1d` | PCodec | `823743` | `i16` | 1.65 MB | `2.33x` | `1.94x` | `1.90x` | `1.88x` | **`3.15x`** | N/A | `2.33x` | N/A | N/A | 92.5 / 191.4 | 497.2 / 1025.8 |
+| `xiph_ed_audio_stereo_2d` | Xiph/FLAC | `2880000×2` | `i16` | 11.52 MB | `1.82x` | `1.19x` | `1.36x` | `1.33x` | `1.45x` | N/A | **`1.89x`** | N/A | N/A | 49.2 / 139.3 | 331.0 / 1138.5 |
+| `xiph_ed_audio_mono_1d` | Xiph/FLAC | `2880000` | `i16` | 5.76 MB | `1.74x` | `1.19x` | `1.41x` | `1.32x` | `1.61x` | N/A | **`1.81x`** | N/A | N/A | 81.9 / 192.5 | 541.2 / 1294.0 |
+| `esa_worldcover_2d` | Land Cover | `4096×4096` | `u8` | 16.78 MB | `18.00x` | `19.07x` | `20.51x` | `12.86x` | **`25.77x`** | N/A | N/A | N/A | `21.74x` | 15.3 / 94.4 | 136.7 / 666.7 |
+| `pco_airq_kafkats_cf_1d`* | AirQ CF | `823743` | `i64` | 6.59 MB | `7.49x` | `3.82x` | `6.41x` | `4.17x` | **`14.91x`** | `1.91x` | N/A | N/A | N/A | 192.8 / 509.5 | 1114.1 / 2432.5 |
+| `pco_airq_timestamp_cf_1d`* | AirQ CF | `823743` | `i64` | 6.59 MB | `3.39x` | `2.42x` | `3.12x` | `2.55x` | **`4.27x`** | `1.55x` | N/A | N/A | N/A | 191.4 / 481.5 | 1017.2 / 2306.8 |
+| `pco_airq_ingest_lag_cf_1d`* | AirQ CF | `823743` | `i32` | 3.29 MB | `2.36x` | `1.90x` | `2.46x` | `2.13x` | **`2.50x`** | `1.56x` | N/A | N/A | N/A | 170.0 / 343.8 | 807.1 / 1731.2 |
+| `pco_airq_p03_cf_1d`* | AirQ CF | `823743` | `i16` | 1.65 MB | `3.02x` | `1.97x` | `2.03x` | `2.31x` | **`3.15x`** | N/A | `3.01x` | N/A | N/A | 91.9 / 190.0 | 487.0 / 994.1 |
+| `pco_airq_sensors_cf_2d`* | AirQ CF | `823743×12` | `i16` | 19.77 MB | **`8.21x`** | `4.49x` | `5.62x` | `4.96x` | `3.87x` | N/A | N/A | N/A | N/A | 39.5 / 196.5 | 329.9 / 1002.2 |
 
 *(\* = lossless CF-prepared Air Quality variants; excluded from the primary 16-array aggregate in §3.1 so Air Quality is not double-counted. `PNG-9` achieves `24.30x` on `esa_worldcover_2d` and `1.66x` on `silesia_xray_2d`.)*
 

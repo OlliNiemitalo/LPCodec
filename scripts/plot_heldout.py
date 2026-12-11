@@ -19,6 +19,7 @@ COLORS = {
     "ccsds123": "#8c2d19",
     "flac": "#d95f02",
     "png": "#e7298a",
+    "zfp_rev": "#0284c7",
     "pcodec": "#386cb0",
     "blosc2_shf": "#7570b3",
     "blosc2_bit": "#a6761d",
@@ -58,6 +59,7 @@ def plot_domain_bars(ds: list[dict]) -> None:
         ("PCodec-8", "pcodec_8_1t", COLORS["pcodec"]),
         ("Blosc2-Zstd (ByteShf)", "blosc2_zstd3_shf_1t", COLORS["blosc2_shf"]),
         ("Zstd-3", "zstd_3_1t", COLORS["zstd3"]),
+        ("ZFP-Rev (f32/i64)", "zfp_rev_1t", COLORS["zfp_rev"]),
         ("FLAC (16-bit PCM)", "flac_1t", COLORS["flac"]),
         ("CCSDS 123.0-B-2", "ccsds123_1t", COLORS["ccsds123"]),
         ("PNG (level 6, 2D)", "png_6_1t", COLORS["png"]),
@@ -147,15 +149,15 @@ def plot_domain_bars(ds: list[dict]) -> None:
     kwargs_bot = dict(transform=ax_bot.transAxes, color="#333333", clip_on=False, linewidth=1.1)
     ax_bot.plot((-d, +d), (1 - d, 1 + d), **kwargs_bot)
 
-    ax_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=8.2)
+    ax_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=8.0)
     ax_top.text(
-        0.74,
+        0.77,
         0.88,
-        "FLAC, CCSDS 123.0-B-2 & PNG shown where\nformat-applicable (PNG also 1.68x on 2D X-ray)",
+        "ZFP-Rev, FLAC, CCSDS 123 & PNG shown where\nformat-applicable (ZFP 1.46x AirQ i64; PNG 1.68x X-ray)",
         transform=ax_top.transAxes,
         ha="right",
         va="top",
-        fontsize=7.7,
+        fontsize=7.5,
         color="#444444",
         bbox=dict(boxstyle="round,pad=0.3", facecolor="#f7f7f7", edgecolor="#cccccc"),
     )

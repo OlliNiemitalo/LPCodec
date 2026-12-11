@@ -89,6 +89,7 @@ def collect_host_info() -> dict:
             "soundfile": sf.__version__,
             "libsndfile": sf.__libsndfile_version__,
             "imagecodecs": imagecodecs.__version__,
+            "zfp": imagecodecs.zfp_version(),
             "ccsds123": "Daniel-BG/CCSDS-123.0-B-2 (gcc -O3, Hybrid Entropy Coder)",
         },
     }
@@ -241,6 +242,22 @@ def run_png(arr: np.ndarray, level: int = 6) -> dict:
     return bench_timed(once)
 
 
+def run_zfp_rev(arr: np.ndarray) -> dict:
+    if arr.ndim > 4 or arr.dtype not in (np.int32, np.int64, np.float32, np.float64):
+        raise ValueError(f"ZFP reversible expects 1D-4D i32/i64/f32/f64, got {arr.shape} {arr.dtype}")
+
+    def once():
+        t0 = time.perf_counter()
+        enc = imagecodecs.zfp_encode(arr, mode=imagecodecs.ZFP.MODE.REVERSIBLE, numthreads=1)
+        t1 = time.perf_counter()
+        dec = imagecodecs.zfp_decode(enc, numthreads=1)
+        t2 = time.perf_counter()
+        verify_exact(arr, dec, "zfp-rev")
+        return {"bytes": len(enc), "enc_s": t1 - t0, "dec_s": t2 - t1}
+
+    return bench_timed(once)
+
+
 def load_ccsds_lib():
     lib = ctypes.CDLL(str(CCSDS_SO))
     lib.ccsds123_bench_u16.argtypes = [
@@ -342,6 +359,11 @@ def main() -> None:
         )
         codecs["png_6_1t"] = run_png(arr, 6) if entry.get("png_eligible") else None
         codecs["png_9_1t"] = run_png(arr, 9) if entry.get("png_eligible") else None
+        codecs["zfp_rev_1t"] = (
+            run_zfp_rev(arr)
+            if (arr.ndim <= 4 and arr.dtype in (np.int32, np.int64, np.float32, np.float64))
+            else None
+        )
 
         def fmt_ratio(key: str) -> str:
             r = codecs[key]

@@ -4,7 +4,7 @@
 
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** The **`LPCodec1`** v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,824 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md) ready for the `v0.1.0` tag.
+> **Status:** **`LPCodec1` [`v0.1.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.1.0) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,824 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
 
 ---
 
@@ -25,26 +25,27 @@
 
 ### Final Held-Out Evaluation (16 Unseen Publication Datasets, 232.5 MB + CF-Prepared Air Quality)
 
-Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blosc2-Zstd (ByteShuffle & BitShuffle)**, **PCodec**, **FLAC**, the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, and **PNG** (on 2D `u8`/`u16` images) on 16 unseen arrays (`232.54 MB`, 1D–3D, `u8`/`i16`/`u16`/`i64`/`f32`) drawn from the repositories and canonical suites of those codecs plus an unordered 2D categorical land-cover classification map — strictly disjoint from LPCodec's development corpus. Every run verified 100% bit-exact lossless round-trip reconstruction. See the full report, Air Quality CF Conventions lossless preparation study, per-array breakdown, and reproduction scripts in [docs/experiments/heldout_evaluation.md](docs/experiments/heldout_evaluation.md) ([heldout_results.json](docs/experiments/heldout_results.json)).
+Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blosc2-Zstd (ByteShuffle & BitShuffle)**, **PCodec**, **ZFP** (`REVERSIBLE` lossless on 1D–4D `f32`/`i64`/`i32`), **FLAC**, the **CCSDS 123.0-B-2 Hybrid Entropy Coder**, and **PNG** (on 2D `u8`/`u16` images) on 16 unseen arrays (`232.54 MB`, 1D–3D, `u8`/`i16`/`u16`/`i64`/`f32`) drawn from the repositories and canonical suites of those codecs plus an unordered 2D categorical land-cover classification map — strictly disjoint from LPCodec's development corpus. Every run verified 100% bit-exact lossless round-trip reconstruction. See the full report, Air Quality CF Conventions lossless preparation study, per-array breakdown, and reproduction scripts in [docs/experiments/heldout_evaluation.md](docs/experiments/heldout_evaluation.md) ([heldout_results.json](docs/experiments/heldout_results.json)).
 
 ![Held-out lossless compression ratios across 6 domains and CF-prepared Air Quality](docs/images/heldout/heldout_ratios_by_domain.png)
 
 ![Held-out compression ratio vs. decode throughput Pareto frontier](docs/images/heldout/heldout_pareto.png)
 
-| Held-Out Suite (Data Source) | Size | Zstd-3 | Blosc2 ByteShf | Blosc2 BitShf | PCodec-8 | FLAC | CCSDS 123.0-B-2 | PNG-6 | **`LPCodec1` (Default)** |
-| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **All 16 Held-Out Arrays** (primary) | 232.5 MB | `1.66x` | `1.95x` | `1.75x` | `2.15x` | N/A | N/A | N/A | **`2.39x`** (`2.41x` Best) |
-| **5 2D/3D 16-bit Imaging** (HSI + Med) | 114.9 MB | `1.61x` | `1.91x` | `1.72x` | `2.07x` | `1.97x` | **`2.80x`** | N/A | `2.68x` (`2.73x` Best) |
-| **3 Hyperspectral 3D** (CCSDS suite) | 96.5 MB | `1.57x` | `1.84x` | `1.63x` | `1.97x` | `1.87x` | **`2.77x`** | N/A | `2.59x` (`2.64x` Best) |
-| **2 Silesia 16-bit Medical** (Silesia) | 18.4 MB | `1.91x` | `2.37x` | `2.40x` | `2.76x` | `2.81x` | `2.95x` | `1.68x`* | **`3.34x`** |
-| **4 ARCO-ERA5 3D `f32`** (Blosc2 suite) | 67.1 MB | `1.56x` | `1.69x` | `1.54x` | `1.78x` | N/A | N/A | N/A | **`1.80x`** |
-| **4 Air Quality 1D** (raw Parquet) | 16.5 MB | `1.53x` | `2.71x` | `2.15x` | **`6.24x`** | N/A | N/A | N/A | `2.44x` |
-| **4 Air Quality 1D** (CF unit-scaled) | 16.5 MB | `2.98x` | `3.99x` | `3.24x` | **`6.24x`** | N/A | N/A | N/A | `4.69x` (`5.55x` decoupled) |
-| **2 Xiph 48 kHz Audio** (Xiph/FLAC) | 17.3 MB | `1.19x` | `1.38x` | `1.33x` | `1.50x` | **`1.86x`** | N/A | N/A | `1.79x` |
-| **1 Land Cover 2D `u8`** (ESA WorldCover) | 16.8 MB | `19.07x` | `20.51x` | `12.86x` | **`25.77x`** | N/A | N/A | `21.74x` | `18.00x` |
-| **All 9 16-bit Integer** (FLAC-eligible) | 135.5 MB | `1.56x` | `1.84x` | `1.67x` | `2.00x` | `1.98x` | N/A | N/A | **`2.54x`** |
+| Held-Out Suite (Data Source) | Size | Zstd-3 | Blosc2 ByteShf | Blosc2 BitShf | PCodec-8 | ZFP-Rev | FLAC | CCSDS 123.0-B-2 | PNG-6 | **`LPCodec1` (Default)** |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **All 16 Held-Out Arrays** (primary) | 232.5 MB | `1.66x` | `1.95x` | `1.75x` | `2.15x` | N/A | N/A | N/A | N/A | **`2.39x`** (`2.41x` Best) |
+| **5 2D/3D 16-bit Imaging** (HSI + Med) | 114.9 MB | `1.61x` | `1.91x` | `1.72x` | `2.07x` | N/A | `1.97x` | **`2.80x`** | N/A | `2.68x` (`2.73x` Best) |
+| **3 Hyperspectral 3D** (CCSDS suite) | 96.5 MB | `1.57x` | `1.84x` | `1.63x` | `1.97x` | N/A | `1.87x` | **`2.77x`** | N/A | `2.59x` (`2.64x` Best) |
+| **2 Silesia 16-bit Medical** (Silesia) | 18.4 MB | `1.91x` | `2.37x` | `2.40x` | `2.76x` | N/A | `2.81x` | `2.95x` | `1.68x`* | **`3.34x`** |
+| **4 ARCO-ERA5 3D `f32`** (Blosc2 suite) | 67.1 MB | `1.56x` | `1.69x` | `1.54x` | `1.78x` | `1.49x` | N/A | N/A | N/A | **`1.80x`** |
+| **4 Air Quality 1D** (raw Parquet) | 16.5 MB | `1.53x` | `2.71x` | `2.15x` | **`6.24x`** | `1.46x`† | N/A | N/A | N/A | `2.44x` |
+| **4 Air Quality 1D** (CF unit-scaled) | 16.5 MB | `2.98x` | `3.99x` | `3.24x` | **`6.24x`** | `1.71x`† | N/A | N/A | N/A | `4.69x` (`5.55x` decoupled) |
+| **2 Xiph 48 kHz Audio** (Xiph/FLAC) | 17.3 MB | `1.19x` | `1.38x` | `1.33x` | `1.50x` | N/A | **`1.86x`** | N/A | N/A | `1.79x` |
+| **1 Land Cover 2D `u8`** (ESA WorldCover) | 16.8 MB | `19.07x` | `20.51x` | `12.86x` | **`25.77x`** | N/A | N/A | N/A | `21.74x` | `18.00x` |
+| **All 9 16-bit Integer** (FLAC-eligible) | 135.5 MB | `1.56x` | `1.84x` | `1.67x` | `2.00x` | N/A | `1.98x` | N/A | N/A | **`2.54x`** |
+| **All 6 `f32`/`i64` Arrays** (ZFP-eligible) | 80.3 MB | `1.53x` | `1.80x` | `1.62x` | **`2.02x`** | `1.49x` | N/A | N/A | N/A | `1.86x` (`2.13x` w/ CF AirQ) |
 
-*(\*`PNG-6` on Silesia covers 2D 16-bit `silesia_xray_2d` only (`1.68x` vs. `LPCodec1` `2.33x`); `PNG-9` hits `24.30x` on `esa_worldcover_2d` and `1.66x` on `silesia_xray_2d`. Host: Intel Core Ultra 5 125H, 18 logical CPUs, 61 GiB RAM, Ubuntu 26.04.1 LTS, `rustc 1.96.0-nightly`, `gcc 15.2.0 -O3`.)*
+*(\*`PNG-6` on Silesia covers 2D 16-bit `silesia_xray_2d` only (`1.68x` vs. `LPCodec1` `2.33x`); `PNG-9` hits `24.30x` on `esa_worldcover_2d` and `1.66x` on `silesia_xray_2d`. †`ZFP-Rev` on Air Quality covers the two `i64` timestamp columns (`13.2 MB`; ZFP does not natively encode `i16`). Host: Intel Core Ultra 5 125H, 18 logical CPUs, 61 GiB RAM, Ubuntu 26.04.1 LTS, `rustc 1.96.0-nightly`, `gcc 15.2.0 -O3`.)*
 
 - **Throughput & trade-offs:** Across all 16 primary held-out arrays, `LPCodec1 Default` runs at **`41.5 / 171.3 MB/s` (1T)** and **`286.6 / 875.9 MB/s` (Auto MT)** — decoding **`9.1×` faster 1T (`145 MB/s`) and `38×` faster MT (`611 MB/s`)** than `CCSDS 123.0-B-2` (`15.9 MB/s`) on hyperspectral cubes while matching it on ROSIS PaviaU (`2.40x`) and beating it by **+42%** on Silesia 3D MRI (`5.28x` vs. `3.72x`). On Air Quality 1D data, storing timestamps in standard CF native time units (`ms`/`µs`) and `p_0_3` with CF `scale_factor = 3` nearly doubles `LPCodec1` (`2.44x → 4.69x`, beating `Blosc2-Zstd` `3.99x`), and decoupling redundant ingestion latency reaches `5.55x` (see [§5 of the held-out report](docs/experiments/heldout_evaluation.md#5-deep-dive-air-quality-parquet-anatomy--lossless-cf-conventions-preparation)). Where `LPCodec1` is *not* the right tool: unordered 8-bit categorical maps (`esa_worldcover_2d`: `PCodec-8` `25.77x` / `PNG-6` `21.74x` / `Blosc2-Zstd` `20.51x` / `Zstd-3` `19.07x` vs. `LPCodec1` `18.00x`), unscaled 1D integer-multiple tabular timestamps (`PCodec-8` `6.24x`), 48 kHz audio (`FLAC` `1.86x`), and workloads requiring multi-GB/s throughput (`Blosc2-Zstd` `1.6–9.9 GB/s` MT).
 
@@ -59,6 +60,7 @@ Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blos
 | **All 36 scalar arrays** (`200.6 MB`, 1D–5D, 6 domains) | `1.49x` | `1.71x` | `1.84x` | **`2.10x`** | **`5.10x`** | **`6.44x`** |
 | **30 non-astro scalar arrays** (`162.5 MB`, 1D–5D) | `1.52x` | `1.76x` | `1.93x` | **`2.26x`** | **`4.54x`** | **`5.74x`** |
 | **6 astrophysics scalar arrays** (`38.1 MB`, 1D–4D) | `1.41x` | `1.53x` | `1.57x` | **`1.61x`** | **`10.08x`** | **`12.43x`** |
+| **21 ZFP-eligible scalar arrays** (`104.4 MB`, `i32`/`i64`/`f32`/`f64`) | `1.55x` | `1.72x` | `1.85x` | **`2.05x`** *(vs. `ZFP-Rev` `1.15x`)* | — | — |
 | **4 complex arrays** (`36.8 MiB`, SAR / MRI / ALMA) | `1.22x` | `1.31x` | `1.29x` (Int) / `1.32x` (Spl) | **`1.34x`** | — | — |
 
 - **Lossless throughput** (encode / decode, decimal MB/s; default portable `x86-64` release build):
@@ -78,7 +80,30 @@ Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blos
 
 ![Practical demonstration of LPCodec1 subtractive dithering vs. float16 rounding on ERA5 sea-surface temperature](docs/images/dither_practical_sst.png)
 
-- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`, `gap_propagation_passes.md`, `heldout_evaluation.md`).
+### Comparison Against ZFP, SZ3, SZ (SZ2) & MGARD (Lossless, Error-Bounded & Error Autocorrelation)
+
+See [docs/experiments/error_bounded_codecs.md](docs/experiments/error_bounded_codecs.md) ([error_bounded_codecs.json](docs/experiments/error_bounded_codecs.json)) for the full head-to-head study against **`ZFP 1.0.1`**, **`SZ3 3.4.0`**, **`SZ2 2.1.6.2`**, and **`MGARD 1.7.0`** (`mgard-x` $L^\infty$):
+
+![LPCodec1 vs. ZFP, SZ3, SZ2 & MGARD: Compression Ratio, Rate-Distortion, Error Spectrum & Regional Averaging](docs/images/error_bounded_vs_competitors.png)
+
+| Benchmark / Metric | **`LPCodec1` SubDith** | **`LPCodec1` Undith** | `SZ3 3.4` | `SZ2 2.1` | `MGARD 1.7`* | `ZFP 1.0`* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2D PDE (`e_max = 0.005 K`) — Ratio / RMSE** | `21.9x` / `2.88 mK` | `82.1x` / `2.85 mK` | **`792x`** / `2.16 mK` | `228x` / `0.74 mK` | `50.3x` / `0.59 mK` | `8.3x` / `0.16 mK` |
+| **2D PDE — Lag-1 Autocorrelation `AC1`** | **`-0.0008`** | `+0.6450` | `+0.9839` | `+0.7691` | `+0.9709` | `+0.4811` |
+| **2D PDE — Low/High Wavenumber PSD** | **`1.00×`** *(white)* | `12.9×` | `2,332×` | `20.4×` | `1,523×` | `5.0×` |
+| **2D PDE — `64×64` Basin-Mean Excess** | **`0.94×`** *(1/√M)* | `4.44×` | **`17.98×`** | `3.64×` | **`16.01×`** | **`16.79×`** |
+| **2D PDE — Block-Seam `BGER` (`p = 4 / 8`)** | **`1.00 / 1.00`** | `1.01 / 1.02` | `0.88 / 0.90` | **`4.31 / 6.10`** | `1.03` / **`1.27`** | **`2.82`** / `1.98` |
+| **`cmip6_ocean_thetao_4d`** (`Abs 0.002 °C`) | **`12.01x`** | **`12.73x`** | `5.44x` | `6.52x` | `1.76x`* | `3.44x`* |
+| **`era5_sst_3d`** (canon. `NaN`, `Abs 0.01 K`) | **`24.41x`** | **`72.90x`** | `15.19x` | `21.60x` | `7.63x`* | `5.11x`* |
+| **`cris_fs_swir_4d`** (`Abs 0.0021`) | **`8.72x`** | **`8.81x`** | `7.79x` | `7.77x` | `2.42x` | `2.18x` |
+| **`jwst_smacs0723_nircam_3d`** (`Abs 0.0005`) | **`7.98x`** | **`8.08x`** | `7.34x` | `7.23x` | `4.43x` | `2.31x` |
+| **`era5_mslp_3d`** (`Abs 1.0 Pa` / `Rel 10b`) | **`7.41x` / `12.54x`** | **`7.63x` / `21.28x`** | `5.71x` / `11.06x` | `6.56x` / `20.70x` | `3.33x` / `8.95x` | `2.96x` / — |
+| **`cloudnet_lidar_beta_2d`** (`Rel 7b`, 8 dec.) | **`16.46x`** (`0%` viol) | **`17.91x`** (`0%` viol) | *`91.1%` viol* | `12.46x` (`0%` viol) | *`96.3%` viol** | `2.66x`* |
+| **`sentinel1_rtc_4d`** (`Rel 5b`, SAR speckle) | **`5.64x`** (`0%` viol) | **`5.62x`** (`0%` viol) | *`99.2%` viol* | `5.46x` (`0%` viol) | N/A | `2.08x` |
+
+*(\*Lossy `ZFP` and `MGARD` destroy raw `NaN` masks, replacing `NaN`s with finite values like `1024.0` or `-4.6×10¹⁶`; starred entries impute `NaN`s before compression. **`LPCodec1` leads all four lossy baselines on 9/9 real `Absolute` datasets and all pointwise `Relative` datasets**, while `float32 + Relative(keepbits=10)` matches `float16 + LPCodec1` within `0.1%` size without `float16`'s `100% +Inf`/`0.0`/subnormal failures.)*
+
+- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`error_bounded_codecs.md`, `heteroscedastic_seams_and_v2.md`, `lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`, `gap_propagation_passes.md`, `heldout_evaluation.md`).
 
 ---
 
@@ -90,9 +115,9 @@ Frozen `LPCodec1` was evaluated **as-is (zero tuning)** against **Zstd**, **Blos
 import numpy as np
 import zarr
 import lpcodec
-from lpcodec import LpcodecCodec, Tolerance
+from lpcodec import Dither, LpcodecCodec, Tolerance
 
-# 1. Direct NumPy encode / decode (all 12 scalar dtypes + complex64/128)
+# 1. Lossless NumPy encode / decode (all 12 scalar dtypes + complex64/128)
 data = np.linspace(270.0, 310.0, 32 * 64 * 64, dtype=np.float32).reshape(32, 64, 64)
 data[0, :8, :8] = np.nan
 
@@ -100,7 +125,16 @@ buf = lpcodec.encode(data, nodata=np.nan)
 restored = lpcodec.decode(buf)
 assert np.array_equal(restored, data, equal_nan=True)
 
-# 2. Zarr v3 array with automatic entry-point discovery and partial sub-chunk reads
+# 2. Pointwise Relative error (safe drop-in alternative to float16/bfloat16 casting, or for multi-decade/SAR data):
+#    Specify via fractional bound (e.g. 0.05%), decibels, or mantissa keepbits (10 = float16 precision without overflow):
+rel_buf = lpcodec.encode(
+    data,
+    nodata=np.nan,
+    tolerance=Tolerance.relative_max_error(5e-4),  # or Tolerance.relative_keepbits(10) / Tolerance.relative_db(0.05)
+    dither=Dither.auto_with_relative(),            # optional subtractive dither on relative steps
+)
+
+# 3. Zarr v3 array with calibrated Absolute / CF-physical / noise-sigma tolerance & partial sub-chunk reads
 store = zarr.storage.MemoryStore()
 arr = zarr.create_array(
     store=store,
@@ -188,6 +222,19 @@ For C99 / C++11 applications and native filter plugins, link against `liblpcodec
 | **Subtractive Dithering** | `DitherMode::Auto`, `AutoWithRelative`, `Seeded(key)`, `SeededWithRelative(key)`, `None`, `derive_chunk_key(seed, coords)` | `Threefry-4x32-12` RPDF subtractive dithering (`SC_TAG_DITHERED = 0xA6`); zero MSE penalty, zero bound loosening, zero sub-chunk boundary seams. |
 | **Effort Presets** | `Effort::Fast` (`GreedyCorr`), `Default` (`GreedyForward`), `Best` (`Exhaustive`) | All presets emit standard `LPCodec1` decoded by the exact same decoder. |
 
+### Practitioner Guide: Scaling/Offset Conventions & Per-(Sub-)Chunk Error Seams
+
+- **Zero-touch scaling & offset recommendations** ([heldout_evaluation.md §5.4](docs/experiments/heldout_evaluation.md#54-zarr-scale_offset-codec-extensionszarrdev-vs-cf-conventions-vs-native-lpcodec1)):
+  1. **Floating-point arrays (`float32` / `float64`, including decimal-scaled floats like `dn * 1e-4`):** Leave values untouched and **do not** prepend Zarr `scale_offset`. `LPCodec1`'s built-in FPU-free `DecimalScale` detects decimal steps losslessly (`7.81x` with `0` ULP errors on `noaa_ssh_sla_3d`, vs. `1.33x` and 1-ULP dust if `scale_offset` is applied without integer `cast_value`), and `Tolerance::absolute` / `from_noise_sigma` / `Relative` operate directly in physical units while preserving `NaN`/`±Inf` and subtractive dithering.
+  2. **CF-packed integer archives (`x_phys = q * scale_factor + add_offset`):** Keep the stored integers and CF attributes as-is; pass **`Tolerance::from_cf_physical_error(phys_max_error, scale_factor)`** (`add_offset` cancels out, and Verus proves downward-rounded odd `int_step` never overshoots `phys_max_error`).
+  3. **Zarr v3 `[scale_offset, cast_value, lpcodec]` pipelines (`q = round((x - offset) * scale)`, where `scale = 1 / scale_factor`):** Use for lossless integer range narrowing (`uint16 [1000..1255] → uint8`) or transparent fixed-point unpacking for non-CF readers, paired with **`Tolerance::from_scale_offset_error(inc_phys_error, scale)`** (accounting for upstream `0.5 / |scale|` integer rounding; note that upstream `cast_value` prevents subtractive dithering across that rounding step). For `int64` timestamps padded by hidden multipliers (`GCD > 1`, `> 2⁵³`), store native **CF §4.4 time units** (`"milliseconds since ..."`).
+- **Tolerance choice & per-(sub-)chunk seam behavior** ([heteroscedastic_seams_and_v2.md](docs/experiments/heteroscedastic_seams_and_v2.md)):
+  - Under a **uniform chunk-wide tolerance** + subtractive dithering, sub-chunk and Zarr-chunk boundaries are seamless (`Seam BGER ≈ 1.00`).
+  - When uncertainty scales multiplicatively with magnitude ($\sigma_i \propto |x_i|$, e.g., lidar backscatter, SAR speckle, multi-decade positive fields), prefer **`Tolerance::Relative` (`keepbits` / `relative_max_error` / `relative_db`) + `AutoWithRelative`** — precision adapts smoothly at *every sample* with zero tile-grid variance steps.
+  - When using **per-subchunk heteroscedastic maps** (`noise_sigma_map` / `max_error_map`, where $\Delta_{\text{tile}} \propto \min_{i \in \text{tile}} \sigma_i$), **always keep subtractive dithering enabled (`DitherMode::Auto`)** (without dithering, incommensurate tile lattices $\Delta_A \neq \Delta_B$ create coherent step edges up to $\frac{1}{2}(\Delta_A + \Delta_B)$ across tile borders) and stay in the noise-calibrated regime **`step_over_sigma <= 0.5..1.0`** so the remaining second-order tile quantization-variance step ($\le +1\%\text{–}4\%$ RMS) stays submerged beneath the true physical sensor noise $\sigma_i$ (panel b below; panel c shows the `LPCodec2` $C^0$ smooth-knot decode-blind per-element prototype):
+
+![Per-(sub-)chunk allowed-error seams and LPCodec2 decode-blind smooth-knot per-element tolerances](docs/images/heteroscedastic_seams_and_v2.png)
+
 ---
 
 ## How It Works
@@ -218,8 +265,9 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 - **Decoder safety, soundness & completeness:** All 11 public decoder/partial-decode entry points (including `decode_array_with_threads`, `gather_partial_decode_with_threads`, `plan_box_partial_decode`, and `gather_box_partial_decode_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
 - **Encoder totality & accuracy:** `encode_array`, `encode_array_heteroscedastic`, and `encode_array_noise_sigma_map` are proved total across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
 - **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 13 independent `theorem_audit` sentinels, and all 29 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Verified core vs. unverified adapters & MCU encoders:** Only **`crates/lpcodec` is deductively verified in Verus**. Ecosystem bindings (`lpcodec-zarrs`, `lpcodec-py`, `lpcodec-wasm`, `lpcodec-cli`, and `lpcodec-capi`) delegate all bitstream encoding, decoding, and partial-decode gathering to `crates/lpcodec` while keeping Zarr JSON metadata, endianness/striding, `.npy` framing, `complex64`/`128` `(..., 2)` reshaping, and C FFI pointer checks outside Verus. Likewise, `lpcodec-micro` (`#![no_std]` Rust) and `lpcodec_micro.h` (C99) are independent unverified 32-bit MCU encoders whose outputs are decoded by verified `lpcodec` and tested in CI via a 648-case `gcc -fsanitize=undefined` matrix alongside 3-way `zarrs` $\leftrightarrow$ `zarr-python` $\leftrightarrow$ `zarrita` and CLI interop suites.
 
-See [docs/verification.md](docs/verification.md) for the complete proof inventory and TCB boundary.
+See [docs/verification.md](docs/verification.md) for the complete proof inventory and component-by-component trust boundary.
 
 ```sh
 # Reproduce Verus formal verification & SMT sentinel audit (requires cargo-verus in PATH)
