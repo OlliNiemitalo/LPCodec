@@ -37,7 +37,10 @@ pub use decoder::{
     gather_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
     plan_box_partial_decode, plan_partial_decode,
 };
-pub use dither::{DitherMode, derive_chunk_key, derive_subchunk_key, threefry4x32_12};
+pub use dither::{
+    DitherMode, SubchunkDither, derive_chunk_key, derive_subchunk_key, pack_key_u128,
+    threefry4x32_12,
+};
 #[cfg(verus_only)]
 pub use decoder::{
     box_plan_matches_spec, coord_to_flat_spec, dir_tile_byte_range_spec, dir_tile_slice_spec,
@@ -53,7 +56,8 @@ pub use dtype::{
 pub use error::LpcodecError;
 pub use nd::{
     Effort, EncodeConfig, EncodeStats, encode_array, encode_array_heteroscedastic,
-    encode_array_noise_sigma_map, encode_then_decode_lossless_verified,
+    encode_array_noise_sigma_map, encode_array_with_subchunk_dither,
+    encode_then_decode_lossless_verified, reencode_preserving_dither,
 };
 #[cfg(verus_only)]
 pub use nd::{

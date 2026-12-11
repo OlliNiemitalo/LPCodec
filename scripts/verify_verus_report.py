@@ -8,7 +8,7 @@ Checks that:
 2. Every function recorded across all modules in `smt-run-module-times` succeeded (`success == true`).
 3. Module `theorem_audit` ran in Verus SMT verification with all 13 independent public-API sentinels
    succeeded (`success == true`).
-4. All 29 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
+4. All 34 public API entry points across `nd`, `decoder`, `quant`, `dtype`, `order`, and `dither`
    appear in `smt-run-module-times` with `success == true`.
 """
 
@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 2824
+EXPECTED_VERIFIED_COUNT = 2843
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -40,12 +40,16 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::nd::encode_array",
     "lpcodec::nd::encode_array_heteroscedastic",
     "lpcodec::nd::encode_array_noise_sigma_map",
+    "lpcodec::nd::encode_array_with_subchunk_dither",
     "lpcodec::nd::encode_then_decode_lossless_verified",
+    "lpcodec::nd::reencode_preserving_dither",
     "lpcodec::nd::EncodeConfig::with_effort",
     "lpcodec::decoder::decode_array",
     "lpcodec::decoder::decode_array_with_threads",
     "lpcodec::decoder::parse_chunk_directory",
     "lpcodec::decoder::parse_chunk_directory_prefix",
+    "lpcodec::decoder::ChunkDirectory::subchunk_dither_keys",
+    "lpcodec::decoder::ChunkDirectory::extract_subchunk_dither",
     "lpcodec::decoder::decode_one_subchunk",
     "lpcodec::decoder::plan_partial_decode",
     "lpcodec::decoder::gather_partial_decode",
@@ -66,6 +70,7 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::dither::threefry4x32_12",
     "lpcodec::dither::derive_chunk_key",
     "lpcodec::dither::derive_subchunk_key",
+    "lpcodec::dither::pack_key_u128",
 )
 
 

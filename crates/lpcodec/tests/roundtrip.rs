@@ -2259,3 +2259,130 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
         .is_err()
     );
 }
+
+#[test]
+fn multigen_seed_replay_and_reencode_preserving_dither() {
+    use lpcodec::{
+        DitherMode, Effort, OrderStrategy, SubchunkDither, encode_array_with_subchunk_dither,
+        parse_chunk_directory, reencode_preserving_dither,
+    };
+
+    // 1. FloatAbs Auto-dithered chunk with a `< 36 B` edge remainder tile (`66` elements, `sc = [64]`):
+    //    Tile 0 is `0xA6` (`Key`), Tile 1 has 2 elements (`9 B < 36 B`, `LosslessPassthrough`).
+    let mut f_bytes = Vec::with_capacity(66 * 4);
+    for i in 0..66usize {
+        let v = 278.0f32 + 2.5f32 * ((i as f32) * 0.17f32).sin() + ((i * 37 % 19) as f32) * 0.011f32;
+        f_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut cfg_fast = EncodeConfig::with_effort(Effort::Fast);
+    cfg_fast.subchunk_shape = Some(vec![64]);
+    cfg_fast.tolerance = Tolerance::Absolute { max_error: 0.05 };
+    cfg_fast.dither = DitherMode::Auto;
+
+    let (enc_g1, st_g1) = encode_array(&f_bytes, Dtype::F32, &[66], &cfg_fast).unwrap();
+    assert!(st_g1.dither_chunk_key.is_some());
+    assert!(st_g1.dither_chunk_key_u128().is_some());
+    let dec_g1 = decode_array(&enc_g1, 66).unwrap();
+
+    let dir_g1 = parse_chunk_directory(&enc_g1, 66).unwrap();
+    let raw_keys = dir_g1.subchunk_dither_keys(&enc_g1).unwrap();
+    assert_eq!(raw_keys.len(), 2);
+    assert!(raw_keys[0].is_some());
+    assert!(raw_keys[1].is_none()); // 2-element remainder tile (< 36 B) has no 0xA6 header
+
+    let sc_plan = dir_g1.extract_subchunk_dither(&enc_g1).unwrap();
+    assert!(matches!(sc_plan[0], SubchunkDither::Key(_)));
+    assert_eq!(sc_plan[1], SubchunkDither::LosslessPassthrough);
+
+    // Transcode Fast -> Default -> Best across 5 generations via `reencode_preserving_dither`:
+    // decoded values must stay 100% bit-identical to Gen 1 on EVERY sample (including remainder tile 1)!
+    let mut cur_enc = enc_g1.clone();
+    for g in 2..=5 {
+        let eff = if g % 2 == 0 { Effort::Default } else { Effort::Best };
+        let mut cfg_re = EncodeConfig::with_effort(eff);
+        cfg_re.tolerance = Tolerance::Absolute { max_error: 0.05 };
+        let (next_enc, st_re) = reencode_preserving_dither(&cur_enc, 66, &cfg_re).unwrap();
+        assert!(st_re.dither_chunk_key.is_none());
+        let dec_re = decode_array(&next_enc, 66).unwrap();
+        assert_eq!(dec_re.data, dec_g1.data, "bit drift at generation {g}");
+        cur_enc = next_enc;
+    }
+
+    // Conflicting `subchunk_shape` on a dithered chunk must be rejected explicitly:
+    let mut bad_re = EncodeConfig::with_effort(Effort::Best);
+    bad_re.tolerance = Tolerance::Absolute { max_error: 0.05 };
+    bad_re.subchunk_shape = Some(vec![32]);
+    assert!(reencode_preserving_dither(&enc_g1, 66, &bad_re).is_err());
+
+    // Wrong-length `subchunk_dither` slice must be rejected:
+    assert!(
+        encode_array_with_subchunk_dither(&dec_g1.data, Dtype::F32, &[66], &cfg_fast, &sc_plan[..1])
+            .is_err()
+    );
+
+    // 2. Tiny `<= 36 B` Auto-dithered chunk (`2x2` float32 = 16 B raw, zero 0xA6 headers):
+    let tiny_bytes: Vec<u8> = [278.8414f32, 279.6076f32, -12.345f32, 0.0f32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut cfg_tiny = EncodeConfig::with_effort(Effort::Fast);
+    cfg_tiny.tolerance = Tolerance::Absolute { max_error: 0.05 };
+    cfg_tiny.dither = DitherMode::Seeded([0, 0, 0, 0]);
+    let (enc_tiny1, _) = encode_array(&tiny_bytes, Dtype::F32, &[2, 2], &cfg_tiny).unwrap();
+    let dec_tiny1 = decode_array(&enc_tiny1, 4).unwrap();
+    let mut cfg_tiny_best = EncodeConfig::with_effort(Effort::Best);
+    cfg_tiny_best.tolerance = Tolerance::Absolute { max_error: 0.05 };
+    let (enc_tiny2, _) = reencode_preserving_dither(&enc_tiny1, 4, &cfg_tiny_best).unwrap();
+    let dec_tiny2 = decode_array(&enc_tiny2, 4).unwrap();
+    assert_eq!(dec_tiny2.data, dec_tiny1.data);
+
+    // 3. IntAbs Auto-dithered 2D chunk AND FloatRel AutoWithRelative 2D chunk:
+    let mut i_bytes = Vec::with_capacity(200 * 2);
+    for i in 0..200i16 {
+        let v = (i * 13 - 900).wrapping_add((i * 7) % 11);
+        i_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut cfg_i = EncodeConfig::with_effort(Effort::Fast);
+    cfg_i.subchunk_shape = Some(vec![8, 8]);
+    cfg_i.tolerance = Tolerance::Absolute { max_error: 7.0 };
+    cfg_i.dither = DitherMode::Auto;
+    let (enc_i1, st_i1) = encode_array(&i_bytes, Dtype::I16, &[10, 20], &cfg_i).unwrap();
+    assert!(st_i1.dither_chunk_key.is_some());
+    let dec_i1 = decode_array(&enc_i1, 200).unwrap();
+    let mut cfg_i_best = EncodeConfig::with_effort(Effort::Best);
+    cfg_i_best.tolerance = Tolerance::Absolute { max_error: 7.0 };
+    let (enc_i2, _) = reencode_preserving_dither(&enc_i1, 200, &cfg_i_best).unwrap();
+    assert_eq!(decode_array(&enc_i2, 200).unwrap().data, dec_i1.data);
+
+    let mut cfg_rel = EncodeConfig::with_effort(Effort::Fast);
+    cfg_rel.subchunk_shape = Some(vec![32]);
+    cfg_rel.tolerance = Tolerance::Relative { keepbits: 10 };
+    cfg_rel.dither = DitherMode::AutoWithRelative;
+    let (enc_r1, st_r1) = encode_array(&f_bytes, Dtype::F32, &[66], &cfg_rel).unwrap();
+    assert!(st_r1.dither_chunk_key.is_some());
+    let dec_r1 = decode_array(&enc_r1, 66).unwrap();
+    let mut cfg_rel_best = EncodeConfig::with_effort(Effort::Best);
+    cfg_rel_best.tolerance = Tolerance::Relative { keepbits: 10 };
+    let (enc_r2, _) = reencode_preserving_dither(&enc_r1, 66, &cfg_rel_best).unwrap();
+    assert_eq!(decode_array(&enc_r2, 66).unwrap().data, dec_r1.data);
+
+    // 4. Undithered lossy chunk (simulating `LPCodec-Micro` gateway stream):
+    //    `reencode_preserving_dither` forces `DitherMode::None` AND allows merging subchunks `[10, 5] -> [10, 20]`!
+    let mut cfg_mcu = EncodeConfig {
+        order_strategy: OrderStrategy::GreedyCorr,
+        subchunk_shape: Some(vec![10, 5]),
+        tolerance: Tolerance::Absolute { max_error: 7.0 },
+        dither: DitherMode::None,
+        ..EncodeConfig::default()
+    };
+    let (enc_mcu, st_mcu) = encode_array(&i_bytes, Dtype::I16, &[10, 20], &cfg_mcu).unwrap();
+    assert!(st_mcu.dither_chunk_key.is_none());
+    let dec_mcu = decode_array(&enc_mcu, 200).unwrap();
+    cfg_mcu.order_strategy = OrderStrategy::Exhaustive;
+    cfg_mcu.subchunk_shape = Some(vec![10, 20]);
+    cfg_mcu.dither = DitherMode::Auto; // even if caller left Auto, reencode forces None on undithered source!
+    let (enc_gw, st_gw) = reencode_preserving_dither(&enc_mcu, 200, &cfg_mcu).unwrap();
+    assert_eq!(st_gw.subchunk_shape, vec![10, 20]);
+    assert_eq!(decode_array(&enc_gw, 200).unwrap().data, dec_mcu.data);
+}
+

@@ -1145,6 +1145,147 @@ impl ChunkDirectory {
     {
         self.sc_lens.as_slice()
     }
+
+    /// Inspect every sub-chunk payload in `encoded` and return `Some(sc_key)` for each
+    /// `SC_TAG_DITHERED` (`0xA6`) sub-chunk (bytes `4..20`), or `None` for non-`0xA6` sub-chunks.
+    pub fn subchunk_dither_keys(
+        &self,
+        encoded: &[u8],
+    ) -> (res: Result<Vec<Option<[u32; 4]>>, LpcodecError>)
+        ensures
+            match res {
+                Ok(keys) => keys@.len() == self.sc_lens_spec().len(),
+                Err(_) => true,
+            },
+    {
+        if self.data_offset > encoded.len() {
+            return Err(LpcodecError::TruncatedInput);
+        }
+        let n_sc = self.sc_lens.len();
+        if n_sc == 0 {
+            return Ok(Vec::new());
+        }
+        if n_sc == 1 && self.sc_lens[0] == 0 {
+            if self.data_offset >= encoded.len() {
+                return Err(LpcodecError::TruncatedInput);
+            }
+            let sc_len = encoded.len() - self.data_offset;
+            let key_opt = read_sc_dither_key_at(encoded, self.data_offset, sc_len);
+            let mut out: Vec<Option<[u32; 4]>> = Vec::with_capacity(1);
+            out.push(key_opt);
+            return Ok(out);
+        }
+        let mut out: Vec<Option<[u32; 4]>> = Vec::with_capacity(n_sc);
+        let mut cur_off: usize = self.data_offset;
+        let mut t: usize = 0;
+        while t < n_sc
+            invariant
+                0 <= t <= n_sc,
+                n_sc == self.sc_lens_spec().len(),
+                cur_off <= encoded@.len(),
+                out@.len() == t,
+            decreases n_sc - t,
+        {
+            let sc_len = self.sc_lens[t];
+            if sc_len > encoded.len() - cur_off {
+                return Err(LpcodecError::TruncatedInput);
+            }
+            let key_opt = read_sc_dither_key_at(encoded, cur_off, sc_len);
+            out.push(key_opt);
+            cur_off = cur_off + sc_len;
+            t += 1;
+        }
+        Ok(out)
+    }
+
+    /// Build a zero-degradation per-subchunk dither replay plan for re-encoding `encoded`:
+    /// - `SC_TAG_DITHERED` (`0xA6`) sub-chunks replay their exact 128-bit `sc_key` (`SubchunkDither::Key`);
+    /// - Non-`0xA6` sub-chunks inside a dithered chunk (such as `< 36 B` edge remainder tiles,
+    ///   `ALL_NODATA` tiles, or `FloatRel` `BitRound` fallbacks) or tiny `<= 36 B` chunks use
+    ///   `SubchunkDither::LosslessPassthrough` so off-lattice dithered remainder samples never shift;
+    /// - Chunks with zero `0xA6` sub-chunks and `> 36 B` uncompressed size (undithered `LPCodec1` or
+    ///   muxed `LPCodec-Micro` streams) emit `SubchunkDither::Undithered` across all sub-chunks.
+    pub fn extract_subchunk_dither(
+        &self,
+        encoded: &[u8],
+    ) -> (res: Result<Vec<crate::dither::SubchunkDither>, LpcodecError>)
+        ensures
+            match res {
+                Ok(plan) => plan@.len() == self.sc_lens_spec().len(),
+                Err(_) => true,
+            },
+    {
+        let raw_keys = self.subchunk_dither_keys(encoded)?;
+        let n_sc = raw_keys.len();
+        let mut has_any_dither = false;
+        let mut i: usize = 0;
+        while i < n_sc
+            invariant
+                0 <= i <= n_sc,
+                n_sc == raw_keys@.len(),
+            decreases n_sc - i,
+        {
+            if raw_keys[i].is_some() {
+                has_any_dither = true;
+            }
+            i += 1;
+        }
+        let bw = self.dtype.byte_width();
+        let tiny_chunk = self.num_elems <= crate::dither::DITHER_HEADER_BYTES / bw;
+        let non_dither_mode = if has_any_dither || tiny_chunk {
+            crate::dither::SubchunkDither::LosslessPassthrough
+        } else {
+            crate::dither::SubchunkDither::Undithered
+        };
+        let mut plan: Vec<crate::dither::SubchunkDither> = Vec::with_capacity(n_sc);
+        let mut j: usize = 0;
+        while j < n_sc
+            invariant
+                0 <= j <= n_sc,
+                n_sc == raw_keys@.len(),
+                plan@.len() == j,
+            decreases n_sc - j,
+        {
+            match raw_keys[j] {
+                Some(k) => plan.push(crate::dither::SubchunkDither::Key(k)),
+                None => plan.push(non_dither_mode),
+            }
+            j += 1;
+        }
+        Ok(plan)
+    }
+}
+
+#[inline]
+fn read_u32_le_at(bytes: &[u8], off: usize) -> (res: u32)
+    requires
+        off <= bytes@.len(),
+        bytes@.len() - off >= 4,
+{
+    let b0 = bytes[off] as u32;
+    let b1 = bytes[off + 1] as u32;
+    let b2 = bytes[off + 2] as u32;
+    let b3 = bytes[off + 3] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+#[inline]
+fn read_sc_dither_key_at(encoded: &[u8], off: usize, sc_len: usize) -> (res: Option<[u32; 4]>)
+    requires
+        off <= encoded@.len(),
+        sc_len <= encoded@.len() - off,
+{
+    if sc_len >= crate::dither::DITHER_HEADER_BYTES
+        && encoded[off] == crate::dither::SC_TAG_DITHERED
+    {
+        let k0 = read_u32_le_at(encoded, off + 4);
+        let k1 = read_u32_le_at(encoded, off + 8);
+        let k2 = read_u32_le_at(encoded, off + 12);
+        let k3 = read_u32_le_at(encoded, off + 16);
+        Some([k0, k1, k2, k3])
+    } else {
+        None
+    }
 }
 
 /// Pure spec: decode `Dtype` from its 4-bit wire ID.

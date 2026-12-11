@@ -109,6 +109,20 @@ pub struct EncodeStats {
     pub mode_constant: usize,
     pub mode_raw: usize,
     pub mode_lp: usize,
+    /// Chunk-level 128-bit `Threefry-4x32-12` dither key used (`Some` when chunk-level
+    /// `Auto`/`Seeded` dithering ran, `None` when lossless, undithered, or using per-subchunk replay).
+    pub dither_chunk_key: Option<[u32; 4]>,
+}
+
+impl EncodeStats {
+    /// Return `dither_chunk_key` packed as a little-endian `u128`, if chunk-level dithering ran.
+    #[inline]
+    pub const fn dither_chunk_key_u128(&self) -> (res: Option<u128>) {
+        match self.dither_chunk_key {
+            Some(k) => Some(crate::dither::pack_key_u128(k)),
+            None => None,
+        }
+    }
 }
 
 impl EncodeConfig {
@@ -6196,6 +6210,400 @@ pub fn encode_array_noise_sigma_map(
         };
     }
     Ok((encoded, stats))
+}
+
+fn clone_usize_slice_nd(s: &[usize]) -> (out: Vec<usize>)
+    ensures
+        out@ == s@,
+{
+    let mut out: Vec<usize> = Vec::with_capacity(s.len());
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> out@[k] == s@[k],
+        decreases s@.len() - i,
+    {
+        out.push(s[i]);
+        i += 1;
+    }
+    proof {
+        assert(out@ =~= s@);
+    }
+    out
+}
+
+fn usize_slices_eq_nd(a: &[usize], b: &[usize]) -> (eq: bool)
+    ensures
+        eq == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+            a@.len() == b@.len(),
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
+fn clone_encode_config_with(
+    config: &EncodeConfig,
+    nodata: NodataValue,
+    subchunk_shape: Option<Vec<usize>>,
+    dither: crate::dither::DitherMode,
+) -> (res: EncodeConfig)
+    ensures
+        res.nodata == nodata,
+        res.tolerance == config.tolerance,
+        res.dither == dither,
+{
+    let order_strategy = match &config.order_strategy {
+        OrderStrategy::Fixed(p) => OrderStrategy::Fixed(p.clone_verified()),
+        OrderStrategy::GreedyCorr => OrderStrategy::GreedyCorr,
+        OrderStrategy::GreedyForward => OrderStrategy::GreedyForward,
+        OrderStrategy::Exhaustive => OrderStrategy::Exhaustive,
+    };
+    EncodeConfig {
+        nodata,
+        order_strategy,
+        subchunk_shape,
+        subchunk_target_elems: config.subchunk_target_elems,
+        order_sample_subchunks: config.order_sample_subchunks,
+        tolerance: config.tolerance,
+        enable_decimal_float: config.enable_decimal_float,
+        enable_sign_mag_float: config.enable_sign_mag_float,
+        enable_corr_aware_subchunk: config.enable_corr_aware_subchunk,
+        enable_rice: config.enable_rice,
+        enable_slice_k: config.enable_slice_k,
+        enable_sparse_bg: config.enable_sparse_bg,
+        dither,
+        preserve_signed_zero: config.preserve_signed_zero,
+        preserve_zero_in_lossy: config.preserve_zero_in_lossy,
+        exact_special_bits: config.exact_special_bits,
+        num_threads: config.num_threads,
+    }
+}
+
+/// Encode an ND C-contiguous little-endian array into `LPCodec1` using an explicit per-subchunk
+/// [`crate::dither::SubchunkDither`] replay plan (matching the sub-chunk grid of `config`).
+pub fn encode_array_with_subchunk_dither(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    subchunk_dither: &[crate::dither::SubchunkDither],
+) -> (res: Result<(Vec<u8>, EncodeStats), LpcodecError>)
+    ensures
+        match config.tolerance {
+            Tolerance::Lossless => match res {
+                Ok((encoded, _stats)) => {
+                    let num_elems_nat = crate::dtype::shape_prod_spec(shape@, shape@.len() as int);
+                    num_elems_nat <= usize::MAX as nat
+                    && crate::decoder::spec_decode_array(encoded@, num_elems_nat as usize)
+                        == Some((dtype, shape@, data@))
+                }
+                Err(_) => true,
+            },
+            Tolerance::LosslessUnsignedZero => match res {
+                Ok((encoded, _stats)) => {
+                    dtype.is_float_spec()
+                    && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                    && match crate::decoder::spec_decode_array(
+                        encoded@,
+                        crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize,
+                    ) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype && d_sh == shape@ && dec_bytes.len() == data@.len()
+                        }
+                        None => false,
+                    }
+                }
+                Err(_) => true,
+            },
+            Tolerance::Relative { keepbits } => match res {
+                Ok((encoded, _stats)) => {
+                    dtype.is_float_spec()
+                    && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                    && ({
+                        let num_elems = crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize;
+                        let bw = dtype.byte_width_spec() as int;
+                        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                        match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                            Some((d_dt, d_sh, dec_bytes)) => {
+                                d_dt == dtype
+                                && d_sh == shape@
+                                && dec_bytes.len() == data@.len()
+                                && forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                    0 <= i < num_elems as int ==> crate::quant::float_rel_elem_ok(
+                                        dtype,
+                                        nd,
+                                        crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                        crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                        keepbits,
+                                    )
+                            }
+                            None => false,
+                        }
+                    })
+                }
+                Err(_) => true,
+            },
+            Tolerance::RelativeUnsignedZero { keepbits } => match res {
+                Ok((encoded, _stats)) => {
+                    dtype.is_float_spec()
+                    && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                    && ({
+                        let num_elems = crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize;
+                        let bw = dtype.byte_width_spec() as int;
+                        let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                        match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                            Some((d_dt, d_sh, dec_bytes)) => {
+                                d_dt == dtype
+                                && d_sh == shape@
+                                && dec_bytes.len() == data@.len()
+                                && forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                    0 <= i < num_elems as int ==> ({
+                                        let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                                        let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                                        crate::quant::float_rel_elem_ok(
+                                            dtype,
+                                            nd,
+                                            if nd.is_nodata_raw_spec(dtype, r0) {
+                                                r0
+                                            } else {
+                                                crate::quant::canonicalize_float_zero_raw_spec(dtype, r0)
+                                            },
+                                            r1,
+                                            keepbits,
+                                        )
+                                    })
+                            }
+                            None => false,
+                        }
+                    })
+                }
+                Err(_) => true,
+            },
+            Tolerance::Absolute { max_error } => {
+                (!crate::quant::abs_tol_is_valid_f64_spec(max_error) ==> res.is_err())
+                && match res {
+                    Ok((encoded, _stats)) => {
+                        let clean_bits = vstd::float::FloatBitsProperties::to_bits_abs_spec(&max_error);
+                        crate::quant::abs_tol_is_valid_f64_spec(max_error)
+                        && crate::dtype::shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                        && ({
+                            let num_elems = crate::dtype::shape_prod_spec(shape@, shape@.len() as int) as usize;
+                            let bw = dtype.byte_width_spec() as int;
+                            let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                            match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                                Some((d_dt, d_sh, dec_bytes)) => {
+                                    d_dt == dtype
+                                    && d_sh == shape@
+                                    && dec_bytes.len() == data@.len()
+                                    && if dtype.is_float_spec() {
+                                        forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                            0 <= i < num_elems as int ==> crate::quant::float_abs_elem_ok(
+                                                dtype,
+                                                nd,
+                                                crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                                crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                                clean_bits,
+                                            )
+                                    } else {
+                                        let step = crate::quant::int_step_from_f64_bits_spec(clean_bits, dtype);
+                                        forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                            0 <= i < num_elems as int ==> crate::quant::int_abs_elem_ok(
+                                                dtype,
+                                                nd,
+                                                crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                                crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                                step,
+                                            )
+                                    }
+                                }
+                                None => false,
+                            }
+                        })
+                    }
+                    Err(_) => true,
+                }
+            }
+        },
+{
+    match config.tolerance {
+        Tolerance::Lossless => {
+            let (enc, st) = crate::lp_encode::encode_array_lossless(data, dtype, shape, config)?;
+            if subchunk_dither.len() != st.num_subchunks {
+                return Err(LpcodecError::InvalidConfig(
+                    "subchunk_dither slice length does not match subchunk count",
+                ));
+            }
+            Ok((enc, st))
+        }
+        Tolerance::LosslessUnsignedZero => {
+            let (enc, st) = crate::lp_encode::encode_array_lossless_unsigned_zero_verified(
+                data, dtype, shape, config,
+            )?;
+            if subchunk_dither.len() != st.num_subchunks {
+                return Err(LpcodecError::InvalidConfig(
+                    "subchunk_dither slice length does not match subchunk count",
+                ));
+            }
+            Ok((enc, st))
+        }
+        Tolerance::Relative { keepbits } => {
+            crate::lp_encode::encode_array_relative_with_plan_verified(
+                data,
+                dtype,
+                shape,
+                config,
+                keepbits,
+                Some(subchunk_dither),
+            )
+        }
+        Tolerance::RelativeUnsignedZero { keepbits } => {
+            crate::lp_encode::encode_array_relative_unsigned_zero_with_plan_verified(
+                data,
+                dtype,
+                shape,
+                config,
+                keepbits,
+                Some(subchunk_dither),
+            )
+        }
+        Tolerance::Absolute { max_error } => {
+            let b = validate_abs_tolerance_boundary(dtype, max_error)?;
+            match b {
+                AbsTolBoundary::IntStep(step) => {
+                    crate::lp_encode::encode_array_int_abs_with_plan_verified(
+                        data,
+                        dtype,
+                        shape,
+                        config,
+                        step,
+                        Some(subchunk_dither),
+                    )
+                }
+                AbsTolBoundary::FloatBits(bits) => {
+                    crate::lp_encode::encode_array_float_abs_with_plan_verified(
+                        data,
+                        dtype,
+                        shape,
+                        config,
+                        bits,
+                        Some(subchunk_dither),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Re-encode a valid `LPCodec1` chunk (for example, transcoding `Effort::Fast` -> `Effort::Best`
+/// or re-chunking `LPCodec-Micro` gateway packets) while preserving per-subchunk dither keys and
+/// avoiding multi-generation error accumulation:
+/// - For dithered (`Auto` or `Seeded`) chunks: locks `subchunk_shape` to the input directory's
+///   `sc_shape`, replays each `0xA6` sub-chunk's exact 128-bit `sc_key`, and preserves non-`0xA6`
+///   remainder/fallback tiles losslessly (`SubchunkDither::LosslessPassthrough`). Passing a
+///   conflicting `config.subchunk_shape` returns `Err(LpcodecError::InvalidConfig(...))`.
+/// - For undithered chunks (`DitherMode::None` or muxed `LPCodec-Micro` packets): forces
+///   `DitherMode::None` (preventing the `Auto` dither $+3\text{ dB}$ gateway trap) while allowing
+///   `config.subchunk_shape` to merge or resize sub-chunks freely.
+pub fn reencode_preserving_dither(
+    encoded: &[u8],
+    max_elements: usize,
+    config: &EncodeConfig,
+) -> (res: Result<(Vec<u8>, EncodeStats), LpcodecError>)
+    ensures
+        match res {
+            Ok((reencoded, _stats)) => {
+                match crate::decoder::spec_decode_array(encoded@, max_elements) {
+                    Some((dtype, shape_seq, orig_bytes)) => {
+                        let num_elems_nat = crate::dtype::shape_prod_spec(shape_seq, shape_seq.len() as int);
+                        num_elems_nat <= usize::MAX as nat
+                        && match crate::decoder::spec_decode_array(reencoded@, num_elems_nat as usize) {
+                            Some((d_dt, d_sh, re_bytes)) => {
+                                d_dt == dtype
+                                && d_sh == shape_seq
+                                && re_bytes.len() == orig_bytes.len()
+                            }
+                            None => false,
+                        }
+                    }
+                    None => false,
+                }
+            }
+            Err(_) => true,
+        },
+{
+    let dir = crate::decoder::parse_chunk_directory(encoded, max_elements)?;
+    let orig = crate::decoder::decode_array(encoded, max_elements)?;
+    let sc_plan = dir.extract_subchunk_dither(encoded)?;
+    let mut needs_locked_sc = false;
+    let mut i: usize = 0;
+    while i < sc_plan.len()
+        invariant
+            0 <= i <= sc_plan@.len(),
+        decreases sc_plan@.len() - i,
+    {
+        if !matches!(sc_plan[i], crate::dither::SubchunkDither::Undithered) {
+            needs_locked_sc = true;
+        }
+        i += 1;
+    }
+    if needs_locked_sc {
+        if let Some(ref req_sc) = config.subchunk_shape {
+            if !usize_slices_eq_nd(req_sc.as_slice(), dir.sc_shape()) {
+                return Err(LpcodecError::InvalidConfig(
+                    "cannot change subchunk_shape when replaying dithered subchunks",
+                ));
+            }
+        }
+        let eff_cfg = clone_encode_config_with(
+            config,
+            dir.nodata(),
+            Some(clone_usize_slice_nd(dir.sc_shape())),
+            crate::dither::DitherMode::None,
+        );
+        encode_array_with_subchunk_dither(
+            orig.data.as_slice(),
+            orig.dtype,
+            orig.shape.as_slice(),
+            &eff_cfg,
+            sc_plan.as_slice(),
+        )
+    } else {
+        let sc_opt = match &config.subchunk_shape {
+            Some(s) => Some(clone_usize_slice_nd(s.as_slice())),
+            None => None,
+        };
+        let eff_cfg = clone_encode_config_with(
+            config,
+            dir.nodata(),
+            sc_opt,
+            crate::dither::DitherMode::None,
+        );
+        encode_array(
+            orig.data.as_slice(),
+            orig.dtype,
+            orig.shape.as_slice(),
+            &eff_cfg,
+        )
+    }
 }
 
 } // verus!

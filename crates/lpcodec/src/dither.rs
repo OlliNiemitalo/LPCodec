@@ -190,6 +190,55 @@ impl DitherMode {
     }
 }
 
+/// Per-subchunk dither replay directive extracted from an `LPCodec1` chunk directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubchunkDither {
+    /// Replay exact 128-bit `Threefry-4x32-12` sub-chunk key `sc_key` from an `0xA6` header.
+    Key([u32; 4]),
+    /// Sub-chunk was not `0xA6` inside a dithered chunk (or tiny `<= 36 B` chunk): re-encode
+    /// losslessly (`recon == raw`) so off-lattice dithered remainder samples never shift.
+    LosslessPassthrough,
+    /// Sub-chunk was undithered (`DitherMode::None` or `lpcodec-micro`): re-encode with
+    /// deterministic undithered quantization at the target `Tolerance`.
+    Undithered,
+}
+
+/// Pack a 4-lane `[u32; 4]` dither key into a little-endian `u128` integer.
+#[inline]
+pub const fn pack_key_u128(k: [u32; 4]) -> (res: u128)
+    ensures
+        res == ((k[0] as u128)
+            | ((k[1] as u128) << 32u32)
+            | ((k[2] as u128) << 64u32)
+            | ((k[3] as u128) << 96u32)),
+{
+    (k[0] as u128)
+        | ((k[1] as u128) << 32)
+        | ((k[2] as u128) << 64)
+        | ((k[3] as u128) << 96)
+}
+
+#[inline]
+pub(crate) fn resolve_tile_dither(
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan: Option<&[SubchunkDither]>,
+    tile_idx: usize,
+) -> (res: SubchunkDither) {
+    match sc_plan {
+        Some(plan) => {
+            if tile_idx < plan.len() {
+                plan[tile_idx]
+            } else {
+                SubchunkDither::LosslessPassthrough
+            }
+        }
+        None => match dither_key_opt {
+            Some(ck) => SubchunkDither::Key(derive_subchunk_key(ck, tile_idx as u64)),
+            None => SubchunkDither::Undithered,
+        },
+    }
+}
+
 /// Sub-chunk outer tag (`0xA6`, `(0x29 << 2) | SC_MODE_RAW`), strictly disjoint from `SC_MODE_ALL_NODATA` (`0`),
 /// `SC_MODE_CONSTANT` (`1`), `SC_MODE_RAW` (`0x02`), `SC_MODE_LP` (`3`), and invalid padding bytes like `0x06`.
 pub const SC_TAG_DITHERED: u8 = 0xA6;

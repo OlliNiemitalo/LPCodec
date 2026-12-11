@@ -29,6 +29,7 @@ from ._lpcodec import (
     py_parse_chunk_directory_prefix,
     py_plan_box_partial_decode,
     py_plan_partial_decode,
+    py_reencode_bytes,
 )
 from ._types import (
     SUPPORTED_DTYPES,
@@ -326,6 +327,86 @@ def gather_box_partial_decode(
     return le_bytes_to_array(raw_le, directory.dtype, tuple(plan.box_shape))
 
 
+def reencode_with_stats(
+    encoded: bytes | bytearray | memoryview,
+    *,
+    effort: str = "best",
+    tolerance: Tolerance | dict[str, Any] | None = None,
+    max_elements: int | None = None,
+    subchunk_target_elems: int = 16_384,
+    subchunk_shape: Sequence[int] | None = None,
+    dim_order: Sequence[int] | None = None,
+    preserve_signed_zero: bool = True,
+    preserve_zero_in_lossy: bool = True,
+    exact_value: Any = None,
+    exact_special_bits: int | None = None,
+    num_threads: int = 0,
+) -> tuple[bytes, EncodeStats]:
+    """Re-encode an `LPCodec1` chunk (e.g. `Fast -> Best` or `LPCodec-Micro` gateway streams)
+    while preserving per-subchunk dither keys and avoiding multi-generation error accumulation."""
+    eff = validate_effort(effort)
+    tol = Tolerance.from_dict(tolerance)
+    psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
+    pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
+    target = validate_subchunk_target_elems(subchunk_target_elems)
+    sc = validate_subchunk_shape(subchunk_shape)
+    order = validate_dim_order(dim_order)
+    threads = validate_num_threads(num_threads)
+    dir_hdr = parse_chunk_directory(encoded) if max_elements is None else parse_chunk_directory(encoded, max_elements=max_elements)
+    spec_bits = resolve_exact_special_bits(dir_hdr.dtype, exact_value, exact_special_bits)
+    tol_mode, tol_a, tol_b, tol_kb = tol.to_rust_args()
+    kwargs: dict[str, Any] = {
+        "effort": eff,
+        "tolerance_mode": tol_mode,
+        "tolerance_param_a": tol_a,
+        "tolerance_param_b": tol_b,
+        "tolerance_keepbits": tol_kb,
+        "subchunk_target_elems": target,
+        "subchunk_shape": sc,
+        "dim_order": order,
+        "preserve_signed_zero": psz,
+        "preserve_zero_in_lossy": pzl,
+        "exact_special_bits": spec_bits,
+        "num_threads": threads,
+    }
+    if max_elements is not None:
+        kwargs["max_elements"] = int(max_elements)
+    return py_reencode_bytes(encoded, **kwargs)
+
+
+def reencode(
+    encoded: bytes | bytearray | memoryview,
+    *,
+    effort: str = "best",
+    tolerance: Tolerance | dict[str, Any] | None = None,
+    max_elements: int | None = None,
+    subchunk_target_elems: int = 16_384,
+    subchunk_shape: Sequence[int] | None = None,
+    dim_order: Sequence[int] | None = None,
+    preserve_signed_zero: bool = True,
+    preserve_zero_in_lossy: bool = True,
+    exact_value: Any = None,
+    exact_special_bits: int | None = None,
+    num_threads: int = 0,
+) -> bytes:
+    """Re-encode an `LPCodec1` chunk preserving dither keys (`decode(reencoded) == decode(encoded)`)."""
+    reencoded, _ = reencode_with_stats(
+        encoded,
+        effort=effort,
+        tolerance=tolerance,
+        max_elements=max_elements,
+        subchunk_target_elems=subchunk_target_elems,
+        subchunk_shape=subchunk_shape,
+        dim_order=dim_order,
+        preserve_signed_zero=preserve_signed_zero,
+        preserve_zero_in_lossy=preserve_zero_in_lossy,
+        exact_value=exact_value,
+        exact_special_bits=exact_special_bits,
+        num_threads=num_threads,
+    )
+    return reencoded
+
+
 def decode_one_subchunk(
     sc_bytes: bytes | bytearray | memoryview,
     clipped_shape: Sequence[int],
@@ -362,6 +443,8 @@ __all__ = [
     "parse_chunk_directory_prefix",
     "plan_box_partial_decode",
     "plan_partial_decode",
+    "reencode",
+    "reencode_with_stats",
 ]
 
 try:

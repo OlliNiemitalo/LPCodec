@@ -491,3 +491,81 @@ int main(int argc, char **argv) {
     assert_eq!(checked, 6 * 3 * 3 * 3 * 4);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn gateway_mux_and_reencode_preserving_dither_zero_degradation() {
+    use lpcodec::{Effort, EncodeConfig, Tolerance, reencode_preserving_dither};
+
+    let mcfg = MicroConfig {
+        int_step: 15, // max_error = 7
+        ..MicroConfig::default()
+    };
+    let steps_per_pkt = 32usize;
+    let channels = 4usize;
+    let num_pkts = 4usize;
+
+    let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(num_pkts);
+    let mut raw_all: Vec<i16> = Vec::with_capacity(num_pkts * steps_per_pkt * channels);
+    for p in 0..num_pkts {
+        let mut pkt_bytes = Vec::with_capacity(steps_per_pkt * channels * 2);
+        for t in 0..steps_per_pkt {
+            let gt = (p * steps_per_pkt + t) as i32;
+            for c in 0..channels {
+                let s = ((gt * 5 - (c as i32) * 31) + ((gt * 17 + c as i32 * 9) % 13)) as i16;
+                raw_all.push(s);
+                pkt_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let mut out = vec![0u8; 4096];
+        let mut scratch = vec![0i32; steps_per_pkt * channels];
+        let n = encode_subchunk(
+            &pkt_bytes,
+            MicroDtype::I16,
+            steps_per_pkt,
+            channels,
+            &mcfg,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        out.truncate(n);
+        pkts.push(out);
+    }
+
+    // 1. Gateway zero-transcode muxing:
+    let pkt_refs: Vec<&[u8]> = pkts.iter().map(|v| v.as_slice()).collect();
+    let mut sc_lens_scratch = [0u32; 4];
+    let mut muxed = vec![0u8; 16384];
+    let mux_len = mux_subchunks_to_chunk(
+        &pkt_refs,
+        MicroDtype::I16,
+        (num_pkts * steps_per_pkt) as u32,
+        steps_per_pkt as u32,
+        channels as u32,
+        &mut sc_lens_scratch,
+        &mut muxed,
+    )
+    .unwrap();
+    muxed.truncate(mux_len);
+
+    let dec_mux = decode_array(&muxed, num_pkts * steps_per_pkt * channels).unwrap();
+    for (i, &orig) in raw_all.iter().enumerate() {
+        let got = i16::from_le_bytes([dec_mux.data[2 * i], dec_mux.data[2 * i + 1]]);
+        assert!((got as i32 - orig as i32).abs() <= 7);
+    }
+
+    // 2. Gateway re-encoding into a merged [128, 4] Effort::Best sub-chunk via `reencode_preserving_dither`:
+    //    even though `EncodeConfig::with_effort` defaults to `DitherMode::Auto`, `reencode_preserving_dither`
+    //    detects the undithered MCU stream, forces `DitherMode::None`, merges `[32, 4] -> [128, 4]`,
+    //    and achieves 100% zero incremental error (`dec_gw == dec_mux`)!
+    let mut gw_cfg = EncodeConfig::with_effort(Effort::Best);
+    gw_cfg.tolerance = Tolerance::Absolute { max_error: 7.0 };
+    gw_cfg.subchunk_shape = Some(vec![num_pkts * steps_per_pkt, channels]);
+    let (reencoded, gw_stats) =
+        reencode_preserving_dither(&muxed, num_pkts * steps_per_pkt * channels, &gw_cfg).unwrap();
+    assert_eq!(gw_stats.subchunk_shape, vec![128, 4]);
+    assert!(gw_stats.dither_chunk_key.is_none());
+    let dec_gw = decode_array(&reencoded, num_pkts * steps_per_pkt * channels).unwrap();
+    assert_eq!(dec_gw.data, dec_mux.data);
+}
+

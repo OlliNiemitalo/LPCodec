@@ -9437,7 +9437,8 @@ fn encode_tile_rel_dither_at(
     chosen_plan: &DimPlan,
     nodata: NodataValue,
     keepbits: u32,
-    chunk_key: [u32; 4],
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
     tile_idx: usize,
     config: &crate::nd::EncodeConfig,
     sm_mode: u8,
@@ -9510,22 +9511,59 @@ fn encode_tile_rel_dither_at(
             reveal(extracted_tile_ok_spec);
         };
     }
-    let sc_key = crate::dither::derive_subchunk_key(chunk_key, tile_idx as u64);
-    let (mode, sc_bytes, Ghost(dec_tile)) = match crate::dither::encode_one_subchunk_float_rel_dither_verified(
-        raw.as_slice(),
-        clipped,
-        chosen_plan,
-        dtype,
-        nodata,
-        keepbits,
-        sc_key,
-        config.exact_special_bits,
-        config.enable_decimal_float,
-        sm_mode,
-        config.enable_rice,
-        config.enable_slice_k,
-        config.enable_sparse_bg,
-    ) {
+    let tile_dither = crate::dither::resolve_tile_dither(dither_key_opt, sc_plan, tile_idx);
+    let (mode, sc_bytes, Ghost(dec_tile)) = if matches!(tile_dither, crate::dither::SubchunkDither::LosslessPassthrough) {
+        let (lm, lb) = encode_one_subchunk_lossless(
+            raw.as_slice(),
+            clipped,
+            chosen_plan,
+            dtype,
+            nodata,
+            config.enable_decimal_float,
+            sm_mode,
+            config.enable_rice,
+            config.enable_slice_k,
+            config.enable_sparse_bg,
+        );
+        proof {
+            assert forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() implies
+                crate::quant::float_rel_elem_ok(dtype, nodata, raw@[k], raw@[k], keepbits)
+            by {
+                let r0 = raw@[k];
+                if !nodata.is_nodata_raw_spec(dtype, r0)
+                    && crate::quant::float_is_finite_spec(dtype, r0)
+                    && !crate::quant::float_is_zero_spec(dtype, r0)
+                {
+                    let s0 = crate::quant::float_sig_spec(dtype, r0);
+                    assert(0nat * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1nat) == 0nat)
+                        by (nonlinear_arith);
+                    assert(0nat <= s0);
+                }
+            };
+        }
+        (lm, lb, Ghost(raw@))
+    } else {
+        let dither_try = match tile_dither {
+            crate::dither::SubchunkDither::Key(sc_key) => {
+                crate::dither::encode_one_subchunk_float_rel_dither_verified(
+                    raw.as_slice(),
+                    clipped,
+                    chosen_plan,
+                    dtype,
+                    nodata,
+                    keepbits,
+                    sc_key,
+                    config.exact_special_bits,
+                    config.enable_decimal_float,
+                    sm_mode,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                    config.enable_sparse_bg,
+                )
+            }
+            _ => None,
+        };
+        match dither_try {
         Some(dres) => dres,
         None => {
             let wm = dtype.width_mask();
@@ -9593,6 +9631,7 @@ fn encode_tile_rel_dither_at(
                 config.enable_sparse_bg,
             );
             (lm, lb, Ghost(r_tile@))
+        }
         }
     };
     if sc_bytes.len() > u32::MAX as usize {
@@ -9675,6 +9714,7 @@ pub(crate) fn encode_array_lossless(
                 mode_constant: 0,
                 mode_raw: 0,
                 mode_lp: 0,
+                dither_chunk_key: None,
             },
         ));
     }
@@ -9742,6 +9782,7 @@ pub(crate) fn encode_array_lossless(
             mode_constant: cnt_constant,
             mode_raw: cnt_raw,
             mode_lp: cnt_lp,
+            dither_chunk_key: None,
         },
     ))
 }
@@ -11523,6 +11564,61 @@ pub(crate) fn encode_array_relative_verified(
             Err(_) => true,
         },
 {
+    encode_array_relative_with_plan_verified(data, dtype, shape, config, keepbits, None)
+}
+
+pub(crate) fn encode_array_relative_with_plan_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &crate::nd::EncodeConfig,
+    keepbits: u32,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
+) -> (res: Result<(Vec<u8>, crate::nd::EncodeStats), crate::error::LpcodecError>)
+    ensures
+        (sc_plan.is_none()
+            && dtype.is_float_spec()
+            && crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config))
+            ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                dtype.is_float_spec()
+                && shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                && ({
+                    let num_elems = shape_prod_spec(shape@, shape@.len() as int) as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> crate::quant::float_rel_elem_ok(
+                                    dtype,
+                                    nd,
+                                    crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                    crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                    keepbits,
+                                ))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
     use crate::error::LpcodecError;
     if !dtype.is_float() {
         return Err(LpcodecError::InvalidConfig(
@@ -11560,19 +11656,29 @@ pub(crate) fn encode_array_relative_verified(
             actual: data.len(),
         });
     }
-    let rel_dither_key: Option<[u32; 4]> = match config.dither {
-        crate::dither::DitherMode::AutoWithRelative => {
-            Some(crate::dither::auto_dither_key_hint(data))
+    let rel_dither_key: Option<[u32; 4]> = if sc_plan.is_some() {
+        None
+    } else {
+        match config.dither {
+            crate::dither::DitherMode::AutoWithRelative => {
+                Some(crate::dither::auto_dither_key_hint(data))
+            }
+            crate::dither::DitherMode::SeededWithRelative(k) => Some(k),
+            _ => None,
         }
-        crate::dither::DitherMode::SeededWithRelative(k) => Some(k),
-        _ => None,
     };
-    if let Some(ck) = rel_dither_key {
+    if rel_dither_key.is_some() || sc_plan.is_some() {
         let _ = validate_encode_shape_and_len(data, dtype, shape, config)?;
         if num_elems > 0 {
             return encode_array_relative_dither_verified(
-                data, dtype, shape, config, nodata, num_elems, keepbits, ck,
+                data, dtype, shape, config, nodata, num_elems, keepbits, rel_dither_key, sc_plan,
             );
+        } else if let Some(dp) = sc_plan {
+            if dp.len() != 0 {
+                return Err(LpcodecError::InvalidConfig(
+                    "subchunk_dither slice length does not match subchunk count",
+                ));
+            }
         }
     }
     let mut rounded = crate::quant::bitround_buffer_with_nodata(data, dtype, nodata, keepbits)?;
@@ -11664,7 +11770,8 @@ fn encode_array_relative_dither_verified(
     nodata: NodataValue,
     num_elems: usize,
     keepbits: u32,
-    chunk_key: [u32; 4],
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
 ) -> (res: Result<(Vec<u8>, crate::nd::EncodeStats), crate::error::LpcodecError>)
     requires
         dtype.is_float_spec(),
@@ -11677,7 +11784,8 @@ fn encode_array_relative_dither_verified(
         data@.len() <= (usize::MAX / 16) as nat,
         forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] <= u32::MAX as usize,
     ensures
-        crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config) ==> res.is_ok(),
+        (sc_plan.is_none() && crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config))
+            ==> res.is_ok(),
         match res {
             Ok((encoded, stats)) => {
                 dtype.is_float_spec()
@@ -11731,6 +11839,13 @@ fn encode_array_relative_dither_verified(
     }
     let mut grid = crate::decoder::SubchunkGrid::new(shape, sc_shape)?;
     let num_subchunks = grid.total_tiles;
+    if let Some(dp) = sc_plan {
+        if dp.len() != num_subchunks {
+            return Err(LpcodecError::InvalidConfig(
+                "subchunk_dither slice length does not match subchunk count",
+            ));
+        }
+    }
     proof {
         lemma_shape_prod_eq_suffix_prod(shape@);
         crate::decoder::lemma_grid_tile_count_pos_pub(shape@, sc_shape@, ndim as int);
@@ -11812,7 +11927,7 @@ fn encode_array_relative_dither_verified(
                 let cs = crate::decoder::clip_slice(tc, ndim);
                 encode_tile_rel_dither_at(
                     data, dtype, shape, fs_ref, os, cs,
-                    num_elems, plan_ref, nodata, keepbits, chunk_key, k, config, sm_mode,
+                    num_elems, plan_ref, nodata, keepbits, dither_key_opt, sc_plan, k, config, sm_mode,
                     Ghost(grid_seq), Ghost(csc_seq),
                 )
             },
@@ -11918,7 +12033,7 @@ fn encode_array_relative_dither_verified(
                 Some(r) => r?,
                 None => encode_tile_rel_dither_at(
                     data, dtype, shape, full_strides.as_slice(), os, cs,
-                    num_elems, &chosen_plan, nodata, keepbits, chunk_key, si, config, sm_mode,
+                    num_elems, &chosen_plan, nodata, keepbits, dither_key_opt, sc_plan, si, config, sm_mode,
                     Ghost(grid_seq), Ghost(csc_seq),
                 )?,
             };
@@ -12017,7 +12132,7 @@ fn encode_array_relative_dither_verified(
             let ghost si_nat: nat = (grid.emitted - 1) as nat;
             let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = encode_tile_rel_dither_at(
                 data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(),
-                num_elems, &chosen_plan, nodata, keepbits, chunk_key, grid.emitted - 1, config, sm_mode,
+                num_elems, &chosen_plan, nodata, keepbits, dither_key_opt, sc_plan, grid.emitted - 1, config, sm_mode,
                 Ghost(grid_seq), Ghost(csc_seq),
             )?;
             let ghost sc_seq = sc_bytes@;
@@ -12105,10 +12220,10 @@ fn encode_array_relative_dither_verified(
             mode_constant: cnt_constant,
             mode_raw: cnt_raw,
             mode_lp: cnt_lp,
+            dither_chunk_key: dither_key_opt,
         },
     ))
 }
-
 /// Verified `Tolerance::LosslessUnsignedZero` array encoder: canonicalizes non-nodata `-0.0 -> +0.0`
 /// and encodes bit-exactly via `encode_array_lossless`!
 pub(crate) fn encode_array_lossless_unsigned_zero_verified(
@@ -12249,6 +12364,69 @@ pub(crate) fn encode_array_relative_unsigned_zero_verified(
             Err(_) => true,
         },
 {
+    encode_array_relative_unsigned_zero_with_plan_verified(data, dtype, shape, config, keepbits, None)
+}
+
+pub(crate) fn encode_array_relative_unsigned_zero_with_plan_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &crate::nd::EncodeConfig,
+    keepbits: u32,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
+) -> (res: Result<(Vec<u8>, crate::nd::EncodeStats), crate::error::LpcodecError>)
+    ensures
+        (sc_plan.is_none()
+            && dtype.is_float_spec()
+            && crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config))
+            ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                dtype.is_float_spec()
+                && shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                && ({
+                    let num_elems = shape_prod_spec(shape@, shape@.len() as int) as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> ({
+                                    let r0 = crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw);
+                                    let r1 = crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                                    crate::quant::float_rel_elem_ok(
+                                        dtype,
+                                        nd,
+                                        if nd.is_nodata_raw_spec(dtype, r0) {
+                                            r0
+                                        } else {
+                                            crate::quant::canonicalize_float_zero_raw_spec(dtype, r0)
+                                        },
+                                        r1,
+                                        keepbits,
+                                    )
+                                }))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
     use crate::error::LpcodecError;
     if !dtype.is_float() {
         return Err(LpcodecError::InvalidConfig(
@@ -12269,8 +12447,9 @@ pub(crate) fn encode_array_relative_unsigned_zero_verified(
             assert(crate::nd::valid_encode_input_shape_spec(canon@, dtype, shape@, *config));
         }
     }
-    let (encoded, stats) =
-        encode_array_relative_verified(canon.as_slice(), dtype, shape, config, keepbits)?;
+    let (encoded, stats) = encode_array_relative_with_plan_verified(
+        canon.as_slice(), dtype, shape, config, keepbits, sc_plan,
+    )?;
     proof {
         assert(data@.len() / (bw as nat) == num_elems as nat);
         assert(canon@.len() == data@.len());
@@ -12345,6 +12524,7 @@ fn encode_tile_int_abs_at(
     nodata: NodataValue,
     int_step: u64,
     dither_key_opt: Option<[u32; 4]>,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
     tile_idx: usize,
     config: &crate::nd::EncodeConfig,
     Ghost(grid_seq): Ghost<Seq<usize>>,
@@ -12418,9 +12598,29 @@ fn encode_tile_int_abs_at(
             reveal(extracted_tile_ok_spec);
         };
     }
-    let (mode, sc_bytes, Ghost(dec_tile)) = match dither_key_opt {
-        Some(ck) if int_step >= 3 && (int_step & 1) == 1 => {
-            let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx as u64);
+    let tile_dither = crate::dither::resolve_tile_dither(dither_key_opt, sc_plan, tile_idx);
+    let (mode, sc_bytes, Ghost(dec_tile)) = match tile_dither {
+        crate::dither::SubchunkDither::LosslessPassthrough => {
+            let (lm, lb) = encode_one_subchunk_lossless(
+                raw.as_slice(),
+                clipped,
+                chosen_plan,
+                dtype,
+                nodata,
+                false,
+                0,
+                config.enable_rice,
+                config.enable_slice_k,
+                config.enable_sparse_bg,
+            );
+            proof {
+                assert forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() implies
+                    crate::quant::int_abs_elem_ok(dtype, nodata, raw@[k], raw@[k], int_step)
+                by {};
+            }
+            (lm, lb, Ghost(raw@))
+        }
+        crate::dither::SubchunkDither::Key(sc_key) if int_step >= 3 && (int_step & 1) == 1 => {
             crate::dither::encode_one_subchunk_int_dither_verified(
                 raw.as_slice(),
                 clipped,
@@ -12537,6 +12737,7 @@ fn encode_nonempty_subchunks_int_abs(
     config: &crate::nd::EncodeConfig,
     num_elems: usize,
     int_step: u64,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
 ) -> (res: Result<
     (
         Vec<Vec<u8>>,
@@ -12548,6 +12749,7 @@ fn encode_nonempty_subchunks_int_abs(
         usize,
         usize,
         usize,
+        Option<[u32; 4]>,
     ),
     crate::error::LpcodecError,
 >)
@@ -12566,9 +12768,9 @@ fn encode_nonempty_subchunks_int_abs(
         forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] <= u32::MAX as usize,
         forall|d: int| 0 <= d < shape@.len() ==> #[trigger] sc_shape@[d] >= 1 && sc_shape@[d] <= u32::MAX as usize,
     ensures
-        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        (sc_plan.is_none() && data@.len() < u32::MAX as nat) ==> res.is_ok(),
         match res {
-            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _)) => {
+            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _, _)) => {
                 let grid_seq = crate::tile_proof::grid_dims_spec(shape@, sc_shape@);
                 let csc_seq = crate::tile_proof::clamped_sc_spec(shape@, sc_shape@);
                 let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -12645,13 +12847,24 @@ fn encode_nonempty_subchunks_int_abs(
     let mut cnt_constant: usize = 0;
     let mut cnt_raw: usize = 0;
     let mut cnt_lp: usize = 0;
-    let dither_key_opt: Option<[u32; 4]> = match config.dither {
-        crate::dither::DitherMode::None => None,
-        crate::dither::DitherMode::Auto | crate::dither::DitherMode::AutoWithRelative => {
-            Some(crate::dither::auto_dither_key_hint(data))
+    if let Some(dp) = sc_plan {
+        if dp.len() != num_subchunks {
+            return Err(LpcodecError::InvalidConfig(
+                "subchunk_dither slice length does not match subchunk count",
+            ));
         }
-        crate::dither::DitherMode::Seeded(k) | crate::dither::DitherMode::SeededWithRelative(k) => {
-            Some(k)
+    }
+    let dither_key_opt: Option<[u32; 4]> = if sc_plan.is_some() {
+        None
+    } else {
+        match config.dither {
+            crate::dither::DitherMode::None => None,
+            crate::dither::DitherMode::Auto | crate::dither::DitherMode::AutoWithRelative => {
+                Some(crate::dither::auto_dither_key_hint(data))
+            }
+            crate::dither::DitherMode::Seeded(k) | crate::dither::DitherMode::SeededWithRelative(k) => {
+                Some(k)
+            }
         }
     };
 
@@ -12695,7 +12908,7 @@ fn encode_nonempty_subchunks_int_abs(
                 let cs = crate::decoder::clip_slice(tc, ndim);
                 encode_tile_int_abs_at(
                     data, dtype, shape, fs_ref, os, cs,
-                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, k, config,
+                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, sc_plan, k, config,
                     Ghost(grid_seq), Ghost(csc_seq),
                 )
             },
@@ -12803,7 +13016,7 @@ fn encode_nonempty_subchunks_int_abs(
                 Some(r) => r?,
                 None => encode_tile_int_abs_at(
                     data, dtype, shape, full_strides.as_slice(), os, cs,
-                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, si, config,
+                    num_elems, chosen_plan, nodata, int_step, dither_key_opt, sc_plan, si, config,
                     Ghost(grid_seq), Ghost(csc_seq),
                 )?,
             };
@@ -12851,6 +13064,7 @@ fn encode_nonempty_subchunks_int_abs(
             cnt_constant,
             cnt_raw,
             cnt_lp,
+            dither_key_opt,
         ));
     }
 
@@ -12917,135 +13131,11 @@ fn encode_nonempty_subchunks_int_abs(
         decreases grid.total_tiles - grid.emitted,
     {
         let ghost si_nat: nat = (grid.emitted - 1) as nat;
-        proof {
-            crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
-            lemma_shape_prod_eq_suffix_prod(clipped@);
-            crate::order::lemma_suffix_prod_pos(clipped@, 0);
-            crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
-        }
-        let raw = crate::tile_proof::extract_subchunk_raw_verified(
-            data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(), num_elems,
+        let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = encode_tile_int_abs_at(
+            data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(),
+            num_elems, chosen_plan, nodata, int_step, dither_key_opt, sc_plan, grid.emitted - 1, config,
+            Ghost(grid_seq), Ghost(csc_seq),
         )?;
-        proof {
-            let bw_n = dtype.byte_width_spec() as nat;
-            let rlen = raw@.len();
-            assert(rlen >= 1 && rlen <= num_elems as nat);
-            assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
-                requires rlen <= num_elems as nat, bw_n >= 1;
-            assert(rlen <= data@.len()) by (nonlinear_arith)
-                requires rlen * bw_n <= data@.len(), bw_n >= 1;
-            assert(rlen <= ((isize::MAX as usize) / 8) as nat);
-            assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
-            assert(origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, si_nat));
-            assert(clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, si_nat));
-            assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, si_nat)) by {
-                reveal(extracted_tile_ok_spec);
-            };
-        }
-        let tile_idx_u64 = (grid.emitted - 1) as u64;
-        let (mode, sc_bytes, Ghost(dec_tile)) = match dither_key_opt {
-            Some(ck) if int_step >= 3 && (int_step & 1) == 1 => {
-                let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx_u64);
-                crate::dither::encode_one_subchunk_int_dither_verified(
-                    raw.as_slice(),
-                    clipped.as_slice(),
-                    chosen_plan,
-                    dtype,
-                    nodata,
-                    int_step,
-                    sc_key,
-                    config.exact_special_bits,
-                    config.enable_rice,
-                    config.enable_slice_k,
-                    config.enable_sparse_bg,
-                )
-            }
-            _ => {
-                let mut has_exact_spec = false;
-                if int_step >= 2 {
-                    if let Some(sb) = config.exact_special_bits {
-                        let sb_m = sb & dtype.width_mask();
-                        let mut si = 0usize;
-                        while si < raw.len()
-                            invariant
-                                0 <= si <= raw@.len(),
-                            decreases raw@.len() - si,
-                        {
-                            if raw[si] == sb_m && !nodata.is_nodata_raw(dtype, raw[si]) {
-                                has_exact_spec = true;
-                            }
-                            si += 1;
-                        }
-                    }
-                }
-                if has_exact_spec {
-                    let sb_m = config.exact_special_bits.unwrap_or(0) & dtype.width_mask();
-                    let mut mixed: Vec<u64> = Vec::with_capacity(raw.len());
-                    let mut mi: usize = 0;
-                    while mi < raw.len()
-                        invariant
-                            0 <= mi <= raw@.len(),
-                            !dtype.is_float_spec(),
-                            crate::quant::int_step_valid_for_dtype_spec(dtype, int_step),
-                            2u64 <= int_step && int_step <= dtype.width_mask_spec(),
-                            mixed@.len() == mi,
-                            forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() ==>
-                                (raw@[k] & dtype.width_mask_spec()) == raw@[k],
-                            forall|k: int| #![trigger raw@[k]] #![trigger mixed@[k]] 0 <= k < mi ==> (
-                                (mixed@[k] & dtype.width_mask_spec()) == mixed@[k]
-                                && crate::quant::int_abs_elem_ok(dtype, nodata, raw@[k], mixed@[k], int_step)
-                            ),
-                        decreases raw@.len() - mi,
-                    {
-                        let r = raw[mi];
-                        if nodata.is_nodata_raw(dtype, r) || r == sb_m {
-                            mixed.push(r);
-                        } else {
-                            let q = crate::quant::int_quant_forward(dtype, r, int_step);
-                            let rh = crate::quant::int_quant_inverse(dtype, q, int_step);
-                            proof {
-                                crate::quant::lemma_int_quant_props(dtype, r, int_step);
-                            }
-                            mixed.push(rh);
-                        }
-                        mi += 1;
-                    }
-                    let (lm, lb) = encode_one_subchunk_lossless(
-                        mixed.as_slice(),
-                        clipped.as_slice(),
-                        chosen_plan,
-                        dtype,
-                        nodata,
-                        false,
-                        0,
-                        config.enable_rice,
-                        config.enable_slice_k,
-                        config.enable_sparse_bg,
-                    );
-                    (lm, lb, Ghost(mixed@))
-                } else {
-                    encode_one_subchunk_int_step_verified(
-                        raw.as_slice(),
-                        clipped.as_slice(),
-                        chosen_plan,
-                        dtype,
-                        nodata,
-                        int_step,
-                        config.enable_rice,
-                        config.enable_slice_k,
-                        config.enable_sparse_bg,
-                    )
-                }
-            }
-        };
-        if sc_bytes.len() > u32::MAX as usize {
-            proof {
-                assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
-                assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
-                assert(data@.len() >= u32::MAX as nat);
-            }
-            return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
-        }
         let ghost sc_seq = sc_bytes@;
         let ghost pre_bufs = sc_bufs@;
         let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
@@ -13058,12 +13148,12 @@ fn encode_nonempty_subchunks_int_abs(
             let bw_n = dtype.byte_width_spec() as nat;
             let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si_nat);
             let t_cur = shape_suffix_prod(clipped@, 0);
-            assert(t_cur == raw@.len());
+            assert(t_cur == orig_seq.len());
             assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
             assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si_nat + 1) as nat)
                 == t_prev + t_cur);
             sc_seqs_acc = sc_seqs_acc.push(sc_seq);
-            orig_tiles_acc = orig_tiles_acc.push(raw@);
+            orig_tiles_acc = orig_tiles_acc.push(orig_seq);
             dec_tiles_acc = dec_tiles_acc.push(dec_tile);
         }
         if mode == SC_MODE_ALL_NODATA {
@@ -13089,6 +13179,7 @@ fn encode_nonempty_subchunks_int_abs(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_key_opt,
     ))
 }
 
@@ -13106,6 +13197,7 @@ fn encode_tile_float_abs_at(
     max_err_f64_bits: u64,
     keep_signed_zero: bool,
     dither_key_opt: Option<[u32; 4]>,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
     tile_idx: usize,
     config: &crate::nd::EncodeConfig,
     sm_mode: u8,
@@ -13180,58 +13272,83 @@ fn encode_tile_float_abs_at(
             reveal(extracted_tile_ok_spec);
         };
     }
-    let mut dither_sc_opt: Option<(u64, Vec<u8>, Ghost<Seq<u64>>)> = None;
-    if let Some(ck) = dither_key_opt {
-        let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx as u64);
-        let empty_perm: [u64; 0] = [];
-        let empty_nv: [bool; 0] = [];
-        if let (_, Some((ssb, bb, qid, qcands))) = float_abs_decimal_hint(
-            raw.as_slice(),
-            &empty_perm,
-            &empty_nv,
-            dtype,
-            nodata,
-            max_err_f64_bits,
-            Some(sc_key),
-        ) {
-            dither_sc_opt = crate::dither::encode_one_subchunk_float_abs_dither_verified(
+    let tile_dither = crate::dither::resolve_tile_dither(dither_key_opt, sc_plan, tile_idx);
+    let (mode, sc_bytes, Ghost(dec_tile)) = match tile_dither {
+        crate::dither::SubchunkDither::LosslessPassthrough => {
+            let (lm, lb) = encode_one_subchunk_lossless(
                 raw.as_slice(),
                 clipped,
                 chosen_plan,
                 dtype,
                 nodata,
-                max_err_f64_bits,
-                sc_key,
-                ssb,
-                bb,
-                qid,
-                qcands.as_slice(),
-                keep_signed_zero,
-                config.preserve_zero_in_lossy,
-                config.exact_special_bits,
+                config.enable_decimal_float,
+                sm_mode,
                 config.enable_rice,
                 config.enable_slice_k,
                 config.enable_sparse_bg,
             );
+            proof {
+                assert(crate::quant::float_scaled_int_spec(Dtype::F64, max_err_f64_bits) >= 0);
+                assert forall|k: int| #![trigger raw@[k]] 0 <= k < raw@.len() implies
+                    crate::quant::float_abs_elem_ok(dtype, nodata, raw@[k], raw@[k], max_err_f64_bits)
+                by {};
+            }
+            (lm, lb, Ghost(raw@))
         }
-    }
-    let (mode, sc_bytes, Ghost(dec_tile)) = match dither_sc_opt {
-        Some(dres) => dres,
-        None => encode_one_subchunk_float_abs_verified(
-            raw.as_slice(),
-            clipped,
-            chosen_plan,
-            dtype,
-            nodata,
-            max_err_f64_bits,
-            keep_signed_zero,
-            config.exact_special_bits,
-            config.enable_decimal_float,
-            sm_mode,
-            config.enable_rice,
-            config.enable_slice_k,
-            config.enable_sparse_bg,
-        ),
+        _ => {
+            let mut dither_sc_opt: Option<(u64, Vec<u8>, Ghost<Seq<u64>>)> = None;
+            if let crate::dither::SubchunkDither::Key(sc_key) = tile_dither {
+                let empty_perm: [u64; 0] = [];
+                let empty_nv: [bool; 0] = [];
+                if let (_, Some((ssb, bb, qid, qcands))) = float_abs_decimal_hint(
+                    raw.as_slice(),
+                    &empty_perm,
+                    &empty_nv,
+                    dtype,
+                    nodata,
+                    max_err_f64_bits,
+                    Some(sc_key),
+                ) {
+                    dither_sc_opt = crate::dither::encode_one_subchunk_float_abs_dither_verified(
+                        raw.as_slice(),
+                        clipped,
+                        chosen_plan,
+                        dtype,
+                        nodata,
+                        max_err_f64_bits,
+                        sc_key,
+                        ssb,
+                        bb,
+                        qid,
+                        qcands.as_slice(),
+                        keep_signed_zero,
+                        config.preserve_zero_in_lossy,
+                        config.exact_special_bits,
+                        config.enable_rice,
+                        config.enable_slice_k,
+                        config.enable_sparse_bg,
+                    );
+                }
+            }
+            match dither_sc_opt {
+                Some(dres) => dres,
+                None => encode_one_subchunk_float_abs_verified(
+                    raw.as_slice(),
+                    clipped,
+                    chosen_plan,
+                    dtype,
+                    nodata,
+                    max_err_f64_bits,
+                    keep_signed_zero,
+                    config.exact_special_bits,
+                    config.enable_decimal_float,
+                    sm_mode,
+                    config.enable_rice,
+                    config.enable_slice_k,
+                    config.enable_sparse_bg,
+                ),
+            }
+        }
     };
     if sc_bytes.len() > u32::MAX as usize {
         proof {
@@ -13257,6 +13374,7 @@ fn encode_nonempty_subchunks_float_abs(
     config: &crate::nd::EncodeConfig,
     num_elems: usize,
     max_err_f64_bits: u64,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
 ) -> (res: Result<
     (
         Vec<Vec<u8>>,
@@ -13268,6 +13386,7 @@ fn encode_nonempty_subchunks_float_abs(
         usize,
         usize,
         usize,
+        Option<[u32; 4]>,
     ),
     crate::error::LpcodecError,
 >)
@@ -13286,9 +13405,9 @@ fn encode_nonempty_subchunks_float_abs(
         forall|d: int| 0 <= d < shape@.len() ==> #[trigger] shape@[d] <= u32::MAX as usize,
         forall|d: int| 0 <= d < shape@.len() ==> #[trigger] sc_shape@[d] >= 1 && sc_shape@[d] <= u32::MAX as usize,
     ensures
-        (data@.len() < u32::MAX as nat) ==> res.is_ok(),
+        (sc_plan.is_none() && data@.len() < u32::MAX as nat) ==> res.is_ok(),
         match res {
-            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _)) => {
+            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _, _)) => {
                 let grid_seq = crate::tile_proof::grid_dims_spec(shape@, sc_shape@);
                 let csc_seq = crate::tile_proof::clamped_sc_spec(shape@, sc_shape@);
                 let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -13376,13 +13495,24 @@ fn encode_nonempty_subchunks_float_abs(
         Some(b) => b,
         None => true,
     };
-    let dither_key_opt: Option<[u32; 4]> = match config.dither {
-        crate::dither::DitherMode::None => None,
-        crate::dither::DitherMode::Auto | crate::dither::DitherMode::AutoWithRelative => {
-            Some(crate::dither::auto_dither_key_hint(data))
+    if let Some(dp) = sc_plan {
+        if dp.len() != num_subchunks {
+            return Err(LpcodecError::InvalidConfig(
+                "subchunk_dither slice length does not match subchunk count",
+            ));
         }
-        crate::dither::DitherMode::Seeded(k) | crate::dither::DitherMode::SeededWithRelative(k) => {
-            Some(k)
+    }
+    let dither_key_opt: Option<[u32; 4]> = if sc_plan.is_some() {
+        None
+    } else {
+        match config.dither {
+            crate::dither::DitherMode::None => None,
+            crate::dither::DitherMode::Auto | crate::dither::DitherMode::AutoWithRelative => {
+                Some(crate::dither::auto_dither_key_hint(data))
+            }
+            crate::dither::DitherMode::Seeded(k) | crate::dither::DitherMode::SeededWithRelative(k) => {
+                Some(k)
+            }
         }
     };
 
@@ -13427,7 +13557,7 @@ fn encode_nonempty_subchunks_float_abs(
                 encode_tile_float_abs_at(
                     data, dtype, shape, fs_ref, os, cs,
                     num_elems, chosen_plan, nodata, max_err_f64_bits, keep_signed_zero,
-                    dither_key_opt, k, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
+                    dither_key_opt, sc_plan, k, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
                 )
             },
         );
@@ -13535,7 +13665,7 @@ fn encode_nonempty_subchunks_float_abs(
                 None => encode_tile_float_abs_at(
                     data, dtype, shape, full_strides.as_slice(), os, cs,
                     num_elems, chosen_plan, nodata, max_err_f64_bits, keep_signed_zero,
-                    dither_key_opt, si, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
+                    dither_key_opt, sc_plan, si, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
                 )?,
             };
             let ghost sc_seq = sc_bytes@;
@@ -13582,6 +13712,7 @@ fn encode_nonempty_subchunks_float_abs(
             cnt_constant,
             cnt_raw,
             cnt_lp,
+            dither_key_opt,
         ));
     }
 
@@ -13648,93 +13779,12 @@ fn encode_nonempty_subchunks_float_abs(
         decreases grid.total_tiles - grid.emitted,
     {
         let ghost si_nat: nat = (grid.emitted - 1) as nat;
-        proof {
-            crate::tile_proof::lemma_establish_tile_valid(shape@, full_strides@, origin@, clipped@, num_elems);
-            lemma_shape_prod_eq_suffix_prod(clipped@);
-            crate::order::lemma_suffix_prod_pos(clipped@, 0);
-            crate::order::lemma_suffix_prod_mono_pointwise(clipped@, shape@, 0);
-        }
-        let raw = crate::tile_proof::extract_subchunk_raw_verified(
-            data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(), num_elems,
+        let (mode, sc_bytes, Ghost(orig_seq), Ghost(dec_tile)) = encode_tile_float_abs_at(
+            data, dtype, shape, full_strides.as_slice(), origin.as_slice(), clipped.as_slice(),
+            num_elems, chosen_plan, nodata, max_err_f64_bits, keep_signed_zero,
+            dither_key_opt, sc_plan, grid.emitted - 1, config, sm_mode,
+            Ghost(grid_seq), Ghost(csc_seq),
         )?;
-        proof {
-            let bw_n = dtype.byte_width_spec() as nat;
-            let rlen = raw@.len();
-            assert(rlen >= 1 && rlen <= num_elems as nat);
-            assert(rlen * bw_n <= (num_elems as nat) * bw_n) by (nonlinear_arith)
-                requires rlen <= num_elems as nat, bw_n >= 1;
-            assert(rlen <= data@.len()) by (nonlinear_arith)
-                requires rlen * bw_n <= data@.len(), bw_n >= 1;
-            assert(rlen <= ((isize::MAX as usize) / 8) as nat);
-            assert(1 + rlen * bw_n <= (usize::MAX / 8) as nat);
-            assert(origin@ == crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, si_nat));
-            assert(clipped@ == crate::tile_proof::grid_tile_clipped_spec(shape@, grid_seq, csc_seq, si_nat));
-            assert(extracted_tile_ok_spec(raw@, data@, shape@, grid_seq, csc_seq, dtype, si_nat)) by {
-                reveal(extracted_tile_ok_spec);
-            };
-        }
-        let tile_idx_u64 = (grid.emitted - 1) as u64;
-        let mut dither_sc_opt: Option<(u64, Vec<u8>, Ghost<Seq<u64>>)> = None;
-        if let Some(ck) = dither_key_opt {
-            let sc_key = crate::dither::derive_subchunk_key(ck, tile_idx_u64);
-            let empty_perm: [u64; 0] = [];
-            let empty_nv: [bool; 0] = [];
-            if let (_, Some((ssb, bb, qid, qcands))) = float_abs_decimal_hint(
-                raw.as_slice(),
-                &empty_perm,
-                &empty_nv,
-                dtype,
-                nodata,
-                max_err_f64_bits,
-                Some(sc_key),
-            ) {
-                dither_sc_opt = crate::dither::encode_one_subchunk_float_abs_dither_verified(
-                    raw.as_slice(),
-                    clipped.as_slice(),
-                    chosen_plan,
-                    dtype,
-                    nodata,
-                    max_err_f64_bits,
-                    sc_key,
-                    ssb,
-                    bb,
-                    qid,
-                    qcands.as_slice(),
-                    keep_signed_zero,
-                    config.preserve_zero_in_lossy,
-                    config.exact_special_bits,
-                    config.enable_rice,
-                    config.enable_slice_k,
-                    config.enable_sparse_bg,
-                );
-            }
-        }
-        let (mode, sc_bytes, Ghost(dec_tile)) = match dither_sc_opt {
-            Some(dres) => dres,
-            None => encode_one_subchunk_float_abs_verified(
-                raw.as_slice(),
-                clipped.as_slice(),
-                chosen_plan,
-                dtype,
-                nodata,
-                max_err_f64_bits,
-                keep_signed_zero,
-                config.exact_special_bits,
-                config.enable_decimal_float,
-                sm_mode,
-                config.enable_rice,
-                config.enable_slice_k,
-                config.enable_sparse_bg,
-            ),
-        };
-        if sc_bytes.len() > u32::MAX as usize {
-            proof {
-                assert(sc_bytes@.len() <= 1 + raw@.len() * (dtype.byte_width_spec() as nat));
-                assert(raw@.len() * (dtype.byte_width_spec() as nat) <= data@.len());
-                assert(data@.len() >= u32::MAX as nat);
-            }
-            return Err(LpcodecError::InvalidConfig("single subchunk exceeds 4 GiB limit"));
-        }
         let ghost sc_seq = sc_bytes@;
         let ghost pre_bufs = sc_bufs@;
         let ghost pre_lens = Seq::new(pre_bufs.len(), |i: int| pre_bufs[i]@.len() as usize);
@@ -13747,12 +13797,12 @@ fn encode_nonempty_subchunks_float_abs(
             let bw_n = dtype.byte_width_spec() as nat;
             let t_prev = crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, si_nat);
             let t_cur = shape_suffix_prod(clipped@, 0);
-            assert(t_cur == raw@.len());
+            assert(t_cur == orig_seq.len());
             assert((t_prev + t_cur) * bw_n == t_prev * bw_n + t_cur * bw_n) by (nonlinear_arith);
             assert(crate::tile_proof::tile_elems_prefix_sum_spec(shape@, grid_seq, csc_seq, (si_nat + 1) as nat)
                 == t_prev + t_cur);
             sc_seqs_acc = sc_seqs_acc.push(sc_seq);
-            orig_tiles_acc = orig_tiles_acc.push(raw@);
+            orig_tiles_acc = orig_tiles_acc.push(orig_seq);
             dec_tiles_acc = dec_tiles_acc.push(dec_tile);
         }
         if mode == SC_MODE_ALL_NODATA {
@@ -13778,11 +13828,11 @@ fn encode_nonempty_subchunks_float_abs(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_key_opt,
     ))
 }
 
 /// Verified integer `Tolerance::Absolute` encoder (`int_step_valid_for_dtype_spec`).
-#[cfg_attr(verus_only, verifier::rlimit(80))]
 pub(crate) fn encode_array_int_abs_verified(
     data: &[u8],
     dtype: Dtype,
@@ -13834,6 +13884,64 @@ pub(crate) fn encode_array_int_abs_verified(
             Err(_) => true,
         },
 {
+    encode_array_int_abs_with_plan_verified(data, dtype, shape, config, int_step, None)
+}
+
+#[cfg_attr(verus_only, verifier::rlimit(80))]
+pub(crate) fn encode_array_int_abs_with_plan_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &crate::nd::EncodeConfig,
+    int_step: u64,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
+) -> (res: Result<(Vec<u8>, crate::nd::EncodeStats), crate::error::LpcodecError>)
+    requires
+        !dtype.is_float_spec(),
+        crate::quant::int_step_valid_for_dtype_spec(dtype, int_step),
+        1u64 <= int_step && int_step <= dtype.width_mask_spec(),
+    ensures
+        (sc_plan.is_none() && crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config))
+            ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                && ({
+                    let num_elems = shape_prod_spec(shape@, shape@.len() as int) as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> crate::quant::int_abs_elem_ok(
+                                    dtype,
+                                    nd,
+                                    crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                    crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                    int_step,
+                                ))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
     let ndim = shape.len();
     let num_elems = validate_encode_shape_and_len(data, dtype, shape, config)?;
     let nodata = config.nodata.normalize_for_dtype(dtype);
@@ -13859,6 +13967,13 @@ pub(crate) fn encode_array_int_abs_verified(
         }
     };
     if num_elems == 0 {
+        if let Some(dp) = sc_plan {
+            if dp.len() != 0 {
+                return Err(LpcodecError::InvalidConfig(
+                    "subchunk_dither slice length does not match subchunk count",
+                ));
+            }
+        }
         let empty_bufs: Vec<Vec<u8>> = Vec::new();
         proof { assert(empty_bufs@.len() == 0); }
         let sc_stats = clone_usize_slice_exec(sc_shape.as_slice());
@@ -13879,6 +13994,7 @@ pub(crate) fn encode_array_int_abs_verified(
                 mode_constant: 0,
                 mode_raw: 0,
                 mode_lp: 0,
+                dither_chunk_key: None,
             },
         ));
     }
@@ -13892,8 +14008,9 @@ pub(crate) fn encode_array_int_abs_verified(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_chunk_key,
     ) = encode_nonempty_subchunks_int_abs(
-        data, dtype, shape, sc_shape.as_slice(), nodata, &chosen_plan, config, num_elems, int_step,
+        data, dtype, shape, sc_shape.as_slice(), nodata, &chosen_plan, config, num_elems, int_step, sc_plan,
     )?;
     let sc_stats = clone_usize_slice_exec(sc_shape.as_slice());
     let plan_stats = chosen_plan.clone_verified();
@@ -13946,14 +14063,13 @@ pub(crate) fn encode_array_int_abs_verified(
             mode_constant: cnt_constant,
             mode_raw: cnt_raw,
             mode_lp: cnt_lp,
+            dither_chunk_key,
         },
     ))
 }
 
 /// Verified float `Tolerance::Absolute` encoder (pure-integer dyadic error bound `float_abs_elem_ok`
 /// machine-checked on EVERY element with zero FPU in `verus!`).
-#[cfg_attr(verus_only, verifier::spinoff_prover)]
-#[cfg_attr(verus_only, verifier::rlimit(80))]
 pub(crate) fn encode_array_float_abs_verified(
     data: &[u8],
     dtype: Dtype,
@@ -14005,6 +14121,65 @@ pub(crate) fn encode_array_float_abs_verified(
             Err(_) => true,
         },
 {
+    encode_array_float_abs_with_plan_verified(data, dtype, shape, config, max_err_f64_bits, None)
+}
+
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(80))]
+pub(crate) fn encode_array_float_abs_with_plan_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &crate::nd::EncodeConfig,
+    max_err_f64_bits: u64,
+    sc_plan: Option<&[crate::dither::SubchunkDither]>,
+) -> (res: Result<(Vec<u8>, crate::nd::EncodeStats), crate::error::LpcodecError>)
+    requires
+        dtype.is_float_spec(),
+        crate::quant::float_is_finite_spec(Dtype::F64, max_err_f64_bits),
+        !crate::quant::float_sign_bit_spec(Dtype::F64, max_err_f64_bits),
+    ensures
+        (sc_plan.is_none() && crate::nd::valid_encode_input_shape_spec(data@, dtype, shape@, *config))
+            ==> res.is_ok(),
+        match res {
+            Ok((encoded, stats)) => {
+                shape_prod_spec(shape@, shape@.len() as int) <= usize::MAX as nat
+                && ({
+                    let num_elems = shape_prod_spec(shape@, shape@.len() as int) as usize;
+                    let bw = dtype.byte_width_spec() as int;
+                    let nd = config.nodata.normalize_for_dtype_spec(dtype);
+                    encoded@.len() <= 153 + 5 * (stats.num_subchunks as nat) + data@.len()
+                    && (stats.num_subchunks == 1 ==> encoded@.len() <= 154 + data@.len())
+                    && (stats.num_subchunks == 0 ==> encoded@.len() <= 153)
+                    && (num_elems == 0 ==> stats.num_subchunks == 0)
+                    && (num_elems > 0 ==> 1 <= stats.num_subchunks && (stats.num_subchunks as nat) <= num_elems as nat)
+                    && match crate::decoder::spec_decode_array(encoded@, num_elems) {
+                        Some((d_dt, d_sh, dec_bytes)) => {
+                            d_dt == dtype
+                            && d_sh == shape@
+                            && dec_bytes.len() == data@.len()
+                            && (forall|max_elems: usize|
+                                #![trigger crate::decoder::spec_decode_array(encoded@, max_elems)]
+                                max_elems >= num_elems ==>
+                                    crate::decoder::spec_decode_array(encoded@, max_elems)
+                                        == Some((dtype, shape@, dec_bytes)))
+                            && (forall|i: int| #![trigger crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                                0 <= i < num_elems as int ==> crate::quant::float_abs_elem_ok(
+                                    dtype,
+                                    nd,
+                                    crate::dtype::le_bytes_to_u64_spec(data@, dtype, i * bw),
+                                    crate::dtype::le_bytes_to_u64_spec(dec_bytes, dtype, i * bw),
+                                    max_err_f64_bits,
+                                ))
+                        }
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        },
+{
+    use crate::error::LpcodecError;
     let ndim = shape.len();
     let num_elems = validate_encode_shape_and_len(data, dtype, shape, config)?;
     let nodata = config.nodata.normalize_for_dtype(dtype);
@@ -14030,6 +14205,13 @@ pub(crate) fn encode_array_float_abs_verified(
         }
     };
     if num_elems == 0 {
+        if let Some(dp) = sc_plan {
+            if dp.len() != 0 {
+                return Err(LpcodecError::InvalidConfig(
+                    "subchunk_dither slice length does not match subchunk count",
+                ));
+            }
+        }
         let empty_bufs: Vec<Vec<u8>> = Vec::new();
         proof { assert(empty_bufs@.len() == 0); }
         let sc_stats = clone_usize_slice_exec(sc_shape.as_slice());
@@ -14050,6 +14232,7 @@ pub(crate) fn encode_array_float_abs_verified(
                 mode_constant: 0,
                 mode_raw: 0,
                 mode_lp: 0,
+                dither_chunk_key: None,
             },
         ));
     }
@@ -14063,8 +14246,9 @@ pub(crate) fn encode_array_float_abs_verified(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_chunk_key,
     ) = encode_nonempty_subchunks_float_abs(
-        data, dtype, shape, sc_shape.as_slice(), nodata, &chosen_plan, config, num_elems, max_err_f64_bits,
+        data, dtype, shape, sc_shape.as_slice(), nodata, &chosen_plan, config, num_elems, max_err_f64_bits, sc_plan,
     )?;
     let sc_stats = clone_usize_slice_exec(sc_shape.as_slice());
     let plan_stats = chosen_plan.clone_verified();
@@ -14117,6 +14301,7 @@ pub(crate) fn encode_array_float_abs_verified(
             mode_constant: cnt_constant,
             mode_raw: cnt_raw,
             mode_lp: cnt_lp,
+            dither_chunk_key,
         },
     ))
 }
@@ -14401,7 +14586,7 @@ fn encode_tile_hetero_at(
         let (mode, sc_bytes, Ghost(orig_g), Ghost(dec_g)) = encode_tile_float_abs_at(
             data, dtype, shape, full_strides, origin, clipped,
             num_elems, chosen_plan, nodata, min_abs_b, keep_signed_zero,
-            dither_key_opt, tile_idx, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
+            dither_key_opt, None, tile_idx, config, sm_mode, Ghost(grid_seq), Ghost(csc_seq),
         )?;
         proof {
             reveal(extracted_tile_ok_spec);
@@ -14518,7 +14703,7 @@ fn encode_tile_hetero_at(
         let (mode, sc_bytes, Ghost(orig_g), Ghost(dec_g)) = encode_tile_int_abs_at(
             data, dtype, shape, full_strides, origin, clipped,
             num_elems, chosen_plan, nodata, min_step,
-            dither_key_opt, tile_idx, config, Ghost(grid_seq), Ghost(csc_seq),
+            dither_key_opt, None, tile_idx, config, Ghost(grid_seq), Ghost(csc_seq),
         )?;
         proof {
             reveal(extracted_tile_ok_spec);
@@ -14586,6 +14771,7 @@ fn encode_nonempty_subchunks_hetero(
         usize,
         usize,
         usize,
+        Option<[u32; 4]>,
     ),
     crate::error::LpcodecError,
 >)
@@ -14616,7 +14802,7 @@ fn encode_nonempty_subchunks_hetero(
     ensures
         (data@.len() < u32::MAX as nat) ==> res.is_ok(),
         match res {
-            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _)) => {
+            Ok((sc_bufs, sc_seqs_g, orig_tiles_g, dec_tiles_g, num_subchunks, _, _, _, _, _)) => {
                 let grid_seq = crate::tile_proof::grid_dims_spec(shape@, sc_shape@);
                 let csc_seq = crate::tile_proof::clamped_sc_spec(shape@, sc_shape@);
                 let def_nd = default_nodata_bits_spec(dtype, nodata);
@@ -14988,6 +15174,7 @@ fn encode_nonempty_subchunks_hetero(
             cnt_constant,
             cnt_raw,
             cnt_lp,
+            dither_key_opt,
         ));
     }
 
@@ -15129,6 +15316,7 @@ fn encode_nonempty_subchunks_hetero(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_key_opt,
     ))
 }
 
@@ -15415,6 +15603,7 @@ pub(crate) fn encode_array_hetero_verified(
                 mode_constant: 0,
                 mode_raw: 0,
                 mode_lp: 0,
+                dither_chunk_key: None,
             },
         ));
     }
@@ -15428,6 +15617,7 @@ pub(crate) fn encode_array_hetero_verified(
         cnt_constant,
         cnt_raw,
         cnt_lp,
+        dither_chunk_key,
     ) = encode_nonempty_subchunks_hetero(
         data, max_error_f64_le, dtype, shape, sc_shape.as_slice(), nodata, &chosen_plan, config, num_elems,
     )?;
@@ -15468,6 +15658,7 @@ pub(crate) fn encode_array_hetero_verified(
             mode_constant: cnt_constant,
             mode_raw: cnt_raw,
             mode_lp: cnt_lp,
+            dither_chunk_key,
         },
     ))
 }

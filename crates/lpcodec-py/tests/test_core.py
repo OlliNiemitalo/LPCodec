@@ -349,5 +349,63 @@ def test_from_noise_sigma_step_over_sigma_and_heteroscedastic_maps() -> None:
         encode(ch4, max_error_map=np.ones((2, 2)))
 
 
+def test_dither_key_inspection_and_zero_degradation_reencode() -> None:
+    rng = np.random.default_rng(2026)
+    # 66 elements with sc_shape=(64,) creates one 0xA6 tile + one 2-elem (<36 B) remainder tile!
+    arr = rng.normal(280.0, 3.0, size=(66,)).astype(np.float32)
+    enc_fast, stats_fast = encode_with_stats(
+        arr,
+        effort="fast",
+        tolerance=Tolerance.absolute(0.05),
+        dither="auto",
+        subchunk_shape=(64,),
+    )
+    assert isinstance(stats_fast.dither_chunk_key, int)
+    assert 0 <= stats_fast.dither_chunk_key < (1 << 128)
+
+    dir_fast = lpcodec.parse_chunk_directory(enc_fast)
+    sc_keys = dir_fast.subchunk_dither_keys(enc_fast)
+    assert len(sc_keys) == 2
+    assert isinstance(sc_keys[0], int)
+    assert sc_keys[1] is None
+
+    dec_g1 = decode(enc_fast)
+    cur = enc_fast
+    for eff in ("default", "best", "fast", "best"):
+        cur, st_re = lpcodec.reencode_with_stats(
+            cur,
+            effort=eff,
+            tolerance=Tolerance.absolute(0.05),
+        )
+        assert st_re.dither_chunk_key is None
+        assert np.array_equal(decode(cur), dec_g1)
+
+    # Conflicting subchunk_shape on a dithered chunk must raise ValueError:
+    with pytest.raises(ValueError, match="cannot change subchunk_shape"):
+        lpcodec.reencode(enc_fast, effort="best", tolerance=Tolerance.absolute(0.05), subchunk_shape=(32,))
+
+    # Undithered lossy stream (e.g. LPCodec-Micro gateway packets): reencode forces dither="none"
+    # and allows merging sub-chunks freely with 0 incremental error!
+    i_arr = rng.integers(-800, 800, size=(16, 16), dtype=np.int16)
+    enc_mcu, st_mcu = encode_with_stats(
+        i_arr,
+        effort="fast",
+        tolerance=Tolerance.absolute(7),
+        dither="none",
+        subchunk_shape=(4, 16),
+    )
+    assert st_mcu.dither_chunk_key is None
+    dec_mcu = decode(enc_mcu)
+    enc_gw, st_gw = lpcodec.reencode_with_stats(
+        enc_mcu,
+        effort="best",
+        tolerance=Tolerance.absolute(7),
+        subchunk_shape=(16, 16),
+    )
+    assert st_gw.subchunk_shape == [16, 16]
+    assert np.array_equal(decode(enc_gw), dec_mcu)
+
+
+
 
 

@@ -12,3 +12,11 @@
 - **Zero-Transcode Cloud Zarr v3 Ingestion**:
   - Each compressed radio packet emitted by `encode_subchunk` is already a canonical byte-aligned `LPCodec1` sub-chunk.
   - An edge gateway or cloud ingester calls `mux_subchunks_to_chunk` to prepend the `LPCodec1` chunk header and `u16` byte-length directory to $K$ packets **without decompressing or re-encoding**, producing a random-access Zarr v3 chunk verified by `lpcodec::decode_array`.
+
+## Lossy Mode (`int_step`) & Gateway Re-Encoding
+
+- `lpcodec-micro` supports odd-step uniform integer quantization (`MicroConfig::int_step = 2 * max_err + 1` across `I8`–`U32`, guaranteeing `|x_hat - x| <= max_err` with exact `0 -> 0` preservation and automatic Mersenne-step avoidance), omitting floating-point types and `0xA6` subtractive dithering to keep the `RV32IMAC` binary in `3.8–9.9 KiB`.
+- **Avoiding incremental gateway error:**
+  - **Zero-transcode muxing (`mux_subchunks_to_chunk`):** `0` incremental error, `0` transcode CPU.
+  - **Re-chunking into larger 3D/4D Zarr sub-chunks (`lpcodec::reencode_preserving_dither` or `DitherMode::None`):** Because MCU reconstructions already sit on the exact odd lattice `clamp(q * s)`, re-encoding at the same `max_error` with `reencode_preserving_dither` (which automatically detects zero `0xA6` headers and forces `DitherMode::None`) or explicit `DitherMode::None` (`dither="none"` in Python) boosts compression ratio (`+49%` on GOES-18 ABI 4D, `+127%` on OpenNeuro fMRI 4D) with **`0` incremental error**. Do **not** re-encode decoded lossy MCU streams with `DitherMode::Auto`, which adds subtractive dither around already-quantized levels (`MaxErr <= 2 * max_err`, `+3 dB` MSE).
+

@@ -4,7 +4,7 @@
 
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** **`LPCodec1` [`v0.1.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.1.0) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,824 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
+> **Status:** **`LPCodec1` [`v0.1.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.1.0) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`2,843 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
 
 ---
 
@@ -103,7 +103,7 @@ See [docs/experiments/error_bounded_codecs.md](docs/experiments/error_bounded_co
 
 *(\*Lossy `ZFP` and `MGARD` destroy raw `NaN` masks, replacing `NaN`s with finite values like `1024.0` or `-4.6×10¹⁶`; starred entries impute `NaN`s before compression. **`LPCodec1` leads all four lossy baselines on 9/9 real `Absolute` datasets and all pointwise `Relative` datasets**, while `float32 + Relative(keepbits=10)` matches `float16 + LPCodec1` within `0.1%` size without `float16`'s `100% +Inf`/`0.0`/subnormal failures.)*
 
-- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`error_bounded_codecs.md`, `heteroscedastic_seams_and_v2.md`, `lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`, `gap_propagation_passes.md`, `heldout_evaluation.md`).
+- Full tables and ablation reports: [docs/experiments/](docs/experiments/) (`error_bounded_codecs.md`, `heteroscedastic_seams_and_v2.md`, `multigen_recompression.md`, `lpcodec0_pre_freeze.md`, `lpcodecd_tolerance.md`, `subtractive_dithering.md`, `complex_adapter_baselines.md`, `gap_propagation_passes.md`, `heldout_evaluation.md`).
 
 ---
 
@@ -235,6 +235,13 @@ For C99 / C++11 applications and native filter plugins, link against `liblpcodec
 
 ![Per-(sub-)chunk allowed-error seams and LPCodec2 decode-blind smooth-knot per-element tolerances](docs/images/heteroscedastic_seams_and_v2.png)
 
+- **Multi-generation lossy recompression & `LPCodec-Micro` gateway transcoding** ([multigen_recompression.md](docs/experiments/multigen_recompression.md)):
+  - **Undithered (`DitherMode::None`):** Exact mathematical projector ($Q(Q(x)) = Q(x)$) across `IntAbs`, `FloatAbs`, and `FloatRel` — `0` drifted bits across arbitrarily many generations ($G \ge 1$) even if `subchunk_shape` or `Effort` changes.
+  - **Subtractive dither (`DitherMode::Auto` vs. `lpcodec.reencode` / `reencode_preserving_dither`):** Naive `decode -> encode` with fresh `Auto` seeds injects a $\sqrt{G}$ RMSE random walk (`MaxErr > e_max` at $G \ge 2$), and even reusing a chunk seed with `subchunk_shape=None` can shift `CorrelationAware` tile shapes at $G = 2$ (e.g., `[1,128,128] → [2,128,64]` on `jwst_smacs0723_nircam_3d`, panel a below). Calling **`lpcodec.reencode(encoded, effort="best", tolerance=...)`** (Rust `reencode_preserving_dither`, backed by `ChunkDirectory::subchunk_dither_keys` / `extract_subchunk_dither`, with `EncodeStats.dither_chunk_key` also exposing chunk keys) locks `sc_shape`, replays each `0xA6` tile's 128-bit `sc_key`, and preserves `< 36 B` edge remainder tiles losslessly — achieving **`0` bit drift across $G = 1\dots 10$** with zero wire-format changes.
+  - **`LPCodec-Micro` sensor packets at an edge gateway** (panel b below): `LPCodec-Micro` uses undithered odd-step `int_step`. Gateways should either zero-transcode mux packets via `mux_subchunks_to_chunk`, or re-chunk into larger 3D/4D `Effort::Best` Zarr sub-chunks with **`lpcodec.reencode` / `dither="none"`** (`4.13x → 6.15x` on GOES-18 ABI 4D, `2.97x → 6.73x` on OpenNeuro fMRI 4D, **`0` drift**) — never `dither="auto"`, which adds dither on top of undithered MCU quantization (`MaxErr <= 2 * e_max`, `+3 dB` MSE).
+
+![Multi-generation lossy recompression and LPCodec-Micro gateway transcoding](docs/images/multigen_recompression.png)
+
 ---
 
 ## How It Works
@@ -260,11 +267,11 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,824 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`2,843 verified, 0 errors`):
 
 - **Decoder safety, soundness & completeness:** All 11 public decoder/partial-decode entry points (including `decode_array_with_threads`, `gather_partial_decode_with_threads`, `plan_box_partial_decode`, and `gather_box_partial_decode_with_threads`) verify with empty `requires` against the pure FPU-free `spec_decode_array` (enforcing canonical framing, caller `max_elements`, and Rust `isize::MAX` layout guards).
-- **Encoder totality & accuracy:** `encode_array`, `encode_array_heteroscedastic`, and `encode_array_noise_sigma_map` are proved total across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
-- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 13 independent `theorem_audit` sentinels, and all 29 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Encoder totality & accuracy:** `encode_array`, `encode_array_heteroscedastic`, `encode_array_noise_sigma_map`, `encode_array_with_subchunk_dither`, and `reencode_preserving_dither` are proved across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints so accuracy bounds never trust FPU heuristics.
+- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 13 independent `theorem_audit` sentinels, and all 34 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
 - **Verified core vs. unverified adapters & MCU encoders:** Only **`crates/lpcodec` is deductively verified in Verus**. Ecosystem bindings (`lpcodec-zarrs`, `lpcodec-py`, `lpcodec-wasm`, `lpcodec-cli`, and `lpcodec-capi`) delegate all bitstream encoding, decoding, and partial-decode gathering to `crates/lpcodec` while keeping Zarr JSON metadata, endianness/striding, `.npy` framing, `complex64`/`128` `(..., 2)` reshaping, and C FFI pointer checks outside Verus. Likewise, `lpcodec-micro` (`#![no_std]` Rust) and `lpcodec_micro.h` (C99) are independent unverified 32-bit MCU encoders whose outputs are decoded by verified `lpcodec` and tested in CI via a 648-case `gcc -fsanitize=undefined` matrix alongside 3-way `zarrs` $\leftrightarrow$ `zarr-python` $\leftrightarrow$ `zarrita` and CLI interop suites.
 
 See [docs/verification.md](docs/verification.md) for the complete proof inventory and component-by-component trust boundary.

@@ -9,9 +9,9 @@ use lpcodec::{
     EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
     PartialDecodePlan, Tolerance, decode_array_with_threads, decode_one_subchunk, derive_chunk_key,
     encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_with_threads, gather_partial_decode_with_threads,
+    gather_box_partial_decode_with_threads, gather_partial_decode_with_threads, pack_key_u128,
     parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
-    plan_partial_decode,
+    plan_partial_decode, reencode_preserving_dither,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
@@ -244,10 +244,13 @@ struct PyEncodeStats {
     mode_raw: usize,
     #[pyo3(get)]
     mode_lp: usize,
+    #[pyo3(get)]
+    dither_chunk_key: Option<u128>,
 }
 
 impl From<EncodeStats> for PyEncodeStats {
     fn from(s: EncodeStats) -> Self {
+        let dither_chunk_key = s.dither_chunk_key_u128();
         Self {
             perm: s.chosen_plan.perm().to_vec(),
             groups: s.chosen_plan.groups().to_vec(),
@@ -257,6 +260,7 @@ impl From<EncodeStats> for PyEncodeStats {
             mode_constant: s.mode_constant,
             mode_raw: s.mode_raw,
             mode_lp: s.mode_lp,
+            dither_chunk_key,
         }
     }
 }
@@ -360,6 +364,19 @@ impl PyChunkDirectory {
             NodataValue::Bits(b) => Some(b),
             _ => None,
         }
+    }
+
+    fn subchunk_dither_keys<'py>(
+        &self,
+        py: Python<'py>,
+        encoded: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Option<u128>>> {
+        let raw = extract_bytes(py, encoded)?;
+        let keys = self
+            .inner
+            .subchunk_dither_keys(raw.as_ref())
+            .map_err(map_lpcodec_err)?;
+        Ok(keys.into_iter().map(|opt| opt.map(pack_key_u128)).collect())
     }
 
     fn __repr__(&self) -> String {
@@ -784,6 +801,104 @@ fn py_derive_chunk_key(dataset_seed: u128, chunk_coords: Vec<u64>) -> u128 {
     derive_chunk_key(dataset_seed, &chunk_coords)
 }
 
+#[pyfunction]
+#[pyo3(signature = (
+    encoded,
+    *,
+    max_elements = usize::MAX,
+    effort = "best",
+    tolerance_mode = "lossless",
+    tolerance_param_a = None,
+    tolerance_param_b = None,
+    tolerance_keepbits = None,
+    subchunk_target_elems = 16_384,
+    subchunk_shape = None,
+    dim_order = None,
+    preserve_signed_zero = true,
+    preserve_zero_in_lossy = true,
+    exact_special_bits = None,
+    num_threads = 0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_reencode_bytes<'py>(
+    py: Python<'py>,
+    encoded: &Bound<'py, PyAny>,
+    max_elements: usize,
+    effort: &str,
+    tolerance_mode: &str,
+    tolerance_param_a: Option<f64>,
+    tolerance_param_b: Option<f64>,
+    tolerance_keepbits: Option<u32>,
+    subchunk_target_elems: usize,
+    subchunk_shape: Option<Vec<usize>>,
+    dim_order: Option<Vec<usize>>,
+    preserve_signed_zero: bool,
+    preserve_zero_in_lossy: bool,
+    exact_special_bits: Option<u64>,
+    num_threads: usize,
+) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
+    let raw = extract_bytes(py, encoded)?;
+    let dir = parse_chunk_directory(raw.as_ref(), max_elements).map_err(map_lpcodec_err)?;
+    let dt = dir.dtype();
+    let ndim = dir.shape().len();
+    let eff = parse_effort(effort)?;
+    let base_tol = parse_tolerance(
+        tolerance_mode,
+        tolerance_param_a,
+        tolerance_param_b,
+        tolerance_keepbits,
+    )?;
+    let tol = if !preserve_signed_zero && dt.is_float() {
+        match base_tol {
+            Tolerance::Lossless => Tolerance::LosslessUnsignedZero,
+            Tolerance::Relative { keepbits } => Tolerance::RelativeUnsignedZero { keepbits },
+            other => other,
+        }
+    } else {
+        base_tol
+    };
+    if subchunk_target_elems == 0 {
+        return Err(PyValueError::new_err("subchunk_target_elems must be >= 1"));
+    }
+    if let Some(ref sc) = subchunk_shape {
+        if sc.len() != ndim {
+            return Err(PyValueError::new_err(format!(
+                "subchunk_shape length {} does not match shape dimensionality {}",
+                sc.len(),
+                ndim
+            )));
+        }
+        if sc.contains(&0) {
+            return Err(PyValueError::new_err("subchunk_shape entries must be >= 1"));
+        }
+    }
+
+    let mut cfg = EncodeConfig::with_effort(eff);
+    cfg.tolerance = tol;
+    cfg.preserve_signed_zero = Some(preserve_signed_zero);
+    cfg.preserve_zero_in_lossy = preserve_zero_in_lossy;
+    cfg.exact_special_bits = exact_special_bits;
+    cfg.subchunk_target_elems = subchunk_target_elems;
+    cfg.subchunk_shape = subchunk_shape;
+    cfg.num_threads = num_threads;
+    if let Some(perm) = dim_order {
+        let plan = DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
+        if plan.perm().len() != ndim {
+            return Err(PyValueError::new_err(format!(
+                "dim_order length {} does not match shape dimensionality {}",
+                plan.perm().len(),
+                ndim
+            )));
+        }
+        cfg.order_strategy = OrderStrategy::Fixed(plan);
+    }
+
+    let (reencoded, stats) = py
+        .detach(|| reencode_preserving_dither(raw.as_ref(), max_elements, &cfg))
+        .map_err(map_lpcodec_err)?;
+    Ok((PyBytes::new(py, &reencoded), PyEncodeStats::from(stats)))
+}
+
 #[pymodule]
 fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAGIC", PyBytes::new(py, &MAGIC))?;
@@ -806,5 +921,6 @@ fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_decode_one_subchunk, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_chunk_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_reencode_bytes, m)?)?;
     Ok(())
 }
