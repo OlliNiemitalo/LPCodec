@@ -364,6 +364,11 @@ pre code {
   text-align: left;
 }
 .md-content th { background: var(--bg-alt); }
+.tex-display {
+  display: block;
+  margin: 0.75rem 0;
+  overflow-x: auto;
+}
 footer {
   border-top: 1px solid var(--border);
   padding: 1.4rem 1.5rem;
@@ -391,6 +396,47 @@ FILTER_JS = """
       li.style.display = (!q || hay.includes(q)) ? '' : 'none';
     });
   });
+})();
+</script>
+"""
+
+MATHJAX_JS = """
+<script>
+(function() {
+  const elements = Array.from(document.querySelectorAll('.tex-math'));
+  if (!elements.length) return;
+  const MATHJAX_ROOT = 'https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.5';
+  window.MathJax = {
+    root: MATHJAX_ROOT,
+    skipStartupTypeset: true,
+    'HTML-CSS': {
+      preferredFont: 'TeX',
+      availableFonts: ['STIX', 'TeX'],
+      linebreaks: { automatic: true },
+      EqnChunk: 50
+    },
+    tex2jax: {
+      inlineMath: [['$', '$'], ['\\\\(', '\\\\)']],
+      displayMath: [['$$', '$$'], ['\\\\[', '\\\\]']],
+      processEscapes: true
+    },
+    TeX: {
+      extensions: ['begingroup.js'],
+      noErrors: { style: { color: 'inherit' } },
+      noUndefined: { attributes: { mathcolor: 'red', mathbackground: '#FFEEEE', mathsize: '90%' } },
+      Macros: { href: '{}' }
+    },
+    messageStyle: 'none',
+    styles: { '.MathJax_Display, .MathJax_Preview, .MathJax_Preview > *': { background: 'inherit' } },
+    AuthorInit: function() {
+      window.MathJax.Hub.Register.StartupHook('End', function() {
+        window.MathJax.Hub.Queue(['Typeset', window.MathJax.Hub, elements]);
+      });
+    }
+  };
+  const script = document.createElement('script');
+  script.src = MATHJAX_ROOT + '/MathJax.js?config=TeX-AMS_HTML-full';
+  document.head.appendChild(script);
 })();
 </script>
 """
@@ -431,6 +477,9 @@ def render_topbar(root_rel: str, version: str, active: str) -> str:
 
 
 def page_shell(title: str, root_rel: str, version: str, active: str, body: str, extra_js: str = "") -> str:
+    scripts = extra_js
+    if 'class="tex-math' in body:
+        scripts += MATHJAX_JS
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -447,7 +496,7 @@ def page_shell(title: str, root_rel: str, version: str, active: str, body: str, 
     <a href="https://github.com/OlliNiemitalo/LPCodec">OlliNiemitalo/LPCodec</a> ·
     Licensed under MIT OR Apache-2.0 (<code>lpcodec_micro.h</code> CC0-1.0)
   </footer>
-  {extra_js}
+  {scripts}
 </body>
 </html>
 """
@@ -636,9 +685,72 @@ def rewrite_repo_links(html_body: str, md_path: Path) -> str:
     return re.sub(r'href="([^"]+)"', repl, html_body)
 
 
+_UNESCAPED_DOLLAR = r"(?<!\\)(?:\\\\)*"
+_CODE_OR_GFM_MATH_RE = re.compile(
+    r"(?P<mathblock>```math[ \t]*\r?\n(?P<mathblock_body>[\s\S]*?)```)"
+    r"|(?P<fenced>```[\s\S]*?```)"
+    r"|(?P<gfm_inline>(?<![\\`])\$`(?P<gfm_body>[^`\n]+?)`\$)"
+    r"|(?P<codespan>`[^`\n]+`)"
+)
+_DOLLAR_MATH_RE = re.compile(
+    rf"(?P<prefix>{_UNESCAPED_DOLLAR})"
+    r"(?:"
+    r"\$\$(?P<display>[\s\S]+?)\$\$"
+    r"|\$(?!\s)(?P<inline>[^$\n]+?)(?<!\s)(?<!\\)\$"
+    r")"
+)
+
+
+def _math_span_html(tex: str, display: bool) -> str:
+    escaped = html.escape(tex.strip() if display else tex, quote=False)
+    delim = "$$" if display else "$"
+    cls = "tex-math tex-display" if display else "tex-math"
+    return f'<span class="{cls}">{delim}{escaped}{delim}</span>'
+
+
+def prepare_math_markdown(md_text: str) -> tuple[str, list[str]]:
+    """Stash LaTeX math spans before Markdown conversion so emphasis/tables/escapes do not mangle TeX."""
+    stash: list[str] = []
+    code_stash: list[str] = []
+
+    def stash_math(tex: str, display: bool) -> str:
+        idx = len(stash)
+        stash.append(_math_span_html(tex, display))
+        return f"@@MB{idx}@@" if display else f"@@MI{idx}@@"
+
+    def repl_code_or_gfm(match: re.Match[str]) -> str:
+        if match.group("mathblock") is not None:
+            return stash_math(match.group("mathblock_body"), True)
+        if match.group("gfm_inline") is not None:
+            return stash_math(match.group("gfm_body"), False)
+        idx = len(code_stash)
+        code_stash.append(match.group(0))
+        return f"@@MC{idx}@@"
+
+    text = _CODE_OR_GFM_MATH_RE.sub(repl_code_or_gfm, md_text)
+
+    def repl_dollar(match: re.Match[str]) -> str:
+        prefix = match.group("prefix")
+        if match.group("display") is not None:
+            return prefix + stash_math(match.group("display"), True)
+        return prefix + stash_math(match.group("inline"), False)
+
+    text = _DOLLAR_MATH_RE.sub(repl_dollar, text)
+    text = re.sub(r"@@MC(\d+)@@", lambda m: code_stash[int(m.group(1))], text)
+    return text, stash
+
+
+def restore_stashed_math(html_body: str, stash: list[str]) -> str:
+    if not stash:
+        return html_body
+    html_body = re.sub(r"<p>@@MB(\d+)@@</p>", lambda m: stash[int(m.group(1))], html_body)
+    return re.sub(r"@@M[BI](\d+)@@", lambda m: stash[int(m.group(1))], html_body)
+
+
 def render_markdown(md_text: str, md_path: Path | None = None) -> tuple[str, str]:
+    prepared, math_stash = prepare_math_markdown(md_text)
     md = markdown.Markdown(extensions=["tables", "fenced_code", "toc"])
-    html_body = md.convert(md_text)
+    html_body = restore_stashed_math(md.convert(prepared), math_stash)
     if md_path is not None:
         html_body = rewrite_repo_links(html_body, md_path)
     toc_html = getattr(md, "toc", "")
