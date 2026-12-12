@@ -8,7 +8,9 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ## Unreleased (`v1.3` Draft — In-Repository Only)
 
-*(No unreleased changes yet.)*
+- **Title block, PDF metadata, links & aiXiv citation (`paper/main.tex`, `scripts/submit-aixiv`):**
+  - Added a `\paperdrafttrue` / `\paperdraftfalse` toggle in `paper/main.tex` displaying the version or working-draft status (`Draft of v1.3` vs. `Version 1.3`), the `https://yehar.com/LPCodec/paper/main.pdf` draft PDF & `https://yehar.com/LPCodec/` docs links, the live aiXiv link (`https://aixiv.science/abs/aixiv.261209.000004`), a formatted aiXiv citation line, and synced PDF metadata (`pdftitle`, `pdfauthor`, `pdfsubject`).
+  - Added a guard in `scripts/submit-aixiv` refusing submission while `\paperdrafttrue` is still active.
 
 ---
 

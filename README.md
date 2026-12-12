@@ -2,7 +2,7 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, scalar and heteroscedastic accuracy-bounded compression with subtractive dithering, edge sensor streaming (`LPCodec-Micro`), and native Rust/Python/WebAssembly Zarr v3 (`zarrs`, `zarr-python`, `zarrita`) & `numcodecs` integration.
 
-> **API Documentation:** **[https://olliniemitalo.github.io/LPCodec/](https://olliniemitalo.github.io/LPCodec/)** — Unified reference for Rust (`lpcodec`, `lpcodec-zarrs`, `lpcodec-micro`), Python (`lpcodec`, Zarr v3, `numcodecs`), C99/C++11 (`lpcodec.h`, `lpcodec_micro.h`), WebAssembly/`zarrita.js`, CLI, and the `LPCodec1` wire specification.
+> **API Documentation:** **[https://yehar.com/LPCodec/](https://yehar.com/LPCodec/)** — Unified reference for Rust (`lpcodec`, `lpcodec-zarrs`, `lpcodec-micro`), Python (`lpcodec`, Zarr v3, `numcodecs`), C99/C++11 (`lpcodec.h`, `lpcodec_micro.h`), WebAssembly/`zarrita.js`, CLI, and the `LPCodec1` wire specification.
 >
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >

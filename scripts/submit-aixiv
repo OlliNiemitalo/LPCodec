@@ -33,6 +33,11 @@ if [ -z "$token" ]; then
   exit 1
 fi
 
+if grep -Eq '^[[:space:]]*\\paperdrafttrue\b' "$repo/paper/main.tex"; then
+  echo "error: paper/main.tex still has \\paperdrafttrue set; switch to \\paperdraftfalse, rebuild paper/main.pdf, and retry" >&2
+  exit 1
+fi
+
 python3 "$repo/scripts/check-paper"
 
 if [ -n "$aixiv_id" ] && ! $allow_unreplied; then

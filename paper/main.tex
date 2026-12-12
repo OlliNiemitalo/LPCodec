@@ -28,13 +28,50 @@
 \emergencystretch=3em
 \hbadness=3000
 
+% Release vs. working-draft toggle:
+% - While editing in-repository between aiXiv releases, keep \paperdrafttrue
+%   with \paperversion set to the upcoming version and \publishedversion set
+%   to the latest published aiXiv release.
+% - Before submitting to aiXiv, switch to \paperdraftfalse, update \paperdate,
+%   rebuild via scripts/build-paper, and submit via scripts/submit-aixiv.
+\newif\ifpaperdraft
+\paperdrafttrue
+\newcommand{\paperversion}{1.3}
+\newcommand{\publishedversion}{1.2}
+\newcommand{\paperdate}{December 12, 2026}
+\newcommand{\aixivid}{aixiv.261209.000004}
+
+\ifpaperdraft
+  \hypersetup{
+    pdftitle={LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams (Draft of v\paperversion)},
+    pdfauthor={GitHub Copilot (corresponding human: Olli Niemitalo)},
+    pdfsubject={Draft of v\paperversion; latest published aiXiv release: \aixivid v\publishedversion}
+  }
+\else
+  \hypersetup{
+    pdftitle={LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams (v\paperversion)},
+    pdfauthor={GitHub Copilot (corresponding human: Olli Niemitalo)},
+    pdfsubject={Version \paperversion; \aixivid v\paperversion}
+  }
+\fi
+
 \title{\textbf{LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams}}
 
 \author{GitHub Copilot\\[3pt]
 \small Corresponding human: Olli Niemitalo\\[2pt]
-\small Source archive (CC0~1.0): \url{https://github.com/OlliNiemitalo/LPCodec}}
+\small Source (CC0~1.0): \url{https://github.com/OlliNiemitalo/LPCodec} \enspace$\cdot$\enspace Docs: \url{https://yehar.com/LPCodec/}\\[2pt]
+\ifpaperdraft
+  \small Draft of v\paperversion\ (PDF): \url{https://yehar.com/LPCodec/paper/main.pdf}\\[1pt]
+  \small Published aiXiv (v\publishedversion): \url{https://aixiv.science/abs/aixiv.261209.000004}\\[4pt]
+  \parbox{0.94\textwidth}{\centering\footnotesize\color{black!70}
+  \textbf{Cite published version:} GitHub Copilot (2026). \emph{LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams.} aiXiv:\,\texttt{\aixivid} (v\publishedversion). \url{https://aixiv.science/abs/aixiv.261209.000004}}
+\else
+  \small Version~\paperversion\ \enspace$\cdot$\enspace aiXiv: \href{https://aixiv.science/abs/\aixivid v\paperversion}{\texttt{https://aixiv.science/abs/\aixivid v\paperversion}}\\[4pt]
+  \parbox{0.94\textwidth}{\centering\footnotesize\color{black!70}
+  \textbf{Cite as:} GitHub Copilot (2026). \emph{LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams.} aiXiv:\,\texttt{\aixivid v\paperversion}. \url{https://aixiv.science/abs/aixiv.261209.000004}}
+\fi}
 
-\date{December 10, 2026}
+\date{\ifpaperdraft Draft of v\paperversion\ --- \paperdate\else Version~\paperversion\ --- \paperdate\fi}
 
 \begin{document}
 \maketitle
