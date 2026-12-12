@@ -442,6 +442,71 @@ MATHJAX_JS = """
 """
 
 
+PDOC_DARK_CSS = """<meta name="color-scheme" content="light dark">
+<style>
+@media (prefers-color-scheme: dark) {
+  :root {
+    --pdoc-background: #0d1117;
+  }
+  body {
+    color: #e6edf3;
+    background-color: var(--pdoc-background);
+  }
+  .pdoc {
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --link: #58a6ff;
+    --link-hover: #79c0ff;
+    --code: #161b22;
+    --active: rgba(210, 153, 34, 0.25);
+    --accent: #161b22;
+    --accent2: #30363d;
+    --nav-hover: rgba(255, 255, 255, 0.08);
+    --name: #79c0ff;
+    --def: #ff7b72;
+    --annotation: #7ee787;
+  }
+  nav.pdoc {
+    box-shadow: none;
+  }
+  nav.pdoc input[type=search] {
+    background-color: #0d1117;
+    color: #e6edf3;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    padding: 0.28rem 0.5rem;
+  }
+  .pdoc .pdoc-button {
+    border-color: var(--accent2);
+    color: var(--text);
+  }
+  .pdoc-code {
+    background: #161b22;
+    color: #e6edf3;
+  }
+  .pdoc-code .hll { background-color: rgba(210, 153, 34, 0.25); }
+  .pdoc-code .c, .pdoc-code .ch, .pdoc-code .cm, .pdoc-code .cpf, .pdoc-code .c1, .pdoc-code .cs { color: #8b949e; }
+  .pdoc-code .k, .pdoc-code .kc, .pdoc-code .kd, .pdoc-code .kn, .pdoc-code .kp, .pdoc-code .kr, .pdoc-code .ow { color: #ff7b72; }
+  .pdoc-code .o, .pdoc-code .m, .pdoc-code .mb, .pdoc-code .mf, .pdoc-code .mh, .pdoc-code .mi, .pdoc-code .mo, .pdoc-code .il { color: #79c0ff; }
+  .pdoc-code .s, .pdoc-code .sa, .pdoc-code .sb, .pdoc-code .sc, .pdoc-code .dl, .pdoc-code .sd, .pdoc-code .s2, .pdoc-code .sh, .pdoc-code .s1 { color: #a5d6ff; }
+  .pdoc-code .se, .pdoc-code .si, .pdoc-code .sr { color: #79c0ff; }
+  .pdoc-code .nb, .pdoc-code .bp, .pdoc-code .nt, .pdoc-code .sx { color: #7ee787; }
+  .pdoc-code .nc, .pdoc-code .nf, .pdoc-code .fm, .pdoc-code .nn, .pdoc-code .nd { color: #d2a8ff; }
+  .pdoc-code .nv, .pdoc-code .vc, .pdoc-code .vg, .pdoc-code .vi, .pdoc-code .vm, .pdoc-code .ss { color: #ffa657; }
+  .pdoc-code .kt, .pdoc-code .no, .pdoc-code .ne { color: #ff7b72; }
+  .pdoc-code .cp, .pdoc-code .na, .pdoc-code .nl { color: #d29922; }
+  .pdoc-code .go, .pdoc-code .ni { color: #8b949e; }
+  .pdoc .alert.note { color: #79c0ff; background-color: rgba(56, 139, 253, 0.15); border-color: rgba(56, 139, 253, 0.4); }
+  .pdoc .alert.tip { color: #7ee787; background-color: rgba(46, 160, 67, 0.15); border-color: rgba(46, 160, 67, 0.4); }
+  .pdoc .alert.important { color: #d2a8ff; background-color: rgba(163, 113, 247, 0.15); border-color: rgba(163, 113, 247, 0.4); }
+  .pdoc .alert.warning { color: #e3b341; background-color: rgba(187, 128, 9, 0.15); border-color: rgba(187, 128, 9, 0.4); }
+  .pdoc .alert.caution, .pdoc .alert.danger { color: #ff7b72; background-color: rgba(248, 81, 73, 0.15); border-color: rgba(248, 81, 73, 0.4); }
+  .pdoc .attr:hover { filter: none; }
+}
+</style>
+"""
+
+
 def read_workspace_version() -> str:
     cargo_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     return str(cargo_toml["workspace"]["package"]["version"])
@@ -485,6 +550,7 @@ def page_shell(title: str, root_rel: str, version: str, active: str, body: str, 
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{html.escape(title)} — LPCodec v{html.escape(version)}</title>
   <style>{SHARED_CSS}</style>
 </head>
@@ -892,19 +958,21 @@ def build_python_docs(out_dir: Path, version: str, python_exe: str) -> None:
     print("[docs] Running:", " ".join(cmd))
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
-    # Add a subtle top-left return banner to pdoc's nav sidebar so users can navigate back to the portal.
+    # Inject dark-mode theme overrides and a top-left return banner into pdoc's HTML pages.
     for html_file in py_dst.rglob("*.html"):
         rel_root = os.path.relpath(out_dir / "index.html", html_file.parent).replace("\\", "/")
         txt = html_file.read_text(encoding="utf-8")
+        if "</head>" in txt:
+            txt = txt.replace("</head>", f"{PDOC_DARK_CSS}</head>", 1)
         banner = (
             f'<div style="padding:0.55rem 0.75rem;margin-bottom:0.75rem;border-radius:6px;'
-            f'background:rgba(9,105,218,0.1);font-size:0.85rem;font-weight:600;">'
-            f'<a href="{rel_root}" style="text-decoration:none;">← All LPCodec Docs (v{html.escape(version)})</a>'
+            f'background:rgba(56,139,253,0.15);font-size:0.85rem;font-weight:600;">'
+            f'<a href="{rel_root}" style="text-decoration:none;color:var(--link);">← All LPCodec Docs (v{html.escape(version)})</a>'
             f"</div>"
         )
         if '<nav class="pdoc">' in txt:
             txt = txt.replace('<nav class="pdoc">', f'<nav class="pdoc">{banner}', 1)
-            html_file.write_text(txt, encoding="utf-8")
+        html_file.write_text(txt, encoding="utf-8")
 
 
 def build_c_docs(out_dir: Path, version: str) -> None:
