@@ -3002,7 +3002,7 @@ pub(crate) fn gather_box_partial_decode_as_exec(
 }
 
 // =========================================================================
-// Single-Tile Metadata & "Bring-Your-Own-Code" Sub-Chunk Decode Helpers
+// Single-Tile Metadata & Bounded-Memory Sub-Chunk Streaming Helpers
 // =========================================================================
 
 pub(crate) fn dir_tile_meta_exec(

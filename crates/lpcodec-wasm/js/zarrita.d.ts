@@ -73,7 +73,7 @@ export declare function getSubchunkBox(
     maxPrefixBytes?: number;
     chunkSeparator?: "/" | ".";
     v3DefaultChunkKey?: boolean;
-    nodataMode?: "fill_value" | "nan_only" | "none";
+    nodataMode?: "fill_value" | "nan_only" | "nan" | "none";
     storeOptions?: { signal?: AbortSignal };
   }
 ): Promise<DecodedChunk>;

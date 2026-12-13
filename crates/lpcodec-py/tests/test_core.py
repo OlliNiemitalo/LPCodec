@@ -345,11 +345,40 @@ def test_from_noise_sigma_step_over_sigma_and_heteroscedastic_maps() -> None:
     assert np.all(np.abs(dec_i16[1, :].astype(np.int32) - i16_arr[1, :].astype(np.int32)) <= 1)
     assert np.all(np.abs(dec_i16[2:, :].astype(np.int32) - i16_arr[2:, :].astype(np.int32)) <= 10)
 
-    # Mutual-exclusion & shape validation:
+    # Mutual-exclusion & broadcast-shape validation:
     with pytest.raises(ValueError, match="Specify either 'tolerance'"):
         encode(ch4, tolerance=Tolerance.absolute(0.5), noise_sigma_map=sigma)
-    with pytest.raises(ValueError, match="does not match input array shape"):
-        encode(ch4, max_error_map=np.ones((2, 2)))
+    with pytest.raises(ValueError, match="not broadcast-compatible"):
+        encode(ch4, max_error_map=np.ones((3, 3)))
+
+    # 4. Native NumPy-style broadcasting (`()`, `(4,)`, `(8, 8, 1)`, `np.broadcast_to`) & `Tolerance.per_axis_absolute`:
+    cube = np.sin(np.arange(2 * 6 * 8 * 4, dtype=np.float32) * 0.13).reshape(2, 6, 8, 4)
+    cube[0, 0, 0, :] = np.nan
+    ch_errs = np.array([0.002, 0.01, 0.05, 0.20], dtype=np.float32)
+    enc_bcast = encode(cube, effort="fast", nodata="nan", max_error_map=ch_errs, subchunk_shape=(1, 6, 8, 1), dither=11)
+    enc_stride0 = encode(
+        cube,
+        effort="fast",
+        nodata="nan",
+        max_error_map=np.broadcast_to(ch_errs, cube.shape),
+        subchunk_shape=(1, 6, 8, 1),
+        dither=11,
+    )
+    enc_per_axis = encode(
+        cube,
+        effort="fast",
+        nodata="nan",
+        tolerance=Tolerance.per_axis_absolute(3, ch_errs),
+        subchunk_shape=(1, 6, 8, 1),
+        dither=11,
+    )
+    assert enc_bcast == enc_stride0 == enc_per_axis
+    dec_bcast = decode(enc_bcast)
+    assert np.all(np.isnan(dec_bcast[0, 0, 0, :]))
+    valid_c = ~np.isnan(cube)
+    for c in range(4):
+        vc = valid_c[..., c]
+        assert np.all(np.abs(dec_bcast[..., c][vc] - cube[..., c][vc]) <= ch_errs[c] + 1e-9)
 
 
 def test_dither_key_inspection_and_zero_degradation_reencode() -> None:
@@ -464,11 +493,13 @@ def test_reader_out_dtype_rounding_saturation_nodata_and_bf16_u16() -> None:
     assert ret_u16 is out_u16
     assert np.array_equal(out_u16, bf_u16)
 
-    # 2. Stochastic rounding unbiasedness + deterministic `rounding_seed` across thread counts:
+    # 2. Stochastic rounding unbiasedness + deterministic `Rounding.stochastic(seed)` across thread counts:
     mid = np.full((32, 32), 1.0 + 0.25 * (2.0**-7), dtype=np.float32)  # 25% of 1 BF16 ULP above 1.0
     enc_mid = encode(mid, effort="fast", subchunk_shape=(8, 8))
-    s1 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding="stochastic", rounding_seed=12345, num_threads=1)
-    s4 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding="stochastic", rounding_seed=12345, num_threads=4)
+    stoch = lpcodec.Rounding.stochastic(12345)
+    assert stoch.to_dict() == {"mode": "stochastic", "seed": 12345}
+    s1 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding=stoch, num_threads=1)
+    s4 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding={"mode": "stochastic", "seed": 12345}, num_threads=4)
     assert np.array_equal(s1.view(np.uint16), s4.view(np.uint16))
     mean_val = float(s1.astype(np.float64).mean())
     assert abs(mean_val - (1.0 + 0.25 * (2.0**-7))) < 0.0015
@@ -529,17 +560,18 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
 
     # Full chunk decode with stochastic rounding to float16:
     seed = 0xCAFE_BABE_1234_5678
+    rnd_stoch = lpcodec.Rounding.stochastic(seed)
     full_f16 = decode(
         enc,
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=seed,
+        rounding=rnd_stoch,
         num_threads=4,
     )
 
     # Box partial decode must match full_f16[box] bit-for-bit (including NaN & stochastic PRNG!):
     box_start, box_shape = (3, 5), (13, 17)
     bplan = lpcodec.plan_box_partial_decode(directory, box_start, box_shape)
+    assert bplan.total_bytes == sum(length for _off, length in bplan.tile_byte_ranges if length is not None)
     btiles = [
         enc[off:] if length is None else enc[off : off + length]
         for off, length in bplan.tile_byte_ranges
@@ -549,8 +581,7 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
         bplan,
         btiles,
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=seed,
+        rounding=rnd_stoch,
         num_threads=2,
     )
     ref_box = full_f16[3:16, 5:22]
@@ -559,6 +590,7 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
     # Point coordinate partial decode must also match bit-for-bit:
     coords = np.array([[3, 4], [0, 0], [7, 9], [19, 25], [15, 21]], dtype=np.uint64)
     pplan = lpcodec.plan_partial_decode(directory, coords)
+    assert pplan.total_bytes == sum(length for _off, length in pplan.tile_byte_ranges if length is not None)
     ptiles = [
         enc[off:] if length is None else enc[off : off + length]
         for off, length in pplan.tile_byte_ranges
@@ -568,8 +600,7 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
         pplan,
         ptiles,
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=seed,
+        rounding=rnd_stoch,
     )
     ref_pts = full_f16[coords[:, 0], coords[:, 1]]
     assert np.array_equal(pts_f16.view(np.uint16), ref_pts.view(np.uint16))
@@ -581,8 +612,7 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
     for sc in lpcodec.iter_subchunks(
         enc,
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=seed,
+        rounding=rnd_stoch,
         batch_tiles=3,
         num_threads=2,
     ):
@@ -603,8 +633,7 @@ def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
         enc,
         box=(box_start, box_shape),
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=seed,
+        rounding=rnd_stoch,
         batch_tiles=2,
         num_threads=2,
     ):

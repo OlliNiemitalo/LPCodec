@@ -43,12 +43,17 @@ export interface ChunkMetadata {
 /** Rounding modes supported by reader-side `outDtype` conversion. */
 export type LpcodecRoundingMode = "nearest_even" | "truncate" | "stochastic";
 
+/** Structured or string rounding policy (mirrors `DitherSpec` & `ToleranceSpec`). */
+export type RoundingSpec =
+  | LpcodecRoundingMode
+  | { mode: "nearest_even" | "truncate" }
+  | { mode: "stochastic"; seed?: bigint | number | Uint32Array | readonly number[] | null };
+
 /** Reader-side `outDtype` conversion and rounding options. */
 export interface DecodeOptions {
   maxElements?: number;
   outDtype?: LpcodecDtype | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f16" | "bf16" | "f32" | "f64" | null;
-  rounding?: LpcodecRoundingMode;
-  roundingSeed?: bigint | number | Uint32Array | readonly number[] | null;
+  rounding?: RoundingSpec;
   saturateOverflow?: boolean;
   nodataToNan?: boolean;
 }
@@ -79,19 +84,27 @@ export interface DecodedChunk {
   data: LpcodecTypedArray;
   meta?: ChunkMetadata;
   tilesFetched?: number;
+  totalBytes?: number | null;
 }
 
-/** Pointwise error tolerance policy (`lossless`, `absolute`, `relative_*`, CF/scale-offset, or `noise_sigma`). */
+/** Pointwise error tolerance policy (`lossless`, `absolute`, `per_axis_absolute`, `relative_*`, CF/scale-offset, or `noise_sigma`). */
 export type ToleranceSpec =
   | { mode: "lossless" }
   | { mode: "lossless_unsigned_zero" }
   | { mode: "absolute"; max_error?: number; maxError?: number }
+  | { mode: "per_axis_absolute"; axis: number; max_errors?: readonly number[] | Float64Array; maxErrors?: readonly number[] | Float64Array }
   | { mode: "relative_keepbits"; keepbits: number }
   | { mode: "relative_max_error"; max_rel_error?: number; maxRelError?: number }
   | { mode: "relative_db"; max_error_db?: number; maxErrorDb?: number }
   | { mode: "cf_physical_error"; phys_max_error?: number; physMaxError?: number; scale_factor?: number; scaleFactor?: number }
   | { mode: "scale_offset_error"; phys_max_error?: number; physMaxError?: number; scale: number }
   | { mode: "noise_sigma"; noise_sigma?: number; noiseSigma?: number; step_over_sigma?: number; stepOverSigma?: number; factor?: number };
+
+/** Broadcastable heteroscedastic error or sigma map (`data` + optional explicit ND `shape`). */
+export type BroadcastMapSpec =
+  | Float64Array
+  | ArrayLike<number>
+  | { data: Float64Array | ArrayLike<number>; shape?: readonly number[] };
 
 /** Pseudorandom `Threefry-4x32-12` subtractive dithering policy (`"none"`, `"auto"`, or deterministic `"seeded"`). */
 export type DitherSpec =
@@ -108,8 +121,10 @@ export type DitherSpec =
 export interface EncodeOptions {
   effort?: "fast" | "default" | "best";
   tolerance?: ToleranceSpec;
-  maxErrorMap?: Float64Array | ArrayLike<number>;
-  noiseSigmaMap?: Float64Array | ArrayLike<number>;
+  maxErrorMap?: BroadcastMapSpec;
+  maxErrorMapShape?: readonly number[];
+  noiseSigmaMap?: BroadcastMapSpec;
+  noiseSigmaMapShape?: readonly number[];
   stepOverSigma?: number;
   nodata?: number | bigint | "nan" | { kind: "none" | "float_nan" } | { kind: "bits"; bits: bigint | number } | null;
   subchunkTargetElems?: number;

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define LPCODEC_VERSION_MAJOR 0
-#define LPCODEC_VERSION_MINOR 3
+#define LPCODEC_VERSION_MINOR 4
 #define LPCODEC_VERSION_PATCH 0
 #define LPCODEC_WIRE_VERSION 1
 #define LPCODEC_MAGIC "LPCodec1"
@@ -282,8 +282,9 @@ LPCODEC_API lpcodec_status_t lpcodec_encode(
 );
 
 /**
- * Encode an ND array with a heteroscedastic per-element `max_error` map (`num_elems` `double`s in
- * C-contiguous order; `NaN` allowed at `nodata` or non-finite float positions).
+ * Encode an ND array with a NumPy-broadcastable heteroscedastic `max_error` map of shape
+ * `map_shape[0..map_ndim]` (`map_shape == NULL && map_ndim == 0` for a 1-double 0D scalar map;
+ * pass `shape, ndim` for a full-resolution map; `NaN` allowed at `nodata` or non-finite positions).
  */
 LPCODEC_API lpcodec_status_t lpcodec_encode_heteroscedastic(
     const void *data,
@@ -293,14 +294,16 @@ LPCODEC_API lpcodec_status_t lpcodec_encode_heteroscedastic(
     size_t ndim,
     const lpcodec_encode_config_t *cfg,
     const double *max_error_map,
-    size_t num_elems,
+    const size_t *map_shape,
+    size_t map_ndim,
     lpcodec_buffer_t *out_encoded,
     lpcodec_encode_stats_t *out_stats
 );
 
 /**
- * Encode an ND array calibrated to a heteroscedastic per-element `sigma` map (`num_elems` `double`s)
- * with step ratio `step_over_sigma` (`|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`).
+ * Encode an ND array calibrated to a NumPy-broadcastable heteroscedastic `sigma` map of shape
+ * `map_shape[0..map_ndim]` with step ratio `step_over_sigma`
+ * (`|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`).
  */
 LPCODEC_API lpcodec_status_t lpcodec_encode_noise_sigma_map(
     const void *data,
@@ -310,7 +313,8 @@ LPCODEC_API lpcodec_status_t lpcodec_encode_noise_sigma_map(
     size_t ndim,
     const lpcodec_encode_config_t *cfg,
     const double *sigma_map,
-    size_t num_elems,
+    const size_t *map_shape,
+    size_t map_ndim,
     double step_over_sigma,
     lpcodec_buffer_t *out_encoded,
     lpcodec_encode_stats_t *out_stats
@@ -369,6 +373,16 @@ LPCODEC_API lpcodec_status_t lpcodec_box_plan_create(
 
 /** Return the number of intersecting sub-chunks required by plan (0 if plan is NULL). */
 LPCODEC_API size_t lpcodec_box_plan_num_tiles(const lpcodec_box_plan_t *plan);
+
+/**
+ * Query total compressed byte count across all intersecting sub-chunks in `plan`.
+ * Returns true and writes `*out_total_bytes` when all tile byte lengths are known; returns false
+ * when `plan` is NULL or a single-subchunk chunk omits its directory byte length.
+ */
+LPCODEC_API bool lpcodec_box_plan_total_bytes(
+    const lpcodec_box_plan_t *plan,
+    uint64_t *out_total_bytes
+);
 
 /**
  * Query byte-range location for intersecting tile slot `index` in `0 .. lpcodec_box_plan_num_tiles(plan)`.

@@ -53,7 +53,8 @@ pub use decoder::{
     lemma_box_partial_decode_matches_full_decode,
     lemma_partial_decode_as_matches_full_decode_as,
     lemma_partial_decode_matches_full_decode, lemma_prefix_dir_agrees_with_full_chunk,
-    lemma_spec_decode_array_as_identity, parse_chunk_header_prefix_spec, parse_chunk_header_spec,
+    lemma_spec_decode_array_as_identity, opt_range_total_bytes_spec,
+    parse_chunk_header_prefix_spec, parse_chunk_header_spec,
     partial_plan_matches_spec, spec_decode_array, spec_decode_array_as,
 };
 pub use dtype::{

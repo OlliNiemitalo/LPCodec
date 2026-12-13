@@ -23,13 +23,15 @@ pub use lpcodec::{
     Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
     PartialDecodePlan, RoundingMode, SubchunkTileMeta, Tolerance, cast_raw_element, decode_array,
     decode_array_as, decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key,
-    derive_subchunk_key, encode_array, gather_box_partial_decode, gather_box_partial_decode_as,
+    derive_subchunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode, gather_box_partial_decode_as,
     gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
     gather_partial_decode, gather_partial_decode_as, gather_partial_decode_as_with_threads,
     gather_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
     plan_box_partial_decode, plan_partial_decode, threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
+use zarrs::array::codec::array_to_bytes::sharding::ShardingIndexLocation;
 use zarrs::array::codec::{CodecChain, ShardingCodecConfiguration};
 use zarrs::array::{
     Array, ArrayBytes, ArrayBytesRaw, ArrayError, ArrayShardedExt, ArrayShardedReadableExt,
@@ -40,7 +42,9 @@ use zarrs::metadata::{Configuration, ConfigurationSerialize};
 use zarrs::metadata::v3::MetadataV3;
 use zarrs::plugin::{PluginCreateError, ZarrVersion};
 use zarrs::storage::byte_range::ByteRange;
-use zarrs::storage::{ReadableStorageTraits, StorageError, StorageHandle};
+use zarrs::storage::{
+    Bytes, ReadableStorageTraits, ReadableWritableStorageTraits, StorageError, StorageHandle,
+};
 use zarrs_codec::{
     ArrayCodecTraits, ArrayPartialDecoderTraits, ArrayToBytesCodecTraits,
     ByteIntervalPartialDecoder, BytesPartialDecoderTraits, BytesRepresentation, Codec, CodecError,
@@ -84,13 +88,14 @@ pub enum LpcodecNodataMode {
     #[default]
     FillValue,
     /// Treat IEEE 754 `NaN` as `nodata` on floating-point arrays; ignore integer fill values.
+    #[serde(alias = "nan")]
     NanOnly,
     /// Disable `nodata` masking completely (`NodataValue::None`).
     None,
 }
 
 /// Accuracy / bounded-error tolerance in Zarr v3 JSON metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum LpcodecToleranceConfig {
     /// 100% bit-exact lossless (`decode(encode(x)) == x`).
@@ -98,6 +103,13 @@ pub enum LpcodecToleranceConfig {
     Lossless,
     /// Uniform absolute maximum error `|x_hat - x| <= max_error` in stored array units.
     Absolute { max_error: f64 },
+    /// Per-axis absolute maximum error `|x_hat[..., c, ...] - x[..., c, ...]| <= max_errors[c]`
+    /// along logical chunk dimension `axis` (e.g., Matryoshka-graded embedding channels or
+    /// multi-band instrument noise floors). Decoded chunks remain 100% self-describing `LPCodec1`.
+    PerAxisAbsolute {
+        axis: usize,
+        max_errors: Vec<f64>,
+    },
     /// Multiplicative relative bound keeping `keepbits` IEEE mantissa bits (float dtypes only).
     RelativeKeepbits { keepbits: u32 },
     /// Multiplicative relative bound `|x_hat - x| <= max_rel_error * |x|` (float dtypes only).
@@ -122,14 +134,31 @@ pub enum LpcodecToleranceConfig {
 }
 
 impl LpcodecToleranceConfig {
-    pub fn to_tolerance(self) -> Result<Tolerance, String> {
-        match self {
+    pub fn to_tolerance(&self) -> Result<Tolerance, String> {
+        match *self {
             LpcodecToleranceConfig::Lossless => Ok(Tolerance::Lossless),
             LpcodecToleranceConfig::Absolute { max_error } => {
                 if !max_error.is_finite() || max_error < 0.0 {
                     return Err("absolute max_error must be finite and >= 0".into());
                 }
                 Ok(Tolerance::Absolute { max_error })
+            }
+            LpcodecToleranceConfig::PerAxisAbsolute {
+                axis: _,
+                ref max_errors,
+            } => {
+                if max_errors.is_empty() {
+                    return Err("per_axis_absolute max_errors must be non-empty".into());
+                }
+                if !max_errors.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    return Err(
+                        "per_axis_absolute max_errors entries must be finite and >= 0".into(),
+                    );
+                }
+                Err(
+                    "per_axis_absolute varies across an axis and cannot be reduced to a scalar Tolerance; encode chunks via LpcodecCodec"
+                        .into(),
+                )
             }
             LpcodecToleranceConfig::RelativeKeepbits { keepbits } => {
                 Ok(Tolerance::Relative { keepbits })
@@ -299,6 +328,7 @@ impl Default for LpcodecCodecConfiguration {
 pub struct LpcodecCodec {
     config: LpcodecCodecConfiguration,
     tolerance: Tolerance,
+    per_axis_errors: Option<(usize, Arc<[u8]>, usize)>,
 }
 
 impl Default for LpcodecCodec {
@@ -329,13 +359,39 @@ impl LpcodecCodec {
             DimPlan::from_perm(perm.clone())
                 .map_err(|e| PluginCreateError::Other(format!("invalid dim_order: {e}")))?;
         }
-        let tolerance = config
-            .tolerance
-            .to_tolerance()
-            .map_err(PluginCreateError::Other)?;
+        let (tolerance, per_axis_errors) = match config.tolerance {
+            LpcodecToleranceConfig::PerAxisAbsolute {
+                axis,
+                ref max_errors,
+            } => {
+                if max_errors.is_empty() {
+                    return Err(PluginCreateError::Other(
+                        "per_axis_absolute max_errors must be non-empty".into(),
+                    ));
+                }
+                if !max_errors.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    return Err(PluginCreateError::Other(
+                        "per_axis_absolute max_errors entries must be finite and >= 0".into(),
+                    ));
+                }
+                let mut le_bytes = Vec::with_capacity(max_errors.len() * 8);
+                for &v in max_errors {
+                    le_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                (
+                    Tolerance::Lossless,
+                    Some((axis, Arc::from(le_bytes), max_errors.len())),
+                )
+            }
+            ref other => {
+                let tol = other.to_tolerance().map_err(PluginCreateError::Other)?;
+                (tol, None)
+            }
+        };
         Ok(Self {
             config: config.clone(),
             tolerance,
+            per_axis_errors,
         })
     }
 
@@ -405,6 +461,88 @@ impl LpcodecCodec {
             cfg.order_strategy = OrderStrategy::Fixed(plan);
         }
         Ok(cfg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_chunk_le(
+        &self,
+        le_bytes: &[u8],
+        dtype: Dtype,
+        is_complex: bool,
+        logical_shape: &[usize],
+        fill_value: &FillValue,
+        dither_override: Option<DitherMode>,
+        hetero_override: Option<(&[u8], &[usize], bool, f64)>,
+        concurrent_target: usize,
+    ) -> Result<Vec<u8>, CodecError> {
+        let logical_ndim = logical_shape.len();
+        if is_complex && logical_ndim > 14 {
+            return Err(CodecError::Other(
+                "complex LPCodec arrays support at most 14 logical dimensions".into(),
+            ));
+        }
+        let mut usize_shape = logical_shape.to_vec();
+        if is_complex {
+            usize_shape.push(2);
+        }
+        let mut enc_cfg =
+            self.build_encode_config(dtype, is_complex, logical_ndim, fill_value)?;
+        enc_cfg.num_threads = concurrent_target.max(1);
+        if let Some(dm) = dither_override {
+            enc_cfg.dither = dm;
+        }
+        if let Some((map_le, map_shape, is_sigma, step_over_sigma)) = hetero_override {
+            let (encoded, _) = if is_sigma {
+                encode_array_noise_sigma_map(
+                    le_bytes,
+                    dtype,
+                    &usize_shape,
+                    &enc_cfg,
+                    map_le,
+                    map_shape,
+                    step_over_sigma,
+                )
+            } else {
+                encode_array_heteroscedastic(
+                    le_bytes,
+                    dtype,
+                    &usize_shape,
+                    &enc_cfg,
+                    map_le,
+                    map_shape,
+                )
+            }
+            .map_err(|e| CodecError::Other(format!("lpcodec heteroscedastic encode error: {e}")))?;
+            Ok(encoded)
+        } else if let Some((axis, ref err_le, err_len)) = self.per_axis_errors {
+            if axis >= logical_ndim {
+                return Err(CodecError::Other(format!(
+                    "per_axis_absolute axis {axis} out of bounds for chunk dimensionality {logical_ndim}"
+                )));
+            }
+            if logical_shape[axis] != err_len {
+                return Err(CodecError::Other(format!(
+                    "per_axis_absolute max_errors length {err_len} != chunk extent {} along axis {axis}",
+                    logical_shape[axis]
+                )));
+            }
+            let mut err_shape = vec![1usize; usize_shape.len() - axis];
+            err_shape[0] = err_len;
+            let (encoded, _) = encode_array_heteroscedastic(
+                le_bytes,
+                dtype,
+                &usize_shape,
+                &enc_cfg,
+                err_le,
+                &err_shape,
+            )
+            .map_err(|e| CodecError::Other(format!("lpcodec per_axis_absolute encode error: {e}")))?;
+            Ok(encoded)
+        } else {
+            let (encoded, _) = encode_array(le_bytes, dtype, &usize_shape, &enc_cfg)
+                .map_err(|e| CodecError::Other(format!("lpcodec encode error: {e}")))?;
+            Ok(encoded)
+        }
     }
 }
 
@@ -679,25 +817,21 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
         let (dtype, is_complex) = zarrs_to_lpcodec_dtype_ext(data_type)?;
         let raw = bytes.into_fixed()?;
         let le_bytes = ne_to_le_cow(raw, dtype.byte_width());
-        let logical_ndim = shape.len();
-        if is_complex && logical_ndim > 14 {
-            return Err(CodecError::Other(
-                "complex LPCodec arrays support at most 14 logical dimensions".into(),
-            ));
-        }
-        let mut usize_shape: Vec<usize> = shape
+        let logical_shape: Vec<usize> = shape
             .iter()
             .map(|d| usize::try_from(d.get()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| CodecError::Other("chunk dimension exceeds usize".into()))?;
-        if is_complex {
-            usize_shape.push(2);
-        }
-        let mut enc_cfg =
-            self.build_encode_config(dtype, is_complex, logical_ndim, fill_value)?;
-        enc_cfg.num_threads = options.concurrent_target().max(1);
-        let (encoded, _stats) = encode_array(&le_bytes, dtype, &usize_shape, &enc_cfg)
-            .map_err(|e| CodecError::Other(format!("lpcodec encode error: {e}")))?;
+        let encoded = self.encode_chunk_le(
+            &le_bytes,
+            dtype,
+            is_complex,
+            &logical_shape,
+            fill_value,
+            None,
+            None,
+            options.concurrent_target(),
+        )?;
         Ok(Cow::Owned(encoded))
     }
 
@@ -1838,4 +1972,814 @@ where
     }
     Ok(())
 }
+
+/// Optional broadcastable heteroscedastic map passed to [`store_subset_heteroscedastic`].
+#[derive(Debug, Clone, Copy)]
+pub enum HeteroMapRef<'a> {
+    /// Use the array's configured `LpcodecCodec` tolerance (`Lossless`, `Absolute`, `PerAxisAbsolute`, etc.).
+    CodecDefault,
+    /// Broadcastable `max_error` map (`f64` little-endian bytes of shape `shape`, right-aligned
+    /// broadcastable to `subset.shape()`, with zero global `8 * N` expansion).
+    MaxError {
+        f64_le: &'a [u8],
+        shape: &'a [usize],
+    },
+    /// Broadcastable uncertainty `sigma` map (`Δ_i = step_over_sigma * sigma_i`, so
+    /// `|err_i| <= 0.5 * step_over_sigma * sigma_i`, with zero global `8 * N` expansion).
+    NoiseSigma {
+        f64_le: &'a [u8],
+        shape: &'a [usize],
+        step_over_sigma: f64,
+    },
+}
+
+/// Options for [`store_subset_heteroscedastic`].
+#[derive(Debug, Clone, Copy)]
+pub struct HeteroWriteOptions<'a> {
+    /// Heteroscedastic map (`CodecDefault`, `MaxError`, or `NoiseSigma`).
+    pub map: HeteroMapRef<'a>,
+    /// Optional 128-bit dataset seed; derives per-chunk deterministic dither keys via
+    /// `derive_chunk_key(seed, &chunk_coords)` (or global inner-chunk coordinates on sharded arrays).
+    pub dataset_seed: Option<u128>,
+    /// When `true` (default), chunks or inner shard slots whose elements all equal `fill_value`
+    /// (including `NaN` when `fill_value` is `NaN` and `nodata` masks `NaN`) are omitted/erased (`0 B`).
+    pub elide_fill_chunks: bool,
+}
+
+impl<'a> Default for HeteroWriteOptions<'a> {
+    fn default() -> Self {
+        Self {
+            map: HeteroMapRef::CodecDefault,
+            dataset_seed: None,
+            elide_fill_chunks: true,
+        }
+    }
+}
+
+impl<'a> HeteroWriteOptions<'a> {
+    /// Construct default options (`CodecDefault` tolerance, `elide_fill_chunks = true`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach a broadcastable `max_error` map (`f64` little-endian bytes + `shape`).
+    pub fn with_max_error_map(mut self, f64_le: &'a [u8], shape: &'a [usize]) -> Self {
+        self.map = HeteroMapRef::MaxError { f64_le, shape };
+        self
+    }
+
+    /// Attach a broadcastable `noise_sigma` map (`f64` little-endian bytes + `shape` + `step_over_sigma`).
+    pub fn with_noise_sigma_map(
+        mut self,
+        f64_le: &'a [u8],
+        shape: &'a [usize],
+        step_over_sigma: f64,
+    ) -> Self {
+        self.map = HeteroMapRef::NoiseSigma {
+            f64_le,
+            shape,
+            step_over_sigma,
+        };
+        self
+    }
+
+    /// Derive deterministic per-chunk `Threefry-4x32-12` dither keys from `dataset_seed` and chunk coordinates.
+    pub fn with_dataset_seed(mut self, seed: u128) -> Self {
+        self.dataset_seed = Some(seed);
+        self
+    }
+
+    /// Control whether all-`fill_value` chunks (and empty inner shard slots / shards) are omitted (`0 B`).
+    pub fn with_elide_fill_chunks(mut self, elide: bool) -> Self {
+        self.elide_fill_chunks = elide;
+        self
+    }
+}
+
+struct ValidatedBroadcastMap<'a> {
+    f64_le: &'a [u8],
+    padded_shape: Vec<usize>,
+    padded_strides: Vec<usize>,
+    is_sigma: bool,
+    step_over_sigma: f64,
+}
+
+fn validate_subset_broadcast_map<'a>(
+    map: HeteroMapRef<'a>,
+    sub_shape: &[usize],
+) -> Result<Option<ValidatedBroadcastMap<'a>>, CodecError> {
+    let (f64_le, raw_shape, is_sigma, step_over_sigma) = match map {
+        HeteroMapRef::CodecDefault => return Ok(None),
+        HeteroMapRef::MaxError { f64_le, shape } => (f64_le, shape, false, 1.0),
+        HeteroMapRef::NoiseSigma {
+            f64_le,
+            shape,
+            step_over_sigma,
+        } => {
+            if !step_over_sigma.is_finite() || step_over_sigma < 0.0 {
+                return Err(CodecError::Other(
+                    "step_over_sigma must be finite and >= 0".into(),
+                ));
+            }
+            (f64_le, shape, true, step_over_sigma)
+        }
+    };
+    let ndim = sub_shape.len();
+    if raw_shape.len() > ndim {
+        return Err(CodecError::Other(format!(
+            "broadcast map rank {} exceeds subset dimensionality {ndim}",
+            raw_shape.len()
+        )));
+    }
+    let pad = ndim - raw_shape.len();
+    let mut padded_shape = Vec::with_capacity(ndim);
+    let mut map_elems: usize = 1;
+    for d in 0..ndim {
+        let md = if d < pad { 1usize } else { raw_shape[d - pad] };
+        if md != sub_shape[d] && md != 1usize {
+            return Err(CodecError::Other(format!(
+                "map shape {raw_shape:?} is not broadcast-compatible with subset shape {sub_shape:?}"
+            )));
+        }
+        padded_shape.push(md);
+        map_elems = map_elems
+            .checked_mul(md)
+            .ok_or_else(|| CodecError::Other("broadcast map element count overflow".into()))?;
+    }
+    let expected_bytes = map_elems
+        .checked_mul(8)
+        .ok_or_else(|| CodecError::Other("broadcast map byte count overflow".into()))?;
+    if f64_le.len() != expected_bytes {
+        return Err(CodecError::Other(format!(
+            "broadcast map byte length {} != expected {expected_bytes}",
+            f64_le.len()
+        )));
+    }
+    let padded_strides = if map_elems > 0 {
+        compute_row_major_strides(&padded_shape)?
+    } else {
+        vec![0usize; ndim]
+    };
+    Ok(Some(ValidatedBroadcastMap {
+        f64_le,
+        padded_shape,
+        padded_strides,
+        is_sigma,
+        step_over_sigma,
+    }))
+}
+
+fn slice_broadcast_map_for_chunk<'a>(
+    vmap: &'a ValidatedBroadcastMap<'a>,
+    rel_origin: &[usize],
+    valid_shape: &[usize],
+    full_chunk_shape: &[usize],
+    is_complex: bool,
+) -> Result<(Cow<'a, [u8]>, Vec<usize>), CodecError> {
+    let ndim = full_chunk_shape.len();
+    let mut out_shape = Vec::with_capacity(ndim + usize::from(is_complex));
+    let mut all_one = true;
+    let mut exact_full_view = true;
+    for d in 0..ndim {
+        if vmap.padded_shape[d] == 1 {
+            out_shape.push(1);
+        } else {
+            let ext = full_chunk_shape[d];
+            out_shape.push(ext);
+            if ext != 1 {
+                all_one = false;
+            }
+            if rel_origin[d] != 0
+                || valid_shape[d] != vmap.padded_shape[d]
+                || ext != vmap.padded_shape[d]
+            {
+                exact_full_view = false;
+            }
+        }
+    }
+    if is_complex {
+        out_shape.push(1);
+    }
+    if all_one {
+        return Ok((Cow::Borrowed(&vmap.f64_le[..8]), out_shape));
+    }
+    if exact_full_view {
+        return Ok((Cow::Borrowed(vmap.f64_le), out_shape));
+    }
+    let out_elems: usize = out_shape[..ndim].iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| CodecError::Other("chunk map element count overflow".into()))
+    })?;
+    let mut buf = Vec::with_capacity(out_elems * 8);
+    let mut coord = vec![0usize; ndim];
+    for i in 0..out_elems {
+        let mut src_flat = 0usize;
+        for d in 0..ndim {
+            if vmap.padded_shape[d] != 1 {
+                let c = rel_origin[d] + coord[d].min(valid_shape[d].saturating_sub(1));
+                src_flat += c * vmap.padded_strides[d];
+            }
+        }
+        buf.extend_from_slice(&vmap.f64_le[src_flat * 8..src_flat * 8 + 8]);
+        if i + 1 < out_elems {
+            for d in (0..ndim).rev() {
+                coord[d] += 1;
+                if coord[d] < out_shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+    }
+    Ok((Cow::Owned(buf), out_shape))
+}
+
+fn extract_chunk_from_subset_ne<'a>(
+    subset_bytes: &'a [u8],
+    sub_shape: &[usize],
+    sub_strides: &[usize],
+    rel_origin: &[usize],
+    valid_shape: &[usize],
+    full_chunk_shape: &[usize],
+    fill_elem_ne: &[u8],
+) -> Result<Cow<'a, [u8]>, CodecError> {
+    let elem_bytes = fill_elem_ne.len();
+    if valid_shape == full_chunk_shape
+        && sub_shape == full_chunk_shape
+        && rel_origin.iter().all(|&x| x == 0)
+    {
+        return Ok(Cow::Borrowed(subset_bytes));
+    }
+    let chunk_elems: usize = full_chunk_shape.iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| CodecError::Other("chunk element count overflow".into()))
+    })?;
+    let mut out = if valid_shape == full_chunk_shape {
+        vec![0u8; chunk_elems * elem_bytes]
+    } else {
+        let mut v = Vec::with_capacity(chunk_elems * elem_bytes);
+        for _ in 0..chunk_elems {
+            v.extend_from_slice(fill_elem_ne);
+        }
+        v
+    };
+    if sub_shape.is_empty() {
+        out[..elem_bytes].copy_from_slice(&subset_bytes[..elem_bytes]);
+        return Ok(Cow::Owned(out));
+    }
+    let ndim = full_chunk_shape.len();
+    let chunk_strides = compute_row_major_strides(full_chunk_shape)?;
+    let valid_elems: usize = valid_shape.iter().product();
+    if valid_elems == 0 {
+        return Ok(Cow::Owned(out));
+    }
+    let row_elems = valid_shape[ndim - 1];
+    let row_bytes = row_elems * elem_bytes;
+    let outer_rows = valid_elems / row_elems;
+    let mut coord = vec![0usize; ndim];
+    for r in 0..outer_rows {
+        let mut src_flat = 0usize;
+        let mut dst_flat = 0usize;
+        for d in 0..ndim {
+            src_flat += (rel_origin[d] + coord[d]) * sub_strides[d];
+            dst_flat += coord[d] * chunk_strides[d];
+        }
+        let src_off = src_flat * elem_bytes;
+        let dst_off = dst_flat * elem_bytes;
+        out[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&subset_bytes[src_off..src_off + row_bytes]);
+        if r + 1 < outer_rows {
+            for d in (0..ndim - 1).rev() {
+                coord[d] += 1;
+                if coord[d] < valid_shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn is_all_fill_value_le(
+    le_bytes: &[u8],
+    dtype: Dtype,
+    is_complex: bool,
+    fill_value: &FillValue,
+    nodata_mode: LpcodecNodataMode,
+    exact_special_bits: Option<u64>,
+) -> Result<bool, CodecError> {
+    let bw = dtype.byte_width();
+    let comps = if is_complex { 2usize } else { 1usize };
+    let fv_ne = fill_value.as_ne_bytes();
+    if fv_ne.len() != comps * bw {
+        return Err(CodecError::Other("fill_value byte width mismatch".into()));
+    }
+    let nodata = map_fill_value_to_nodata_ext(dtype, is_complex, fill_value, nodata_mode)?;
+    let mut fv_le = [0u64; 2];
+    let mut fv_is_nan = [false; 2];
+    for c in 0..comps {
+        fv_le[c] = native_bytes_to_le_u64(&fv_ne[c * bw..(c + 1) * bw]);
+        fv_is_nan[c] = matches!(nodata, NodataValue::FloatNaN)
+            && dtype.is_float()
+            && NodataValue::FloatNaN.is_nodata_raw(dtype, fv_le[c]);
+    }
+    for (idx, word) in le_bytes.chunks_exact(bw).enumerate() {
+        let c = idx % comps;
+        let raw = match bw {
+            1 => word[0] as u64,
+            2 => u16::from_le_bytes([word[0], word[1]]) as u64,
+            4 => u32::from_le_bytes([word[0], word[1], word[2], word[3]]) as u64,
+            8 => u64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ]),
+            _ => return Ok(false),
+        };
+        if exact_special_bits == Some(raw) {
+            if raw != fv_le[c] {
+                return Ok(false);
+            }
+        } else if fv_is_nan[c] {
+            if !NodataValue::FloatNaN.is_nodata_raw(dtype, raw) {
+                return Ok(false);
+            }
+        } else if raw != fv_le[c] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn dither_override_for_seed(
+    dither_cfg: LpcodecDitherConfig,
+    seed: Option<u128>,
+    chunk_coords: &[u64],
+) -> Option<DitherMode> {
+    let seed_val = seed?;
+    let k = derive_chunk_key(seed_val, chunk_coords);
+    let key = [
+        k as u32,
+        (k >> 32) as u32,
+        (k >> 64) as u32,
+        (k >> 96) as u32,
+    ];
+    Some(match dither_cfg {
+        LpcodecDitherConfig::None => DitherMode::None,
+        LpcodecDitherConfig::Auto | LpcodecDitherConfig::Seeded { .. } => DitherMode::Seeded(key),
+        LpcodecDitherConfig::AutoWithRelative | LpcodecDitherConfig::SeededWithRelative { .. } => {
+            DitherMode::SeededWithRelative(key)
+        }
+    })
+}
+
+/// Write a chunk-aligned (or shard-aligned on `sharding_indexed` arrays) native-endian `subset_bytes`
+/// region into a Zarr v3 `Array`, supporting:
+/// - Broadcastable heteroscedastic `max_error` or `noise_sigma` maps (`HeteroMapRef`, zero `8 * N` expansion),
+/// - Coordinate-deterministic per-chunk `Threefry-4x32-12` dithering (`dataset_seed`), and
+/// - Automatic `0 B` elision of all-`fill_value`/`NaN` chunks, inner shard slots, and empty shards.
+pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTraits + 'static>(
+    array: &Array<TStorage>,
+    subset: &dyn ArraySubsetTraits,
+    subset_bytes: &[u8],
+    write_opts: HeteroWriteOptions<'_>,
+    codec_opts: &CodecOptions,
+) -> Result<(), ArrayError> {
+    if subset.dimensionality() != array.dimensionality() {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    }
+    if !subset.inbounds_shape(array.shape()) {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    }
+
+    let (dtype, is_complex) =
+        zarrs_to_lpcodec_dtype_ext(array.data_type()).map_err(ArrayError::CodecError)?;
+    let bw = dtype.byte_width();
+    let comps = if is_complex { 2usize } else { 1usize };
+    let elem_bytes = comps * bw;
+    let fill_ne = array.fill_value().as_ne_bytes();
+    if fill_ne.len() != elem_bytes {
+        return Err(ArrayError::CodecError(CodecError::Other(
+            "fill_value byte width mismatch".into(),
+        )));
+    }
+
+    let sub_start = subset.start();
+    let sub_shape_u64 = subset.shape();
+    let sub_end = subset.end_exc();
+    let ndim = sub_shape_u64.len();
+    let sub_shape: Vec<usize> = sub_shape_u64
+        .iter()
+        .map(|&d| usize::try_from(d))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ArrayError::CodecError(CodecError::Other("subset dim exceeds usize".into())))?;
+    let sub_elems: usize = sub_shape.iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| ArrayError::CodecError(CodecError::Other("subset count overflow".into())))
+    })?;
+    let expected_sub_bytes = sub_elems
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| ArrayError::CodecError(CodecError::Other("subset byte overflow".into())))?;
+    if subset_bytes.len() != expected_sub_bytes {
+        return Err(ArrayError::InvalidBytesInputSize(
+            subset_bytes.len(),
+            expected_sub_bytes as u64,
+        ));
+    }
+    let validated_map =
+        validate_subset_broadcast_map(write_opts.map, &sub_shape).map_err(ArrayError::CodecError)?;
+    if sub_elems == 0 {
+        return Ok(());
+    }
+    let sub_strides = compute_row_major_strides(&sub_shape).map_err(ArrayError::CodecError)?;
+
+    let storage_handle = Arc::new(StorageHandle::new(array.storage()));
+    let writable_storage = array
+        .storage_transformers()
+        .create_readable_writable_transformer(storage_handle)?;
+
+    // Check if the array is exclusively sharded (`sharding_indexed` with inner `LpcodecCodec`).
+    if array.is_exclusively_sharded() {
+        let cfg = array
+            .codecs()
+            .array_to_bytes_codec()
+            .configuration(ZarrVersion::V3, &CodecMetadataOptions::default())
+            .ok_or_else(|| {
+                ArrayError::CodecError(CodecError::Other(
+                    "missing sharding_indexed configuration".into(),
+                ))
+            })?;
+        let ShardingCodecConfiguration::V1(sharding_cfg) =
+            ShardingCodecConfiguration::try_from_configuration(cfg)
+                .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?
+        else {
+            return Err(ArrayError::CodecError(CodecError::Other(
+                "unsupported sharding configuration version".into(),
+            )));
+        };
+        let inner_chain = CodecChain::from_metadata(&sharding_cfg.codecs)
+            .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?;
+        if !inner_chain.array_to_array_codecs().is_empty()
+            || !inner_chain.bytes_to_bytes_codecs().is_empty()
+        {
+            return Err(ArrayError::CodecError(CodecError::Other(
+                "store_subset_heteroscedastic requires inner sharding codecs to be exclusively LpcodecCodec".into(),
+            )));
+        }
+        let inner_lp = inner_chain
+            .array_to_bytes_codec()
+            .as_any()
+            .downcast_ref::<LpcodecCodec>()
+            .ok_or_else(|| {
+                ArrayError::CodecError(CodecError::Other(
+                    "sharding_indexed inner codec is not LpcodecCodec".into(),
+                ))
+            })?;
+
+        let Some(shards) = array.chunks_in_array_subset(subset)? else {
+            return Err(ArrayError::InvalidArraySubset(
+                subset.to_array_subset(),
+                array.shape().to_vec(),
+            ));
+        };
+        // Verify shard-boundary alignment so partial shards are never clobbered.
+        let shard_origin0 = vec![0u64; ndim];
+        let shard_shape_nz = array.chunk_shape(&shard_origin0)?;
+        for d in 0..ndim {
+            let sd = shard_shape_nz[d].get();
+            if !sub_start[d].is_multiple_of(sd)
+                || (!sub_end[d].is_multiple_of(sd) && sub_end[d] != array.shape()[d])
+            {
+                return Err(ArrayError::CodecError(CodecError::Other(format!(
+                    "store_subset_heteroscedastic requires shard-aligned subset on sharded arrays (axis {d}: range {}..{} is not aligned to shard extent {sd})",
+                    sub_start[d], sub_end[d]
+                ))));
+            }
+        }
+
+        let inner_shape_usize: Vec<usize> = sharding_cfg
+            .chunk_shape
+            .iter()
+            .map(|nz| usize::try_from(nz.get()).unwrap())
+            .collect();
+        let mut inner_grid = Vec::with_capacity(ndim);
+        let mut index_shape_nz = Vec::with_capacity(ndim + 1);
+        for d in 0..ndim {
+            let sd = shard_shape_nz[d].get();
+            let id = sharding_cfg.chunk_shape[d].get();
+            if !sd.is_multiple_of(id) {
+                return Err(ArrayError::CodecError(CodecError::Other(
+                    "shard extent is not a multiple of inner chunk extent".into(),
+                )));
+            }
+            let gd = sd / id;
+            inner_grid.push(gd as usize);
+            index_shape_nz.push(NonZeroU64::new(gd).unwrap());
+        }
+        index_shape_nz.push(NonZeroU64::new(2).unwrap());
+        let num_inner: usize = inner_grid.iter().product();
+        let index_chain = CodecChain::from_metadata(&sharding_cfg.index_codecs)
+            .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?;
+        let idx_prefix_bytes: u64 = if sharding_cfg.index_location == ShardingIndexLocation::Start {
+            match index_chain
+                .encoded_representation(
+                    &index_shape_nz,
+                    &data_type::uint64(),
+                    &FillValue::from(u64::MAX),
+                )
+                .map_err(ArrayError::CodecError)?
+            {
+                BytesRepresentation::FixedSize(sz) => sz,
+                _ => {
+                    return Err(ArrayError::CodecError(CodecError::Other(
+                        "sharding_indexed index_codecs must produce FixedSize representation".into(),
+                    )));
+                }
+            }
+        } else {
+            0
+        };
+
+        for shard_indices in shards.indices().into_iter() {
+            let shard_sub = array.chunk_subset(&shard_indices)?;
+            let shard_start = shard_sub.start();
+            let mut payload = Vec::<u8>::new();
+            let mut index_pairs = vec![u64::MAX; num_inner * 2];
+            let mut any_present = false;
+            let mut local_ic = vec![0usize; ndim];
+
+            for slot in 0..num_inner {
+                let mut ic_global_coords = Vec::with_capacity(ndim);
+                let mut ic_start = Vec::with_capacity(ndim);
+                let mut in_array = true;
+                for d in 0..ndim {
+                    let gc = shard_indices[d] * (inner_grid[d] as u64) + (local_ic[d] as u64);
+                    ic_global_coords.push(gc);
+                    let st = shard_start[d] + (local_ic[d] * inner_shape_usize[d]) as u64;
+                    if st >= array.shape()[d] {
+                        in_array = false;
+                    }
+                    ic_start.push(st);
+                }
+
+                if in_array || !write_opts.elide_fill_chunks {
+                    let (rel_origin, valid_shape): (Vec<usize>, Vec<usize>) = if in_array {
+                        let mut ro = Vec::with_capacity(ndim);
+                        let mut vs = Vec::with_capacity(ndim);
+                        for d in 0..ndim {
+                            ro.push((ic_start[d] - sub_start[d]) as usize);
+                            let avail = (sub_end[d] - ic_start[d]) as usize;
+                            vs.push(avail.min(inner_shape_usize[d]));
+                        }
+                        (ro, vs)
+                    } else {
+                        (vec![0usize; ndim], vec![0usize; ndim])
+                    };
+
+                    let chunk_ne = extract_chunk_from_subset_ne(
+                        subset_bytes,
+                        &sub_shape,
+                        &sub_strides,
+                        &rel_origin,
+                        &valid_shape,
+                        &inner_shape_usize,
+                        fill_ne,
+                    )
+                    .map_err(ArrayError::CodecError)?;
+                    let chunk_le = ne_to_le_cow(chunk_ne, bw);
+
+                    let elide = write_opts.elide_fill_chunks
+                        && is_all_fill_value_le(
+                            &chunk_le,
+                            dtype,
+                            is_complex,
+                            array.fill_value(),
+                            inner_lp.config.nodata_mode,
+                            inner_lp.config.exact_special_bits,
+                        )
+                        .map_err(ArrayError::CodecError)?;
+
+                    if !elide {
+                        let dither_ov = dither_override_for_seed(
+                            inner_lp.config.dither,
+                            write_opts.dataset_seed,
+                            &ic_global_coords,
+                        );
+                        let sliced_map = match validated_map {
+                            Some(ref vm) => Some(
+                                slice_broadcast_map_for_chunk(
+                                    vm,
+                                    &rel_origin,
+                                    &valid_shape,
+                                    &inner_shape_usize,
+                                    is_complex,
+                                )
+                                .map_err(ArrayError::CodecError)?,
+                            ),
+                            None => None,
+                        };
+                        let hetero_ov = match (&validated_map, &sliced_map) {
+                            (Some(vm), Some((m_bytes, m_shape))) => Some((
+                                m_bytes.as_ref(),
+                                m_shape.as_slice(),
+                                vm.is_sigma,
+                                vm.step_over_sigma,
+                            )),
+                            _ => None,
+                        };
+                        let enc = inner_lp
+                            .encode_chunk_le(
+                                &chunk_le,
+                                dtype,
+                                is_complex,
+                                &inner_shape_usize,
+                                array.fill_value(),
+                                dither_ov,
+                                hetero_ov,
+                                codec_opts.concurrent_target(),
+                            )
+                            .map_err(ArrayError::CodecError)?;
+                        let off = idx_prefix_bytes + (payload.len() as u64);
+                        let len = enc.len() as u64;
+                        index_pairs[slot * 2] = off;
+                        index_pairs[slot * 2 + 1] = len;
+                        payload.extend_from_slice(&enc);
+                        any_present = true;
+                    }
+                }
+
+                if slot + 1 < num_inner {
+                    for d in (0..ndim).rev() {
+                        local_ic[d] += 1;
+                        if local_ic[d] < inner_grid[d] {
+                            break;
+                        }
+                        local_ic[d] = 0;
+                    }
+                }
+            }
+
+            let shard_key = array.chunk_key(&shard_indices);
+            if !any_present && write_opts.elide_fill_chunks {
+                writable_storage.erase(&shard_key)?;
+            } else {
+                let mut idx_ne_bytes = Vec::with_capacity(index_pairs.len() * 8);
+                for &v in &index_pairs {
+                    idx_ne_bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+                let idx_encoded = index_chain
+                    .encode(
+                        ArrayBytes::from(idx_ne_bytes),
+                        &index_shape_nz,
+                        &data_type::uint64(),
+                        &FillValue::from(u64::MAX),
+                        codec_opts,
+                    )
+                    .map_err(ArrayError::CodecError)?;
+                let mut shard_bytes = Vec::with_capacity(payload.len() + idx_encoded.len());
+                if sharding_cfg.index_location == ShardingIndexLocation::Start {
+                    shard_bytes.extend_from_slice(&idx_encoded);
+                    shard_bytes.extend_from_slice(&payload);
+                } else {
+                    shard_bytes.extend_from_slice(&payload);
+                    shard_bytes.extend_from_slice(&idx_encoded);
+                }
+                writable_storage.set(&shard_key, Bytes::from(shard_bytes))?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Standard unsharded `LpcodecCodec` array:
+    if !array.codecs().array_to_array_codecs().is_empty()
+        || !array.codecs().bytes_to_bytes_codecs().is_empty()
+    {
+        return Err(ArrayError::CodecError(CodecError::Other(
+            "store_subset_heteroscedastic requires an Array backed exclusively by LpcodecCodec or sharding_indexed(LpcodecCodec)".into(),
+        )));
+    }
+    let lp_codec = array
+        .codecs()
+        .array_to_bytes_codec()
+        .as_any()
+        .downcast_ref::<LpcodecCodec>()
+        .cloned()
+        .ok_or_else(|| {
+            ArrayError::CodecError(CodecError::Other(
+                "array_to_bytes codec is not LpcodecCodec".into(),
+            ))
+        })?;
+
+    let chunk_origin0 = vec![0u64; ndim];
+    let chunk_shape_nz = array.chunk_shape(&chunk_origin0)?;
+    for d in 0..ndim {
+        let cd = chunk_shape_nz[d].get();
+        if !sub_start[d].is_multiple_of(cd)
+            || (!sub_end[d].is_multiple_of(cd) && sub_end[d] != array.shape()[d])
+        {
+            return Err(ArrayError::CodecError(CodecError::Other(format!(
+                "store_subset_heteroscedastic requires chunk-aligned subset (axis {d}: range {}..{} is not aligned to chunk extent {cd})",
+                sub_start[d], sub_end[d]
+            ))));
+        }
+    }
+
+    let Some(chunks) = array.chunks_in_array_subset(subset)? else {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    };
+
+    for chunk_indices in chunks.indices().into_iter() {
+        let chunk_sub = array.chunk_subset(&chunk_indices)?;
+        let c_shape_nz = array.chunk_shape(&chunk_indices)?;
+        let full_chunk_shape: Vec<usize> = c_shape_nz
+            .iter()
+            .map(|nz| usize::try_from(nz.get()).unwrap())
+            .collect();
+        let overlap = chunk_sub.overlap(subset)?;
+        let rel_in_sub = overlap.relative_to(&sub_start)?;
+        let rel_origin: Vec<usize> = rel_in_sub.start().iter().map(|&v| v as usize).collect();
+        let valid_shape: Vec<usize> = rel_in_sub.shape().iter().map(|&v| v as usize).collect();
+
+        let chunk_ne = extract_chunk_from_subset_ne(
+            subset_bytes,
+            &sub_shape,
+            &sub_strides,
+            &rel_origin,
+            &valid_shape,
+            &full_chunk_shape,
+            fill_ne,
+        )
+        .map_err(ArrayError::CodecError)?;
+        let chunk_le = ne_to_le_cow(chunk_ne, bw);
+
+        let chunk_key = array.chunk_key(&chunk_indices);
+        let elide = write_opts.elide_fill_chunks
+            && is_all_fill_value_le(
+                &chunk_le,
+                dtype,
+                is_complex,
+                array.fill_value(),
+                lp_codec.config.nodata_mode,
+                lp_codec.config.exact_special_bits,
+            )
+            .map_err(ArrayError::CodecError)?;
+        if elide {
+            writable_storage.erase(&chunk_key)?;
+            continue;
+        }
+
+        let dither_ov = dither_override_for_seed(
+            lp_codec.config.dither,
+            write_opts.dataset_seed,
+            &chunk_indices,
+        );
+        let sliced_map = match validated_map {
+            Some(ref vm) => Some(
+                slice_broadcast_map_for_chunk(
+                    vm,
+                    &rel_origin,
+                    &valid_shape,
+                    &full_chunk_shape,
+                    is_complex,
+                )
+                .map_err(ArrayError::CodecError)?,
+            ),
+            None => None,
+        };
+        let hetero_ov = match (&validated_map, &sliced_map) {
+            (Some(vm), Some((m_bytes, m_shape))) => Some((
+                m_bytes.as_ref(),
+                m_shape.as_slice(),
+                vm.is_sigma,
+                vm.step_over_sigma,
+            )),
+            _ => None,
+        };
+
+        let encoded = lp_codec
+            .encode_chunk_le(
+                &chunk_le,
+                dtype,
+                is_complex,
+                &full_chunk_shape,
+                array.fill_value(),
+                dither_ov,
+                hetero_ov,
+                codec_opts.concurrent_target(),
+            )
+            .map_err(ArrayError::CodecError)?;
+        writable_storage.set(&chunk_key, Bytes::from(encoded))?;
+    }
+
+    Ok(())
+}
+
 

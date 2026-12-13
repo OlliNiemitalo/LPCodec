@@ -4489,6 +4489,133 @@ impl PartialDecodePlan {
     {
         self.tile_byte_ranges.as_slice()
     }
+
+    /// Total compressed payload bytes across all unique intersecting sub-chunks in this plan,
+    /// or `None` if any range has an open-ended `None` length (single-subchunk prefix directory)
+    /// or the sum overflows `u64`.
+    pub fn total_bytes(&self) -> (res: Option<u64>)
+        ensures
+            match (res, opt_range_total_bytes_spec(self.tile_byte_ranges_spec())) {
+                (Some(tot), Some(spec_tot)) => spec_tot <= u64::MAX as nat && (tot as nat) == spec_tot,
+                (None, None) => true,
+                (None, Some(spec_tot)) => spec_tot > u64::MAX as nat,
+                (Some(_), None) => false,
+            },
+    {
+        sum_opt_byte_ranges_exec(self.tile_byte_ranges.as_slice())
+    }
+}
+
+/// Pure spec: exact total byte length across `(offset, Option<len>)` pairs (`None` if any length is `None`).
+pub open spec fn opt_range_total_bytes_spec(ranges: Seq<(u64, Option<u64>)>) -> Option<nat>
+    decreases ranges.len(),
+{
+    if ranges.len() == 0 {
+        Some(0nat)
+    } else {
+        let prefix = opt_range_total_bytes_spec(ranges.drop_last());
+        let (_, opt_len) = ranges[ranges.len() - 1];
+        match (prefix, opt_len) {
+            (Some(acc), Some(ln)) => Some(acc + (ln as nat)),
+            _ => None,
+        }
+    }
+}
+
+fn sum_opt_byte_ranges_exec(ranges: &[(u64, Option<u64>)]) -> (res: Option<u64>)
+    ensures
+        match (res, opt_range_total_bytes_spec(ranges@)) {
+            (Some(tot), Some(spec_tot)) => spec_tot <= u64::MAX as nat && (tot as nat) == spec_tot,
+            (None, None) => true,
+            (None, Some(spec_tot)) => spec_tot > u64::MAX as nat,
+            (Some(_), None) => false,
+        },
+{
+    let n = ranges.len();
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    proof {
+        assert(ranges@.subrange(0, 0) =~= Seq::<(u64, Option<u64>)>::empty());
+    }
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == ranges@.len(),
+            opt_range_total_bytes_spec(ranges@.subrange(0, i as int)) == Some(acc as nat),
+        decreases n - i,
+    {
+        let (_, opt_len) = ranges[i];
+        let ghost sub_next = ranges@.subrange(0, (i + 1) as int);
+        proof {
+            assert(sub_next.drop_last() =~= ranges@.subrange(0, i as int));
+            assert(sub_next[sub_next.len() - 1] == ranges@[i as int]);
+        }
+        match opt_len {
+            None => {
+                proof {
+                    lemma_opt_range_none_propagates(ranges@, (i + 1) as int);
+                }
+                return None;
+            }
+            Some(ln) => match acc.checked_add(ln) {
+                None => {
+                    proof {
+                        assert((acc as nat) + (ln as nat) > u64::MAX as nat);
+                        lemma_opt_range_overflow_propagates(ranges@, (i + 1) as int);
+                    }
+                    return None;
+                }
+                Some(next_acc) => {
+                    acc = next_acc;
+                }
+            },
+        }
+        i += 1;
+    }
+    proof {
+        assert(ranges@.subrange(0, n as int) =~= ranges@);
+    }
+    Some(acc)
+}
+
+proof fn lemma_opt_range_none_propagates(ranges: Seq<(u64, Option<u64>)>, k: int)
+    requires
+        0 <= k <= ranges.len(),
+        opt_range_total_bytes_spec(ranges.subrange(0, k)).is_none(),
+    ensures
+        opt_range_total_bytes_spec(ranges).is_none(),
+    decreases ranges.len() - k,
+{
+    if k == ranges.len() {
+        assert(ranges.subrange(0, k) =~= ranges);
+    } else {
+        let sub_k1 = ranges.subrange(0, k + 1);
+        assert(sub_k1.drop_last() =~= ranges.subrange(0, k));
+        lemma_opt_range_none_propagates(ranges, k + 1);
+    }
+}
+
+proof fn lemma_opt_range_overflow_propagates(ranges: Seq<(u64, Option<u64>)>, k: int)
+    requires
+        0 <= k <= ranges.len(),
+        match opt_range_total_bytes_spec(ranges.subrange(0, k)) {
+            Some(v) => v > u64::MAX as nat,
+            None => true,
+        },
+    ensures
+        match opt_range_total_bytes_spec(ranges) {
+            Some(v) => v > u64::MAX as nat,
+            None => true,
+        },
+    decreases ranges.len() - k,
+{
+    if k == ranges.len() {
+        assert(ranges.subrange(0, k) =~= ranges);
+    } else {
+        let sub_k1 = ranges.subrange(0, k + 1);
+        assert(sub_k1.drop_last() =~= ranges.subrange(0, k));
+        lemma_opt_range_overflow_propagates(ranges, k + 1);
+    }
 }
 
 /// Pure spec: global C-contiguous flat index of ND coordinate `coord` inside `shape`.
@@ -7571,6 +7698,21 @@ impl BoxPartialDecodePlan {
             res@ == self.tile_byte_ranges_spec(),
     {
         self.tile_byte_ranges.as_slice()
+    }
+
+    /// Total compressed payload bytes across all intersecting sub-chunks in this box plan,
+    /// or `None` if any range has an open-ended `None` length (single-subchunk prefix directory)
+    /// or the sum overflows `u64`.
+    pub fn total_bytes(&self) -> (res: Option<u64>)
+        ensures
+            match (res, opt_range_total_bytes_spec(self.tile_byte_ranges_spec())) {
+                (Some(tot), Some(spec_tot)) => spec_tot <= u64::MAX as nat && (tot as nat) == spec_tot,
+                (None, None) => true,
+                (None, Some(spec_tot)) => spec_tot > u64::MAX as nat,
+                (Some(_), None) => false,
+            },
+    {
+        sum_opt_byte_ranges_exec(self.tile_byte_ranges.as_slice())
     }
 }
 

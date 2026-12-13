@@ -914,6 +914,26 @@ pub extern "C" fn lpw_box_plan_tile_offset_f64(handle: u32, slot: usize) -> f64 
     })
 }
 
+/// Returns total compressed bytes across all intersecting sub-chunks in `handle`, or `-1.0` when
+/// a single-subchunk chunk omits its directory length (`< -1.0` on invalid handle).
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_box_plan_total_bytes_f64(handle: u32) -> f64 {
+    if handle == 0 {
+        return -2.0;
+    }
+    STATE.with(|c| {
+        c.borrow()
+            .box_plans
+            .get((handle - 1) as usize)
+            .and_then(Option::as_ref)
+            .map(|e| match e.plan.total_bytes() {
+                Some(b) => b as f64,
+                None => -1.0,
+            })
+            .unwrap_or(-2.0)
+    })
+}
+
 /// Returns the byte length of `slot`, or `-1.0` when the single sub-chunk extends to EOF.
 #[unsafe(no_mangle)]
 pub extern "C" fn lpw_box_plan_tile_length_f64(handle: u32, slot: usize) -> f64 {
@@ -1345,6 +1365,8 @@ pub unsafe extern "C" fn lpw_encode(
     map_kind: u32,
     map_ptr: *const u8,
     map_len: usize,
+    map_shape_ptr: *const u32,
+    map_ndim: usize,
 ) -> u32 {
     guard_u32(|| {
         if dtype_id > u8::MAX as u32 {
@@ -1530,14 +1552,32 @@ pub unsafe extern "C" fn lpw_encode(
                     Ok(s) => s,
                     Err(m) => return set_err(LPW_ERR_GENERAL, m),
                 };
-                encode_array_heteroscedastic(raw_bytes, dt, &shape, &cfg, map_bytes)
+                let msh_u32 = match unsafe { raw_slice(map_shape_ptr, map_ndim) } {
+                    Ok(s) => s,
+                    Err(m) => return set_err(LPW_ERR_GENERAL, m),
+                };
+                let map_shape: Vec<usize> = msh_u32.iter().map(|&v| v as usize).collect();
+                encode_array_heteroscedastic(raw_bytes, dt, &shape, &cfg, map_bytes, &map_shape)
             }
             2 => {
                 let map_bytes = match unsafe { raw_slice(map_ptr, map_len) } {
                     Ok(s) => s,
                     Err(m) => return set_err(LPW_ERR_GENERAL, m),
                 };
-                encode_array_noise_sigma_map(raw_bytes, dt, &shape, &cfg, map_bytes, tol_param_a)
+                let msh_u32 = match unsafe { raw_slice(map_shape_ptr, map_ndim) } {
+                    Ok(s) => s,
+                    Err(m) => return set_err(LPW_ERR_GENERAL, m),
+                };
+                let map_shape: Vec<usize> = msh_u32.iter().map(|&v| v as usize).collect();
+                encode_array_noise_sigma_map(
+                    raw_bytes,
+                    dt,
+                    &shape,
+                    &cfg,
+                    map_bytes,
+                    &map_shape,
+                    tol_param_a,
+                )
             }
             _ => return set_err(LPW_ERR_GENERAL, "invalid map_kind"),
         };
@@ -1588,6 +1628,8 @@ mod tests {
                 0,
                 0,
                 0,
+                0,
+                ptr::null(),
                 0,
                 ptr::null(),
                 0,

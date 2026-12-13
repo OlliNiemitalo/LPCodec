@@ -846,13 +846,15 @@ pub unsafe extern "C" fn lpcodec_encode(
     })
 }
 
-/// Encode an ND array with a heteroscedastic per-element `max_error` map (`num_elems` IEEE-754 `f64` values).
+/// Encode an ND array with a NumPy-broadcastable heteroscedastic `max_error` map of shape
+/// `map_shape[0..map_ndim]` (`map_shape == NULL && map_ndim == 0` for a 0D scalar `f64`).
 ///
 /// # Safety
 /// `data` must point to `data_len` readable bytes (when `data_len > 0`), `shape` to `ndim` readable
-/// `usize` elements (when `ndim > 0`), `max_error_map` to `num_elems` readable `f64` values (when
-/// `num_elems > 0`), `cfg` must be null or point to a valid `lpcodec_encode_config_t`, `out_encoded`
-/// must be a non-null aligned writable pointer, and `out_stats` must be null or an aligned writable pointer.
+/// `usize` elements (when `ndim > 0`), `map_shape` to `map_ndim` readable `usize` elements (when
+/// `map_ndim > 0`), `max_error_map` to `prod(map_shape)` readable `f64` values (when `prod > 0`),
+/// `cfg` must be null or point to a valid `lpcodec_encode_config_t`, `out_encoded` must be a
+/// non-null aligned writable pointer, and `out_stats` must be null or an aligned writable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
     data: *const core::ffi::c_void,
@@ -862,7 +864,8 @@ pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
     ndim: usize,
     cfg: *const lpcodec_encode_config_t,
     max_error_map: *const f64,
-    num_elems: usize,
+    map_shape: *const usize,
+    map_ndim: usize,
     out_encoded: *mut lpcodec_buffer_t,
     out_stats: *mut lpcodec_encode_stats_t,
 ) -> lpcodec_status_t {
@@ -881,7 +884,7 @@ pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
                 },
             );
         }
-        if ndim > LPCODEC_MAX_NDIM {
+        if ndim > LPCODEC_MAX_NDIM || map_ndim > ndim {
             return lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG;
         }
         let dt = match dtype_from_c(dtype) {
@@ -896,7 +899,18 @@ pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
             Ok(s) => s,
             Err(s) => return s,
         };
-        let map_slice = match unsafe { slice_from_raw(max_error_map, num_elems) } {
+        let map_shape_slice = match unsafe { slice_from_raw(map_shape, map_ndim) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let map_elems = match map_shape_slice
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        {
+            Some(n) if n <= (isize::MAX as usize) / 8 => n,
+            _ => return lpcodec_status_t::LPCODEC_ERR_ELEMENT_LIMIT_EXCEEDED,
+        };
+        let map_slice = match unsafe { slice_from_raw(max_error_map, map_elems) } {
             Ok(s) => s,
             Err(s) => return s,
         };
@@ -916,11 +930,17 @@ pub unsafe extern "C" fn lpcodec_encode_heteroscedastic(
                 Err(s) => return s,
             }
         };
-        let (encoded, stats) =
-            match encode_array_heteroscedastic(raw_bytes, dt, shape_slice, &rust_cfg, &map_le) {
-                Ok(res) => res,
-                Err(e) => return map_err(e),
-            };
+        let (encoded, stats) = match encode_array_heteroscedastic(
+            raw_bytes,
+            dt,
+            shape_slice,
+            &rust_cfg,
+            &map_le,
+            map_shape_slice,
+        ) {
+            Ok(res) => res,
+            Err(e) => return map_err(e),
+        };
         unsafe {
             ptr::write(out_encoded, buffer_from_vec(encoded));
         }
@@ -967,7 +987,8 @@ pub unsafe extern "C" fn lpcodec_encode_noise_sigma_map(
     ndim: usize,
     cfg: *const lpcodec_encode_config_t,
     sigma_map: *const f64,
-    num_elems: usize,
+    map_shape: *const usize,
+    map_ndim: usize,
     step_over_sigma: f64,
     out_encoded: *mut lpcodec_buffer_t,
     out_stats: *mut lpcodec_encode_stats_t,
@@ -986,7 +1007,7 @@ pub unsafe extern "C" fn lpcodec_encode_noise_sigma_map(
                 },
             );
         }
-        if ndim > LPCODEC_MAX_NDIM {
+        if ndim > LPCODEC_MAX_NDIM || map_ndim > ndim {
             return lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG;
         }
         let dt = match dtype_from_c(dtype) {
@@ -1001,7 +1022,18 @@ pub unsafe extern "C" fn lpcodec_encode_noise_sigma_map(
             Ok(s) => s,
             Err(s) => return s,
         };
-        let sig_slice = match unsafe { slice_from_raw(sigma_map, num_elems) } {
+        let map_shape_slice = match unsafe { slice_from_raw(map_shape, map_ndim) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let map_elems = match map_shape_slice
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        {
+            Some(n) if n <= (isize::MAX as usize) / 8 => n,
+            _ => return lpcodec_status_t::LPCODEC_ERR_ELEMENT_LIMIT_EXCEEDED,
+        };
+        let sig_slice = match unsafe { slice_from_raw(sigma_map, map_elems) } {
             Ok(s) => s,
             Err(s) => return s,
         };
@@ -1027,6 +1059,7 @@ pub unsafe extern "C" fn lpcodec_encode_noise_sigma_map(
             shape_slice,
             &rust_cfg,
             &sig_le,
+            map_shape_slice,
             step_over_sigma,
         ) {
             Ok(res) => res,
@@ -1309,6 +1342,32 @@ pub unsafe extern "C" fn lpcodec_box_plan_num_tiles(plan: *const lpcodec_box_pla
     // SAFETY: `plan` is a valid `lpcodec_box_plan_t` pointer created by `lpcodec_box_plan_create`.
     let p = unsafe { &*plan };
     p.plan.tile_ids().len()
+}
+
+/// Query total compressed bytes across all intersecting sub-chunks in `plan`.
+///
+/// # Safety
+/// `plan` must be null or a valid live pointer returned by `lpcodec_box_plan_create`, and
+/// `out_total_bytes` must be null or a writable `u64` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_box_plan_total_bytes(
+    plan: *const lpcodec_box_plan_t,
+    out_total_bytes: *mut u64,
+) -> bool {
+    if plan.is_null() || !plan.is_aligned() {
+        return false;
+    }
+    let p = unsafe { &*plan };
+    let Some(total) = p.plan.total_bytes() else {
+        return false;
+    };
+    if !out_total_bytes.is_null() {
+        // SAFETY: `out_total_bytes` was checked non-null.
+        unsafe {
+            ptr::write_unaligned(out_total_bytes, total);
+        }
+    }
+    true
 }
 
 /// Query byte-range location for intersecting tile slot `index`.

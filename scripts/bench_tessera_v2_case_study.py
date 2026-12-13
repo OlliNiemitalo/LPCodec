@@ -1018,8 +1018,11 @@ def main() -> None:
                 vw = zarr_view(
                     z_arr,
                     out_dtype=odt,
-                    rounding=rnd,
-                    rounding_seed=(777 if rnd == "stochastic" else None),
+                    rounding=(
+                        lpcodec.Rounding.stochastic(777)
+                        if rnd == "stochastic"
+                        else lpcodec.Rounding.coerce(rnd)
+                    ),
                     saturate_overflow=True,
                 )
                 arr_narrow = vw[:]  # (T, 128, H, W) in BF16 or F16 (2 B/elem in RAM!)

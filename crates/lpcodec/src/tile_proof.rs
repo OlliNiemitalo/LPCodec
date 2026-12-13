@@ -10460,4 +10460,748 @@ pub(crate) fn gather_box_rows_from_packed(
     out
 }
 
+/// Right-aligned NumPy broadcast shape of `map_shape` padded on the left with `1`s to length `ndim`.
+pub open spec fn padded_map_shape_spec(map_shape: Seq<usize>, ndim: nat) -> Seq<usize> {
+    let pad: int = (ndim as int) - (map_shape.len() as int);
+    Seq::new(ndim, |d: int| if d < pad { 1usize } else { map_shape[d - pad] })
+}
+
+/// Pure spec: NumPy right-aligned broadcast compatibility of `map_shape` onto `shape`.
+pub open spec fn broadcast_shape_compatible_spec(map_shape: Seq<usize>, shape: Seq<usize>) -> bool {
+    let ps = padded_map_shape_spec(map_shape, shape.len());
+    map_shape.len() <= shape.len()
+        && forall|d: int| 0 <= d < shape.len() ==> (#[trigger] ps[d] == shape[d] || ps[d] == 1usize)
+}
+
+/// Pure spec: broadcasted ND coordinate in `padded_map_shape_spec(map_shape, shape.len())` for global element `g`.
+pub open spec fn broadcast_coord_spec(map_shape: Seq<usize>, shape: Seq<usize>, g: nat) -> Seq<nat> {
+    let ps = padded_map_shape_spec(map_shape, shape.len());
+    Seq::new(shape.len(), |d: int| if ps[d] == 1usize { 0nat } else { coord_at(g, shape, d) })
+}
+
+/// Pure spec: flat C-contiguous element index in `map_shape` corresponding to global element `g` of `shape`.
+pub open spec fn broadcast_flat_idx_spec(map_shape: Seq<usize>, shape: Seq<usize>, g: nat) -> nat {
+    let ps = padded_map_shape_spec(map_shape, shape.len());
+    let pstrides = Seq::new(ps.len(), |d: int| shape_suffix_prod(ps, d + 1));
+    dot_from(broadcast_coord_spec(map_shape, shape, g), pstrides, 0)
+}
+
+proof fn lemma_padded_suffix_prod_tail(map_shape: Seq<usize>, ndim: nat, d: int)
+    requires
+        map_shape.len() <= ndim,
+        (ndim as int) - (map_shape.len() as int) <= d <= ndim as int,
+    ensures
+        shape_suffix_prod(padded_map_shape_spec(map_shape, ndim), d)
+            == shape_suffix_prod(map_shape, d - ((ndim as int) - (map_shape.len() as int))),
+    decreases (ndim as int) - d,
+{
+    let ps = padded_map_shape_spec(map_shape, ndim);
+    let pad: int = (ndim as int) - (map_shape.len() as int);
+    if d == ndim as int {
+    } else {
+        lemma_padded_suffix_prod_tail(map_shape, ndim, d + 1);
+        assert(ps[d] == map_shape[d - pad]);
+    }
+}
+
+proof fn lemma_padded_suffix_prod_ones(map_shape: Seq<usize>, ndim: nat, d: int)
+    requires
+        map_shape.len() <= ndim,
+        0 <= d <= (ndim as int) - (map_shape.len() as int),
+    ensures
+        shape_suffix_prod(padded_map_shape_spec(map_shape, ndim), d)
+            == shape_suffix_prod(map_shape, 0),
+    decreases ((ndim as int) - (map_shape.len() as int)) - d,
+{
+    let ps = padded_map_shape_spec(map_shape, ndim);
+    let pad: int = (ndim as int) - (map_shape.len() as int);
+    if d == pad {
+        lemma_padded_suffix_prod_tail(map_shape, ndim, pad);
+    } else {
+        lemma_padded_suffix_prod_ones(map_shape, ndim, d + 1);
+        assert(ps[d] == 1usize);
+        assert(1nat * shape_suffix_prod(ps, d + 1) == shape_suffix_prod(ps, d + 1));
+    }
+}
+
+pub proof fn lemma_padded_map_shape_prod(map_shape: Seq<usize>, ndim: nat)
+    requires
+        map_shape.len() <= ndim,
+    ensures
+        shape_suffix_prod(padded_map_shape_spec(map_shape, ndim), 0)
+            == shape_suffix_prod(map_shape, 0),
+        shape_prod_spec(padded_map_shape_spec(map_shape, ndim), ndim as int)
+            == shape_prod_spec(map_shape, map_shape.len() as int),
+{
+    let ps = padded_map_shape_spec(map_shape, ndim);
+    lemma_padded_suffix_prod_ones(map_shape, ndim, 0);
+    lemma_shape_prod_eq_suffix_prod(ps);
+    lemma_shape_prod_eq_suffix_prod(map_shape);
+}
+
+pub proof fn lemma_broadcast_flat_idx_lt_prod(map_shape: Seq<usize>, shape: Seq<usize>, g: nat)
+    requires
+        broadcast_shape_compatible_spec(map_shape, shape),
+        shape_prod_spec(shape, shape.len() as int) > 0,
+        g < shape_prod_spec(shape, shape.len() as int),
+    ensures
+        shape_prod_spec(map_shape, map_shape.len() as int) > 0,
+        broadcast_flat_idx_spec(map_shape, shape, g)
+            < shape_prod_spec(map_shape, map_shape.len() as int),
+{
+    let ndim = shape.len();
+    let ps = padded_map_shape_spec(map_shape, ndim);
+    crate::decoder::lemma_shape_prod_nonzero_all_pos_pub(shape, ndim as int);
+    lemma_shape_prod_eq_suffix_prod(shape);
+    lemma_padded_map_shape_prod(map_shape, ndim);
+    assert forall|d: int| 0 <= d < ndim implies #[trigger] ps[d] >= 1 by {
+        assert(shape[d] >= 1);
+    };
+    lemma_suffix_prod_pos(ps, 0);
+    let bc = broadcast_coord_spec(map_shape, shape, g);
+    let pstrides = Seq::new(ps.len(), |d: int| shape_suffix_prod(ps, d + 1));
+    assert forall|k: int| 0 <= k < ps.len() implies (
+        #[trigger] ps[k] >= 1
+        && bc[k] < ps[k] as nat
+        && pstrides[k] == shape_suffix_prod(ps, k + 1)
+    ) by {
+        assert(shape[k] >= 1);
+        if ps[k] == 1usize {
+            assert(bc[k] == 0nat);
+        } else {
+            assert(ps[k] == shape[k]);
+            lemma_suffix_prod_pos(shape, k + 1);
+            let st = shape_suffix_prod(shape, k + 1);
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod((g / st) as int, shape[k] as int);
+            assert((g / st) % (shape[k] as nat) < shape[k] as nat);
+        }
+    };
+    lemma_dot_lt_suffix_prod(bc, ps, pstrides, 0);
+    lemma_shape_prod_eq_suffix_prod(ps);
+    lemma_shape_prod_eq_suffix_prod(map_shape);
+    assert(shape_suffix_prod(ps, 0) == shape_prod_spec(map_shape, map_shape.len() as int));
+}
+
+proof fn lemma_dot_lt_suffix_prod(bc: Seq<nat>, ps: Seq<usize>, pstrides: Seq<nat>, d: int)
+    requires
+        bc.len() == ps.len(),
+        pstrides.len() == ps.len(),
+        0 <= d <= ps.len(),
+        forall|k: int| d <= k < ps.len() ==> (
+            #[trigger] ps[k] >= 1
+            && bc[k] < ps[k] as nat
+            && pstrides[k] == shape_suffix_prod(ps, k + 1)
+        ),
+    ensures
+        dot_from(bc, pstrides, d) < shape_suffix_prod(ps, d),
+    decreases ps.len() - d,
+{
+    if d == ps.len() {
+        assert(dot_from(bc, pstrides, d) == 0nat);
+        assert(shape_suffix_prod(ps, d) == 1nat);
+    } else {
+        lemma_dot_lt_suffix_prod(bc, ps, pstrides, d + 1);
+        let tail = dot_from(bc, pstrides, d + 1);
+        let st = shape_suffix_prod(ps, d + 1);
+        let pd = ps[d] as nat;
+        let cd = bc[d];
+        assert(pstrides[d] == st);
+        assert(cd * st + tail < pd * st) by (nonlinear_arith)
+            requires cd < pd, pd >= 1, tail < st;
+    }
+}
+
+/// Validate `map_shape` broadcast compatibility against `shape` and byte length `map_f64_le`,
+/// returning `(padded_shape, padded_strides, map_elems)`.
+pub(crate) fn validate_broadcast_map_shape_verified(
+    map_shape: &[usize],
+    shape: &[usize],
+    map_f64_le: &[u8],
+) -> (res: Result<(Vec<usize>, Vec<usize>, usize), LpcodecError>)
+    requires
+        shape@.len() <= 15,
+    ensures
+        !broadcast_shape_compatible_spec(map_shape@, shape@) ==> res.is_err(),
+        (broadcast_shape_compatible_spec(map_shape@, shape@)
+            && shape_prod_spec(map_shape@, map_shape@.len() as int) <= (usize::MAX / 8) as nat
+            && map_f64_le@.len() != shape_prod_spec(map_shape@, map_shape@.len() as int) * 8)
+            ==> res.is_err(),
+        (broadcast_shape_compatible_spec(map_shape@, shape@)
+            && shape_prod_spec(map_shape@, map_shape@.len() as int) <= (usize::MAX / 8) as nat
+            && (forall|k: int| 0 <= k < map_shape@.len() ==> #[trigger] map_shape@[k] <= u32::MAX as usize)
+            && map_f64_le@.len() == shape_prod_spec(map_shape@, map_shape@.len() as int) * 8)
+            ==> res.is_ok(),
+        match res {
+            Ok((ps_vec, pstrides_vec, map_elems)) => {
+                broadcast_shape_compatible_spec(map_shape@, shape@)
+                && ps_vec@ == padded_map_shape_spec(map_shape@, shape@.len())
+                && ps_vec@.len() == shape@.len()
+                && pstrides_vec@.len() == shape@.len()
+                && map_elems <= (usize::MAX / 8)
+                && (map_elems as nat) == shape_prod_spec(map_shape@, map_shape@.len() as int)
+                && (map_elems as nat) == shape_suffix_prod(ps_vec@, 0)
+                && map_f64_le@.len() == (map_elems as nat) * 8
+                && (map_elems > 0 ==> forall|d: int| 0 <= d < ps_vec@.len() ==>
+                    #[trigger] pstrides_vec@[d] as nat == shape_suffix_prod(ps_vec@, d + 1))
+            }
+            Err(_) => true,
+        },
+{
+    let ndim = shape.len();
+    if map_shape.len() > ndim {
+        return Err(LpcodecError::InvalidConfig(
+            "broadcast map_shape has more dimensions than input shape",
+        ));
+    }
+    let mut ki: usize = 0;
+    while ki < map_shape.len()
+        invariant
+            0 <= ki <= map_shape@.len(),
+            forall|j: int| 0 <= j < ki ==> #[trigger] map_shape@[j] <= u32::MAX as usize,
+        decreases map_shape@.len() - ki,
+    {
+        if map_shape[ki] > u32::MAX as usize {
+            return Err(LpcodecError::InvalidConfig("broadcast map dimension exceeds u32::MAX"));
+        }
+        ki += 1;
+    }
+    let pad = ndim - map_shape.len();
+    let mut ps_vec: Vec<usize> = Vec::with_capacity(ndim);
+    let mut d: usize = 0;
+    while d < ndim
+        invariant
+            0 <= d <= ndim,
+            ndim == shape@.len(),
+            map_shape@.len() <= ndim,
+            pad == ndim - map_shape@.len(),
+            ps_vec@.len() == d,
+            forall|j: int| 0 <= j < d ==> (
+                ps_vec@[j] == padded_map_shape_spec(map_shape@, ndim as nat)[j]
+                && (ps_vec@[j] == shape@[j] || ps_vec@[j] == 1usize)
+            ),
+        decreases ndim - d,
+    {
+        let md: usize = if d < pad { 1usize } else { map_shape[d - pad] };
+        if md != shape[d] && md != 1usize {
+            proof {
+                assert(padded_map_shape_spec(map_shape@, ndim as nat)[d as int] == md);
+            }
+            return Err(LpcodecError::InvalidConfig(
+                "map_shape is not broadcast-compatible with input shape",
+            ));
+        }
+        ps_vec.push(md);
+        d += 1;
+    }
+    proof {
+        assert(ps_vec@ =~= padded_map_shape_spec(map_shape@, ndim as nat));
+        assert(broadcast_shape_compatible_spec(map_shape@, shape@));
+        lemma_padded_map_shape_prod(map_shape@, ndim as nat);
+    }
+    let map_elems = crate::dtype::checked_num_elements(map_shape)?;
+    if map_elems > (usize::MAX / 8) {
+        return Err(LpcodecError::InvalidConfig("broadcast map exceeds byte capacity"));
+    }
+    let expected_bytes = map_elems * 8;
+    if map_f64_le.len() != expected_bytes {
+        return Err(LpcodecError::ShapeMismatch {
+            expected: expected_bytes,
+            actual: map_f64_le.len(),
+        });
+    }
+    let pstrides_vec: Vec<usize> = if map_elems > 0 {
+        proof {
+            crate::decoder::lemma_shape_prod_nonzero_all_pos_pub(ps_vec@, ndim as int);
+            crate::order::lemma_shape_prod_eq_suffix_prod(ps_vec@);
+        }
+        crate::order::compute_strides_checked(ps_vec.as_slice()).unwrap()
+    } else {
+        let mut zs: Vec<usize> = Vec::with_capacity(ndim);
+        let mut zi: usize = 0;
+        while zi < ndim
+            invariant
+                0 <= zi <= ndim,
+                zs@.len() == zi,
+            decreases ndim - zi,
+        {
+            zs.push(0);
+            zi += 1;
+        }
+        zs
+    };
+    proof {
+        crate::order::lemma_shape_prod_eq_suffix_prod(ps_vec@);
+    }
+    Ok((ps_vec, pstrides_vec, map_elems))
+}
+
+/// Extract one sub-chunk's broadcasted `f64` raw values (`n = prod(sc_shape)` elements) directly
+/// from an unexpanded `map_f64_le` (`map_elems * 8` bytes) with zero global expansion.
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(60))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_subchunk_broadcast_f64_verified(
+    map_f64_le: &[u8],
+    map_shape: &[usize],
+    ps_slice: &[usize],
+    pstrides_slice: &[usize],
+    full_shape: &[usize],
+    full_strides: &[usize],
+    origin: &[usize],
+    sc_shape: &[usize],
+    total_elems: usize,
+    map_elems: usize,
+) -> (res: Result<Vec<u64>, LpcodecError>)
+    requires
+        full_shape@.len() <= 15,
+        full_strides@.len() == full_shape@.len(),
+        origin@.len() == full_shape@.len(),
+        sc_shape@.len() == full_shape@.len(),
+        ps_slice@.len() == full_shape@.len(),
+        pstrides_slice@.len() == full_shape@.len(),
+        broadcast_shape_compatible_spec(map_shape@, full_shape@),
+        ps_slice@ == padded_map_shape_spec(map_shape@, full_shape@.len()),
+        map_elems > 0,
+        map_elems <= (usize::MAX / 8),
+        (map_elems as nat) == shape_suffix_prod(ps_slice@, 0),
+        map_f64_le@.len() == (map_elems as nat) * 8,
+        forall|d: int| 0 <= d < ps_slice@.len() ==>
+            #[trigger] pstrides_slice@[d] as nat == shape_suffix_prod(ps_slice@, d + 1),
+    ensures
+        tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems) ==> res.is_ok(),
+        match res {
+            Ok(out) => {
+                out@.len() as nat == shape_prod_spec(sc_shape@, sc_shape@.len() as int)
+                && (tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems) ==>
+                    forall|k: int| #![trigger out@[k]] 0 <= k < out@.len() ==>
+                        out@[k] == le_bytes_to_u64_spec(
+                            map_f64_le@,
+                            Dtype::F64,
+                            (broadcast_flat_idx_spec(
+                                map_shape@,
+                                full_shape@,
+                                tile_global_idx(full_shape@, origin@, sc_shape@, k as nat),
+                            ) as int) * 8,
+                        ))
+            }
+            Err(_) => true,
+        },
+{
+    let ndim = full_shape.len();
+    let ghost tv = tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems);
+    let ghost fstrides_nat = Seq::new(ndim as nat, |d: int| full_strides@[d] as nat);
+    let ghost origin_nat = Seq::new(ndim as nat, |d: int| origin@[d] as nat);
+    let ghost pstrides_nat = Seq::new(ndim as nat, |d: int| pstrides_slice@[d] as nat);
+    proof {
+        reveal(tile_valid_spec);
+        lemma_shape_prod_eq_suffix_prod(sc_shape@);
+        lemma_shape_prod_eq_suffix_prod(ps_slice@);
+        crate::decoder::lemma_shape_prod_nonzero_all_pos_pub(ps_slice@, ndim as int);
+        if tv {
+            assert forall|d: int| 0 <= d < ndim implies #[trigger] sc_shape@[d] <= full_shape@[d] by {
+                assert(sc_shape@[d] >= 1);
+            };
+            lemma_suffix_prod_mono_pointwise(sc_shape@, full_shape@, 0);
+        }
+    }
+    let n = crate::decoder::shape_product_checked(sc_shape)?;
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    if n == 0 {
+        proof {
+            if tv {
+                lemma_suffix_prod_pos(sc_shape@, 0);
+                assert(false);
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut coord: Vec<usize> = Vec::with_capacity(ndim);
+    let mut ci: usize = 0;
+    while ci < ndim
+        invariant
+            0 <= ci <= ndim,
+            coord@.len() == ci,
+            forall|i: int| 0 <= i < ci ==> coord@[i] == 0usize,
+        decreases ndim - ci,
+    {
+        coord.push(0);
+        ci += 1;
+    }
+
+    let mut cur_full_off = compute_origin_offset(full_shape, full_strides, origin, sc_shape, total_elems)?;
+    let ghost base_full_off: nat = cur_full_off as nat;
+    proof {
+        lemma_dot_from_zeros(ndim as nat, fstrides_nat, 0);
+        assert(Seq::new(ndim as nat, |i: int| coord@[i] as nat) =~= Seq::new(ndim as nat, |_i: int| 0nat));
+        if tv {
+            assert forall|i: int| 0 <= i < ndim implies coord_at(0nat, sc_shape@, i) == 0nat by {
+                assert(sc_shape@[i] >= 1);
+                lemma_suffix_prod_pos(sc_shape@, i + 1);
+                assert(0nat / shape_suffix_prod(sc_shape@, i + 1) == 0nat);
+            };
+        }
+    }
+
+    // Fast path for sub-chunk-constant broadcast maps (e.g. `(1, 128, 1, 1)` on `[1, 1, 64, 64]` sub-chunks):
+    // every axis `d` has either `ps_slice[d] == 1` or `sc_shape[d] == 1`, so all `n` elements share one `u64`!
+    let mut all_const = true;
+    let mut di: usize = 0;
+    while di < ndim
+        invariant
+            0 <= di <= ndim,
+            ndim == full_shape@.len(),
+            ps_slice@.len() == ndim,
+            sc_shape@.len() == ndim,
+            all_const ==> forall|j: int| 0 <= j < di ==> (ps_slice@[j] == 1usize || sc_shape@[j] == 1usize),
+        decreases ndim - di,
+    {
+        if ps_slice[di] != 1usize && sc_shape[di] != 1usize {
+            all_const = false;
+        }
+        di += 1;
+    }
+
+    if all_const {
+        let mut map_off0: usize = 0;
+        let mut d0: usize = ndim;
+        let ghost mc0_seq = Seq::new(ndim as nat, |i: int| if ps_slice@[i] == 1usize { 0nat } else { origin@[i] as nat });
+        while d0 > 0
+            invariant
+                0 <= d0 <= ndim,
+                ndim == full_shape@.len(),
+                ps_slice@.len() == ndim,
+                pstrides_slice@.len() == ndim,
+                origin@.len() == ndim,
+                sc_shape@.len() == ndim,
+                full_strides@.len() == ndim,
+                tv == tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems),
+                mc0_seq == Seq::new(ndim as nat, |i: int| if ps_slice@[i] == 1usize { 0nat } else { origin@[i] as nat }),
+                pstrides_nat =~= Seq::new(ndim as nat, |i: int| pstrides_slice@[i] as nat),
+                forall|i: int| 0 <= i < ndim ==> #[trigger] ps_slice@[i] >= 1
+                    && pstrides_slice@[i] as nat == shape_suffix_prod(ps_slice@, i + 1),
+                shape_suffix_prod(ps_slice@, 0) == map_elems as nat,
+                map_elems <= (usize::MAX / 8),
+                map_off0 as nat == dot_from(mc0_seq, pstrides_nat, d0 as int),
+                tv ==> (map_off0 as nat) < shape_suffix_prod(ps_slice@, d0 as int),
+                tv ==> forall|i: int| 0 <= i < ndim ==> (origin@[i] as nat) < (full_shape@[i] as nat)
+                    && (ps_slice@[i] == full_shape@[i] || ps_slice@[i] == 1usize),
+            decreases d0,
+        {
+            d0 -= 1;
+            let mc_u: usize = if ps_slice[d0] == 1usize { 0usize } else { origin[d0] };
+            let st_u: usize = pstrides_slice[d0];
+            if mc_u >= ps_slice[d0] {
+                proof {
+                    if tv {
+                        let _ = ps_slice@[d0 as int];
+                        assert(ps_slice@[d0 as int] != 1usize);
+                        assert(ps_slice@[d0 as int] == full_shape@[d0 as int]);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidConfig("broadcast origin out of bounds"));
+            }
+            proof {
+                lemma_suffix_prod_mono(ps_slice@, d0 as int);
+                let pd = ps_slice@[d0 as int] as nat;
+                let st = shape_suffix_prod(ps_slice@, (d0 as int) + 1);
+                assert(st_u as nat == st);
+                if tv {
+                    let rem = map_off0 as nat;
+                    assert((mc_u as nat) * st + rem < pd * st) by (nonlinear_arith)
+                        requires (mc_u as nat) < pd, pd >= 1, rem < st;
+                    assert(pd * st == shape_suffix_prod(ps_slice@, d0 as int));
+                    assert((mc_u as nat) * st + rem < map_elems as nat);
+                    assert(usize::MAX >= 0xffff_ffffusize);
+                    assert((mc_u as nat) * st <= usize::MAX as nat);
+                    assert((mc_u as nat) * st + rem <= usize::MAX as nat);
+                }
+            }
+            let prod_u = match mc_u.checked_mul(st_u) {
+                Some(v) => v,
+                None => {
+                    proof { if tv { assert(false); } }
+                    return Err(LpcodecError::InvalidConfig("broadcast mul overflow"));
+                }
+            };
+            map_off0 = match prod_u.checked_add(map_off0) {
+                Some(v) => v,
+                None => {
+                    proof { if tv { assert(false); } }
+                    return Err(LpcodecError::InvalidConfig("broadcast add overflow"));
+                }
+            };
+            proof {
+                assert(mc0_seq[d0 as int] == mc_u as nat);
+            }
+        }
+        if map_off0 >= map_elems {
+            proof { if tv { assert(false); } }
+            return Err(LpcodecError::InvalidConfig("broadcast offset out of bounds"));
+        }
+        proof {
+            assert((map_off0 as nat) * 8 + 8 <= (map_elems as nat) * 8) by (nonlinear_arith)
+                requires map_off0 < map_elems;
+        }
+        let val0 = read_raw_element(map_f64_le, Dtype::F64, map_off0);
+        let mut qi: usize = 0;
+        while qi < n
+            invariant
+                0 <= qi <= n,
+                out@.len() == qi,
+                forall|j: int| #![trigger out@[j]] 0 <= j < qi ==> out@[j] == val0,
+            decreases n - qi,
+        {
+            out.push(val0);
+            qi += 1;
+        }
+        proof {
+            if tv {
+                assert forall|k: int| #![trigger out@[k]] 0 <= k < n implies
+                    out@[k] == le_bytes_to_u64_spec(
+                        map_f64_le@,
+                        Dtype::F64,
+                        (broadcast_flat_idx_spec(
+                            map_shape@,
+                            full_shape@,
+                            tile_global_idx(full_shape@, origin@, sc_shape@, k as nat),
+                        ) as int) * 8,
+                    )
+                by {
+                    lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, k as nat);
+                    let gi = tile_global_idx(full_shape@, origin@, sc_shape@, k as nat);
+                    let bc = broadcast_coord_spec(map_shape@, full_shape@, gi);
+                    assert forall|i: int| 0 <= i < ndim implies bc[i] == mc0_seq[i] by {
+                        if ps_slice@[i] == 1usize {
+                            assert(bc[i] == 0nat && mc0_seq[i] == 0nat);
+                        } else {
+                            assert(sc_shape@[i] == 1usize);
+                            lemma_suffix_prod_pos(sc_shape@, i + 1);
+                            assert(coord_at(k as nat, sc_shape@, i) < 1nat);
+                            assert(coord_at(k as nat, sc_shape@, i) == 0nat);
+                            assert(coord_at(gi, full_shape@, i) == origin@[i] as nat);
+                        }
+                    };
+                    assert(bc =~= mc0_seq);
+                    assert(pstrides_nat =~= Seq::new(ps_slice@.len(), |i: int| shape_suffix_prod(ps_slice@, i + 1)));
+                    assert(broadcast_flat_idx_spec(map_shape@, full_shape@, gi) == map_off0 as nat);
+                };
+            }
+        }
+        return Ok(out);
+    }
+
+    // General mixed-radix broadcast gather across `0..n`
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            0 <= k <= n,
+            n as nat == shape_prod_spec(sc_shape@, sc_shape@.len() as int),
+            n as nat == shape_suffix_prod(sc_shape@, 0),
+            ndim == full_shape@.len(),
+            ndim <= 15,
+            origin@.len() == ndim,
+            coord@.len() == ndim,
+            full_strides@.len() == ndim,
+            sc_shape@.len() == ndim,
+            ps_slice@.len() == ndim,
+            pstrides_slice@.len() == ndim,
+            ps_slice@ == padded_map_shape_spec(map_shape@, ndim as nat),
+            broadcast_shape_compatible_spec(map_shape@, full_shape@),
+            fstrides_nat =~= Seq::new(ndim as nat, |i: int| full_strides@[i] as nat),
+            origin_nat =~= Seq::new(ndim as nat, |i: int| origin@[i] as nat),
+            pstrides_nat =~= Seq::new(ndim as nat, |i: int| pstrides_slice@[i] as nat),
+            forall|i: int| 0 <= i < ndim ==> #[trigger] ps_slice@[i] >= 1
+                && pstrides_slice@[i] as nat == shape_suffix_prod(ps_slice@, i + 1),
+            shape_suffix_prod(ps_slice@, 0) == map_elems as nat,
+            map_elems <= (usize::MAX / 8),
+            map_f64_le@.len() == (map_elems as nat) * 8,
+            base_full_off == dot_from(origin_nat, fstrides_nat, 0),
+            cur_full_off as nat == base_full_off + dot_from(Seq::new(ndim as nat, |i: int| coord@[i] as nat), fstrides_nat, 0),
+            out@.len() == k,
+            tv == tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems),
+            tv ==> (
+                total_elems as nat == shape_suffix_prod(full_shape@, 0)
+                && (forall|d: int| 0 <= d < ndim ==> #[trigger] full_strides@[d] as nat == shape_suffix_prod(full_shape@, d + 1))
+                && (forall|d: int| 0 <= d < ndim ==> #[trigger] sc_shape@[d] >= 1 && (origin@[d] as nat) + (sc_shape@[d] as nat) <= (full_shape@[d] as nat))
+                && (k < n ==> forall|i: int| 0 <= i < ndim ==> coord@[i] < sc_shape@[i] && coord@[i] as nat == coord_at(k as nat, sc_shape@, i))
+                && (forall|j: int| #![trigger out@[j]] 0 <= j < k ==>
+                    out@[j] == le_bytes_to_u64_spec(
+                        map_f64_le@,
+                        Dtype::F64,
+                        (broadcast_flat_idx_spec(
+                            map_shape@,
+                            full_shape@,
+                            tile_global_idx(full_shape@, origin@, sc_shape@, j as nat),
+                        ) as int) * 8,
+                    ))
+            ),
+        decreases n - k,
+    {
+        let mut map_off: usize = 0;
+        let mut d: usize = ndim;
+        let ghost mc_seq = Seq::new(ndim as nat, |i: int| {
+            if ps_slice@[i] == 1usize { 0nat } else { (origin@[i] as nat) + (coord@[i] as nat) }
+        });
+        while d > 0
+            invariant
+                0 <= d <= ndim,
+                ndim == full_shape@.len(),
+                ps_slice@.len() == ndim,
+                pstrides_slice@.len() == ndim,
+                origin@.len() == ndim,
+                coord@.len() == ndim,
+                sc_shape@.len() == ndim,
+                full_strides@.len() == ndim,
+                tv == tile_valid_spec(full_shape@, full_strides@, origin@, sc_shape@, total_elems),
+                ps_slice@ == padded_map_shape_spec(map_shape@, ndim as nat),
+                broadcast_shape_compatible_spec(map_shape@, full_shape@),
+                mc_seq == Seq::new(ndim as nat, |i: int| {
+                    if ps_slice@[i] == 1usize { 0nat } else { (origin@[i] as nat) + (coord@[i] as nat) }
+                }),
+                pstrides_nat =~= Seq::new(ndim as nat, |i: int| pstrides_slice@[i] as nat),
+                forall|i: int| 0 <= i < ndim ==> #[trigger] ps_slice@[i] >= 1
+                    && pstrides_slice@[i] as nat == shape_suffix_prod(ps_slice@, i + 1),
+                shape_suffix_prod(ps_slice@, 0) == map_elems as nat,
+                map_elems <= (usize::MAX / 8),
+                map_off as nat == dot_from(mc_seq, pstrides_nat, d as int),
+                tv ==> (map_off as nat) < shape_suffix_prod(ps_slice@, d as int),
+                tv ==> forall|i: int| 0 <= i < ndim ==> (
+                    coord@[i] < sc_shape@[i]
+                    && (origin@[i] as nat) + (sc_shape@[i] as nat) <= (full_shape@[i] as nat)
+                ),
+            decreases d,
+        {
+            d -= 1;
+            let mc_u: usize = if ps_slice[d] == 1usize {
+                0usize
+            } else {
+                match origin[d].checked_add(coord[d]) {
+                    Some(v) => v,
+                    None => {
+                        proof {
+                            if tv {
+                                let o_n = origin@[d as int] as nat;
+                                let c_n = coord@[d as int] as nat;
+                                let s_n = sc_shape@[d as int] as nat;
+                                let f_n = full_shape@[d as int] as nat;
+                                assert(o_n + c_n < o_n + s_n);
+                                assert(o_n + s_n <= f_n);
+                                assert(f_n <= usize::MAX as nat);
+                                assert(false);
+                            }
+                        }
+                        return Err(LpcodecError::InvalidConfig("broadcast coord add overflow"));
+                    }
+                }
+            };
+            if mc_u >= ps_slice[d] {
+                proof {
+                    if tv {
+                        let _ = ps_slice@[d as int];
+                        assert(ps_slice@[d as int] != 1usize);
+                        assert(ps_slice@[d as int] == full_shape@[d as int]);
+                        assert(false);
+                    }
+                }
+                return Err(LpcodecError::InvalidConfig("broadcast coord out of bounds"));
+            }
+            let st_u = pstrides_slice[d];
+            proof {
+                lemma_suffix_prod_mono(ps_slice@, d as int);
+                let pd = ps_slice@[d as int] as nat;
+                let st = shape_suffix_prod(ps_slice@, (d as int) + 1);
+                assert(st_u as nat == st);
+                if tv {
+                    let rem = map_off as nat;
+                    assert((mc_u as nat) * st + rem < pd * st) by (nonlinear_arith)
+                        requires (mc_u as nat) < pd, pd >= 1, rem < st;
+                    assert(pd * st == shape_suffix_prod(ps_slice@, d as int));
+                    assert((mc_u as nat) * st + rem < map_elems as nat);
+                    assert(usize::MAX >= 0xffff_ffffusize);
+                    assert((mc_u as nat) * st <= usize::MAX as nat);
+                    assert((mc_u as nat) * st + rem <= usize::MAX as nat);
+                }
+            }
+            let prod_u = match mc_u.checked_mul(st_u) {
+                Some(v) => v,
+                None => {
+                    proof { if tv { assert(false); } }
+                    return Err(LpcodecError::InvalidConfig("broadcast stride mul overflow"));
+                }
+            };
+            map_off = match prod_u.checked_add(map_off) {
+                Some(v) => v,
+                None => {
+                    proof { if tv { assert(false); } }
+                    return Err(LpcodecError::InvalidConfig("broadcast stride add overflow"));
+                }
+            };
+            proof {
+                assert(mc_seq[d as int] == mc_u as nat);
+            }
+        }
+        if map_off >= map_elems {
+            proof { if tv { assert(false); } }
+            return Err(LpcodecError::InvalidConfig("broadcast flat idx out of bounds"));
+        }
+        proof {
+            assert((map_off as nat) * 8 + 8 <= (map_elems as nat) * 8) by (nonlinear_arith)
+                requires map_off < map_elems;
+            if tv {
+                lemma_tile_global_idx_props(full_shape@, origin@, sc_shape@, k as nat);
+                let gi = tile_global_idx(full_shape@, origin@, sc_shape@, k as nat);
+                let bc = broadcast_coord_spec(map_shape@, full_shape@, gi);
+                assert forall|i: int| 0 <= i < ndim implies bc[i] == mc_seq[i] by {
+                    if ps_slice@[i] == 1usize {
+                    } else {
+                        assert(coord@[i] as nat == coord_at(k as nat, sc_shape@, i));
+                        assert(coord_at(gi, full_shape@, i) == (origin@[i] as nat) + (coord@[i] as nat));
+                    }
+                };
+                assert(bc =~= mc_seq);
+                assert(pstrides_nat =~= Seq::new(ps_slice@.len(), |i: int| shape_suffix_prod(ps_slice@, i + 1)));
+                assert(broadcast_flat_idx_spec(map_shape@, full_shape@, gi) == map_off as nat);
+            }
+        }
+        let val = read_raw_element(map_f64_le, Dtype::F64, map_off);
+        out.push(val);
+        if k + 1 < n {
+            step_tile_odometer(
+                &mut coord,
+                &mut cur_full_off,
+                full_shape,
+                full_strides,
+                origin,
+                sc_shape,
+                total_elems,
+                Ghost(k as nat),
+                Ghost(n as nat),
+                Ghost(base_full_off),
+            )?;
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+proof fn lemma_suffix_prod_mono(s: Seq<usize>, d: int)
+    requires
+        0 <= d < s.len(),
+        forall|k: int| 0 <= k < s.len() ==> #[trigger] s[k] >= 1,
+    ensures
+        shape_suffix_prod(s, d) <= shape_suffix_prod(s, 0),
+    decreases d,
+{
+    if d == 0 {
+    } else {
+        lemma_suffix_prod_mono(s, d - 1);
+        let prev = shape_suffix_prod(s, d);
+        let sd = s[d - 1] as nat;
+        assert(prev <= sd * prev) by (nonlinear_arith)
+            requires sd >= 1;
+    }
+}
+
 } // verus!

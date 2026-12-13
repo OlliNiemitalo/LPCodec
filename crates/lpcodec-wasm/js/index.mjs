@@ -276,24 +276,34 @@ function normalizeDecodeOptions(options = {}) {
     }
     outDtypeId = mapped;
   }
-  const roundingName = options.rounding ?? "nearest_even";
+  const rawRounding = options.rounding ?? "nearest_even";
+  let roundingName;
+  let rawSeed = null;
+  if (typeof rawRounding === "string") {
+    roundingName = rawRounding;
+  } else if (typeof rawRounding === "object" && rawRounding !== null) {
+    roundingName = rawRounding.mode ?? "nearest_even";
+    rawSeed = rawRounding.seed ?? null;
+  } else {
+    throw new Error(`Invalid rounding specification: ${JSON.stringify(rawRounding)}`);
+  }
+
   let roundingId;
   if (roundingName === "nearest_even") roundingId = 0;
   else if (roundingName === "truncate") roundingId = 1;
   else if (roundingName === "stochastic") roundingId = 2;
   else throw new Error(`Invalid rounding mode: ${roundingName}`);
 
-  const rawSeed = options.roundingSeed ?? options.rounding_seed ?? null;
   let seedKey = null;
   if (rawSeed !== null && rawSeed !== undefined) {
     if (roundingId !== 2) {
-      throw new Error("roundingSeed is only valid when rounding === 'stochastic'");
+      throw new Error("rounding seed is only valid when rounding mode === 'stochastic'");
     }
     seedKey = Array.isArray(rawSeed) || rawSeed instanceof Uint32Array
       ? Uint32Array.from(rawSeed)
       : u128BigIntToKey4(rawSeed);
     if (seedKey.length !== 4) {
-      throw new Error("roundingSeed key array must have 4 uint32 words");
+      throw new Error("rounding seed key array must have 4 uint32 words");
     }
   } else if (roundingId === 2) {
     seedKey = randomKey4();
@@ -550,6 +560,8 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
     const storedDtypeId = w.lpw_box_plan_dtype(handle) >>> 0;
     const storedDtype = ID_TO_DTYPE[storedDtypeId];
     const numTiles = w.lpw_box_plan_num_tiles(handle) >>> 0;
+    const planTotalRaw = w.lpw_box_plan_total_bytes_f64(handle);
+    const totalBytes = planTotalRaw >= 0 ? planTotalRaw : null;
 
     if (numTiles === 0) {
       const check = castScalarSync(storedDtype, null, null, options);
@@ -561,6 +573,7 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
         bytes: empty,
         data: leBytesToTypedArray(empty, check.dtype),
         tilesFetched: 0,
+        totalBytes: 0,
       };
     }
 
@@ -630,6 +643,7 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
       bytes,
       data: leBytesToTypedArray(bytes, outDtype),
       tilesFetched: numTiles,
+      totalBytes,
     };
   } finally {
     if (handle !== 0) w.lpw_box_plan_free(handle);
@@ -916,30 +930,46 @@ function u128BigIntToKey4(seed) {
 
 function normalizeTolerance(tol, preserveSignedZero, isFloat) {
   if (!tol || tol.mode === "lossless") {
-    return { mode: !preserveSignedZero && isFloat ? 1 : 0, a: 0, b: 0, kb: 0 };
+    return { mode: !preserveSignedZero && isFloat ? 1 : 0, a: 0, b: 0, kb: 0, perAxis: null };
   }
   switch (tol.mode) {
     case "lossless_unsigned_zero":
-      return { mode: 1, a: 0, b: 0, kb: 0 };
+      return { mode: 1, a: 0, b: 0, kb: 0, perAxis: null };
     case "absolute":
-      return { mode: 2, a: Number(tol.max_error ?? tol.maxError), b: 0, kb: 0 };
+      return { mode: 2, a: Number(tol.max_error ?? tol.maxError), b: 0, kb: 0, perAxis: null };
+    case "per_axis_absolute": {
+      const axis = Number(tol.axis);
+      const errs = tol.max_errors ?? tol.maxErrors;
+      if (!Number.isInteger(axis) || axis < 0 || !errs || errs.length === 0) {
+        throw new Error("per_axis_absolute requires non-negative integer axis and non-empty max_errors");
+      }
+      return {
+        mode: !preserveSignedZero && isFloat ? 1 : 0,
+        a: 0,
+        b: 0,
+        kb: 0,
+        perAxis: { axis, maxErrors: Float64Array.from(errs) },
+      };
+    }
     case "relative_keepbits":
       return {
         mode: !preserveSignedZero && isFloat ? 4 : 3,
         a: 0,
         b: 0,
         kb: Number(tol.keepbits) >>> 0,
+        perAxis: null,
       };
     case "relative_max_error":
-      return { mode: 5, a: Number(tol.max_rel_error ?? tol.maxRelError), b: 0, kb: 0 };
+      return { mode: 5, a: Number(tol.max_rel_error ?? tol.maxRelError), b: 0, kb: 0, perAxis: null };
     case "relative_db":
-      return { mode: 6, a: Number(tol.max_error_db ?? tol.maxErrorDb), b: 0, kb: 0 };
+      return { mode: 6, a: Number(tol.max_error_db ?? tol.maxErrorDb), b: 0, kb: 0, perAxis: null };
     case "cf_physical_error":
       return {
         mode: 7,
         a: Number(tol.phys_max_error ?? tol.physMaxError),
         b: Number(tol.scale_factor ?? tol.scaleFactor),
         kb: 0,
+        perAxis: null,
       };
     case "noise_sigma":
       return {
@@ -947,6 +977,7 @@ function normalizeTolerance(tol, preserveSignedZero, isFloat) {
         a: Number(tol.noise_sigma ?? tol.noiseSigma),
         b: Number(tol.step_over_sigma ?? tol.stepOverSigma ?? tol.factor),
         kb: 0,
+        perAxis: null,
       };
     case "scale_offset_error":
       return {
@@ -954,6 +985,7 @@ function normalizeTolerance(tol, preserveSignedZero, isFloat) {
         a: Number(tol.phys_max_error ?? tol.physMaxError),
         b: Number(tol.scale),
         kb: 0,
+        perAxis: null,
       };
     default:
       throw new Error(`Unsupported LPCodec tolerance mode: ${tol.mode}`);
@@ -1027,13 +1059,48 @@ function scalarToNodata(dtype, nodata) {
   }
 }
 
-function toF64LeBytes(arrLike, expectedLen, label) {
-  const f64 = arrLike instanceof Float64Array ? arrLike : Float64Array.from(arrLike);
-  if (f64.length !== expectedLen) {
-    throw new Error(`${label} length (${f64.length}) != expected element count (${expectedLen})`);
+function normalizeBroadcastMap(mapInput, explicitShape, targetShape, numElems, label) {
+  let rawArr = mapInput;
+  let mShape = explicitShape ?? null;
+  if (
+    typeof mapInput === "object" &&
+    mapInput !== null &&
+    !ArrayBuffer.isView(mapInput) &&
+    !Array.isArray(mapInput) &&
+    "data" in mapInput
+  ) {
+    rawArr = mapInput.data;
+    mShape = mapInput.shape ?? mShape;
+  }
+  const f64 = rawArr instanceof Float64Array ? rawArr : Float64Array.from(rawArr);
+  if (mShape === null || mShape === undefined) {
+    mShape = f64.length === numElems ? Array.from(targetShape) : [f64.length];
+  } else {
+    mShape = Array.from(mShape, (d) => Number(d));
+  }
+  const expectedMapElems = mShape.reduce((a, b) => a * b, 1);
+  if (f64.length !== expectedMapElems) {
+    throw new Error(
+      `${label} length (${f64.length}) != mapShape [${mShape}] element count (${expectedMapElems})`
+    );
+  }
+  if (mShape.length > targetShape.length) {
+    throw new Error(`${label} shape [${mShape}] has more axes than shape [${targetShape}]`);
+  }
+  const pad = targetShape.length - mShape.length;
+  for (let d = 0; d < targetShape.length; d++) {
+    const ms = d < pad ? 1 : mShape[d - pad];
+    if (ms !== targetShape[d] && ms !== 1) {
+      throw new Error(
+        `${label} shape [${mShape}] is not broadcast-compatible with shape [${targetShape}]`
+      );
+    }
   }
   const raw = new Uint8Array(f64.buffer, f64.byteOffset, f64.byteLength);
-  return HOST_IS_LE ? raw : byteswapCopy(raw, 8);
+  return {
+    bytes: HOST_IS_LE ? raw : byteswapCopy(raw, 8),
+    shape: mShape,
+  };
 }
 
 /**
@@ -1067,6 +1134,7 @@ export function encodeSync(data, dtype, shape, options = {}) {
 
   let mapKind = 0;
   let mapBytes = new Uint8Array(0);
+  let mapShape = [];
   let paramA = tol.a;
   if (options.maxErrorMap !== undefined && options.noiseSigmaMap !== undefined) {
     throw new Error("Specify at most one of maxErrorMap or noiseSigmaMap");
@@ -1074,12 +1142,43 @@ export function encodeSync(data, dtype, shape, options = {}) {
   if (options.maxErrorMap !== undefined) {
     if (options.tolerance) throw new Error("Cannot combine tolerance with maxErrorMap");
     mapKind = 1;
-    mapBytes = toF64LeBytes(options.maxErrorMap, numElems, "maxErrorMap");
+    const norm = normalizeBroadcastMap(
+      options.maxErrorMap,
+      options.maxErrorMapShape,
+      shape,
+      numElems,
+      "maxErrorMap"
+    );
+    mapBytes = norm.bytes;
+    mapShape = norm.shape;
   } else if (options.noiseSigmaMap !== undefined) {
     if (options.tolerance) throw new Error("Cannot combine tolerance with noiseSigmaMap");
     mapKind = 2;
     paramA = Number(options.stepOverSigma ?? 1.0);
-    mapBytes = toF64LeBytes(options.noiseSigmaMap, numElems, "noiseSigmaMap");
+    const norm = normalizeBroadcastMap(
+      options.noiseSigmaMap,
+      options.noiseSigmaMapShape,
+      shape,
+      numElems,
+      "noiseSigmaMap"
+    );
+    mapBytes = norm.bytes;
+    mapShape = norm.shape;
+  } else if (tol.perAxis !== null) {
+    const { axis, maxErrors } = tol.perAxis;
+    if (axis >= shape.length) {
+      throw new Error(`per_axis_absolute axis ${axis} out of bounds for shape [${shape}]`);
+    }
+    if (shape[axis] !== maxErrors.length) {
+      throw new Error(
+        `per_axis_absolute max_errors length ${maxErrors.length} != extent ${shape[axis]} on axis ${axis}`
+      );
+    }
+    mapKind = 1;
+    const raw = new Uint8Array(maxErrors.buffer, maxErrors.byteOffset, maxErrors.byteLength);
+    mapBytes = HOST_IS_LE ? raw : byteswapCopy(raw, 8);
+    mapShape = new Array(shape.length - axis).fill(1);
+    mapShape[0] = maxErrors.length;
   }
 
   const hasExact = options.exactSpecialBits !== undefined && options.exactSpecialBits !== null ? 1 : 0;
@@ -1091,36 +1190,40 @@ export function encodeSync(data, dtype, shape, options = {}) {
         withWasmU32(w, dimOrder ?? [], (ordPtr, ordNdim) =>
           withWasmU32(w, dither.key, (dkPtr) =>
             withWasmBytes(w, mapBytes, (mPtr, mLen) =>
-              w.lpw_encode(
-                dataPtr,
-                dataLen,
-                dtypeId,
-                shPtr,
-                ndim,
-                effortId,
-                tol.mode,
-                paramA,
-                tol.b,
-                tol.kb,
-                nd.kind,
-                Number(nd.bits & 0xffff_ffffn),
-                Number((nd.bits >> 32n) & 0xffff_ffffn),
-                subchunkTargetElems,
-                scNdim > 0 ? scPtr : 0,
-                scNdim,
-                ordNdim > 0 ? ordPtr : 0,
-                ordNdim,
-                dither.mode,
-                dkPtr,
-                preserveSignedZero ? 1 : 0,
-                preserveZeroInLossy ? 1 : 0,
-                hasExact,
-                Number(exactBits & 0xffff_ffffn),
-                Number((exactBits >> 32n) & 0xffff_ffffn),
-                mapKind,
-                mPtr,
-                mLen
-              ) >>> 0
+              withWasmU32(w, mapShape, (msPtr, msNdim) =>
+                w.lpw_encode(
+                  dataPtr,
+                  dataLen,
+                  dtypeId,
+                  shPtr,
+                  ndim,
+                  effortId,
+                  tol.mode,
+                  paramA,
+                  tol.b,
+                  tol.kb,
+                  nd.kind,
+                  Number(nd.bits & 0xffff_ffffn),
+                  Number((nd.bits >> 32n) & 0xffff_ffffn),
+                  subchunkTargetElems,
+                  scNdim > 0 ? scPtr : 0,
+                  scNdim,
+                  ordNdim > 0 ? ordPtr : 0,
+                  ordNdim,
+                  dither.mode,
+                  dkPtr,
+                  preserveSignedZero ? 1 : 0,
+                  preserveZeroInLossy ? 1 : 0,
+                  hasExact,
+                  Number(exactBits & 0xffff_ffffn),
+                  Number((exactBits >> 32n) & 0xffff_ffffn),
+                  mapKind,
+                  mPtr,
+                  mLen,
+                  msNdim > 0 ? msPtr : 0,
+                  msNdim
+                ) >>> 0
+              )
             )
           )
         )

@@ -51,6 +51,7 @@ from ._lpcodec import (
     encode_bytes,
     py_cast_raw_element,
     py_decode_box_slot_batch,
+    py_derive_chunk_key,
     py_gather_box_partial_decode,
     py_gather_partial_decode,
     py_parse_chunk_directory_prefix,
@@ -60,14 +61,19 @@ from ._lpcodec import (
 from ._types import (
     DecodedSubchunk,
     Dither,
+    Rounding,
     Tolerance,
+    _is_broadcast_compatible,
     array_to_le_bytes,
+    error_map_to_f64_le_bytes,
+    is_float_nan_bits,
     le_bytes_to_array,
     lpcodec_dtype_to_numpy,
     map_fill_value_to_nodata_args,
     normalize_decode_options,
     numpy_dtype_to_lpcodec,
     scalar_to_nodata_args,
+    u128_to_key4,
     validate_bool_flag,
     validate_dim_order,
     validate_effort,
@@ -532,6 +538,8 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             order_list = list(self.dim_order) if self.dim_order is not None else None
             target_elems = self.subchunk_target_elems
 
+        per_axis_pair = self.tolerance.per_axis_map_for_shape(expected_shape, is_complex=is_complex)
+        err_map_bytes, err_map_shape = per_axis_pair if per_axis_pair is not None else (None, None)
         tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
         dith_mode, dith_key = self.dither.to_rust_args()
         with _claim_zarr_threads(self.num_threads) as threads:
@@ -555,6 +563,8 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                 preserve_zero_in_lossy=self.preserve_zero_in_lossy,
                 exact_special_bits=self.exact_special_bits,
                 num_threads=threads,
+                max_error_map_f64_le=err_map_bytes,
+                max_error_map_shape=err_map_shape,
             )
         return chunk_spec.prototype.buffer.from_bytes(encoded)
 
@@ -1244,8 +1254,7 @@ class LpcodecZarrView:
         zarr_array: Any,
         *,
         out_dtype: Any = None,
-        rounding: str = "nearest_even",
-        rounding_seed: int | None = None,
+        rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
         saturate_overflow: bool = False,
         nodata_to_nan: bool = False,
         bfloat16_as_uint16: bool = False,
@@ -1265,7 +1274,6 @@ class LpcodecZarrView:
         lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _implied_complex = normalize_decode_options(
             out_dtype=out_dtype,
             rounding=rounding,
-            rounding_seed=rounding_seed,
             saturate_overflow=saturate_overflow,
             nodata_to_nan=nodata_to_nan,
             bfloat16_as_uint16=bfloat16_as_uint16,
@@ -1585,8 +1593,7 @@ def zarr_view(
     zarr_array: Any,
     *,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -1597,7 +1604,6 @@ def zarr_view(
         zarr_array,
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -1610,8 +1616,7 @@ def iter_zarr_subchunks(
     selection: Any = Ellipsis,
     *,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -1643,7 +1648,6 @@ def iter_zarr_subchunks(
     lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -1759,6 +1763,449 @@ def iter_zarr_subchunks(
                 )
 
 
+def _is_all_fill_chunk(
+    chunk_arr: np.ndarray[Any, Any],
+    fill_value: Any,
+    lp_dtype: str,
+    is_complex: bool,
+    nodata_mode: str,
+    exact_special_bits: int | None,
+) -> bool:
+    if fill_value is None:
+        return False
+    if is_complex:
+        c_dt = np.dtype("<c8") if lp_dtype == "float32" else np.dtype("<c16")
+        u_dt = np.dtype("<u4") if lp_dtype == "float32" else np.dtype("<u8")
+        fv_c = np.asarray(fill_value, dtype=c_dt).reshape(1)
+        fv_u = fv_c.view(u_dt).reshape(2)
+        arr_c = np.ascontiguousarray(chunk_arr, dtype=c_dt)
+        arr_u = arr_c.view(u_dt).reshape(-1, 2)
+        nd_kind, _ = _map_complex_fill_value(lp_dtype, fill_value, nodata_mode)
+        for comp_idx, comp_val in enumerate((fv_c.real[0], fv_c.imag[0])):
+            col_u = arr_u[:, comp_idx]
+            if nd_kind == "float_nan" and np.isnan(comp_val):
+                comp_f = arr_c.real if comp_idx == 0 else arr_c.imag
+                if not bool(np.isnan(comp_f).all()):
+                    return False
+                if exact_special_bits is not None and exact_special_bits != int(fv_u[comp_idx]):
+                    if bool(np.any(col_u == exact_special_bits)):
+                        return False
+            else:
+                if not bool(np.all(col_u == fv_u[comp_idx])):
+                    return False
+        return True
+
+    le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
+    u_dt = np.dtype(f"<u{le_dt.itemsize}") if le_dt.itemsize > 1 else np.dtype("|u1")
+    fv_arr = np.asarray(fill_value, dtype=le_dt).reshape(1)
+    fv_u = fv_arr.view(u_dt)[0]
+    fv_bits = int(fv_u)
+    arr_le = np.ascontiguousarray(chunk_arr, dtype=le_dt)
+    raw_u = arr_le.view(u_dt)
+    nd_kind, _ = map_fill_value_to_nodata_args(lp_dtype, fill_value, nodata_mode)
+    if nd_kind == "float_nan" and is_float_nan_bits(lp_dtype, fv_bits):
+        if lp_dtype == "bfloat16":
+            all_nan = bool(np.all(((raw_u & 0x7F80) == 0x7F80) & ((raw_u & 0x007F) != 0)))
+        else:
+            all_nan = bool(np.isnan(arr_le).all())
+        if not all_nan:
+            return False
+        if exact_special_bits is not None and exact_special_bits != fv_bits:
+            if bool(np.any(raw_u == exact_special_bits)):
+                return False
+        return True
+    return bool(np.all(raw_u == fv_u))
+
+
+def write_zarr(
+    zarr_array: Any,
+    data: Any,
+    *,
+    selection: Any = Ellipsis,
+    max_error_map: Any = None,
+    noise_sigma_map: Any = None,
+    step_over_sigma: float = 1.0,
+    dataset_seed: int | None = None,
+    elide_fill_chunks: bool = True,
+    max_concurrency: int | None = None,
+    num_threads: int | None = None,
+) -> int:
+    """Write a chunk-aligned (or shard-aligned on `ShardingCodec` arrays) array region into Zarr v3.
+
+    Supports:
+        - Zero-expansion broadcasted `max_error_map` or `noise_sigma_map` (any shape broadcastable
+          to `data.shape`, such as `(128,)`, `(H, W, 1)`, or `()`),
+        - Declarative `LpcodecCodec(tolerance=Tolerance.per_axis_absolute(...))` when no map is passed,
+        - Coordinate-deterministic per-chunk `Threefry-4x32-12` dithering via `dataset_seed`,
+        - Automatic `0 B` elision of all-`fill_value`/`NaN` chunks, inner shard slots, and empty shards.
+
+    Returns the total number of compressed bytes written to the Zarr store.
+    """
+    if max_error_map is not None and noise_sigma_map is not None:
+        raise ValueError("Specify at most one of 'max_error_map' or 'noise_sigma_map'")
+    if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
+        raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
+    step_ratio = float(step_over_sigma)
+    if not np.isfinite(step_ratio) or step_ratio < 0.0:
+        raise ValueError(f"step_over_sigma must be finite and >= 0, got {step_over_sigma!r}")
+    if dataset_seed is not None:
+        if isinstance(dataset_seed, bool) or not isinstance(dataset_seed, int) or dataset_seed < 0 or dataset_seed >= (1 << 128):
+            raise ValueError(f"dataset_seed must be an integer in 0..2^128, got {dataset_seed!r}")
+    elide_f = validate_bool_flag(elide_fill_chunks, "elide_fill_chunks")
+    nth = None if num_threads is None else validate_num_threads(num_threads)
+    if max_concurrency is not None and (isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1):
+        raise ValueError(f"max_concurrency must be a positive int or None, got {max_concurrency!r}")
+
+    (
+        aa,
+        lp_codec,
+        shard_codec,
+        stored_dtype,
+        is_complex,
+        arr_shape,
+        chunk_shape,
+        shard_shape,
+    ) = _inspect_lpcodec_zarr_array(zarr_array)
+
+    if selection is None:
+        selection = Ellipsis
+    box_info = _selection_to_box_and_shape(selection, arr_shape)
+    if box_info is None:
+        raise ValueError(
+            "write_zarr requires a unit-step slice selection aligned to chunk/shard boundaries, "
+            f"got {selection!r}"
+        )
+    box_start, box_shape, out_shape, total = box_info
+    if len(out_shape) != len(arr_shape):
+        raise ValueError(
+            "write_zarr selection must preserve array dimensionality (use length-1 slices like `t:t+1` instead of integer indexing)"
+        )
+
+    native_dt = aa.metadata.data_type.to_native_dtype()
+    arr_data = np.asarray(data, dtype=native_dt)
+    if arr_data.shape != out_shape:
+        raise ValueError(
+            f"write_zarr data shape {arr_data.shape} does not match selection shape {out_shape}"
+        )
+
+    unit_shape = shard_shape if shard_codec is not None else chunk_shape
+    assert unit_shape is not None
+    unit_label = "shard" if shard_codec is not None else "chunk"
+    if total > 0:
+        for d, (bs, bl, us, full_s) in enumerate(
+            zip(box_start, box_shape, unit_shape, arr_shape, strict=True)
+        ):
+            end = bs + bl
+            if bs % us != 0 or (end % us != 0 and end != full_s):
+                raise ValueError(
+                    f"write_zarr selection on axis {d} ({bs}..{end}) must be aligned to {unit_label} extent {us} (array extent {full_s})"
+                )
+
+    bcast_map: np.ndarray[Any, Any] | None = None
+    is_sigma_map = noise_sigma_map is not None
+    raw_map_arg = noise_sigma_map if is_sigma_map else max_error_map
+    map_label = "noise_sigma_map" if is_sigma_map else "max_error_map"
+    if raw_map_arg is not None:
+        m_arr = np.asarray(raw_map_arg)
+        if m_arr.dtype == np.bool_ or np.iscomplexobj(m_arr) or not (
+            np.issubdtype(m_arr.dtype, np.floating) or np.issubdtype(m_arr.dtype, np.integer)
+        ):
+            raise TypeError(f"{map_label} must be a real numeric array, got dtype {m_arr.dtype!r}")
+        m_shape = tuple(int(s) for s in m_arr.shape)
+        if not _is_broadcast_compatible(m_shape, out_shape):
+            raise ValueError(
+                f"{map_label} shape {m_shape} is not broadcast-compatible with data shape {out_shape}"
+            )
+        if total > 0:
+            # Zero-copy stride-0 broadcast view!
+            bcast_map = np.broadcast_to(m_arr, out_shape)
+
+    if total == 0:
+        return 0
+
+    fill_value = aa.metadata.fill_value
+    comp_chunk_shape = (*chunk_shape, 2) if is_complex else chunk_shape
+    if is_complex:
+        nodata_kind, nodata_bits = _map_complex_fill_value(
+            stored_dtype, fill_value, lp_codec.nodata_mode
+        )
+        sc_list = (
+            [*lp_codec.subchunk_shape, 2]
+            if (lp_codec.subchunk_shape is not None and len(lp_codec.subchunk_shape) == len(chunk_shape))
+            else (list(lp_codec.subchunk_shape) if lp_codec.subchunk_shape is not None else None)
+        )
+        order_list = (
+            [*lp_codec.dim_order, len(chunk_shape)]
+            if (lp_codec.dim_order is not None and len(lp_codec.dim_order) == len(chunk_shape))
+            else (list(lp_codec.dim_order) if lp_codec.dim_order is not None else None)
+        )
+        target_elems = lp_codec.subchunk_target_elems * 2
+    else:
+        nodata_kind, nodata_bits = map_fill_value_to_nodata_args(
+            stored_dtype, fill_value, lp_codec.nodata_mode
+        )
+        sc_list = list(lp_codec.subchunk_shape) if lp_codec.subchunk_shape is not None else None
+        order_list = list(lp_codec.dim_order) if lp_codec.dim_order is not None else None
+        target_elems = lp_codec.subchunk_target_elems
+
+    tol_mode, tol_a, tol_b, tol_kb = lp_codec.tolerance.to_rust_args()
+    per_axis_default = (
+        lp_codec.tolerance.per_axis_map_for_shape(chunk_shape, is_complex=is_complex)
+        if bcast_map is None
+        else None
+    )
+    eff_codec_threads = nth if nth is not None else lp_codec.num_threads
+
+    def _dither_for_chunk(chunk_coords: tuple[int, ...]) -> tuple[str, list[int] | None]:
+        if dataset_seed is None:
+            return lp_codec.dither.to_rust_args()
+        if lp_codec.dither.mode == "none":
+            return ("none", None)
+        ck = py_derive_chunk_key(dataset_seed, list(chunk_coords))
+        key4 = list(u128_to_key4(ck))
+        if lp_codec.dither.mode in ("auto_with_relative", "seeded_with_relative"):
+            return ("seeded_with_relative", key4)
+        return ("seeded", key4)
+
+    def _encode_chunk_sync(
+        chunk_coords: tuple[int, ...],
+        rel_slices: tuple[slice, ...],
+        valid_shape: tuple[int, ...],
+    ) -> bytes | None:
+        sub_view = arr_data[rel_slices]
+        if valid_shape == chunk_shape:
+            chunk_arr = sub_view
+        else:
+            chunk_arr = np.empty(chunk_shape, dtype=native_dt)
+            if fill_value is not None:
+                chunk_arr[...] = fill_value
+            else:
+                chunk_arr.fill(0)
+            pad_slices = tuple(slice(0, vs) for vs in valid_shape)
+            chunk_arr[pad_slices] = sub_view
+
+        if elide_f and _is_all_fill_chunk(
+            chunk_arr,
+            fill_value,
+            stored_dtype,
+            is_complex,
+            lp_codec.nodata_mode,
+            lp_codec.exact_special_bits,
+        ):
+            return None
+
+        if is_complex:
+            le_c_dt = np.dtype("<c8") if stored_dtype == "float32" else np.dtype("<c16")
+            le_f_dt = np.dtype("<f4") if stored_dtype == "float32" else np.dtype("<f8")
+            arr_c = np.ascontiguousarray(chunk_arr, dtype=le_c_dt)
+            le_raw = arr_c.view(le_f_dt).reshape(-1).view(np.uint8).data
+        else:
+            le_raw, _, _ = array_to_le_bytes(chunk_arr)
+
+        err_mv: memoryview | None = None
+        err_sh: list[int] | None = None
+        sig_mv: memoryview | None = None
+        sig_sh: list[int] | None = None
+        if bcast_map is not None:
+            m_sub = bcast_map[rel_slices]
+            # Collapse stride-0 broadcast axes first so edge padding only touches non-broadcast axes!
+            if m_sub.ndim > 0:
+                collapse = tuple(
+                    slice(0, 1) if (sz > 1 and st == 0) else slice(None)
+                    for sz, st in zip(m_sub.shape, m_sub.strides, strict=True)
+                )
+                m_sub = m_sub[collapse]
+            if valid_shape != chunk_shape and m_sub.ndim > 0:
+                pad_widths = []
+                needs_pad = False
+                for m_ext, v_ext, c_ext in zip(m_sub.shape, valid_shape, chunk_shape, strict=True):
+                    if m_ext == 1 or v_ext == c_ext:
+                        pad_widths.append((0, 0))
+                    else:
+                        pad_widths.append((0, c_ext - v_ext))
+                        needs_pad = True
+                if needs_pad:
+                    m_sub = np.pad(m_sub, pad_widths, mode="edge")
+            mv, m_shape = error_map_to_f64_le_bytes(
+                m_sub, comp_chunk_shape, map_label, is_complex=is_complex
+            )
+            if is_sigma_map:
+                sig_mv, sig_sh = mv, m_shape
+            else:
+                err_mv, err_sh = mv, m_shape
+        elif per_axis_default is not None:
+            err_mv, err_sh = per_axis_default
+
+        dith_mode, dith_key = _dither_for_chunk(chunk_coords)
+        with _claim_zarr_threads(eff_codec_threads) as threads:
+            encoded, _ = encode_bytes(
+                le_raw,
+                stored_dtype,
+                list(comp_chunk_shape),
+                effort=lp_codec.effort,
+                tolerance_mode=tol_mode,
+                tolerance_param_a=tol_a,
+                tolerance_param_b=tol_b,
+                tolerance_keepbits=tol_kb,
+                nodata_kind=nodata_kind,
+                nodata_bits=nodata_bits,
+                subchunk_target_elems=target_elems,
+                subchunk_shape=sc_list,
+                dim_order=order_list,
+                dither_mode=dith_mode,
+                dither_key=dith_key,
+                preserve_signed_zero=lp_codec.preserve_signed_zero,
+                preserve_zero_in_lossy=lp_codec.preserve_zero_in_lossy,
+                exact_special_bits=lp_codec.exact_special_bits,
+                num_threads=threads,
+                max_error_map_f64_le=err_mv,
+                max_error_map_shape=err_sh,
+                noise_sigma_map_f64_le=sig_mv,
+                noise_sigma_map_shape=sig_sh,
+                noise_sigma_step_over_sigma=step_ratio if sig_mv is not None else None,
+            )
+        return encoded
+
+    conc = max_concurrency if max_concurrency is not None else max(
+        1, int(zarr_config.get("async.concurrency", 10) or 10)
+    )
+
+    async def _run_write() -> int:
+        prototype = default_buffer_prototype()
+        sem = asyncio.Semaphore(conc)
+
+        if shard_codec is None:
+            chunk_specs = list(_iter_intersecting_chunks(box_start, box_shape, chunk_shape))
+
+            async def _write_one_chunk(
+                chunk_coords: tuple[int, ...],
+                local_shape: list[int],
+                box_off: list[int],
+            ) -> int:
+                async with sem:
+                    rel_slices = tuple(
+                        slice(bo, bo + ls) for bo, ls in zip(box_off, local_shape, strict=True)
+                    )
+                    encoded = await asyncio.to_thread(
+                        _encode_chunk_sync, chunk_coords, rel_slices, tuple(local_shape)
+                    )
+                    key = aa.metadata.encode_chunk_key(chunk_coords)
+                    sp: StorePath = aa.store_path / key
+                    if encoded is None:
+                        with contextlib.suppress(FileNotFoundError, KeyError, NotImplementedError):
+                            await sp.delete()
+                        return 0
+                    await sp.set(prototype.buffer.from_bytes(encoded))
+                    return len(encoded)
+
+            sizes = await asyncio.gather(
+                *(_write_one_chunk(cc, lsh, bo) for cc, _ls, lsh, bo in chunk_specs)
+            )
+            return int(sum(sizes))
+
+        assert shard_shape is not None
+        chunks_per_shard = tuple(s // c for s, c in zip(shard_shape, chunk_shape, strict=True))
+        index_shape = (*chunks_per_shard, 2)
+        index_spec = ArraySpec(
+            shape=index_shape,
+            dtype=UInt64(),
+            fill_value=_SHARD_EMPTY_SENTINEL,
+            config=ArrayConfig(order="C", write_empty_chunks=True),
+            prototype=prototype,
+        )
+        index_pipeline = get_pipeline_class().from_codecs(shard_codec.index_codecs)
+        raw_idx_bytes = int(np.prod(index_shape, dtype=np.int64)) * 8
+        idx_prefix_bytes = (
+            index_pipeline.compute_encoded_size(raw_idx_bytes, index_spec)
+            if shard_codec.index_location == "start"
+            else 0
+        )
+        shard_specs = list(_iter_intersecting_chunks(box_start, box_shape, shard_shape))
+
+        def _encode_shard_payload_sync(
+            shard_coords: tuple[int, ...],
+        ) -> tuple[np.ndarray[Any, Any], bytes] | None:
+            shard_origin = tuple(sc * ss for sc, ss in zip(shard_coords, shard_shape, strict=True))
+            index_tbl = np.full(index_shape, _SHARD_EMPTY_SENTINEL, dtype=np.uint64)
+            parts: list[bytes] = []
+            cur_off = idx_prefix_bytes
+            any_present = False
+            sel_end = tuple(bs + bl for bs, bl in zip(box_start, box_shape, strict=True))
+
+            for inner_local in product(*(range(g) for g in chunks_per_shard)):
+                ic_coords = tuple(
+                    sc * cps + il
+                    for sc, cps, il in zip(shard_coords, chunks_per_shard, inner_local, strict=True)
+                )
+                ic_origin = tuple(
+                    so + il * cs
+                    for so, il, cs in zip(shard_origin, inner_local, chunk_shape, strict=True)
+                )
+                if any(io >= se for io, se in zip(ic_origin, sel_end, strict=True)):
+                    if not elide_f:
+                        # Out-of-bounds inner chunk inside edge shard when elide_fill_chunks=False:
+                        empty_rel = tuple(slice(0, 0) for _ in chunk_shape)
+                        enc = _encode_chunk_sync(ic_coords, empty_rel, (0,) * len(chunk_shape))
+                        if enc is not None:
+                            index_tbl[inner_local] = (cur_off, len(enc))
+                            parts.append(enc)
+                            cur_off += len(enc)
+                            any_present = True
+                    continue
+
+                rel_slices = tuple(
+                    slice(io - bs, min(io + cs, se) - bs)
+                    for io, cs, bs, se in zip(
+                        ic_origin, chunk_shape, box_start, sel_end, strict=True
+                    )
+                )
+                v_shape = tuple(
+                    min(io + cs, se) - io
+                    for io, cs, se in zip(ic_origin, chunk_shape, sel_end, strict=True)
+                )
+                enc = _encode_chunk_sync(ic_coords, rel_slices, v_shape)
+                if enc is not None:
+                    index_tbl[inner_local] = (cur_off, len(enc))
+                    parts.append(enc)
+                    cur_off += len(enc)
+                    any_present = True
+
+            if not any_present and elide_f:
+                return None
+            return index_tbl, b"".join(parts)
+
+        async def _write_one_shard(shard_coords: tuple[int, ...]) -> int:
+            async with sem:
+                built = await asyncio.to_thread(_encode_shard_payload_sync, shard_coords)
+                shard_key = aa.metadata.encode_chunk_key(shard_coords)
+                shard_sp: StorePath = aa.store_path / shard_key
+                if built is None:
+                    with contextlib.suppress(FileNotFoundError, KeyError, NotImplementedError):
+                        await shard_sp.delete()
+                    return 0
+                index_tbl, payload = built
+                encoded_idx_iter = await index_pipeline.encode(
+                    [(prototype.nd_buffer.from_ndarray_like(index_tbl), index_spec)]
+                )
+                idx_buf = next(iter(encoded_idx_iter), None)
+                assert idx_buf is not None
+                idx_bytes = idx_buf.to_bytes()
+                shard_bytes = (
+                    idx_bytes + payload
+                    if shard_codec.index_location == "start"
+                    else payload + idx_bytes
+                )
+                await shard_sp.set(prototype.buffer.from_bytes(shard_bytes))
+                return len(shard_bytes)
+
+        sizes = await asyncio.gather(
+            *(_write_one_shard(sc) for sc, *_ in shard_specs)
+        )
+        return int(sum(sizes))
+
+    return zarr_sync(_run_write())
+
+
 # Register immediately on import in addition to pyproject.toml entry points so interactive
 # imports work even without package metadata reload.
 register_codec(LPCODEC_V3_NAME, LpcodecCodec)
@@ -1770,5 +2217,6 @@ __all__ = [
     "LpcodecCodec",
     "LpcodecZarrView",
     "iter_zarr_subchunks",
+    "write_zarr",
     "zarr_view",
 ]

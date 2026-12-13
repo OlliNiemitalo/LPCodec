@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from ._lpcodec import (
     LPCODEC_V3_NAME,
@@ -38,6 +38,7 @@ from ._types import (
     VALID_ROUNDING_MODES,
     DecodedSubchunk,
     Dither,
+    Rounding,
     Tolerance,
     array_to_le_bytes,
     copy_into_out_array,
@@ -102,7 +103,10 @@ def encode_with_stats(
             "Specify either 'tolerance' or heteroscedastic 'max_error_map'/'noise_sigma_map', not both"
         )
     arr = np.asarray(array)
+    is_complex = False
+    logical_shape = tuple(int(s) for s in arr.shape)
     if arr.dtype == np.complex64 or arr.dtype == np.dtype("<c8") or arr.dtype == np.dtype(">c8"):
+        is_complex = True
         arr_c = np.ascontiguousarray(arr, dtype="<c8")
         logical_shape = tuple(int(s) for s in arr_c.shape)
         if len(logical_shape) > 14:
@@ -117,6 +121,7 @@ def encode_with_stats(
                 float(nodata.real) if nodata.real == nodata.imag else None
             )
     elif arr.dtype == np.complex128 or arr.dtype == np.dtype("<c16") or arr.dtype == np.dtype(">c16"):
+        is_complex = True
         arr_c = np.ascontiguousarray(arr, dtype="<c16")
         logical_shape = tuple(int(s) for s in arr_c.shape)
         if len(logical_shape) > 14:
@@ -131,21 +136,27 @@ def encode_with_stats(
                 float(nodata.real) if nodata.real == nodata.imag else None
             )
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
-    err_map_bytes = (
-        error_map_to_f64_le_bytes(max_error_map, shape, "max_error_map")
-        if max_error_map is not None
-        else None
-    )
-    sig_map_bytes = (
-        error_map_to_f64_le_bytes(noise_sigma_map, shape, "noise_sigma_map")
-        if noise_sigma_map is not None
-        else None
-    )
+    eff = validate_effort(effort)
+    tol = Tolerance.from_dict(tolerance)
+    err_map_bytes: memoryview | None = None
+    err_map_shape: list[int] | None = None
+    sig_map_bytes: memoryview | None = None
+    sig_map_shape: list[int] | None = None
+    if max_error_map is not None:
+        err_map_bytes, err_map_shape = error_map_to_f64_le_bytes(
+            max_error_map, shape, "max_error_map", is_complex=is_complex
+        )
+    elif noise_sigma_map is not None:
+        sig_map_bytes, sig_map_shape = error_map_to_f64_le_bytes(
+            noise_sigma_map, shape, "noise_sigma_map", is_complex=is_complex
+        )
+    else:
+        pa = tol.per_axis_map_for_shape(logical_shape, is_complex=is_complex)
+        if pa is not None:
+            err_map_bytes, err_map_shape = pa
     if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
         raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
     step_ratio = float(step_over_sigma)
-    eff = validate_effort(effort)
-    tol = Tolerance.from_dict(tolerance)
     dith = Dither.coerce(dither)
     psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
     pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
@@ -178,7 +189,9 @@ def encode_with_stats(
         exact_special_bits=spec_bits,
         num_threads=threads,
         max_error_map_f64_le=err_map_bytes,
+        max_error_map_shape=err_map_shape,
         noise_sigma_map_f64_le=sig_map_bytes,
+        noise_sigma_map_shape=sig_map_shape,
         noise_sigma_step_over_sigma=step_ratio if sig_map_bytes is not None else None,
     )
 
@@ -229,8 +242,7 @@ def decode(
     *,
     out: np.ndarray[Any, Any] | None = None,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -241,8 +253,8 @@ def decode(
     """Decode an `LPCodec1` chunk buffer into a NumPy ndarray (with optional reader-side `out_dtype`).
 
     When `out_dtype` (or `out`) differs from the stored dtype, conversion + rounding
-    (`"nearest_even"`, `"truncate"`, or `"stochastic"`) run per sub-chunk inside L1/L3 scratch in
-    Rust without ever allocating a full-chunk source-dtype buffer.
+    (`Rounding.nearest_even()`, `Rounding.truncate()`, or `Rounding.stochastic(seed=...)`) run per
+    sub-chunk inside L1/L3 scratch in Rust without ever allocating a full-chunk source-dtype buffer.
     Pass `bfloat16_as_uint16=True` with `out_dtype="bfloat16"` to obtain a `uint16` ndarray of raw
     `BF16` bit patterns without requiring `ml_dtypes` (e.g. `torch.from_numpy(u16).view(torch.bfloat16)`).
     Pass `as_complex=True` (or `out_dtype=np.complex64`/`np.complex128`) when decoding a trailing
@@ -253,7 +265,6 @@ def decode(
     lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, implied_cplx = normalize_decode_options(
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -341,8 +352,7 @@ def gather_partial_decode(
     *,
     out: np.ndarray[Any, Any] | None = None,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -353,7 +363,6 @@ def gather_partial_decode(
     lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -398,8 +407,7 @@ def gather_box_partial_decode(
     *,
     out: np.ndarray[Any, Any] | None = None,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -410,7 +418,6 @@ def gather_box_partial_decode(
     lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -438,8 +445,7 @@ def iter_subchunks(
     *,
     box: tuple[Sequence[int], Sequence[int]] | None = None,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -459,7 +465,6 @@ def iter_subchunks(
     lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
         out_dtype=out_dtype,
         rounding=rounding,
-        rounding_seed=rounding_seed,
         saturate_overflow=saturate_overflow,
         nodata_to_nan=nodata_to_nan,
         bfloat16_as_uint16=bfloat16_as_uint16,
@@ -581,6 +586,8 @@ def reencode_with_stats(
     while preserving per-subchunk dither keys and avoiding multi-generation error accumulation."""
     eff = validate_effort(effort)
     tol = Tolerance.from_dict(tolerance)
+    if tol.mode == "per_axis_absolute":
+        raise ValueError("reencode requires a scalar Tolerance, not per_axis_absolute")
     psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
     pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
     target = validate_subchunk_target_elems(subchunk_target_elems)
@@ -665,6 +672,7 @@ __all__ = [
     "MAGIC",
     "MAX_PARTIAL_DECODE_REQS",
     "PartialDecodePlan",
+    "Rounding",
     "SUPPORTED_DTYPES",
     "Tolerance",
     "TruncatedInputError",
@@ -689,9 +697,12 @@ try:
     from .zarr3 import LpcodecCodec as LpcodecCodec
     from .zarr3 import LpcodecZarrView as LpcodecZarrView
     from .zarr3 import iter_zarr_subchunks as iter_zarr_subchunks
+    from .zarr3 import write_zarr as write_zarr
     from .zarr3 import zarr_view as zarr_view
 
-    __all__.extend(["LpcodecCodec", "LpcodecZarrView", "iter_zarr_subchunks", "zarr_view"])
+    __all__.extend(
+        ["LpcodecCodec", "LpcodecZarrView", "iter_zarr_subchunks", "write_zarr", "zarr_view"]
+    )
 except ModuleNotFoundError as _exc:
     if _exc.name != "zarr":
         raise

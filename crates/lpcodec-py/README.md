@@ -6,7 +6,7 @@ Zero-`unsafe` Python, NumPy, `numcodecs`, and Zarr v3 bindings for **`LPCodec1`*
 
 - **Reader-side `out_dtype` rounding & bounded-memory sub-chunk streaming:** Decode stored `float64`/`float32`/`int16` chunks directly into `float32`/`float16`/`bfloat16` (including `bfloat16_as_uint16=True` for zero-copy PyTorch `torch.bfloat16` views without `ml-dtypes`) using FPU-free `nearest_even`, `truncate`, or `Threefry-4x32-12` `stochastic` rounding, `saturate_overflow`, and `nodata_to_nan=True` inside L1/L3 sub-chunk scratch — via `lpcodec.decode`, `lpcodec.zarr_view` (supporting unsharded and `ShardingCodec` Zarr v3 arrays), `lpcodec.iter_subchunks`, and `lpcodec.iter_zarr_subchunks`.
 - **Zarr v3 (`zarr>=3.0`), `numcodecs` (`"lpcodec"`), & Browser (`lpcodec-wasm` / `zarrita`) interop:** Auto-registered via Python entry points and 100% wire-compatible with Rust [`lpcodec-zarrs`](https://crates.io/crates/lpcodec-zarrs) and WebAssembly `lpcodec-wasm`, including sub-chunk partial reads that fetch and decode only intersecting ND sub-chunks.
-- **Lossless + calibrated & heteroscedastic bounded-error + subtractive dithering:** Bit-exact lossless mode alongside `Tolerance.absolute`, `Tolerance.relative_keepbits`, `Tolerance.relative_max_error`, `Tolerance.relative_db`, `Tolerance.from_cf_physical_error`, `Tolerance.from_scale_offset_error`, `Tolerance.from_noise_sigma`, and per-pixel heteroscedastic `noise_sigma_map` / `max_error_map` — with optional `Threefry-4x32-12` subtractive dithering (`Dither`).
+- **Lossless + calibrated, per-axis & broadcast heteroscedastic bounded-error + subtractive dithering:** Bit-exact lossless mode alongside `Tolerance.absolute`, `Tolerance.per_axis_absolute` (e.g., Matryoshka-graded embedding channels), `Tolerance.relative_keepbits`, `Tolerance.relative_max_error`, `Tolerance.relative_db`, `Tolerance.from_cf_physical_error`, `Tolerance.from_scale_offset_error`, `Tolerance.from_noise_sigma`, and zero-expansion NumPy-broadcastable `noise_sigma_map` / `max_error_map` (via `lpcodec.encode` and `lpcodec.write_zarr`) — with optional `Threefry-4x32-12` subtractive dithering (`Dither`).
 - **Formally verified core:** Backed by the Verus-verified `lpcodec` Rust core (zero `unsafe`, proved crash-free, sound, and error-bound-preserving on untrusted inputs).
 
 ## Installation
@@ -79,7 +79,7 @@ f16_view = lpcodec.zarr_view(
 )
 sub_f16 = f16_view[4:8, 16:32, 16:32]  # decoded directly to float16 in L1 scratch
 
-# 5. Pull-based sub-chunk streaming ("bring your own code" in bounded O(batch_tiles) RAM)
+# 5. Bounded-memory sub-chunk streaming for caller-side kernels in O(batch_tiles) RAM
 z_ro = zarr.open_array(store=store, mode="r")
 band_means = np.zeros((4,), dtype=np.float64)
 band_counts = np.zeros((4,), dtype=np.int64)
@@ -110,21 +110,25 @@ band_means /= np.maximum(band_counts, 1)
 
 ### 3. Heteroscedastic Per-Subchunk Uncertainty (`noise_sigma_map` / `max_error_map`) & Seam Guidance
 
-When additive per-pixel retrieval uncertainty $\sigma_i$ varies across a swath or season, passing `noise_sigma_map` (or `max_error_map`) derives each sub-chunk's quantization step from $\min_{i \in \text{subchunk}} \sigma_i$ (ignoring `NaN`/`nodata` pixels) with **zero wire-format or decoder changes**:
+When additive per-pixel retrieval uncertainty $\sigma_i$ or per-channel tolerance varies across an array, passing any NumPy-broadcastable `noise_sigma_map` or `max_error_map` (such as `(128,)` channel weights, `(H, W, 1)` spatial maps, or `()` scalars — evaluated directly without `8 × N` expansion) derives each sub-chunk's quantization step from $\min_{i \in \text{subchunk}} \sigma_i$ (ignoring `NaN`/`nodata` pixels) with **zero wire-format or decoder changes**:
 
 ```python
 # Guarantees |ch4_hat[i] - ch4[i]| <= 0.5 * ch4_sigma[i] at every valid pixel i:
 chunk_bytes = lpcodec.encode(
     ch4,
     nodata=np.nan,
-    noise_sigma_map=ch4_sigma,
-    step_over_sigma=1.0,  # keep dither="auto" (default) and step_over_sigma <= 1.0!
+    noise_sigma_map=ch4_sigma,  # any shape broadcastable to ch4.shape!
+    step_over_sigma=1.0,        # keep dither="auto" (default) and step_over_sigma <= 1.0!
 )
+
+# For Zarr v3 arrays (unsharded OR ShardingCodec), use `lpcodec.write_zarr` for broadcast
+# maps, coordinate-deterministic `dataset_seed` dithering, and automatic 0 B fill/NaN elision:
+lpcodec.write_zarr(zarr_arr, ch4, noise_sigma_map=ch4_sigma, step_over_sigma=1.0, dataset_seed=42)
 ```
 
 **Seam guidance:** Without subtractive dithering (`dither="none"`), adjacent sub-chunks with different steps $\Delta_A \neq \Delta_B$ snap to incommensurate lattices and create coherent rectangular step edges up to $\frac{1}{2}(\Delta_A + \Delta_B)$. Keeping **`dither="auto"`** eliminates all first-order value and gradient-bias seams; keeping **`step_over_sigma <= 0.5..1.0`** ensures the remaining second-order tile quantization-variance step ($\le +1\%\text{–}4\%$ RMS) stays submerged beneath the physical instrument noise $\sigma_i$. (When $\sigma_i \propto |x_i|$, prefer `Tolerance.relative_max_error(...)` + `dither="auto_with_relative"` instead of a spatial map so precision varies continuously per pixel.)
 
-*(In Zarr v3, `ArrayBytesCodec` encodes one array variable at a time without seeing companion arrays; to store heteroscedastic chunks in a Zarr v3 store, initialize the array with `serializer=LpcodecCodec()` and `compressors=None`, then write `chunk_bytes` directly to the store's chunk keys such as `"c/0/0/0"`.)*
+For fixed per-channel or per-level tolerances (e.g., Matryoshka-graded embedding dimensions), configure **`Tolerance.per_axis_absolute(axis, max_errors)`** directly on `LpcodecCodec` (`nodata_mode="nan"` is also accepted as a shorthand alias for `"nan_only"`).
 
 ### 4. `dither="auto"` vs. `dither="auto_with_relative"`
 
@@ -141,14 +145,14 @@ Whereas **encode-time `Tolerance`** shrinks on-disk/network size while keeping o
 
 - **Choosing `rounding` and safety flags:**
   - `rounding="nearest_even"` *(default)*: IEEE 754 round-ties-to-even (lowest per-element MSE; matches PyTorch `.to(torch.bfloat16)` / `.to(torch.float16)`).
-  - `rounding="stochastic"` (with optional 128-bit `rounding_seed`): Unbiased $\mathbb{E}[\hat{y} \mid x] = x$ via per-subchunk `Threefry-4x32-12` — recommended when narrowing `float32 → bfloat16/float16` prior to spatial/temporal averaging (e.g. parcel pooling, pyramid coarsening) or ML gradient accumulation so rounding bias cancels at $1/\sqrt{M}$.
+  - `Rounding.stochastic(seed=...)` (or `rounding="stochastic"`): Unbiased $\mathbb{E}[\hat{y} \mid x] = x$ via per-subchunk `Threefry-4x32-12` — recommended when narrowing `float32 → bfloat16/float16` prior to spatial/temporal averaging (e.g. parcel pooling, pyramid coarsening) or ML gradient accumulation so rounding bias cancels at $1/\sqrt{M}$.
   - `rounding="truncate"`: Rounds toward zero (never promotes finite inputs to `±Inf`).
   - `saturate_overflow=True`: Clamps finite float overflow (such as `> 65,504` when narrowing `float32 → float16`) to `±MAX_FINITE` while keeping *true* stored `±Inf` and `NaN` intact — essential when `+Inf` is used as a status sentinel.
   - `nodata_to_nan=True`: Maps stored integer/bit sentinels (e.g. `int16` `-9999`) directly to canonical quiet `NaN` during `Int → Float` decoding (`Float → Int` is intentionally rejected; integer-to-integer narrowing always saturates).
   - `bfloat16_as_uint16=True`: Returns raw 16-bit `BF16` words as `np.uint16` (`torch.from_numpy(u16).view(torch.bfloat16)`) when `ml-dtypes` is not installed.
 - **Choosing between `decode`, `zarr_view`, and `iter_subchunks` / `iter_zarr_subchunks`:**
   - **`lpcodec.decode(..., out_dtype=...)` / `lpcodec.zarr_view(arr, out_dtype=...)`:** Best when you want a dense NumPy/Dask/xarray-compatible array in a narrower or float-promoted dtype (`zarr_view` acts like `h5py`'s `dset.astype(dtype)`, fetching only intersecting shards, chunks, and `LPCodec1` sub-chunks concurrently).
-  - **`lpcodec.iter_subchunks(buf, box=...)` / `lpcodec.iter_zarr_subchunks(arr, selection=...)`:** Best for "bring-your-own-code" workflows — custom `FP8`/`int4` block quantization, non-linear spatial pooling, or zero-materialization dot-product search (`scores[sc.slices[:-1]] = sc.data @ query`) — decoding batches of `batch_tiles` sub-chunks in parallel in Rust with the GIL released and yielding `DecodedSubchunk` tiles (`sc.data`, `sc.slices`, `sc.array_slices`, `sc.chunk_slices`).
+  - **`lpcodec.iter_subchunks(buf, box=...)` / `lpcodec.iter_zarr_subchunks(arr, selection=...)`:** Best for bounded-memory sub-chunk streaming into caller-side kernels — custom `FP8`/`int4` block quantization, non-linear spatial pooling, or zero-materialization dot-product search (`scores[sc.slices[:-1]] = sc.data @ query`) — decoding batches of `batch_tiles` sub-chunks in parallel in Rust with the GIL released and yielding `DecodedSubchunk` tiles (`sc.data`, `sc.slices`, `sc.array_slices`, `sc.chunk_slices`).
 
 ## Links
 

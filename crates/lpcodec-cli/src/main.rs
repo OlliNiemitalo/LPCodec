@@ -664,13 +664,23 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
 
     let t0 = Instant::now();
     let (encoded, stats) = if let Some(mpath) = max_error_map_path {
-        let map_f64 = load_f64_map_file(mpath, &shape, "--max-error-map")?;
-        encode_array_heteroscedastic(&payload, dtype, &shape, &cfg, &map_f64)
+        let (map_f64, map_shape) =
+            load_f64_map_file(mpath, &shape, input_is_complex, "--max-error-map")?;
+        encode_array_heteroscedastic(&payload, dtype, &shape, &cfg, &map_f64, &map_shape)
             .map_err(|e| e.to_string())?
     } else if let Some((spath, step_over_sigma)) = noise_sigma_map_spec {
-        let sig_f64 = load_f64_map_file(spath, &shape, "--noise-sigma-map")?;
-        encode_array_noise_sigma_map(&payload, dtype, &shape, &cfg, &sig_f64, step_over_sigma)
-            .map_err(|e| e.to_string())?
+        let (sig_f64, sig_shape) =
+            load_f64_map_file(spath, &shape, input_is_complex, "--noise-sigma-map")?;
+        encode_array_noise_sigma_map(
+            &payload,
+            dtype,
+            &shape,
+            &cfg,
+            &sig_f64,
+            &sig_shape,
+            step_over_sigma,
+        )
+        .map_err(|e| e.to_string())?
     } else {
         encode_array(&payload, dtype, &shape, &cfg).map_err(|e| e.to_string())?
     };
@@ -1249,7 +1259,26 @@ fn fmt_usize_json_array(xs: &[usize]) -> String {
     format!("[{}]", parts.join(","))
 }
 
-fn load_f64_map_file(path: &str, expected_shape: &[usize], flag: &str) -> Result<Vec<u8>, String> {
+fn is_bcast_compat(map_shape: &[usize], target_shape: &[usize]) -> bool {
+    if map_shape.len() > target_shape.len() {
+        return false;
+    }
+    let pad = target_shape.len() - map_shape.len();
+    for (d, &ts) in target_shape.iter().enumerate() {
+        let ms = if d < pad { 1 } else { map_shape[d - pad] };
+        if ms != ts && ms != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_f64_map_file(
+    path: &str,
+    expected_shape: &[usize],
+    input_is_complex: bool,
+    flag: &str,
+) -> Result<(Vec<u8>, Vec<usize>), String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read {flag} file {path}: {e}"))?;
     let num_elems: usize = expected_shape
         .iter()
@@ -1260,21 +1289,35 @@ fn load_f64_map_file(path: &str, expected_shape: &[usize], flag: &str) -> Result
         if parsed.is_complex {
             return Err(format!("{flag} .npy array must be real, not complex"));
         }
-        if parsed.lp_shape != expected_shape {
+        let mut map_shape = parsed.lp_shape;
+        if input_is_complex && !expected_shape.is_empty() {
+            let logical_shape = &expected_shape[..expected_shape.len() - 1];
+            if is_bcast_compat(&map_shape, logical_shape) {
+                map_shape.push(1);
+            } else if !is_bcast_compat(&map_shape, expected_shape) {
+                return Err(format!(
+                    "{flag} shape {:?} is not broadcast-compatible with shape {logical_shape:?}",
+                    map_shape
+                ));
+            }
+        } else if !is_bcast_compat(&map_shape, expected_shape) {
             return Err(format!(
-                "{flag} shape {:?} does not match input shape {expected_shape:?}",
-                parsed.lp_shape
+                "{flag} shape {map_shape:?} is not broadcast-compatible with input shape {expected_shape:?}"
             ));
         }
+        let map_elems: usize = map_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "map element count overflow".to_string())?;
         match parsed.dtype {
-            Dtype::F64 => Ok(parsed.data),
+            Dtype::F64 => Ok((parsed.data, map_shape)),
             Dtype::F32 => {
-                let mut out = Vec::with_capacity(num_elems * 8);
+                let mut out = Vec::with_capacity(map_elems * 8);
                 for c in parsed.data.chunks_exact(4) {
                     let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
                     out.extend_from_slice(&v.to_bits().to_le_bytes());
                 }
-                Ok(out)
+                Ok((out, map_shape))
             }
             other => Err(format!(
                 "{flag} .npy dtype must be float32 or float64, got {}",
@@ -1287,10 +1330,10 @@ fn load_f64_map_file(path: &str, expected_shape: &[usize], flag: &str) -> Result
             .ok_or_else(|| "map byte count overflow".to_string())?;
         if raw.len() != expected_bytes {
             return Err(format!(
-                "raw {flag} file must contain {expected_bytes} little-endian f64 bytes (got {})",
+                "raw {flag} file must contain {expected_bytes} little-endian f64 bytes (got {}; use .npy for broadcasted shapes)",
                 raw.len()
             ));
         }
-        Ok(raw)
+        Ok((raw, expected_shape.to_vec()))
     }
 }

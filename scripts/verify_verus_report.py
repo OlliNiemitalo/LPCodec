@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 3090
+EXPECTED_VERIFIED_COUNT = 3120
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -60,11 +60,13 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::decoder::ChunkDirectory::decode_box_slot_overlap_as_le",
     "lpcodec::decoder::decode_one_subchunk",
     "lpcodec::decoder::plan_partial_decode",
+    "lpcodec::decoder::PartialDecodePlan::total_bytes",
     "lpcodec::decoder::gather_partial_decode",
     "lpcodec::decoder::gather_partial_decode_with_threads",
     "lpcodec::decoder::gather_partial_decode_as",
     "lpcodec::decoder::gather_partial_decode_as_with_threads",
     "lpcodec::decoder::plan_box_partial_decode",
+    "lpcodec::decoder::BoxPartialDecodePlan::total_bytes",
     "lpcodec::decoder::BoxPartialDecodePlan::tile_overlap",
     "lpcodec::decoder::gather_box_partial_decode",
     "lpcodec::decoder::gather_box_partial_decode_with_threads",

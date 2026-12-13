@@ -17,14 +17,14 @@ const arr = await zarr.open(store, { kind: "array" });
 // 2. Standard zarrita chunk / region reads work seamlessly:
 const slice = await zarr.get(arr, [0, zarr.slice(0, 128), zarr.slice(0, 256)]);
 
-// 3. Sub-chunk HTTP range-request partial read inside a large chunk
-//    (downloads only a 16 KiB header prefix + the intersecting ND sub-chunks,
+// 3. Sub-chunk HTTP range-request partial read inside an unsharded chunk OR a `sharding_indexed` Zarr v3 shard
+//    (fetches only the shard index + 16 KiB header prefix + intersecting ND sub-chunks,
 //    with optional FPU-free reader-side outDtype rounding!):
 const box = await getSubchunkBox(arr, [0, 0, 0], [120, 64, 128], [1, 64, 128], {
   outDtype: "float16",
   saturateOverflow: true,
 });
-console.log(box.shape, box.tilesFetched, box.data);
+console.log(box.shape, box.tilesFetched, box.totalBytes, box.data);
 
 // 4. Bounded-memory tile streaming (reuses a single WASM tile buffer across callbacks, e.g. for WebGPU/WebGL2):
 import { iterSubchunkBox } from "lpcodec-wasm/zarrita";
@@ -62,7 +62,7 @@ const relEncoded = await encode(samples, "float32", [64, 64], {
 ## Choosing `outDtype`, Rounding & Tile Streaming in Browsers
 
 - **`outDtype` (`decode`, `readSubchunkBox`, `getSubchunkBox`):** Converts chunks inside WASM sub-chunk scratch without allocating full-chunk `float64`/`float32` buffers (`bfloat16` returns a `Uint16Array` of raw `BF16` bit patterns; `float16` returns `Float16Array` where supported or `Uint16Array`).
-  - `rounding: "nearest_even"` *(default)* minimizes MSE; `rounding: "stochastic"` (with optional 128-bit `roundingSeed`) avoids rounding bias before spatial averaging; `saturateOverflow: true` clamps finite overflow to `±MAX_FINITE` (preserving stored `±Inf` sentinels); and `nodataToNan: true` maps integer sentinels directly to `NaN`.
+  - `rounding: "nearest_even"` *(default)* minimizes MSE; `rounding: { mode: "stochastic", seed }` (or `"stochastic"`) avoids rounding bias before spatial averaging; `saturateOverflow: true` clamps finite overflow to `±MAX_FINITE` (preserving stored `±Inf` sentinels); and `nodataToNan: true` maps integer sentinels directly to `NaN`.
 - **`decodeSubchunks` / `iterSubchunkBox`:** Reuses a **single WASM tile buffer** across callbacks — use for WebGPU `writeBuffer`, WebGL2 `texSubImage2D`, or custom client-side reductions/search without hitting browser TypedArray/WASM heap limits.
 
 ## Building from Source
@@ -72,7 +72,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
 cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
 ```
 
-Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.3.0.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
+Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.4.0.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
 
 ## License
 

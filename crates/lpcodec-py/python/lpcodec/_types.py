@@ -40,6 +40,7 @@ VALID_TOLERANCE_MODES: frozenset[str] = frozenset(
     {
         "lossless",
         "absolute",
+        "per_axis_absolute",
         "relative_keepbits",
         "relative_max_error",
         "relative_db",
@@ -275,6 +276,8 @@ class Tolerance:
 
     mode: str = "lossless"
     max_error: float | None = None
+    axis: int | None = None
+    max_errors: tuple[float, ...] | None = None
     keepbits: int | None = None
     max_rel_error: float | None = None
     max_error_db: float | None = None
@@ -292,6 +295,8 @@ class Tolerance:
         if self.mode == "lossless":
             for fld in (
                 "max_error",
+                "axis",
+                "max_errors",
                 "keepbits",
                 "max_rel_error",
                 "max_error_db",
@@ -307,6 +312,16 @@ class Tolerance:
             if self.max_error is None:
                 raise ValueError("absolute tolerance requires 'max_error'")
             object.__setattr__(self, "max_error", _check_finite_nonneg(self.max_error, "max_error"))
+        elif self.mode == "per_axis_absolute":
+            if self.axis is None or isinstance(self.axis, bool) or not isinstance(self.axis, int) or self.axis < 0:
+                raise ValueError(f"per_axis_absolute requires non-negative integer 'axis', got {self.axis!r}")
+            if self.max_errors is None:
+                raise ValueError("per_axis_absolute requires 'max_errors'")
+            arr_1d = np.asarray(self.max_errors)
+            if arr_1d.ndim != 1 or arr_1d.size == 0:
+                raise ValueError("per_axis_absolute 'max_errors' must be a non-empty 1D sequence")
+            checked = tuple(_check_finite_nonneg(float(v), "max_errors") for v in arr_1d.tolist())
+            object.__setattr__(self, "max_errors", checked)
         elif self.mode == "relative_keepbits":
             if self.keepbits is None or isinstance(self.keepbits, bool) or not isinstance(self.keepbits, int):
                 raise ValueError("relative_keepbits tolerance requires integer 'keepbits'")
@@ -359,6 +374,15 @@ class Tolerance:
     @classmethod
     def absolute(cls, max_error: float) -> Tolerance:
         return cls(mode="absolute", max_error=max_error)
+
+    @classmethod
+    def per_axis_absolute(cls, axis: int, max_errors: Any) -> Tolerance:
+        """Per-axis absolute bound `|x_hat[..., c, ...] - x[..., c, ...]| <= max_errors[c]` along `axis`."""
+        arr_1d = np.asarray(max_errors)
+        if arr_1d.ndim != 1 or arr_1d.size == 0:
+            raise ValueError("per_axis_absolute 'max_errors' must be a non-empty 1D sequence")
+        vals = tuple(_check_finite_nonneg(float(v), "max_errors") for v in arr_1d.tolist())
+        return cls(mode="per_axis_absolute", axis=axis, max_errors=vals)
 
     @classmethod
     def relative_keepbits(cls, keepbits: int) -> Tolerance:
@@ -446,6 +470,12 @@ class Tolerance:
             if extra_keys != {"max_error"}:
                 raise ValueError(f"absolute tolerance requires exactly {{'max_error'}}, got {sorted(extra_keys)}")
             return cls.absolute(data["max_error"])
+        if mode == "per_axis_absolute":
+            if extra_keys != {"axis", "max_errors"}:
+                raise ValueError(
+                    f"per_axis_absolute tolerance requires exactly {{'axis', 'max_errors'}}, got {sorted(extra_keys)}"
+                )
+            return cls.per_axis_absolute(data["axis"], data["max_errors"])
         if mode == "relative_keepbits":
             if extra_keys != {"keepbits"}:
                 raise ValueError(
@@ -495,6 +525,13 @@ class Tolerance:
             return {"mode": "lossless"}
         if self.mode == "absolute":
             return {"mode": "absolute", "max_error": self.max_error}
+        if self.mode == "per_axis_absolute":
+            assert self.max_errors is not None
+            return {
+                "mode": "per_axis_absolute",
+                "axis": self.axis,
+                "max_errors": list(self.max_errors),
+            }
         if self.mode == "relative_keepbits":
             return {"mode": "relative_keepbits", "keepbits": self.keepbits}
         if self.mode == "relative_max_error":
@@ -525,6 +562,9 @@ class Tolerance:
         """Convert to `(mode, param_a, param_b, keepbits)` for `_lpcodec.encode_bytes`."""
         if self.mode == "lossless":
             return ("lossless", None, None, None)
+        if self.mode == "per_axis_absolute":
+            # Handled via `encode_array_heteroscedastic` using `per_axis_map_for_shape`; pass lossless placeholder for `cfg.tolerance`.
+            return ("lossless", None, None, None)
         if self.mode == "absolute":
             return ("absolute", self.max_error, None, None)
         if self.mode == "relative_keepbits":
@@ -541,6 +581,31 @@ class Tolerance:
             return ("noise_sigma", self.noise_sigma, self.factor, None)
         raise ValueError(f"Unknown tolerance mode: {self.mode!r}")
 
+    def per_axis_map_for_shape(
+        self,
+        logical_shape: tuple[int, ...],
+        *,
+        is_complex: bool = False,
+    ) -> tuple[memoryview, list[int]] | None:
+        """Return `(f64_le_memoryview, broadcast_map_shape)` when `mode == 'per_axis_absolute'`."""
+        if self.mode != "per_axis_absolute":
+            return None
+        assert self.axis is not None and self.max_errors is not None
+        ndim = len(logical_shape)
+        if self.axis >= ndim:
+            raise ValueError(
+                f"per_axis_absolute axis {self.axis} out of bounds for dimensionality {ndim}"
+            )
+        if logical_shape[self.axis] != len(self.max_errors):
+            raise ValueError(
+                f"per_axis_absolute max_errors length {len(self.max_errors)} != extent "
+                f"{logical_shape[self.axis]} along axis {self.axis}"
+            )
+        arr = np.asarray(self.max_errors, dtype=np.dtype("<f8"))
+        raw_ndim = ndim + (1 if is_complex else 0)
+        map_shape = [len(self.max_errors)] + [1] * (raw_ndim - self.axis - 1)
+        return arr.reshape(-1).view(np.uint8).data, map_shape
+
 
 def validate_effort(effort: str) -> str:
     if effort not in VALID_EFFORTS:
@@ -551,9 +616,11 @@ def validate_effort(effort: str) -> str:
 
 
 def validate_nodata_mode(nodata_mode: str) -> str:
+    if nodata_mode == "nan":
+        return "nan_only"
     if nodata_mode not in VALID_NODATA_MODES:
         raise ValueError(
-            f"Invalid nodata_mode {nodata_mode!r}; expected one of {sorted(VALID_NODATA_MODES)}"
+            f"Invalid nodata_mode {nodata_mode!r}; expected one of {sorted(VALID_NODATA_MODES)} (or alias 'nan')"
         )
     return nodata_mode
 
@@ -734,26 +801,117 @@ def validate_dim_order(value: Any) -> tuple[int, ...] | None:
     return out
 
 
+@dataclass(frozen=True)
+class Rounding:
+    """Immutable reader-side `out_dtype` rounding configuration (`nearest_even`, `truncate`, `stochastic`)."""
+
+    mode: str = "nearest_even"
+    seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, str) or self.mode not in VALID_ROUNDING_MODES:
+            raise ValueError(
+                f"Invalid rounding mode {self.mode!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
+            )
+        if self.seed is not None:
+            if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+                raise TypeError(f"rounding seed must be an int or None, got {type(self.seed).__name__}")
+            if self.seed < 0 or self.seed >= (1 << 128):
+                raise ValueError(f"rounding seed must be in 0..2^128, got {self.seed!r}")
+            if self.mode != "stochastic":
+                raise ValueError("rounding seed is only valid when mode='stochastic'")
+            object.__setattr__(self, "seed", int(self.seed))
+
+    @classmethod
+    def nearest_even(cls) -> Rounding:
+        return cls(mode="nearest_even")
+
+    @classmethod
+    def truncate(cls) -> Rounding:
+        return cls(mode="truncate")
+
+    @classmethod
+    def stochastic(cls, seed: int | None = None) -> Rounding:
+        return cls(mode="stochastic", seed=seed)
+
+    @classmethod
+    def coerce(cls, value: Any) -> Rounding:
+        if value is None:
+            return cls.nearest_even()
+        if isinstance(value, Rounding):
+            return value
+        if isinstance(value, str):
+            return cls(mode=value)
+        if isinstance(value, dict):
+            if "mode" not in value:
+                raise ValueError("rounding dict must include 'mode'")
+            extra = set(value.keys()) - {"mode", "seed"}
+            if extra:
+                raise ValueError(f"Unexpected keys for rounding dict: {sorted(extra)}")
+            return cls(mode=value["mode"], seed=value.get("seed"))
+        raise TypeError(f"Invalid rounding specification: {value!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.seed is not None:
+            return {"mode": self.mode, "seed": self.seed}
+        return {"mode": self.mode}
+
+
+def _is_broadcast_compatible(map_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
+    if len(map_shape) > len(target_shape):
+        return False
+    pad = len(target_shape) - len(map_shape)
+    for d, ts in enumerate(target_shape):
+        ms = 1 if d < pad else map_shape[d - pad]
+        if ms != ts and ms != 1:
+            return False
+    return True
+
+
 def error_map_to_f64_le_bytes(
     map_array: Any,
-    expected_shape: tuple[int, ...],
+    target_shape: tuple[int, ...],
     name: str,
-) -> memoryview:
-    """Validate an ND real error/sigma array against `expected_shape` and return a `<f8` memoryview."""
+    *,
+    is_complex: bool = False,
+) -> tuple[memoryview, list[int]]:
+    """Validate a NumPy-broadcastable real error/sigma array against `target_shape` without `8 * N` expansion.
+
+    Automatically collapses any stride-0 axes (e.g. from `np.broadcast_to`) back to extent `1`
+    before converting the compact buffer to `<f8`.
+    """
     arr = np.asarray(map_array)
     if arr.dtype == np.bool_ or np.iscomplexobj(arr) or not (
         np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
     ):
         raise TypeError(f"{name} must be a real numeric array, got dtype {arr.dtype!r}")
-    actual_shape = tuple(int(s) for s in arr.shape)
-    if actual_shape != expected_shape:
-        raise ValueError(
-            f"{name} shape {actual_shape} does not match input array shape {expected_shape}"
+
+    # Collapse any stride-0 broadcasted axes (`size > 1 and stride == 0`) to extent 1 before copying!
+    if arr.ndim > 0 and any(sz > 1 and st == 0 for sz, st in zip(arr.shape, arr.strides, strict=True)):
+        collapse_idx = tuple(
+            slice(0, 1) if (sz > 1 and st == 0) else slice(None)
+            for sz, st in zip(arr.shape, arr.strides, strict=True)
         )
+        arr = arr[collapse_idx]
+
+    map_shape = tuple(int(s) for s in arr.shape)
+    if is_complex:
+        logical_shape = target_shape[:-1]
+        if _is_broadcast_compatible(map_shape, logical_shape):
+            map_shape = (*map_shape, 1)
+        elif not _is_broadcast_compatible(map_shape, target_shape):
+            raise ValueError(
+                f"{name} shape {tuple(int(s) for s in arr.shape)} is not broadcast-compatible with shape {logical_shape}"
+            )
+    elif not _is_broadcast_compatible(map_shape, target_shape):
+        raise ValueError(
+            f"{name} shape {map_shape} is not broadcast-compatible with input array shape {target_shape}"
+        )
+
     le_f64 = np.dtype("<f8")
     if arr.dtype != le_f64 or not arr.flags.c_contiguous:
         arr = np.ascontiguousarray(arr, dtype=le_f64)
-    return arr.reshape(-1).view(np.uint8).data
+    return arr.reshape(-1).view(np.uint8).data, list(map_shape)
 
 
 _DTYPE_ALIASES: dict[str, str] = {
@@ -823,8 +981,7 @@ def coerce_out_dtype(
 def normalize_decode_options(
     *,
     out_dtype: Any = None,
-    rounding: str = "nearest_even",
-    rounding_seed: int | None = None,
+    rounding: Rounding | str | dict[str, Any] | None = "nearest_even",
     saturate_overflow: bool = False,
     nodata_to_nan: bool = False,
     bfloat16_as_uint16: bool = False,
@@ -834,26 +991,15 @@ def normalize_decode_options(
 ) -> tuple[str | None, str, int | None, bool, bool, bool, bool]:
     """Validate and normalize reader-side decode/casting options.
 
-    Returns `(lp_out_dtype, rounding, rounding_seed, saturate_overflow, nodata_to_nan, bfloat16_as_uint16, implied_complex)`.
+    Returns `(lp_out_dtype, rounding_mode, rounding_seed, saturate_overflow, nodata_to_nan, bfloat16_as_uint16, implied_complex)`.
     """
-    if not isinstance(rounding, str) or rounding not in VALID_ROUNDING_MODES:
-        raise ValueError(
-            f"Invalid rounding mode {rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
-        )
+    rnd_obj = Rounding.coerce(rounding)
     sat = validate_bool_flag(saturate_overflow, "saturate_overflow")
     nd_nan = validate_bool_flag(nodata_to_nan, "nodata_to_nan")
     bf16_u16 = validate_bool_flag(bfloat16_as_uint16, "bfloat16_as_uint16")
 
-    seed_val: int | None = None
-    if rounding_seed is not None:
-        if isinstance(rounding_seed, bool) or not isinstance(rounding_seed, int):
-            raise TypeError(f"rounding_seed must be an int or None, got {type(rounding_seed).__name__}")
-        if rounding_seed < 0 or rounding_seed >= (1 << 128):
-            raise ValueError(f"rounding_seed must be in 0..2^128, got {rounding_seed!r}")
-        if rounding != "stochastic":
-            raise ValueError("rounding_seed is only valid when rounding='stochastic'")
-        seed_val = int(rounding_seed)
-    elif ensure_stochastic_seed and rounding == "stochastic":
+    seed_val: int | None = rnd_obj.seed
+    if seed_val is None and ensure_stochastic_seed and rnd_obj.mode == "stochastic":
         seed_val = int.from_bytes(os.urandom(16), "little")
 
     if out is not None and not isinstance(out, np.ndarray):
@@ -866,7 +1012,7 @@ def normalize_decode_options(
         else:
             lp_dt, implied_complex = coerce_out_dtype(out.dtype, allow_complex=allow_complex)
 
-    return lp_dt, rounding, seed_val, sat, nd_nan, bf16_u16, implied_complex
+    return lp_dt, rnd_obj.mode, seed_val, sat, nd_nan, bf16_u16, implied_complex
 
 
 def copy_into_out_array(

@@ -105,6 +105,9 @@ int main(void) {
     ) == LPCODEC_OK);
     size_t n_tiles = lpcodec_box_plan_num_tiles(plan);
     assert(n_tiles == 4);
+    uint64_t plan_total_b = 0;
+    assert(lpcodec_box_plan_total_bytes(plan, &plan_total_b));
+    assert(plan_total_b > 0 && plan_total_b <= encoded.len);
 
     const uint8_t *tile_ptrs[4];
     size_t tile_lens[4];
@@ -175,7 +178,7 @@ int main(void) {
     lpcodec_buffer_t henc = {NULL, 0, 0};
     lpcodec_buffer_t hdec = {NULL, 0, 0};
     assert(lpcodec_encode_noise_sigma_map(
-        fdata, sizeof(fdata), LPCODEC_DTYPE_F64, fshape, 1, &cfg, sig_map, 128, 1.0, &henc, NULL
+        fdata, sizeof(fdata), LPCODEC_DTYPE_F64, fshape, 1, &cfg, sig_map, fshape, 1, 1.0, &henc, NULL
     ) == LPCODEC_OK);
     assert(lpcodec_decode(henc.data, henc.len, 128, 1, &hdec, NULL) == LPCODEC_OK);
     const double *hgot = (const double *)hdec.data;
@@ -184,6 +187,33 @@ int main(void) {
     }
     lpcodec_buffer_free(&hdec);
     lpcodec_buffer_free(&henc);
+
+    /* 4b. Broadcast 1D channel max_error_map [4] onto [32, 4] */
+    double bdata[32 * 4];
+    for (size_t i = 0; i < 32 * 4; ++i) {
+        bdata[i] = sin((double)i * 0.13);
+    }
+    size_t bshape[2] = {32, 4};
+    size_t bsc[2] = {16, 1};
+    double ch_errs[4] = {0.002, 0.01, 0.05, 0.20};
+    size_t mshape[1] = {4};
+    lpcodec_encode_config_init(&cfg);
+    cfg.subchunk_shape = bsc;
+    cfg.subchunk_shape_ndim = 2;
+    cfg.dither_mode = LPCODEC_DITHER_SEEDED;
+    assert(lpcodec_derive_chunk_key(seed, coords, 2, cfg.dither_key) == LPCODEC_OK);
+    lpcodec_buffer_t benc = {NULL, 0, 0};
+    lpcodec_buffer_t bdec = {NULL, 0, 0};
+    assert(lpcodec_encode_heteroscedastic(
+        bdata, sizeof(bdata), LPCODEC_DTYPE_F64, bshape, 2, &cfg, ch_errs, mshape, 1, &benc, NULL
+    ) == LPCODEC_OK);
+    assert(lpcodec_decode(benc.data, benc.len, 32 * 4, 1, &bdec, NULL) == LPCODEC_OK);
+    const double *bgot = (const double *)bdec.data;
+    for (size_t i = 0; i < 32 * 4; ++i) {
+        assert(fabs(bgot[i] - bdata[i]) <= ch_errs[i % 4]);
+    }
+    lpcodec_buffer_free(&bdec);
+    lpcodec_buffer_free(&benc);
 
     /* 5. Extended decode_ex / decode_into_ex / box_gather_ex & subchunk visitor callback */
     double ovf_in[16];

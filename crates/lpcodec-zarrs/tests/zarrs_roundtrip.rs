@@ -1044,4 +1044,213 @@ fn zarrs_v3_retrieve_subset_as_unsharded_sharded_and_subchunk_visitor() {
     assert_eq!(early, Err(SubchunkVisitError::Callback("stop_at_3")));
 }
 
+#[test]
+fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() {
+    use lpcodec_zarrs::{HeteroWriteOptions, LpcodecToleranceConfig, store_subset_heteroscedastic};
+    use zarrs::array::codec::array_to_bytes::sharding::{
+        ShardingCodecBuilder, ShardingIndexLocation,
+    };
+    use zarrs_codec::CodecOptions;
+
+    // 1. Declarative `per_axis_absolute` + `"nodata_mode": "nan"` alias in JSON metadata:
+    let json_cfg: LpcodecCodecConfiguration = serde_json::from_str(
+        r#"{
+            "effort": "fast",
+            "nodata_mode": "nan",
+            "subchunk_shape": [16, 16, 1],
+            "tolerance": {
+                "mode": "per_axis_absolute",
+                "axis": 2,
+                "max_errors": [0.002, 0.01, 0.05, 0.20]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(json_cfg.nodata_mode, LpcodecNodataMode::NanOnly);
+    assert_eq!(
+        json_cfg.tolerance,
+        LpcodecToleranceConfig::PerAxisAbsolute {
+            axis: 2,
+            max_errors: vec![0.002, 0.01, 0.05, 0.20],
+        }
+    );
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&json_cfg).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let arr = ArrayBuilder::new(
+        vec![32, 32, 4],
+        vec![16, 16, 4],
+        data_type::float32(),
+        FillValue::from(f32::NAN),
+    )
+    .array_to_bytes_codec(codec)
+    .build(store.clone(), "/matryoshka")
+    .unwrap();
+    arr.store_metadata().unwrap();
+
+    let ch_bounds = [0.002f64, 0.01, 0.05, 0.20];
+    let mut vals = vec![0.0f32; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            for c in 0..4usize {
+                vals[(y * 32 + x) * 4 + c] = if y >= 16 && x >= 16 {
+                    f32::NAN // chunk [1, 1, 0] is 100% NaN!
+                } else {
+                    ((y as f32) * 0.17 - (x as f32) * 0.11 + (c as f32) * 0.9).sin()
+                };
+            }
+        }
+    }
+    let mut ne_bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in &vals {
+        ne_bytes.extend_from_slice(&v.to_ne_bytes());
+    }
+
+    // Write via `store_subset_heteroscedastic` with `CodecDefault` (`PerAxisAbsolute`) + `dataset_seed` + fill elision:
+    let opts = CodecOptions::default();
+    let w_opts = HeteroWriteOptions::new().with_dataset_seed(0xCAFE_BABE_1234_5678u128);
+    store_subset_heteroscedastic(&arr, &arr.subset_all(), &ne_bytes, w_opts, &opts).unwrap();
+
+    // Verify all-NaN chunk [1, 1, 0] was elided (0 bytes in store!)
+    assert!(
+        store
+            .get(&StoreKey::new("matryoshka/c/1/1/0").unwrap())
+            .unwrap()
+            .is_none(),
+        "all-NaN chunk must be omitted from store"
+    );
+    let c00_a = store
+        .get(&StoreKey::new("matryoshka/c/0/0/0").unwrap())
+        .unwrap()
+        .unwrap();
+    // Re-writing with identical `dataset_seed` produces byte-for-byte identical chunks!
+    store_subset_heteroscedastic(&arr, &arr.subset_all(), &ne_bytes, w_opts, &opts).unwrap();
+    let c00_b = store
+        .get(&StoreKey::new("matryoshka/c/0/0/0").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(c00_a, c00_b, "seeded write must be deterministic");
+
+    // Reopen purely from `zarr.json` metadata and verify per-channel bounds:
+    let reopened = Array::open(store.clone(), "/matryoshka").unwrap();
+    let dec: Vec<f32> = reopened.retrieve_array_subset(&reopened.subset_all()).unwrap();
+    for y in 0..32usize {
+        for x in 0..32usize {
+            for (c, &bound) in ch_bounds.iter().enumerate() {
+                let i = (y * 32 + x) * 4 + c;
+                if vals[i].is_nan() {
+                    assert!(dec[i].is_nan());
+                } else {
+                    let err = (dec[i] as f64 - vals[i] as f64).abs();
+                    assert!(err <= bound, "ch {c} err {err} > {bound}");
+                }
+            }
+        }
+    }
+
+    // Misaligned subset must be rejected cleanly:
+    let bad_sub = ArraySubset::new_with_ranges(&[0..10, 0..16, 0..4]);
+    assert!(
+        store_subset_heteroscedastic(
+            &arr,
+            &bad_sub,
+            &ne_bytes[..10 * 16 * 4 * 4],
+            HeteroWriteOptions::new(),
+            &opts,
+        )
+        .is_err()
+    );
+
+    // 2. Sharded (`sharding_indexed`) array with broadcast `[32, 32, 1]` spatial `sigma_map`
+    //    and both `End` and `Start` shard index locations + empty-shard / empty-inner-slot elision:
+    for idx_loc in [ShardingIndexLocation::End, ShardingIndexLocation::Start] {
+        let s_store = Arc::new(MemoryStore::new());
+        let inner_lp = Arc::new(
+            LpcodecCodec::new_with_configuration(&LpcodecCodecConfiguration {
+                effort: LpcodecEffortConfig::Fast,
+                subchunk_shape: Some(vec![8, 8, 4]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let inner_nz = [
+            std::num::NonZeroU64::new(16).unwrap(),
+            std::num::NonZeroU64::new(16).unwrap(),
+            std::num::NonZeroU64::new(4).unwrap(),
+        ];
+        let sharding = Arc::new(
+            ShardingCodecBuilder::new(inner_nz.to_vec(), &data_type::float32())
+                .array_to_bytes_codec(inner_lp)
+                .index_location(idx_loc)
+                .build(),
+        );
+        // 2 shards along Y (`[64, 32, 4]`, shard `[32, 32, 4]`, inner `[16, 16, 4]`):
+        // Shard `[0, 0, 0]` has inner `[1, 1, 0]` all-NaN; Shard `[1, 0, 0]` is 100% NaN!
+        let s_arr = ArrayBuilder::new(
+            vec![64, 32, 4],
+            vec![32, 32, 4],
+            data_type::float32(),
+            FillValue::from(f32::NAN),
+        )
+        .array_to_bytes_codec(sharding)
+        .build(s_store.clone(), "/sharded_het")
+        .unwrap();
+        s_arr.store_metadata().unwrap();
+
+        let mut s_bytes = ne_bytes.clone();
+        for _ in 0..(32 * 32 * 4) {
+            s_bytes.extend_from_slice(&f32::NAN.to_ne_bytes());
+        }
+        // Broadcast `[64, 32, 1]` spatial `sigma_map` (4x smaller than `[64, 32, 4]`!)
+        let mut sig_le = Vec::with_capacity(64 * 32 * 8);
+        let mut sig_vals = Vec::with_capacity(64 * 32);
+        for y in 0..64usize {
+            for _x in 0..32usize {
+                let s = if y < 16 { 0.01f64 } else { 0.12f64 };
+                sig_vals.push(s);
+                sig_le.extend_from_slice(&s.to_bits().to_le_bytes());
+            }
+        }
+        let s_wopts = HeteroWriteOptions::new()
+            .with_noise_sigma_map(&sig_le, &[64, 32, 1], 1.0)
+            .with_dataset_seed(999);
+        store_subset_heteroscedastic(&s_arr, &s_arr.subset_all(), &s_bytes, s_wopts, &opts)
+            .unwrap();
+
+        // Shard `[1, 0, 0]` (100% NaN) must be completely elided (`0 B` stored)!
+        assert!(
+            s_store
+                .get(&StoreKey::new("sharded_het/c/1/0/0").unwrap())
+                .unwrap()
+                .is_none(),
+            "100% NaN shard must be omitted from store"
+        );
+        assert!(
+            s_store
+                .get(&StoreKey::new("sharded_het/c/0/0/0").unwrap())
+                .unwrap()
+                .is_some()
+        );
+
+        let s_reopened = Array::open(s_store.clone(), "/sharded_het").unwrap();
+        let s_dec: Vec<f32> = s_reopened
+            .retrieve_array_subset(&s_reopened.subset_all())
+            .unwrap();
+        for y in 0..64usize {
+            for x in 0..32usize {
+                let sig = sig_vals[y * 32 + x];
+                for c in 0..4usize {
+                    let i = (y * 32 + x) * 4 + c;
+                    if y >= 32 || vals[i].is_nan() {
+                        assert!(s_dec[i].is_nan());
+                    } else {
+                        let err = (s_dec[i] as f64 - vals[i] as f64).abs();
+                        assert!(err <= 0.5 * sig, "err {err} > {}", 0.5 * sig);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 

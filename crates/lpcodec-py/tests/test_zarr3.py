@@ -523,8 +523,7 @@ def test_zarr_view_and_iter_zarr_subchunks_unsharded_and_sharded() -> None:
     view_s_f16 = lpcodec.zarr_view(
         arr_s,
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=424242,
+        rounding=lpcodec.Rounding.stochastic(424242),
     )
     sub_f16 = view_s_f16[4:10, 5:11]
     assert sub_f16.shape == (6, 6) and sub_f16.dtype == np.float16
@@ -547,8 +546,7 @@ def test_zarr_view_and_iter_zarr_subchunks_unsharded_and_sharded() -> None:
         arr_s,
         selection=(win_y, win_x),
         out_dtype="float16",
-        rounding="stochastic",
-        rounding_seed=424242,
+        rounding=lpcodec.Rounding.stochastic(424242),
         batch_tiles=2,
         num_threads=2,
     ):
@@ -563,4 +561,100 @@ def test_zarr_view_and_iter_zarr_subchunks_unsharded_and_sharded() -> None:
     assert view_bf16_u16.dtype == np.uint16
     got_bf = view_bf16_u16[0:8, 0:8]
     assert got_bf.dtype == np.uint16 and got_bf.shape == (8, 8)
+
+
+def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
+    import lpcodec
+    from zarr.codecs.sharding import ShardingCodec
+
+    # 1. Declarative `Tolerance.per_axis_absolute` + `nodata_mode="nan"` alias on unsharded Zarr v3:
+    store = CountingStore()
+    ch_errs = [0.002, 0.01, 0.05, 0.20]
+    codec = LpcodecCodec(
+        effort="fast",
+        nodata_mode="nan",
+        subchunk_shape=(8, 8, 1),
+        tolerance=Tolerance.per_axis_absolute(2, ch_errs),
+    )
+    assert codec.nodata_mode == "nan_only"
+    assert codec.to_dict()["configuration"]["tolerance"] == {
+        "mode": "per_axis_absolute",
+        "axis": 2,
+        "max_errors": ch_errs,
+    }
+    z = zarr.create_array(
+        store,
+        shape=(32, 32, 4),
+        chunks=(16, 16, 4),
+        dtype="float32",
+        fill_value=np.nan,
+        serializer=codec,
+        compressors=None,
+    )
+    rng = np.random.default_rng(101)
+    data = rng.normal(0.0, 0.3, size=(32, 32, 4)).astype(np.float32)
+    data[16:, 16:, :] = np.nan  # chunk (1, 1, 0) is 100% NaN!
+
+    written1 = lpcodec.write_zarr(z, data, dataset_seed=123456789)
+    assert written1 > 0
+    assert "c/1/1/0" not in store._store_dict, "100% NaN chunk must be omitted from store"
+    c00_bytes = store._store_dict["c/0/0/0"]
+    # Re-writing with identical `dataset_seed` is byte-for-byte deterministic:
+    written2 = lpcodec.write_zarr(z, data, dataset_seed=123456789)
+    assert written2 == written1
+    assert store._store_dict["c/0/0/0"] == c00_bytes
+
+    reopened = zarr.open_array(store, mode="r")
+    got = reopened[:]
+    assert np.all(np.isnan(got[16:, 16:, :]))
+    valid = ~np.isnan(data)
+    for c, bound in enumerate(ch_errs):
+        vc = valid[..., c]
+        assert np.all(np.abs(got[..., c][vc] - data[..., c][vc]) <= bound + 1e-9)
+
+    # Misaligned selection must raise ValueError:
+    with pytest.raises(ValueError, match="aligned to chunk extent"):
+        lpcodec.write_zarr(z, data[:10, :, :], selection=(slice(0, 10), slice(None), slice(None)))
+
+    # 2. `write_zarr` on sharded (`ShardingCodec`) Zarr v3 array with broadcasted `(64, 32, 1)` `noise_sigma_map`
+    #    and empty-shard / empty-inner-slot `0 B` elision (`index_location="end"` and `"start"`):
+    s_data = np.full((64, 32, 4), np.nan, dtype=np.float32)
+    s_data[:32, :, :] = data  # shard (1, 0, 0) is 100% NaN!
+    sigma_spatial = np.where(np.arange(64)[:, None, None] < 16, 0.01, 0.12).astype(np.float32)
+    sigma_spatial = np.broadcast_to(sigma_spatial, (64, 32, 1))
+
+    for idx_loc in ("end", "start"):
+        s_store = CountingStore()
+        sh_codec = ShardingCodec(
+            chunk_shape=(16, 16, 4),
+            codecs=[LpcodecCodec(effort="fast", subchunk_shape=(8, 8, 4))],
+            index_location=idx_loc,
+        )
+        sz = zarr.create_array(
+            s_store,
+            shape=(64, 32, 4),
+            chunks=(32, 32, 4),
+            dtype="float32",
+            fill_value=np.nan,
+            serializer=sh_codec,
+            compressors=None,
+        )
+        sb = lpcodec.write_zarr(
+            sz,
+            s_data,
+            noise_sigma_map=sigma_spatial,
+            step_over_sigma=1.0,
+            dataset_seed=999,
+        )
+        assert sb > 0
+        assert "c/1/0/0" not in s_store._store_dict, "100% NaN shard must be omitted"
+        assert "c/0/0/0" in s_store._store_dict
+        s_reopened = zarr.open_array(s_store, mode="r")
+        s_got = s_reopened[:]
+        assert np.all(np.isnan(s_got[32:, :, :]))
+        assert np.all(np.isnan(s_got[16:32, 16:32, :]))
+        v0 = ~np.isnan(s_data)
+        err = np.abs(s_got - s_data)
+        bound_grid = np.broadcast_to(0.5 * sigma_spatial, s_data.shape)
+        assert np.all(err[v0] <= bound_grid[v0] + 1e-9)
 

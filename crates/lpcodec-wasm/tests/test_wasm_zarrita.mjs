@@ -97,8 +97,32 @@ const box = await readSubchunkBox(
 );
 assert.ok(box);
 assert.equal(box.tilesFetched, 1, `expected 1 intersecting sub-chunk, got ${box.tilesFetched}`);
+assert.ok(box.totalBytes > 0 && box.totalBytes < losslessBytes.byteLength);
 assert.ok(rangeCalls <= 2, `expected <= 2 HTTP range calls (prefix + 1 tile), got ${rangeCalls}`);
 assert.ok(bytesTransferred < losslessBytes.byteLength);
+
+// Broadcast 1D channel maxErrorMap [16] and per_axis_absolute on [8, 16, 16]:
+const chErrs = new Float64Array(16);
+for (let c = 0; c < 16; c++) chErrs[c] = c < 8 ? 0.01 : 0.25;
+const bcastBytes = await encode(f32, "float32", [8, 16, 16], {
+  nodata: "nan",
+  subchunkShape: [2, 8, 1],
+  maxErrorMap: chErrs, // length 16 -> right-aligned broadcast [16] onto [8, 16, 16]!
+  dither: { mode: "seeded", key },
+});
+const perAxisBytes = await encode(f32, "float32", [8, 16, 16], {
+  nodata: "nan",
+  subchunkShape: [2, 8, 1],
+  tolerance: { mode: "per_axis_absolute", axis: 2, max_errors: chErrs },
+  dither: { mode: "seeded", key },
+});
+assert.deepEqual(bcastBytes, perAxisBytes);
+const decBcast = await decode(bcastBytes);
+for (let i = 0; i < f32.length; i++) {
+  if (!Number.isNaN(f32[i])) {
+    assert.ok(Math.abs(decBcast.data[i] - f32[i]) <= chErrs[i % 16] + 1e-6);
+  }
+}
 let k = 0;
 for (let z = 4; z < 6; z++) {
   for (let y = 0; y < 8; y++) {
@@ -245,6 +269,106 @@ z[:] = arr_np
       assert.equal(pySub.tilesFetched, 1);
       assert.ok(Math.abs(pySub.data[pySub.data.length - 1] - expectedLast) <= 0.2 + 1e-5);
 
+      // 2b-sharded: Python `write_zarr` writes a sharded (`sharding_indexed` + CRC32C + elided inner chunks)
+      // Zarr v3 store -> browser `zarrita` `getSubchunkBox` & `iterSubchunkBox` read via HTTP Range ONLY!
+      const shardedDir = path.join(tmpDir, "sharded_tessera.zarr");
+      execFileSync(pyBin, [
+        "-c",
+        `
+import numpy as np, zarr
+from zarr.codecs.sharding import ShardingCodec
+from lpcodec import LpcodecCodec, Tolerance, write_zarr
+arr_np = (np.arange(32 * 32 * 4, dtype=np.float32).reshape(32, 32, 4) * 0.01 - 5.0).astype(np.float32)
+arr_np[16:, 16:, :] = np.nan  # inner chunk (1, 1, 0) is 100% NaN -> elided in shard index!
+sz = zarr.create_array(
+    store=${JSON.stringify(shardedDir)},
+    shape=arr_np.shape,
+    chunks=(32, 32, 4),
+    dtype="float32",
+    fill_value=np.nan,
+    serializer=ShardingCodec(
+        chunk_shape=(16, 16, 4),
+        codecs=[LpcodecCodec(effort="fast", nodata_mode="nan", subchunk_shape=(8, 8, 2), tolerance=Tolerance.per_axis_absolute(2, [0.002, 0.01, 0.05, 0.2]))],
+    ),
+    compressors=None,
+)
+write_zarr(sz, arr_np, dataset_seed=42)
+`,
+      ]);
+      let shardFullGets = 0;
+      let shardRangeBytes = 0;
+      const shardedFsStore = {
+        async get(k) {
+          if (!k.endsWith("zarr.json")) shardFullGets++;
+          try {
+            return new Uint8Array(await fs.readFile(path.join(shardedDir, k)));
+          } catch {
+            return undefined;
+          }
+        },
+        async getRange(k, range) {
+          let fh;
+          try {
+            fh = await fs.open(path.join(shardedDir, k), "r");
+            const st = await fh.stat();
+            const off = "suffixLength" in range ? Math.max(0, st.size - range.suffixLength) : range.offset;
+            const len = "suffixLength" in range ? Math.min(st.size, range.suffixLength) : Math.min(range.length, Math.max(0, st.size - off));
+            const buf = new Uint8Array(len);
+            const { bytesRead } = await fh.read(buf, 0, len, off);
+            shardRangeBytes += bytesRead;
+            return buf.subarray(0, bytesRead);
+          } catch {
+            return undefined;
+          } finally {
+            await fh?.close();
+          }
+        },
+      };
+      const shArr = await zarr.open(shardedFsStore, { kind: "array" });
+      const fullShardDiskSize = (await fs.stat(path.join(shardedDir, "c/0/0/0"))).size;
+      shardFullGets = 0;
+      shardRangeBytes = 0;
+      // Cross-inner-chunk box [12..24, 12..24, 0..2] touches inner (0,0), (0,1), (1,0), and elided (1,1)!
+      const shBox = await getSubchunkBox(shArr, [0, 0, 0], [12, 12, 0], [12, 12, 2], {
+        initialPrefixBytes: 128,
+      });
+      assert.equal(shardFullGets, 0, "sharded getSubchunkBox must NOT fetch full shard");
+      assert.ok(shardRangeBytes < fullShardDiskSize, `expected range bytes (${shardRangeBytes}) < full shard (${fullShardDiskSize})`);
+      assert.equal(shBox.tilesFetched, 3, "expected 1 subchunk from each of 3 non-empty inner chunks");
+      assert.deepEqual(shBox.shape, [12, 12, 2]);
+      // Bottom-right [8..12, 8..12, :] came from elided inner chunk (1, 1) -> must be NaN!
+      assert.ok(Number.isNaN(shBox.data[(10 * 12 + 10) * 2]));
+      const expTopLeft = ((12 * 32 + 12) * 4 + 0) * 0.01 - 5.0;
+      assert.ok(Math.abs(shBox.data[0] - expTopLeft) <= 0.002 + 1e-5);
+
+      // Stream the same sharded box via iterSubchunkBox and verify patch reassembly!
+      const shStreamed = new Float32Array(12 * 12 * 2);
+      shStreamed.fill(Number.NaN);
+      const shIter = await iterSubchunkBox(
+        shArr,
+        [0, 0, 0],
+        [12, 12, 0],
+        [12, 12, 2],
+        (sc) => {
+          const [by, bx, bc] = sc.boxOffset;
+          const [sy, sx, scExt] = sc.shape;
+          let p = 0;
+          for (let y = 0; y < sy; y++) {
+            for (let x = 0; x < sx; x++) {
+              for (let c = 0; c < scExt; c++) {
+                shStreamed[((by + y) * 12 + (bx + x)) * 2 + (bc + c)] = sc.data[p++];
+              }
+            }
+          }
+        },
+        { initialPrefixBytes: 128 }
+      );
+      assert.equal(shIter.tilesFetched, 3);
+      for (let i = 0; i < shStreamed.length; i++) {
+        if (Number.isNaN(shBox.data[i])) assert.ok(Number.isNaN(shStreamed[i]));
+        else assert.equal(shStreamed[i], shBox.data[i]);
+      }
+
       // 2c. Reverse direction: `zarrita` writes Zarr v3 store (with `step_over_sigma`,
       //     `seeded_with_relative` dither, oversized TypedArray backing view, and hex NaN) -> Python reads!
       const jsStoreDir = path.join(tmpDir, "from_zarrita.zarr");
@@ -352,8 +476,7 @@ console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");
   const seed = 0xfeed_face_cafe_beef_1234n;
   const fullBf16 = await decode(hetBytes, {
     outDtype: "bfloat16",
-    rounding: "stochastic",
-    roundingSeed: seed,
+    rounding: { mode: "stochastic", seed },
   });
   const fullU16 = new Uint16Array(fullBf16.bytes.buffer, fullBf16.bytes.byteOffset, f32.length);
 
@@ -379,7 +502,7 @@ console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");
         }
       }
     },
-    { outDtype: "bfloat16", rounding: "stochastic", roundingSeed: seed }
+    { outDtype: "bfloat16", rounding: { mode: "stochastic", seed } }
   );
   assert.equal(scMeta.tilesVisited, 16);
   assert.ok(sawDitherKey > 0);
@@ -400,8 +523,7 @@ console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");
     len === undefined ? hetBytes.subarray(off) : hetBytes.subarray(off, off + len);
   const boxBf16 = await readSubchunkBox(getHetRange, boxStart, boxShape, {
     outDtype: "bfloat16",
-    rounding: "stochastic",
-    roundingSeed: seed,
+    rounding: { mode: "stochastic", seed },
   });
   const streamedBox = new Uint16Array(5 * 9 * 8);
   const iterInfo = await iterSubchunkBoxByRange(
@@ -420,7 +542,7 @@ console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");
         }
       }
     },
-    { outDtype: "bfloat16", rounding: "stochastic", roundingSeed: seed, fetchConcurrency: 2 }
+    { outDtype: "bfloat16", rounding: { mode: "stochastic", seed }, fetchConcurrency: 2 }
   );
   assert.equal(iterInfo.tilesFetched, boxBf16.tilesFetched);
   assert.deepEqual(streamedBox, boxBf16.data);

@@ -6,9 +6,19 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ---
 
-## Unreleased (`v1.5` Draft — In-Repository Only)
+## Unreleased (`v1.6` Draft — In-Repository Only)
 
-- *(No unreleased changes yet — synchronized with `v1.4`.)*
+- *(No unreleased changes yet — synchronized with `v1.5`.)*
+
+---
+
+## `v1.5` — Published on aiXiv (`submission_id: 2278`, 2026-12-13; `LPCodec v0.4.0`)
+
+- **Responses to `v1.4` aiXiv Official Review `2307` (Author Reply `286`, Sections 3.1, 3.3, 3.6, 7, 8 & Table 6):**
+  - Explicitly defined $W \equiv W_{\text{eff}} \in \{1, \dots, 64\}$ immediately before Eq. (1) and added the inline 3-case algebraic verification that signed two's-complement bit depth $b(r)$ equals unsigned zig-zag bit depth in Proposition 3.1 (Section 3.6); added the bivariate Gaussian scale calibration ($\Phi^{-1}(0.75)$ and $\Phi^{-1}(0.80)$) and $40\%$ finite-sample gross-outlier breakdown point (vs. $0\%$ for Pearson correlation) in Section 3.1; added the second-order Wiener residual-rate sensitivity bound ($\Delta R < 0.004\,\text{bits/sample}$ at $D = 16$ for $1 - R^2 \ge 0.05$) and discrete interior pole-radius bound ($r_{\max} \le \sqrt{15/16} \approx 0.968$) in Section 3.3; stated the strict chronological pre-freeze isolation of all wire/heuristic constants upfront in Section 3; enumerated the adversarial untrusted-input threat model and sentinel mapping in Section 7 and Table 6; and added exact two-sided paired Wilcoxon signed-rank statistics ($W^+ = 136/136, p = 3.1\times 10^{-5}$ vs. `Blosc2-BitShuffle`; $W^+ = 117/136, p = 0.0092$ vs. `Zstd-3`; $W^+ = 114/136, p = 0.0155$ and $126/136, p = 0.0013$ CF-scaled vs. `Blosc2-ByteShuffle`; $9/12$ non-tabular wins, $W^+ = 61/78$, two-sided $p = 0.092$ / one-sided $p = 0.046$ vs. `PCodec-8`) alongside per-dataset Table 8 cross-references in Section 8.
+- **Zero-expansion broadcast heteroscedastic encoding, declarative `per_axis_absolute`, sharded `write_zarr` / `store_subset_heteroscedastic`, & browser `zarrita` `sharding_indexed` range reads (Sections 4.1, 5.3, 7 & Table 6; `LPCodec v0.4.0`):**
+  - Generalized Verus-verified `encode_array_heteroscedastic` and `encode_array_noise_sigma_map` (and sentinel `audit_e2e_heteroscedastic_and_sigma_map`, plus `PartialDecodePlan::total_bytes` and `BoxPartialDecodePlan::total_bytes`; `3,120` verified items, `0` errors across 15 sentinels and 48 public entrypoints) to accept right-aligned NumPy-broadcastable error/uncertainty shapes (`[]`, `[C]`, `[H, W, 1]`, etc.) without materializing an `8 × N`-byte global buffer.
+  - Added declarative `per_axis_absolute` (`Tolerance.per_axis_absolute(axis, max_errors)`) and `"nan"` `nodata_mode` alias across Rust `lpcodec-zarrs`, Python `lpcodec`, and WebAssembly `lpcodec-wasm`; unified reader-side `Rounding` (`Rounding.nearest_even()`, `Rounding.truncate()`, `Rounding.stochastic(seed=...)`); added chunk/shard-aligned `lpcodec.write_zarr` (Python) and `store_subset_heteroscedastic` (Rust `lpcodec-zarrs`) supporting broadcasted maps, `derive_chunk_key(dataset_seed, coords)`, and `0 B` fill/NaN chunk & shard elision; extended browser `zarrita` `getSubchunkBox` and `iterSubchunkBox` to resolve Zarr v3 `sharding_indexed` shard indices (with CRC32C verification) via HTTP suffix/header byte-range reads; and replaced `"bring-your-own-code"` phrasing with **bounded-memory sub-chunk streaming** for caller-side kernels.
 
 ---
 

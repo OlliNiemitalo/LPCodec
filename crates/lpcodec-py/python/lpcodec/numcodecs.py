@@ -83,6 +83,8 @@ class LPCodec(Codec):
             lp_dtype = "uint8"
             shape = (len(raw),)
 
+        per_axis_pair = self._tolerance.per_axis_map_for_shape(shape)
+        err_map_bytes, err_map_shape = per_axis_pair if per_axis_pair is not None else (None, None)
         nodata_kind, nodata_bits = scalar_to_nodata_args(lp_dtype, self.nodata)
         tol_mode, tol_a, tol_b, tol_kb = self._tolerance.to_rust_args()
         dith_mode, dith_key = self._dither.to_rust_args()
@@ -107,6 +109,8 @@ class LPCodec(Codec):
             preserve_zero_in_lossy=self.preserve_zero_in_lossy,
             exact_special_bits=spec_bits,
             num_threads=self.num_threads,
+            max_error_map_f64_le=err_map_bytes,
+            max_error_map_shape=err_map_shape,
         )
         return encoded
 
@@ -116,8 +120,7 @@ class LPCodec(Codec):
         out: Any = None,
         *,
         out_dtype: Any = None,
-        rounding: str = "nearest_even",
-        rounding_seed: int | None = None,
+        rounding: Any = "nearest_even",
         saturate_overflow: bool = False,
         nodata_to_nan: bool = False,
     ) -> Any:
@@ -125,7 +128,6 @@ class LPCodec(Codec):
         eff_out_dtype, rnd, rnd_seed, sat, nd_nan, _, _ = normalize_decode_options(
             out_dtype=out_dtype,
             rounding=rounding,
-            rounding_seed=rounding_seed,
             saturate_overflow=saturate_overflow,
             nodata_to_nan=nodata_to_nan,
         )

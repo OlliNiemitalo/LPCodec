@@ -411,12 +411,32 @@ fn theorem_audit_sentinels_execute_at_runtime() {
         &[2, 3],
         &cfg_fabs,
         &sigma_f32_map,
+        &[2, 3],
         &sigma_f32_map,
+        &[2, 3],
         1.0,
         6,
     );
     assert_eq!(dec_het_f.data.len(), f32_bytes.len());
     assert_eq!(dec_sig_f.data.len(), f32_bytes.len());
+    let broadcast_row: Vec<u8> = [0.05f64, 0.10, 0.20]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (dec_het_bcast, dec_sig_bcast) = audit_e2e_heteroscedastic_and_sigma_map(
+        &f32_bytes,
+        Dtype::F32,
+        &[2, 3],
+        &cfg_fabs,
+        &broadcast_row,
+        &[3],
+        &broadcast_row,
+        &[1, 3],
+        1.0,
+        6,
+    );
+    assert_eq!(dec_het_bcast.data.len(), f32_bytes.len());
+    assert_eq!(dec_sig_bcast.data.len(), f32_bytes.len());
 
     let (enc_dith_fast, _) =
         crate::nd::encode_array(&f32_bytes, Dtype::F32, &[2, 3], &cfg_fabs).unwrap();

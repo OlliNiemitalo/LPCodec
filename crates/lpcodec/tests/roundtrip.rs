@@ -2162,12 +2162,12 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
     let (enc_global, _) = encode_array(&raw_f32, Dtype::F32, &shape, &cfg_global).unwrap();
 
     let (enc_het_1t, stats_het) =
-        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &base_cfg, &sigma_le, 1.0)
+        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &base_cfg, &sigma_le, &shape, 1.0)
             .unwrap();
     let mut cfg_mt = base_cfg.clone();
     cfg_mt.num_threads = 4;
     let (enc_het_mt, _) =
-        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &cfg_mt, &sigma_le, 1.0)
+        encode_array_noise_sigma_map(&raw_f32, Dtype::F32, &shape, &cfg_mt, &sigma_le, &shape, 1.0)
             .unwrap();
     assert_eq!(enc_het_1t, enc_het_mt, "heteroscedastic encode must be thread-count deterministic");
     assert!(stats_het.mode_all_nodata >= 32, "polar-night tiles must emit SC_MODE_ALL_NODATA");
@@ -2225,7 +2225,7 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
         ..EncodeConfig::default()
     };
     let (enc_i16, _) =
-        encode_array_heteroscedastic(&i16_raw, Dtype::I16, &[256], &cfg_i16, &i16_err).unwrap();
+        encode_array_heteroscedastic(&i16_raw, Dtype::I16, &[256], &cfg_i16, &i16_err, &[256]).unwrap();
     let dec_i16 = decode_array(&enc_i16, 256).unwrap();
     for (i, c) in dec_i16.data.chunks_exact(2).enumerate() {
         let got = i16::from_le_bytes([c[0], c[1]]);
@@ -2237,15 +2237,30 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
         }
     }
 
-    // 3. Reject NaN or negative `max_error` / `sigma` at valid finite pixels.
+    // 3. Reject NaN or negative `max_error` / `sigma` at valid finite pixels, and incompatible broadcast shapes.
     let bad_err: Vec<u8> = f64::NAN.to_bits().to_le_bytes().to_vec();
     assert!(
-        encode_array_heteroscedastic(&1.0f32.to_le_bytes(), Dtype::F32, &[1], &EncodeConfig::default(), &bad_err)
-            .is_err()
+        encode_array_heteroscedastic(
+            &1.0f32.to_le_bytes(),
+            Dtype::F32,
+            &[1],
+            &EncodeConfig::default(),
+            &bad_err,
+            &[1],
+        )
+        .is_err()
     );
     assert!(
-        encode_array_noise_sigma_map(&1.0f32.to_le_bytes(), Dtype::F32, &[1], &EncodeConfig::default(), &bad_err, 1.0)
-            .is_err()
+        encode_array_noise_sigma_map(
+            &1.0f32.to_le_bytes(),
+            Dtype::F32,
+            &[1],
+            &EncodeConfig::default(),
+            &bad_err,
+            &[1],
+            1.0,
+        )
+        .is_err()
     );
     assert!(
         encode_array_noise_sigma_map(
@@ -2254,7 +2269,146 @@ fn heteroscedastic_sigma_and_max_error_maps_beat_global_min_and_hold_per_pixel_b
             &[1],
             &EncodeConfig::default(),
             &1.0f64.to_bits().to_le_bytes(),
+            &[1],
             -0.5,
+        )
+        .is_err()
+    );
+
+    // 4. Native NumPy-style broadcasting without `8 * N` expansion (`[]`, `[C, 1, 1]`, `[H, W]`, and `plan.total_bytes()`).
+    let (t_len, c_len, h_len, w_len) = (2usize, 4usize, 6usize, 8usize);
+    let total_4d = t_len * c_len * h_len * w_len;
+    let mut raw_4d = Vec::with_capacity(total_4d * 4);
+    let mut vals_4d = Vec::with_capacity(total_4d);
+    for t in 0..t_len {
+        for c in 0..c_len {
+            for y in 0..h_len {
+                for x in 0..w_len {
+                    let v = ((t as f32) * 0.4 + (c as f32) * 1.5 + (y as f32) * 0.2 - (x as f32) * 0.13).sin();
+                    vals_4d.push(v);
+                    raw_4d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    // 0D scalar `[]` broadcast
+    let scalar_err = 0.01f64.to_bits().to_le_bytes();
+    let cfg_4d = EncodeConfig {
+        subchunk_shape: Some(vec![1, 1, 3, 4]),
+        ..EncodeConfig::default()
+    };
+    let (enc_0d, _) = encode_array_heteroscedastic(
+        &raw_4d,
+        Dtype::F32,
+        &[t_len, c_len, h_len, w_len],
+        &cfg_4d,
+        &scalar_err,
+        &[],
+    )
+    .unwrap();
+    let dec_0d = decode_array(&enc_0d, total_4d).unwrap();
+    for (i, ch) in dec_0d.data.as_chunks::<4>().0.iter().enumerate() {
+        let got = f32::from_le_bytes(*ch) as f64;
+        assert!((got - vals_4d[i] as f64).abs() <= 0.01);
+    }
+
+    // Matryoshka per-channel `[C, 1, 1]` broadcast (`32` bytes for `C = 4`, zero global expansion!)
+    let ch_errs = [0.002f64, 0.01, 0.05, 0.20];
+    let mut ch_err_le = Vec::with_capacity(c_len * 8);
+    for &e in &ch_errs {
+        ch_err_le.extend_from_slice(&e.to_bits().to_le_bytes());
+    }
+    let (enc_ch, _) = encode_array_heteroscedastic(
+        &raw_4d,
+        Dtype::F32,
+        &[t_len, c_len, h_len, w_len],
+        &cfg_4d,
+        &ch_err_le,
+        &[c_len, 1, 1],
+    )
+    .unwrap();
+    let dec_ch = decode_array(&enc_ch, total_4d).unwrap();
+    for t in 0..t_len {
+        for c in 0..c_len {
+            for y in 0..h_len {
+                for x in 0..w_len {
+                    let idx = ((t * c_len + c) * h_len + y) * w_len + x;
+                    let ch_bytes: [u8; 4] = dec_ch.data[idx * 4..idx * 4 + 4].try_into().unwrap();
+                    let got = f32::from_le_bytes(ch_bytes) as f64;
+                    assert!(
+                        (got - vals_4d[idx] as f64).abs() <= ch_errs[c],
+                        "ch {c} err {} > {}",
+                        (got - vals_4d[idx] as f64).abs(),
+                        ch_errs[c]
+                    );
+                }
+            }
+        }
+    }
+
+    // Spatial `[H, W]` sigma map broadcast over `[T, C, H, W]` + `plan.total_bytes()`
+    let mut hw_sigma_le = Vec::with_capacity(h_len * w_len * 8);
+    let mut hw_sigmas = Vec::with_capacity(h_len * w_len);
+    for y in 0..h_len {
+        for x in 0..w_len {
+            let s = 0.01 + 0.02 * ((y + x) as f64);
+            hw_sigmas.push(s);
+            hw_sigma_le.extend_from_slice(&s.to_bits().to_le_bytes());
+        }
+    }
+    let (enc_hw, _) = encode_array_noise_sigma_map(
+        &raw_4d,
+        Dtype::F32,
+        &[t_len, c_len, h_len, w_len],
+        &cfg_4d,
+        &hw_sigma_le,
+        &[h_len, w_len],
+        1.0,
+    )
+    .unwrap();
+    let dir_hw = lpcodec::parse_chunk_directory(&enc_hw, total_4d).unwrap();
+    let box_plan = lpcodec::plan_box_partial_decode(&dir_hw, &[0, 0, 1, 2], &[1, 2, 3, 4]).unwrap();
+    let expected_box_bytes: u64 = box_plan
+        .tile_byte_ranges()
+        .iter()
+        .map(|(_, l)| l.unwrap())
+        .sum();
+    assert_eq!(box_plan.total_bytes(), Some(expected_box_bytes));
+    let pt_plan = lpcodec::plan_partial_decode(&dir_hw, 2, &[0, 0, 0, 0, 1, 3, 5, 7]).unwrap();
+    let expected_pt_bytes: u64 = pt_plan
+        .tile_byte_ranges()
+        .iter()
+        .map(|(_, l)| l.unwrap())
+        .sum();
+    assert_eq!(pt_plan.total_bytes(), Some(expected_pt_bytes));
+    let dec_hw = decode_array(&enc_hw, total_4d).unwrap();
+    for idx in 0..total_4d {
+        let hw_idx = idx % (h_len * w_len);
+        let ch_bytes: [u8; 4] = dec_hw.data[idx * 4..idx * 4 + 4].try_into().unwrap();
+        let got = f32::from_le_bytes(ch_bytes) as f64;
+        assert!((got - vals_4d[idx] as f64).abs() <= 0.5 * hw_sigmas[hw_idx]);
+    }
+
+    // Reject incompatible broadcast shapes (rank > ndim, mismatched non-1 dim)
+    assert!(
+        encode_array_heteroscedastic(
+            &raw_4d,
+            Dtype::F32,
+            &[t_len, c_len, h_len, w_len],
+            &cfg_4d,
+            &ch_err_le,
+            &[c_len], // trailing axis is W=8 != C=4!
+        )
+        .is_err()
+    );
+    assert!(
+        encode_array_heteroscedastic(
+            &raw_4d,
+            Dtype::F32,
+            &[t_len, c_len, h_len, w_len],
+            &cfg_4d,
+            &scalar_err,
+            &[1, 1, 1, 1, 1], // rank 5 > ndim 4!
         )
         .is_err()
     );
@@ -2400,7 +2554,7 @@ fn multigen_seed_replay_and_reencode_preserving_dither() {
     let mut cfg_het_fast = EncodeConfig::with_effort(Effort::Fast);
     cfg_het_fast.subchunk_shape = Some(vec![32]);
     let (enc_het1, _) =
-        encode_array_noise_sigma_map(&f_bytes, Dtype::F32, &[66], &cfg_het_fast, &het_sigma, 1.0)
+        encode_array_noise_sigma_map(&f_bytes, Dtype::F32, &[66], &cfg_het_fast, &het_sigma, &[66], 1.0)
             .unwrap();
     let dec_het1 = decode_array(&enc_het1, 66).unwrap();
     let (enc_het2, _) =
