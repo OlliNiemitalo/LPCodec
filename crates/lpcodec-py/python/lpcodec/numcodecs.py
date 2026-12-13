@@ -10,12 +10,14 @@ from numcodecs.abc import Codec
 from numcodecs.compat import ensure_bytes, ndarray_copy
 from numcodecs.registry import register_codec
 
-from ._lpcodec import LPCODEC_V3_NAME, decode_bytes, encode_bytes
+from ._lpcodec import LPCODEC_V3_NAME, decode_bytes, encode_bytes, py_parse_chunk_directory
 from ._types import (
     Dither,
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
+    normalize_decode_options,
+    numpy_dtype_to_lpcodec,
     resolve_exact_special_bits,
     scalar_to_nodata_args,
     validate_bool_flag,
@@ -108,9 +110,45 @@ class LPCodec(Codec):
         )
         return encoded
 
-    def decode(self, buf: Any, out: Any = None) -> Any:
+    def decode(
+        self,
+        buf: Any,
+        out: Any = None,
+        *,
+        out_dtype: Any = None,
+        rounding: str = "nearest_even",
+        rounding_seed: int | None = None,
+        saturate_overflow: bool = False,
+        nodata_to_nan: bool = False,
+    ) -> Any:
         raw_encoded = ensure_bytes(buf)
-        lp_dtype, shape, raw_le = decode_bytes(raw_encoded, num_threads=self.num_threads)
+        eff_out_dtype, rnd, rnd_seed, sat, nd_nan, _, _ = normalize_decode_options(
+            out_dtype=out_dtype,
+            rounding=rounding,
+            rounding_seed=rounding_seed,
+            saturate_overflow=saturate_overflow,
+            nodata_to_nan=nodata_to_nan,
+        )
+        if eff_out_dtype is None and isinstance(out, np.ndarray) and out.dtype != object and out.dtype.kind != "V":
+            try:
+                cand_dt = numpy_dtype_to_lpcodec(out.dtype)
+            except ValueError:
+                cand_dt = None
+            if cand_dt is not None:
+                dir_hdr = py_parse_chunk_directory(raw_encoded)
+                # Only infer target dtype when `out` is element-shaped (`size == num_elems`),
+                # never when Zarr v2 passes a flat raw-byte `uint8` destination (`size == num_elems * bw`).
+                if out.size == dir_hdr.num_elems and cand_dt != dir_hdr.dtype:
+                    eff_out_dtype = cand_dt
+        lp_dtype, shape, raw_le = decode_bytes(
+            raw_encoded,
+            num_threads=self.num_threads,
+            out_dtype=eff_out_dtype,
+            rounding=rnd,
+            rounding_seed=rnd_seed,
+            saturate_overflow=sat,
+            nodata_to_nan=nd_nan,
+        )
         arr = le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
         if out is not None:
             return ndarray_copy(arr, out)

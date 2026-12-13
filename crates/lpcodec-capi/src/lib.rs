@@ -9,11 +9,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use lpcodec_core::{
-    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
-    LpcodecError, NodataValue, OrderStrategy, Tolerance, decode_array_with_threads,
-    derive_chunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
-    plan_box_partial_decode,
+    BoxPartialDecodePlan, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort,
+    EncodeConfig, LpcodecError, NodataValue, OrderStrategy, RoundingMode, Tolerance,
+    decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key, encode_array,
+    encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
+    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
 };
 
 pub const LPCODEC_MAX_NDIM: usize = 15;
@@ -33,6 +34,7 @@ pub enum lpcodec_status_t {
     LPCODEC_ERR_UNSUPPORTED_DTYPE = 7,
     LPCODEC_ERR_BUFFER_TOO_SMALL = 8,
     LPCODEC_ERR_INTERNAL_PANIC = 9,
+    LPCODEC_ERR_CALLBACK_ABORTED = 10,
 }
 
 #[repr(C)]
@@ -92,6 +94,39 @@ pub enum lpcodec_dither_mode_t {
     LPCODEC_DITHER_SEEDED = 3,
     LPCODEC_DITHER_SEEDED_WITH_RELATIVE = 4,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum lpcodec_rounding_mode_t {
+    LPCODEC_ROUND_NEAREST_EVEN = 0,
+    LPCODEC_ROUND_TRUNCATE = 1,
+    LPCODEC_ROUND_STOCHASTIC = 2,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct lpcodec_decode_options_t {
+    pub max_elements: usize,
+    pub num_threads: usize,
+    pub has_out_dtype: bool,
+    pub out_dtype: lpcodec_dtype_t,
+    pub rounding: lpcodec_rounding_mode_t,
+    pub rounding_seed: [u32; 4],
+    pub saturate_overflow: bool,
+    pub nodata_to_nan: bool,
+}
+
+pub type lpcodec_subchunk_cb_t = Option<
+    unsafe extern "C" fn(
+        tile_idx: usize,
+        ndim: usize,
+        origin: *const usize,
+        shape: *const usize,
+        data_ptr: *const u8,
+        data_len: usize,
+        user_ctx: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int,
+>;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -483,6 +518,7 @@ pub extern "C" fn lpcodec_status_message(status: lpcodec_status_t) -> *const c_c
         lpcodec_status_t::LPCODEC_ERR_UNSUPPORTED_DTYPE => b"unsupported LPCodec1 dtype\0",
         lpcodec_status_t::LPCODEC_ERR_BUFFER_TOO_SMALL => b"destination buffer is too small\0",
         lpcodec_status_t::LPCODEC_ERR_INTERNAL_PANIC => b"unexpected internal panic caught at FFI boundary\0",
+        lpcodec_status_t::LPCODEC_ERR_CALLBACK_ABORTED => b"subchunk visitor callback aborted iteration\0",
     };
     msg.as_ptr().cast::<c_char>()
 }
@@ -507,6 +543,68 @@ pub unsafe extern "C" fn lpcodec_encode_config_init(cfg: *mut lpcodec_encode_con
     // SAFETY: `cfg` is non-null and aligned for `lpcodec_encode_config_t`.
     unsafe {
         ptr::write(cfg, default_c_encode_config());
+    }
+}
+
+fn default_c_decode_options() -> lpcodec_decode_options_t {
+    lpcodec_decode_options_t {
+        max_elements: usize::MAX,
+        num_threads: 0,
+        has_out_dtype: false,
+        out_dtype: lpcodec_dtype_t::LPCODEC_DTYPE_F32,
+        rounding: lpcodec_rounding_mode_t::LPCODEC_ROUND_NEAREST_EVEN,
+        rounding_seed: [0; 4],
+        saturate_overflow: false,
+        nodata_to_nan: false,
+    }
+}
+
+fn resolve_c_decode_options(
+    opts_ptr: *const lpcodec_decode_options_t,
+    chunk_dtype: Dtype,
+) -> Result<(usize, usize, DecodeOutputSpec), lpcodec_status_t> {
+    if opts_ptr.is_null() {
+        return Ok((usize::MAX, 0, DecodeOutputSpec::new(chunk_dtype)));
+    }
+    if !opts_ptr.is_aligned() {
+        return Err(lpcodec_status_t::LPCODEC_ERR_NULL_POINTER);
+    }
+    // SAFETY: `opts_ptr` is non-null and aligned.
+    let o = unsafe { &*opts_ptr };
+    let target_dt = if o.has_out_dtype {
+        dtype_from_c(o.out_dtype)?
+    } else {
+        chunk_dtype
+    };
+    let rounding = match o.rounding {
+        lpcodec_rounding_mode_t::LPCODEC_ROUND_NEAREST_EVEN => RoundingMode::NearestEven,
+        lpcodec_rounding_mode_t::LPCODEC_ROUND_TRUNCATE => RoundingMode::Truncate,
+        lpcodec_rounding_mode_t::LPCODEC_ROUND_STOCHASTIC => RoundingMode::Stochastic {
+            seed: o.rounding_seed,
+        },
+    };
+    let spec = DecodeOutputSpec::new(target_dt)
+        .with_rounding(rounding)
+        .with_saturate_overflow(o.saturate_overflow)
+        .with_nodata_to_nan(o.nodata_to_nan);
+    if !spec.is_supported_from(chunk_dtype) {
+        return Err(lpcodec_status_t::LPCODEC_ERR_UNSUPPORTED_DTYPE);
+    }
+    Ok((o.max_elements, o.num_threads, spec))
+}
+
+/// Populate `opts` with default `LPCodec1` decode settings.
+///
+/// # Safety
+/// If non-null, `opts` must point to a valid, aligned, writable `lpcodec_decode_options_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_decode_options_init(opts: *mut lpcodec_decode_options_t) {
+    if opts.is_null() || !opts.is_aligned() {
+        return;
+    }
+    // SAFETY: `opts` is non-null and aligned for `lpcodec_decode_options_t`.
+    unsafe {
+        ptr::write(opts, default_c_decode_options());
     }
 }
 
@@ -1348,6 +1446,470 @@ pub unsafe extern "C" fn lpcodec_box_plan_free(plan: *mut lpcodec_box_plan_t) {
             drop(Box::from_raw(plan));
         }
     }));
+}
+
+/// Decode an `LPCodec1` chunk with extended reader-side options (`out_dtype`, `rounding`,
+/// `saturate_overflow`, `nodata_to_nan`).
+///
+/// # Safety
+/// `encoded` must point to `encoded_len` readable bytes (when `encoded_len > 0`), `opts` must be
+/// null or an aligned readable pointer, `out_data` must be a non-null aligned writable pointer,
+/// and `out_info` must be null or an aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_decode_ex(
+    encoded: *const u8,
+    encoded_len: usize,
+    opts: *const lpcodec_decode_options_t,
+    out_data: *mut lpcodec_buffer_t,
+    out_info: *mut lpcodec_chunk_info_t,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        if out_data.is_null() || !out_data.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        }
+        // SAFETY: `out_data` is non-null and aligned.
+        unsafe {
+            ptr::write(
+                out_data,
+                lpcodec_buffer_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                },
+            );
+        }
+        let bytes = match unsafe { slice_from_raw(encoded, encoded_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let max_probe = if opts.is_null() {
+            usize::MAX
+        } else if !opts.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        } else {
+            // SAFETY: `opts` is non-null and aligned.
+            unsafe { (*opts).max_elements }
+        };
+        let dir = match parse_chunk_directory(bytes, max_probe) {
+            Ok(d) => d,
+            Err(e) => return map_err(e),
+        };
+        let (max_elements, num_threads, out_spec) = match resolve_c_decode_options(opts, dir.dtype())
+        {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        if !out_info.is_null() {
+            if !out_info.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            // SAFETY: `out_info` is non-null and aligned.
+            unsafe {
+                ptr::write(out_info, fill_chunk_info(&dir));
+            }
+        }
+        let decoded =
+            match decode_array_as_with_threads(bytes, max_elements, num_threads, out_spec) {
+                Ok(d) => d,
+                Err(e) => return map_err(e),
+            };
+        // SAFETY: `out_data` is non-null and aligned.
+        unsafe {
+            ptr::write(out_data, buffer_from_vec(decoded.data));
+        }
+        lpcodec_status_t::LPCODEC_OK
+    })
+}
+
+/// Decode an `LPCodec1` chunk directly into a caller-allocated byte buffer with extended options.
+///
+/// # Safety
+/// `encoded` must point to `encoded_len` readable bytes (when `encoded_len > 0`), `opts` must be
+/// null or an aligned readable pointer, `out_buf` must point to at least `out_buf_len` writable
+/// bytes (when decoded byte count > 0), and `out_info` must be null or an aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_decode_into_ex(
+    encoded: *const u8,
+    encoded_len: usize,
+    opts: *const lpcodec_decode_options_t,
+    out_buf: *mut core::ffi::c_void,
+    out_buf_len: usize,
+    out_info: *mut lpcodec_chunk_info_t,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        let bytes = match unsafe { slice_from_raw(encoded, encoded_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let max_probe = if opts.is_null() {
+            usize::MAX
+        } else if !opts.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        } else {
+            // SAFETY: `opts` is non-null and aligned.
+            unsafe { (*opts).max_elements }
+        };
+        let dir = match parse_chunk_directory(bytes, max_probe) {
+            Ok(d) => d,
+            Err(e) => return map_err(e),
+        };
+        let (max_elements, num_threads, out_spec) = match resolve_c_decode_options(opts, dir.dtype())
+        {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        let needed = match dir
+            .num_elems()
+            .checked_mul(out_spec.out_dtype.byte_width())
+        {
+            Some(n) => n,
+            None => return lpcodec_status_t::LPCODEC_ERR_ELEMENT_LIMIT_EXCEEDED,
+        };
+        if out_buf_len < needed {
+            return lpcodec_status_t::LPCODEC_ERR_BUFFER_TOO_SMALL;
+        }
+        let dst = match unsafe { slice_from_raw_mut(out_buf.cast::<u8>(), needed) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let decoded =
+            match decode_array_as_with_threads(bytes, max_elements, num_threads, out_spec) {
+                Ok(d) => d,
+                Err(e) => return map_err(e),
+            };
+        if decoded.data.len() != needed {
+            return lpcodec_status_t::LPCODEC_ERR_SHAPE_MISMATCH;
+        }
+        dst.copy_from_slice(&decoded.data);
+        if !out_info.is_null() {
+            if !out_info.is_aligned() {
+                return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+            }
+            // SAFETY: `out_info` is non-null and aligned.
+            unsafe {
+                ptr::write(out_info, fill_chunk_info(&dir));
+            }
+        }
+        lpcodec_status_t::LPCODEC_OK
+    })
+}
+
+/// Gather a planned ND box with extended reader-side options (`out_dtype`, `rounding`, etc.).
+///
+/// # Safety
+/// `plan` must be a valid live pointer returned by `lpcodec_box_plan_create`, `tile_ptrs` and
+/// `tile_lens` must point to `num_tiles` readable entries whose `(tile_ptrs[i], tile_lens[i])`
+/// form valid byte slices, `opts` must be null or an aligned readable pointer, and `out_data`
+/// must be a non-null aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_box_gather_ex(
+    plan: *const lpcodec_box_plan_t,
+    tile_ptrs: *const *const u8,
+    tile_lens: *const usize,
+    num_tiles: usize,
+    opts: *const lpcodec_decode_options_t,
+    out_data: *mut lpcodec_buffer_t,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        if plan.is_null()
+            || !plan.is_aligned()
+            || out_data.is_null()
+            || !out_data.is_aligned()
+        {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        }
+        // SAFETY: `out_data` is non-null and aligned.
+        unsafe {
+            ptr::write(
+                out_data,
+                lpcodec_buffer_t {
+                    data: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                },
+            );
+        }
+        // SAFETY: `plan` is non-null and aligned.
+        let p = unsafe { &*plan };
+        if num_tiles != p.plan.tile_ids().len() {
+            return lpcodec_status_t::LPCODEC_ERR_INVALID_CONFIG;
+        }
+        let (_max_elements, num_threads, out_spec) =
+            match resolve_c_decode_options(opts, p.dir.dtype()) {
+                Ok(t) => t,
+                Err(s) => return s,
+            };
+        let ptr_slice = match unsafe { slice_from_raw(tile_ptrs, num_tiles) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let len_slice = match unsafe { slice_from_raw(tile_lens, num_tiles) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let mut tiles: Vec<&[u8]> = Vec::with_capacity(num_tiles);
+        for (&tp, &tl) in ptr_slice.iter().zip(len_slice.iter()) {
+            let s = match unsafe { slice_from_raw(tp, tl) } {
+                Ok(sl) => sl,
+                Err(e) => return e,
+            };
+            tiles.push(s);
+        }
+        let gathered = match gather_box_partial_decode_as_with_threads(
+            &p.dir,
+            &p.plan,
+            &tiles,
+            num_threads,
+            out_spec,
+        ) {
+            Ok(g) => g,
+            Err(e) => return map_err(e),
+        };
+        // SAFETY: `out_data` is non-null and aligned.
+        unsafe {
+            ptr::write(out_data, buffer_from_vec(gathered));
+        }
+        lpcodec_status_t::LPCODEC_OK
+    })
+}
+
+unsafe fn run_subchunks_cb_inner(
+    bytes: &[u8],
+    dir: &ChunkDirectory,
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+    cb_fn: unsafe extern "C" fn(
+        usize,
+        usize,
+        *const usize,
+        *const usize,
+        *const u8,
+        usize,
+        *mut core::ffi::c_void,
+    ) -> core::ffi::c_int,
+    user_ctx: *mut core::ffi::c_void,
+) -> lpcodec_status_t {
+    let n_tiles = dir.sc_lens().len();
+    if dir.num_elems() == 0 || n_tiles == 0 {
+        return lpcodec_status_t::LPCODEC_OK;
+    }
+    let eff_threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(n_tiles)
+    } else {
+        num_threads.min(n_tiles)
+    };
+    let batch_cap = (eff_threads.max(1) * 2).min(32);
+
+    let mut base = 0usize;
+    while base < n_tiles {
+        let batch_len = (n_tiles - base).min(batch_cap);
+        if eff_threads <= 1 || batch_len == 1 {
+            for b in 0..batch_len {
+                let tid = base + b;
+                let meta = match dir.tile_meta(tid) {
+                    Ok(m) => m,
+                    Err(e) => return map_err(e),
+                };
+                let Some(tslice) = bytes.get(meta.byte_offset..meta.byte_offset + meta.byte_len)
+                else {
+                    return lpcodec_status_t::LPCODEC_ERR_TRUNCATED_INPUT;
+                };
+                let tile_le = match dir.decode_tile_as_le(tslice, tid, out_spec) {
+                    Ok(v) => v,
+                    Err(e) => return map_err(e),
+                };
+                let ndim = meta.shape.len();
+                let origin_ptr = if ndim == 0 {
+                    ptr::null()
+                } else {
+                    meta.origin.as_ptr()
+                };
+                let shape_ptr = if ndim == 0 {
+                    ptr::null()
+                } else {
+                    meta.shape.as_ptr()
+                };
+                let data_ptr = if tile_le.is_empty() {
+                    ptr::null()
+                } else {
+                    tile_le.as_ptr()
+                };
+                // SAFETY: `cb_fn` is a caller-supplied C function pointer; slices remain live during call.
+                let rc = unsafe {
+                    cb_fn(
+                        tid,
+                        ndim,
+                        origin_ptr,
+                        shape_ptr,
+                        data_ptr,
+                        tile_le.len(),
+                        user_ctx,
+                    )
+                };
+                if rc != 0 {
+                    return lpcodec_status_t::LPCODEC_ERR_CALLBACK_ABORTED;
+                }
+            }
+        } else {
+            type DecodedTileItem = Result<(lpcodec_core::SubchunkTileMeta, Vec<u8>), LpcodecError>;
+            let mut slots: Vec<Option<DecodedTileItem>> = (0..batch_len).map(|_| None).collect();
+            let next_i = std::sync::atomic::AtomicUsize::new(0);
+            let workers = eff_threads.min(batch_len);
+            let parts: Vec<Vec<(usize, DecodedTileItem)>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let next_ref = &next_i;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let bi = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if bi >= batch_len {
+                                    break;
+                                }
+                                let tid = base + bi;
+                                let item = dir.tile_meta(tid).and_then(|meta| {
+                                    let tslice = bytes
+                                        .get(meta.byte_offset..meta.byte_offset + meta.byte_len)
+                                        .ok_or(LpcodecError::TruncatedInput)?;
+                                    let tile_le = dir.decode_tile_as_le(tslice, tid, out_spec)?;
+                                    Ok((meta, tile_le))
+                                });
+                                local.push((bi, item));
+                            }
+                            local
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+            for part in parts {
+                for (bi, item) in part {
+                    slots[bi] = Some(item);
+                }
+            }
+            for (bi, slot) in slots.into_iter().enumerate() {
+                let tid = base + bi;
+                let (meta, tile_le) = match slot {
+                    Some(Ok(pair)) => pair,
+                    Some(Err(e)) => return map_err(e),
+                    None => return lpcodec_status_t::LPCODEC_ERR_INTERNAL_PANIC,
+                };
+                let ndim = meta.shape.len();
+                let origin_ptr = if ndim == 0 {
+                    ptr::null()
+                } else {
+                    meta.origin.as_ptr()
+                };
+                let shape_ptr = if ndim == 0 {
+                    ptr::null()
+                } else {
+                    meta.shape.as_ptr()
+                };
+                let data_ptr = if tile_le.is_empty() {
+                    ptr::null()
+                } else {
+                    tile_le.as_ptr()
+                };
+                // SAFETY: `cb_fn` is invoked sequentially on the caller thread in `tile_idx` order.
+                let rc = unsafe {
+                    cb_fn(
+                        tid,
+                        ndim,
+                        origin_ptr,
+                        shape_ptr,
+                        data_ptr,
+                        tile_le.len(),
+                        user_ctx,
+                    )
+                };
+                if rc != 0 {
+                    return lpcodec_status_t::LPCODEC_ERR_CALLBACK_ABORTED;
+                }
+            }
+        }
+        base += batch_len;
+    }
+    lpcodec_status_t::LPCODEC_OK
+}
+
+/// Stream decoded ND sub-chunks (in stored wire `dtype`) to visitor callback `cb`.
+///
+/// # Safety
+/// `encoded` must point to `encoded_len` readable bytes (when `encoded_len > 0`), `cb` must be a
+/// valid non-null C callback, and `user_ctx` is forwarded verbatim to `cb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_decode_subchunks_cb(
+    encoded: *const u8,
+    encoded_len: usize,
+    max_elements: usize,
+    num_threads: usize,
+    cb: lpcodec_subchunk_cb_t,
+    user_ctx: *mut core::ffi::c_void,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        let Some(cb_fn) = cb else {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        };
+        let bytes = match unsafe { slice_from_raw(encoded, encoded_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let dir = match parse_chunk_directory(bytes, max_elements) {
+            Ok(d) => d,
+            Err(e) => return map_err(e),
+        };
+        let out_spec = DecodeOutputSpec::new(dir.dtype());
+        // SAFETY: `bytes`, `dir`, `cb_fn`, and `user_ctx` satisfy `run_subchunks_cb_inner`.
+        unsafe { run_subchunks_cb_inner(bytes, &dir, num_threads, out_spec, cb_fn, user_ctx) }
+    })
+}
+
+/// Stream decoded ND sub-chunks with extended reader-side options (`out_dtype` conversion) to `cb`.
+///
+/// # Safety
+/// `encoded` must point to `encoded_len` readable bytes (when `encoded_len > 0`), `opts` must be
+/// null or an aligned readable pointer, and `cb` must be a valid non-null C callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpcodec_decode_subchunks_ex_cb(
+    encoded: *const u8,
+    encoded_len: usize,
+    opts: *const lpcodec_decode_options_t,
+    cb: lpcodec_subchunk_cb_t,
+    user_ctx: *mut core::ffi::c_void,
+) -> lpcodec_status_t {
+    ffi_guard(|| {
+        let Some(cb_fn) = cb else {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        };
+        let bytes = match unsafe { slice_from_raw(encoded, encoded_len) } {
+            Ok(s) => s,
+            Err(s) => return s,
+        };
+        let max_probe = if opts.is_null() {
+            usize::MAX
+        } else if !opts.is_aligned() {
+            return lpcodec_status_t::LPCODEC_ERR_NULL_POINTER;
+        } else {
+            // SAFETY: `opts` is non-null and aligned.
+            unsafe { (*opts).max_elements }
+        };
+        let dir = match parse_chunk_directory(bytes, max_probe) {
+            Ok(d) => d,
+            Err(e) => return map_err(e),
+        };
+        let (_max_elements, num_threads, out_spec) = match resolve_c_decode_options(opts, dir.dtype())
+        {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        // SAFETY: `bytes`, `dir`, `cb_fn`, and `user_ctx` satisfy `run_subchunks_cb_inner`.
+        unsafe { run_subchunks_cb_inner(bytes, &dir, num_threads, out_spec, cb_fn, user_ctx) }
+    })
 }
 
 #[cfg(test)]

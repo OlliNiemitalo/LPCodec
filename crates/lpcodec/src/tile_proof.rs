@@ -3748,7 +3748,7 @@ pub open spec fn elem_tile_id_spec(
     dot_from(tc, gstrides, 0)
 }
 
-proof fn lemma_elem_tile_id_bound(
+pub(crate) proof fn lemma_elem_tile_id_bound(
     full_shape: Seq<usize>,
     grid: Seq<usize>,
     clamped_sc: Seq<usize>,

@@ -3,10 +3,12 @@
 mod npy;
 
 use lpcodec::{
-    ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig, NodataValue, OrderStrategy,
-    Tolerance, decode_array_with_threads, encode_array, encode_array_heteroscedastic,
-    encode_array_noise_sigma_map, gather_box_partial_decode_with_threads, parse_chunk_directory,
-    parse_chunk_directory_prefix, plan_box_partial_decode,
+    ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
+    NodataValue, OrderStrategy, RoundingMode, Tolerance, decode_array_as_with_threads,
+    decode_array_with_threads, encode_array, encode_array_heteroscedastic,
+    encode_array_noise_sigma_map, gather_box_partial_decode_as_with_threads,
+    gather_box_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_box_partial_decode,
 };
 use npy::{NPY_MAGIC, parse_npy_bytes, write_npy};
 use std::env;
@@ -111,6 +113,10 @@ Arguments:
 Options:
   -o, --output <PATH>            Output file path ('-' for stdout)
       --format <auto|npy|raw>    Output format (auto selects npy for *.npy, raw otherwise) [default: auto]
+      --out-dtype <DTYPE>        Decode directly into target dtype (i8,u8,i16,u16,i32,u32,i64,u64,f16,bf16,f32,f64)
+      --rounding <MODE>          Rounding mode for --out-dtype: nearest-even | truncate | stochastic[:<HEX128>] [default: nearest-even]
+      --saturate-overflow        Clamp finite overflow to +/-MAX_FINITE instead of +/-Inf (preserving stored +/-Inf)
+      --nodata-to-nan            Map stored nodata sentinels to quiet NaN when --out-dtype is floating-point
       --complex                  Write trailing (..., 2) f32/f64 chunk as complex64/complex128 .npy
       --box <LO0:HI0,LO1:HI1..>  Decode only the half-open ND slice [LO..HI) via sub-chunk partial decode
       --max-elements <N>         Maximum allowed decoded elements [default: 1073741824]
@@ -798,6 +804,49 @@ fn read_prefix_directory_from_file(
     }
 }
 
+fn fresh_stochastic_seed() -> [u32; 4] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let n = NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut h0 = RandomState::new().build_hasher();
+    h0.write_u64(0x9E37_79B9_7F4A_7C15 ^ n);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(0x517C_C1B7_2722_0A95 ^ n.rotate_left(32));
+    let w0 = h0.finish();
+    let w1 = h1.finish();
+    [w0 as u32, (w0 >> 32) as u32, w1 as u32, (w1 >> 32) as u32]
+}
+
+fn parse_rounding_arg(s: &str) -> Result<RoundingMode, String> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("nearest-even") || trimmed.eq_ignore_ascii_case("nearest_even")
+    {
+        return Ok(RoundingMode::NearestEven);
+    }
+    if trimmed.eq_ignore_ascii_case("truncate") || trimmed.eq_ignore_ascii_case("trunc") {
+        return Ok(RoundingMode::Truncate);
+    }
+    if trimmed.eq_ignore_ascii_case("stochastic") {
+        return Ok(RoundingMode::Stochastic {
+            seed: fresh_stochastic_seed(),
+        });
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("stochastic:")
+        .or_else(|| trimmed.strip_prefix("STOCHASTIC:"))
+    {
+        return Ok(RoundingMode::Stochastic {
+            seed: parse_key_128(rest)?,
+        });
+    }
+    Err(format!(
+        "invalid --rounding {s:?}: expected nearest-even, truncate, or stochastic[:<HEX128>]"
+    ))
+}
+
 fn cmd_decode(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_decode_help();
@@ -807,6 +856,10 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     let mut input_path: Option<&str> = None;
     let mut output_path: Option<&str> = None;
     let mut format = IoFormat::Auto;
+    let mut out_dtype_arg: Option<Dtype> = None;
+    let mut rounding = RoundingMode::NearestEven;
+    let mut saturate_overflow = false;
+    let mut nodata_to_nan = false;
     let mut as_complex = false;
     let mut box_spec: Option<&str> = None;
     let mut max_elements = DEFAULT_MAX_ELEMENTS;
@@ -818,6 +871,10 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
         match arg {
             "-o" | "--output" => output_path = Some(next_val(args, &mut i, arg)?),
             "--format" => format = parse_io_format(next_val(args, &mut i, arg)?)?,
+            "--out-dtype" => out_dtype_arg = Some(parse_dtype_arg(next_val(args, &mut i, arg)?)?),
+            "--rounding" => rounding = parse_rounding_arg(next_val(args, &mut i, arg)?)?,
+            "--saturate-overflow" => saturate_overflow = true,
+            "--nodata-to-nan" => nodata_to_nan = true,
             "--complex" => as_complex = true,
             "--box" => box_spec = Some(next_val(args, &mut i, arg)?),
             "--max-elements" => {
@@ -847,6 +904,11 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     let out_path =
         output_path.ok_or_else(|| "missing `-o <OUTPUT>`; run `lpcodec decode --help`".to_string())?;
 
+    let use_decode_as = out_dtype_arg.is_some()
+        || rounding != RoundingMode::NearestEven
+        || saturate_overflow
+        || nodata_to_nan;
+
     let (dtype, out_shape, raw_data) = if let Some(bspec) = box_spec {
         if in_path != "-" && Path::new(in_path).is_file() {
             let mut file =
@@ -856,6 +918,7 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("failed to stat {in_path}: {e}"))?
                 .len();
             let dir = read_prefix_directory_from_file(&mut file, file_len, max_elements)?;
+            let target_dt = out_dtype_arg.unwrap_or(dir.dtype());
             let (box_start, box_shape) = parse_box_spec(bspec, dir.shape())?;
             let plan = plan_box_partial_decode(&dir, &box_start, &box_shape)
                 .map_err(|e| e.to_string())?;
@@ -883,13 +946,28 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
                 tile_bufs.push(tile);
             }
             let tile_refs: Vec<&[u8]> = tile_bufs.iter().map(Vec::as_slice).collect();
-            let data =
+            let data = if use_decode_as {
+                let out_spec = DecodeOutputSpec::new(target_dt)
+                    .with_rounding(rounding)
+                    .with_saturate_overflow(saturate_overflow)
+                    .with_nodata_to_nan(nodata_to_nan);
+                gather_box_partial_decode_as_with_threads(
+                    &dir,
+                    &plan,
+                    &tile_refs,
+                    num_threads,
+                    out_spec,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
                 gather_box_partial_decode_with_threads(&dir, &plan, &tile_refs, num_threads)
-                    .map_err(|e| e.to_string())?;
-            (dir.dtype(), box_shape, data)
+                    .map_err(|e| e.to_string())?
+            };
+            (target_dt, box_shape, data)
         } else {
             let encoded = read_input_bytes(in_path)?;
             let dir = parse_chunk_directory(&encoded, max_elements).map_err(|e| e.to_string())?;
+            let target_dt = out_dtype_arg.unwrap_or(dir.dtype());
             let (box_start, box_shape) = parse_box_spec(bspec, dir.shape())?;
             let plan = plan_box_partial_decode(&dir, &box_start, &box_shape)
                 .map_err(|e| e.to_string())?;
@@ -907,15 +985,44 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
                 }
                 tile_refs.push(&encoded[start..end]);
             }
-            let data =
+            let data = if use_decode_as {
+                let out_spec = DecodeOutputSpec::new(target_dt)
+                    .with_rounding(rounding)
+                    .with_saturate_overflow(saturate_overflow)
+                    .with_nodata_to_nan(nodata_to_nan);
+                gather_box_partial_decode_as_with_threads(
+                    &dir,
+                    &plan,
+                    &tile_refs,
+                    num_threads,
+                    out_spec,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
                 gather_box_partial_decode_with_threads(&dir, &plan, &tile_refs, num_threads)
-                    .map_err(|e| e.to_string())?;
-            (dir.dtype(), box_shape, data)
+                    .map_err(|e| e.to_string())?
+            };
+            (target_dt, box_shape, data)
         }
     } else {
         let encoded = read_input_bytes(in_path)?;
-        let decoded =
-            decode_array_with_threads(&encoded, max_elements, num_threads).map_err(|e| e.to_string())?;
+        let decoded = if use_decode_as {
+            let target_dt = match out_dtype_arg {
+                Some(dt) => dt,
+                None => parse_chunk_directory(&encoded, max_elements)
+                    .map_err(|e| e.to_string())?
+                    .dtype(),
+            };
+            let out_spec = DecodeOutputSpec::new(target_dt)
+                .with_rounding(rounding)
+                .with_saturate_overflow(saturate_overflow)
+                .with_nodata_to_nan(nodata_to_nan);
+            decode_array_as_with_threads(&encoded, max_elements, num_threads, out_spec)
+                .map_err(|e| e.to_string())?
+        } else {
+            decode_array_with_threads(&encoded, max_elements, num_threads)
+                .map_err(|e| e.to_string())?
+        };
         (decoded.dtype, decoded.shape, decoded.data)
     };
 

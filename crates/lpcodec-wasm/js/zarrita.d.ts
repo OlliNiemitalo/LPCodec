@@ -1,4 +1,4 @@
-import type { DecodedChunk } from "./index.js";
+import type { DecodeOptions, DecodedChunk, DecodedSubchunkTile, LpcodecDtype } from "./index.js";
 
 /** Array metadata passed by `zarrita.js` to `array_to_bytes` codecs (`complex64`/`complex128` supported via trailing `(..., 2)` reshape). */
 export interface ZarritaLikeChunkMeta {
@@ -50,8 +50,7 @@ export declare function readSubchunkBoxFromStore(
   chunkPath: string,
   boxStart: readonly number[],
   boxShape: readonly number[],
-  options?: {
-    maxElements?: number;
+  options?: DecodeOptions & {
     initialPrefixBytes?: number;
     maxPrefixBytes?: number;
     storeOptions?: { signal?: AbortSignal };
@@ -69,12 +68,51 @@ export declare function getSubchunkBox(
   chunkCoords: readonly number[],
   boxStart: readonly number[],
   boxShape: readonly number[],
-  options?: {
-    maxElements?: number;
+  options?: DecodeOptions & {
     initialPrefixBytes?: number;
     maxPrefixBytes?: number;
     chunkSeparator?: "/" | ".";
     v3DefaultChunkKey?: boolean;
+    nodataMode?: "fill_value" | "nan_only" | "none";
     storeOptions?: { signal?: AbortSignal };
   }
 ): Promise<DecodedChunk>;
+
+/** Stream intersecting ND sub-chunks of `[boxStart .. boxStart + boxShape)` from `chunkPath` in `store` through `onSubchunk(sc)`. */
+export declare function iterSubchunkBoxFromStore(
+  store: RangeReadableStore,
+  chunkPath: string,
+  boxStart: readonly number[],
+  boxShape: readonly number[],
+  onSubchunk: (sc: DecodedSubchunkTile) => boolean | void | Promise<boolean | void>,
+  options?: DecodeOptions & {
+    initialPrefixBytes?: number;
+    maxPrefixBytes?: number;
+    copySubchunkData?: boolean;
+    fetchConcurrency?: number;
+    storeOptions?: { signal?: AbortSignal };
+  }
+): Promise<{ dtype: LpcodecDtype; tilesFetched: number; tilesVisited: number } | undefined>;
+
+/** Stream intersecting ND sub-chunks of `[boxStart .. boxStart + boxShape)` from a `zarrita.Array` chunk (`chunkCoords`) through `onSubchunk(sc)`. */
+export declare function iterSubchunkBox(
+  arr: {
+    readonly store: RangeReadableStore;
+    readonly path: string;
+    readonly dtype?: string;
+    readonly fillValue?: unknown;
+  },
+  chunkCoords: readonly number[],
+  boxStart: readonly number[],
+  boxShape: readonly number[],
+  onSubchunk: (sc: DecodedSubchunkTile) => boolean | void | Promise<boolean | void>,
+  options?: DecodeOptions & {
+    initialPrefixBytes?: number;
+    maxPrefixBytes?: number;
+    chunkSeparator?: "/" | ".";
+    v3DefaultChunkKey?: boolean;
+    copySubchunkData?: boolean;
+    fetchConcurrency?: number;
+    storeOptions?: { signal?: AbortSignal };
+  }
+): Promise<{ dtype: LpcodecDtype; tilesFetched: number; tilesVisited: number } | undefined>;

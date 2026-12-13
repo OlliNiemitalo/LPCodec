@@ -7,6 +7,8 @@ use vstd::prelude::*;
 pub(crate) mod bitstream;
 pub(crate) mod cascade_exec;
 pub(crate) mod cascade_proofs;
+pub(crate) mod cast;
+pub(crate) mod decode_as;
 pub(crate) mod decoder;
 pub(crate) mod dither;
 pub(crate) mod dtype;
@@ -31,9 +33,12 @@ pub(crate) mod tile_proof;
 mod unit_tests;
 
 pub use decoder::{
-    BoxPartialDecodePlan, ChunkDirectory, DecodedArray, MAGIC, MAX_PARTIAL_DECODE_REQS,
-    PartialDecodePlan, decode_array, decode_array_with_threads, decode_one_subchunk,
-    gather_box_partial_decode, gather_box_partial_decode_with_threads, gather_partial_decode,
+    BoxPartialDecodePlan, BoxTileOverlap, ChunkDirectory, DecodedArray, MAGIC,
+    MAX_PARTIAL_DECODE_REQS, PartialDecodePlan, SubchunkTileMeta, decode_array, decode_array_as,
+    decode_array_as_with_threads, decode_array_with_threads, decode_one_subchunk,
+    gather_box_partial_decode, gather_box_partial_decode_as,
+    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
+    gather_partial_decode, gather_partial_decode_as, gather_partial_decode_as_with_threads,
     gather_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
     plan_box_partial_decode, plan_partial_decode,
 };
@@ -44,14 +49,16 @@ pub use dither::{
 #[cfg(verus_only)]
 pub use decoder::{
     box_plan_matches_spec, coord_to_flat_spec, dir_tile_byte_range_spec, dir_tile_slice_spec,
-    elem_u64_at_spec, lemma_box_partial_decode_matches_full_decode,
+    elem_u64_at_spec, lemma_box_partial_decode_as_matches_full_decode_as,
+    lemma_box_partial_decode_matches_full_decode,
+    lemma_partial_decode_as_matches_full_decode_as,
     lemma_partial_decode_matches_full_decode, lemma_prefix_dir_agrees_with_full_chunk,
-    parse_chunk_header_prefix_spec, parse_chunk_header_spec, partial_plan_matches_spec,
-    spec_decode_array,
+    lemma_spec_decode_array_as_identity, parse_chunk_header_prefix_spec, parse_chunk_header_spec,
+    partial_plan_matches_spec, spec_decode_array, spec_decode_array_as,
 };
 pub use dtype::{
-    Dtype, NodataValue, int_raw_to_signed, int_signed_to_raw, read_raw_element_checked,
-    write_raw_element_checked,
+    DecodeOutputSpec, Dtype, NodataValue, RoundingMode, cast_raw_element, int_raw_to_signed,
+    int_signed_to_raw, read_raw_element_checked, write_raw_element_checked,
 };
 pub use error::LpcodecError;
 pub use nd::{

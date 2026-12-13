@@ -632,6 +632,17 @@ def parse_c_header(header_path: Path, module_label: str) -> list[ApiItem]:
             items.append(ApiItem(module_label, kind, name, slugify(f"{module_label}-{name}"), doc, decl))
             continue
 
+        if rest.startswith("typedef "):
+            semi = rest.find(";")
+            if semi != -1:
+                decl = rest[:semi + 1].strip()
+                pos = m.end() + semi + 1
+                m_fp = re.search(r"\(\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", decl)
+                m_name = m_fp or re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$", decl)
+                name = m_name.group(1) if m_name else "typedef"
+                items.append(ApiItem(module_label, "typedef", name, slugify(f"{module_label}-{name}"), doc, decl))
+                continue
+
         if rest.startswith("LPCODEC_API ") or rest.startswith("static inline "):
             semi = rest.find(";")
             brace = rest.find("{")
@@ -1046,7 +1057,7 @@ def build_portal_index(out_dir: Path, version: str) -> None:
        (<code>LPCodec1</code>) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
        scientific computing, browsers, and embedded sensors.</p>
     <div class="pill-row">
-      <span class="badge badge-ok">2,876 Verus Verified Items · 0 Errors</span>
+      <span class="badge badge-ok">3,090 Verus Verified Items · 0 Errors</span>
       <span class="badge">0D–15D Arrays · Int8–Int64, F16, BF16, F32, F64, Complex64/128</span>
       <span class="badge">Lossless · Absolute · Relative · Subtractive Dithering</span>
       <span class="badge">HTTP Range Partial Sub-Chunk Decoding</span>
@@ -1062,10 +1073,13 @@ def build_portal_index(out_dir: Path, version: str) -> None:
         <div class="symbol-links">
           <a href="./rust/lpcodec/fn.encode_array.html">encode_array</a>
           <a href="./rust/lpcodec/fn.decode_array.html">decode_array</a>
+          <a href="./rust/lpcodec/fn.decode_array_as.html">decode_array_as</a>
           <a href="./rust/lpcodec/fn.reencode_preserving_dither.html">reencode_preserving_dither</a>
+          <a href="./rust/lpcodec/struct.DecodeOutputSpec.html">DecodeOutputSpec</a>
           <a href="./rust/lpcodec/struct.ChunkDirectory.html">ChunkDirectory</a>
           <a href="./rust/lpcodec/enum.Tolerance.html">Tolerance</a>
           <a href="./rust/lpcodec_zarrs/struct.LpcodecCodec.html">lpcodec_zarrs::LpcodecCodec</a>
+          <a href="./rust/lpcodec_zarrs/fn.retrieve_subset_as.html">retrieve_subset_as</a>
           <a href="./rust/lpcodec_micro/index.html">lpcodec_micro</a>
         </div>
       </div>
@@ -1076,10 +1090,13 @@ def build_portal_index(out_dir: Path, version: str) -> None:
       <div>
         <h2><a href="./python/lpcodec.html">Python, Zarr v3 &amp; NumCodecs</a> <span class="badge">pdoc</span></h2>
         <p>Zero-<code>unsafe</code> PyO3 (<code>abi3-py311</code>) bindings for NumPy, Zarr-Python v3
-           (<code>"lpcodec"</code>), <code>numcodecs</code>, partial box reads, and zero-drift re-encoding.</p>
+           (<code>"lpcodec"</code>), <code>numcodecs</code>, reader-side <code>out_dtype</code> views, sub-chunk streaming, and zero-drift re-encoding.</p>
         <div class="symbol-links">
           <a href="./python/lpcodec.html#encode">lpcodec.encode</a>
           <a href="./python/lpcodec.html#decode">lpcodec.decode</a>
+          <a href="./python/lpcodec.html#iter_subchunks">lpcodec.iter_subchunks</a>
+          <a href="./python/lpcodec.html#zarr_view">lpcodec.zarr_view</a>
+          <a href="./python/lpcodec.html#iter_zarr_subchunks">lpcodec.iter_zarr_subchunks</a>
           <a href="./python/lpcodec.html#reencode">lpcodec.reencode</a>
           <a href="./python/lpcodec.html#Tolerance">Tolerance</a>
           <a href="./python/lpcodec.html#Dither">Dither</a>
@@ -1098,6 +1115,8 @@ def build_portal_index(out_dir: Path, version: str) -> None:
         <div class="symbol-links">
           <a href="./c/index.html#lpcodec-h-lpcodec-encode">lpcodec_encode</a>
           <a href="./c/index.html#lpcodec-h-lpcodec-decode">lpcodec_decode</a>
+          <a href="./c/index.html#lpcodec-h-lpcodec-decode-ex">lpcodec_decode_ex</a>
+          <a href="./c/index.html#lpcodec-h-lpcodec-decode-subchunks-ex-cb">lpcodec_decode_subchunks_ex_cb</a>
           <a href="./c/index.html#lpcodec-h-lpcodec-box-plan-create">lpcodec_box_plan_create</a>
           <a href="./c/index.html#lpcodec-micro-h-lpc-micro-encode-subchunk">lpc_micro_encode_subchunk</a>
           <a href="./c/index.html#lpcodec-micro-h-lpc-micro-encode-chunk">lpc_micro_encode_chunk</a>
@@ -1110,13 +1129,15 @@ def build_portal_index(out_dir: Path, version: str) -> None:
       <div>
         <h2><a href="./wasm/index.html">WebAssembly &amp; zarrita.js</a> <span class="badge">TS / JS</span></h2>
         <p>Browser &amp; Node.js WebAssembly bindings and Zarr v3 <code>zarrita.js</code> codec with HTTP
-           <code>Range</code> sub-chunk partial reads.</p>
+           <code>Range</code> sub-chunk partial reads, reader-side <code>outDtype</code> rounding, and tile streaming.</p>
         <div class="symbol-links">
           <a href="./wasm/index.html#lpcodec-wasm-encode">encode</a>
           <a href="./wasm/index.html#lpcodec-wasm-decode">decode</a>
+          <a href="./wasm/index.html#lpcodec-wasm-decodesubchunks">decodeSubchunks</a>
           <a href="./wasm/index.html#lpcodec-wasm-readsubchunkbox">readSubchunkBox</a>
           <a href="./wasm/index.html#lpcodec-wasm-zarrita-lpcodeczarritacodec">LpcodecZarritaCodec</a>
           <a href="./wasm/index.html#lpcodec-wasm-zarrita-getsubchunkbox">getSubchunkBox</a>
+          <a href="./wasm/index.html#lpcodec-wasm-zarrita-itersubchunkbox">iterSubchunkBox</a>
         </div>
       </div>
       <div style="margin-top:1rem;"><a href="./wasm/index.html">Open WASM &amp; zarrita reference →</a></div>
@@ -1125,12 +1146,13 @@ def build_portal_index(out_dir: Path, version: str) -> None:
     <div class="card">
       <div>
         <h2><a href="./cli/index.html">Standalone CLI (<code>lpcodec</code>)</a> <span class="badge">CLI</span></h2>
-        <p>Zero-dependency command-line tool for compressing, decompressing, inspecting chunk headers, and partial
-           ND bounding-box extraction on <code>.npy</code> and raw binary files.</p>
+        <p>Zero-dependency command-line tool for encoding, decoding (including <code>--box</code> &amp;
+           <code>--out-dtype</code>), inspecting chunk headers, and verifying <code>.npy</code> and raw binary files.</p>
         <div class="symbol-links">
-          <a href="./cli/index.html">compress</a>
-          <a href="./cli/index.html">decompress</a>
+          <a href="./cli/index.html">encode</a>
+          <a href="./cli/index.html">decode</a>
           <a href="./cli/index.html">inspect</a>
+          <a href="./cli/index.html">verify</a>
         </div>
       </div>
       <div style="margin-top:1rem;"><a href="./cli/index.html">Open CLI reference →</a></div>

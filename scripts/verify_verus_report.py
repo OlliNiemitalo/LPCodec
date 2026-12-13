@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 2876
+EXPECTED_VERIFIED_COUNT = 3090
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -35,6 +35,7 @@ REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_box_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_reencode_zero_additional_error",
+    "lpcodec::theorem_audit::audit_e2e_decode_as_and_tile_decode",
 )
 
 REQUIRED_PUBLIC_ENTRYPOINTS = (
@@ -47,17 +48,28 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::nd::EncodeConfig::with_effort",
     "lpcodec::decoder::decode_array",
     "lpcodec::decoder::decode_array_with_threads",
+    "lpcodec::decoder::decode_array_as",
+    "lpcodec::decoder::decode_array_as_with_threads",
     "lpcodec::decoder::parse_chunk_directory",
     "lpcodec::decoder::parse_chunk_directory_prefix",
     "lpcodec::decoder::ChunkDirectory::subchunk_dither_keys",
     "lpcodec::decoder::ChunkDirectory::extract_subchunk_dither",
+    "lpcodec::decoder::ChunkDirectory::tile_meta",
+    "lpcodec::decoder::ChunkDirectory::decode_tile_le",
+    "lpcodec::decoder::ChunkDirectory::decode_tile_as_le",
+    "lpcodec::decoder::ChunkDirectory::decode_box_slot_overlap_as_le",
     "lpcodec::decoder::decode_one_subchunk",
     "lpcodec::decoder::plan_partial_decode",
     "lpcodec::decoder::gather_partial_decode",
     "lpcodec::decoder::gather_partial_decode_with_threads",
+    "lpcodec::decoder::gather_partial_decode_as",
+    "lpcodec::decoder::gather_partial_decode_as_with_threads",
     "lpcodec::decoder::plan_box_partial_decode",
+    "lpcodec::decoder::BoxPartialDecodePlan::tile_overlap",
     "lpcodec::decoder::gather_box_partial_decode",
     "lpcodec::decoder::gather_box_partial_decode_with_threads",
+    "lpcodec::decoder::gather_box_partial_decode_as",
+    "lpcodec::decoder::gather_box_partial_decode_as_with_threads",
     "lpcodec::quant::Tolerance::relative_max_error",
     "lpcodec::quant::Tolerance::relative_db",
     "lpcodec::quant::Tolerance::from_cf_physical_error",
@@ -66,6 +78,7 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::dtype::NodataValue::from_int",
     "lpcodec::dtype::NodataValue::from_f64",
     "lpcodec::dtype::Dtype::from_numpy_name",
+    "lpcodec::dtype::cast_raw_element",
     "lpcodec::order::DimPlan::contiguous_flattenings",
     "lpcodec::order::DimPlan::label",
     "lpcodec::dither::threefry4x32_12",

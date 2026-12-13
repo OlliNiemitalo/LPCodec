@@ -37,10 +37,22 @@ int main(void) {
     assert(lpcodec_decode_into(encoded.data, encoded.len, 64 * 64, 0,
                                restored, sizeof(restored), &info) == LPCODEC_OK);
 
+    /* Reader-side out_dtype conversion (e.g. int16 -> float32 with nodata -> NaN)
+       and bounded-memory sub-chunk streaming are available via lpcodec_decode_ex,
+       lpcodec_decode_into_ex, lpcodec_box_gather_ex, and lpcodec_decode_subchunks_ex_cb. */
     lpcodec_buffer_free(&encoded);
     return 0;
 }
 ```
+
+## Reader-Side `out_dtype` Rounding & Sub-Chunk Visitor Guide
+
+- **`lpcodec_decode_ex` / `lpcodec_decode_into_ex` / `lpcodec_box_gather_ex`:** Initialize `lpcodec_decode_options_t` via `lpcodec_decode_options_init(&opts)` and set `opts.has_out_dtype = true` to convert decoded sub-chunks inside L1/L3 scratch without allocating a full-chunk source-dtype buffer:
+  - `LPCODEC_ROUND_NEAREST_EVEN` *(default)*: IEEE-754 `roundTiesToEven` (lowest MSE).
+  - `LPCODEC_ROUND_STOCHASTIC`: Unbiased `Threefry-4x32-12` rounding (`opts.rounding_seed[4]`), recommended when narrowing `F64/F32 -> BF16/F16` prior to spatial/temporal averaging.
+  - `LPCODEC_ROUND_TRUNCATE` / `opts.saturate_overflow = true`: Prevents finite float values from overflowing to `±Inf` (protecting semantic `±Inf` sentinels on `F16`).
+  - `opts.nodata_to_nan = true`: Maps integer/bit `nodata` sentinels directly to canonical quiet `NaN` on floating-point `out_dtype`.
+- **`lpcodec_decode_subchunks_cb` / `lpcodec_decode_subchunks_ex_cb`:** Streams each decoded L1 sub-chunk `(tile_idx, ndim, origin, shape, data_ptr, data_len, user_ctx)` sequentially in `tile_idx` order (while decoding tiles in parallel when `num_threads != 1`) for bounded-memory reductions, GPU staging, or custom block quantization; returning non-zero aborts immediately with `LPCODEC_ERR_CALLBACK_ABORTED`.
 
 ## License
 

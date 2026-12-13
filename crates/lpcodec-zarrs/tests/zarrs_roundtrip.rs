@@ -876,3 +876,172 @@ fn zarrs_v3_box_partial_decode_respects_concurrent_target_options() {
     }
 }
 
+#[test]
+fn zarrs_v3_retrieve_subset_as_unsharded_sharded_and_subchunk_visitor() {
+    use lpcodec_zarrs::{
+        DecodeOutputSpec, Dtype, RoundingMode, SubchunkVisitError, decode_chunk_subchunks_as_with,
+        decode_chunk_subchunks_with, retrieve_subset_as,
+    };
+    use zarrs::array::codec::array_to_bytes::sharding::ShardingCodecBuilder;
+    use zarrs_codec::CodecOptions;
+
+    // 1. Unsharded F64 Zarr v3 array -> reader-side F16 narrowing with `saturate_overflow = true`,
+    //    verifying byte-range subchunk efficiency and missing-chunk fill-value conversion!
+    let store = Arc::new(CountingStore::new());
+    let cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Fast,
+        subchunk_shape: Some(vec![8, 8]),
+        ..Default::default()
+    };
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+    let array = ArrayBuilder::new(
+        vec![64, 64],
+        vec![32, 32], // 2 x 2 chunks (leave chunk [1, 1] missing to test fill_value conversion!)
+        data_type::float64(),
+        FillValue::from(f64::NAN),
+    )
+    .array_to_bytes_codec(codec.clone())
+    .build(store.clone(), "/f64_narrow")
+    .unwrap();
+    array.store_metadata().unwrap();
+
+    let mut c00 = vec![0.0_f64; 32 * 32];
+    c00[0] = 70_000.0; // finite overflow in F16 -> +65504.0 (0x7BFF) when saturate_overflow=true!
+    c00[1] = f64::INFINITY; // true +Inf -> stays +Inf (0x7C00)!
+    c00[2] = f64::NAN; // NaN -> quiet NaN (0x7E00)!
+    for (i, slot) in c00.iter_mut().enumerate().skip(3) {
+        *slot = ((i as f64) * 0.25) - 50.0;
+    }
+    array.store_chunk(&[0, 0], &c00).unwrap();
+    array.store_chunk(&[0, 1], &c00).unwrap();
+    array.store_chunk(&[1, 0], &c00).unwrap();
+
+    let reopened = Array::open(store.clone(), "/f64_narrow").unwrap();
+    let opts = CodecOptions::default().with_concurrent_target(2);
+    let out_spec_f16 = DecodeOutputSpec::new(Dtype::F16).with_saturate_overflow(true);
+
+    let sub_c00 = ArraySubset::new_with_ranges(&[0..4, 0..4]);
+    let bytes_f16 = retrieve_subset_as(&reopened, &sub_c00, out_spec_f16, &opts).unwrap();
+    assert_eq!(bytes_f16.len(), 16 * 2);
+    assert_eq!(u16::from_ne_bytes([bytes_f16[0], bytes_f16[1]]), 0x7BFF); // +65504.0
+    assert_eq!(u16::from_ne_bytes([bytes_f16[2], bytes_f16[3]]), 0x7C00); // +Inf
+    assert_eq!(u16::from_ne_bytes([bytes_f16[4], bytes_f16[5]]), 0x7E00); // qNaN
+
+    // Missing chunk [1, 1] returns converted NaN fill_value (0x7E00):
+    let sub_missing = ArraySubset::new_with_ranges(&[40..42, 40..42]);
+    let missing_f16 = retrieve_subset_as(&reopened, &sub_missing, out_spec_f16, &opts).unwrap();
+    for ch in missing_f16.chunks_exact(2) {
+        assert_eq!(u16::from_ne_bytes([ch[0], ch[1]]), 0x7E00);
+    }
+
+    // 2. Sharded (`sharding_indexed`) I16 Zarr v3 array -> BF16 with `nodata_to_nan = true`!
+    let shard_store = Arc::new(CountingStore::new());
+    let inner_lp_cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Fast,
+        subchunk_shape: Some(vec![8, 8]),
+        ..Default::default()
+    };
+    let inner_lp = Arc::new(LpcodecCodec::new_with_configuration(&inner_lp_cfg).unwrap());
+    let inner_nz = [
+        std::num::NonZeroU64::new(16).unwrap(),
+        std::num::NonZeroU64::new(16).unwrap(),
+    ];
+    let sharding_codec = Arc::new(
+        ShardingCodecBuilder::new(inner_nz.to_vec(), &data_type::int16())
+            .array_to_bytes_codec(inner_lp)
+            .build(),
+    );
+    let sharded_arr = ArrayBuilder::new(
+        vec![64, 64],
+        vec![64, 64], // 1 outer shard containing 4 x 4 inner LPCodec chunks of 16x16 (each 2x2 subchunks of 8x8)
+        data_type::int16(),
+        FillValue::from(-9999i16),
+    )
+    .array_to_bytes_codec(sharding_codec)
+    .build(shard_store.clone(), "/sharded_i16")
+    .unwrap();
+    sharded_arr.store_metadata().unwrap();
+
+    let mut shard_vals = vec![0i16; 64 * 64];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            shard_vals[y * 64 + x] = if (x + y) % 17 == 0 {
+                -9999
+            } else {
+                (y as i16 * 12) - (x as i16 * 3)
+            };
+        }
+    }
+    sharded_arr.store_chunk(&[0, 0], &shard_vals).unwrap();
+    let shard_size = shard_store
+        .size_key(&StoreKey::new("sharded_i16/c/0/0").unwrap())
+        .unwrap()
+        .unwrap() as usize;
+
+    let sharded_open = Array::open(shard_store.clone(), "/sharded_i16").unwrap();
+    shard_store.reset_counters();
+    let small_sub = ArraySubset::new_with_ranges(&[18..22, 34..38]);
+    let bf16_spec = DecodeOutputSpec::new(Dtype::BF16)
+        .with_rounding(RoundingMode::NearestEven)
+        .with_nodata_to_nan(true);
+    let patch_bf16 = retrieve_subset_as(&sharded_open, &small_sub, bf16_spec, &opts).unwrap();
+    assert_eq!(patch_bf16.len(), 16 * 2);
+    // Verify we read far less than the full shard!
+    assert!(
+        shard_store.bytes_read() < shard_size / 2,
+        "sharded retrieve_subset_as read {} of {} bytes",
+        shard_store.bytes_read(),
+        shard_size
+    );
+    let mut idx = 0usize;
+    for y in 18..22usize {
+        for x in 34..38usize {
+            let v = shard_vals[y * 64 + x];
+            let w = u16::from_ne_bytes([patch_bf16[idx * 2], patch_bf16[idx * 2 + 1]]);
+            if v == -9999 {
+                assert_eq!(w, 0x7FC0, "nodata -9999 must become BF16 qNaN");
+            } else {
+                let got_f32 = f32::from_bits((w as u32) << 16);
+                assert!((got_f32 - (v as f32)).abs() <= 2.0);
+            }
+            idx += 1;
+        }
+    }
+
+    // 3. `decode_chunk_subchunks_with` & `decode_chunk_subchunks_as_with` parallel tile visitor + early exit:
+    let raw_enc = store
+        .get(&StoreKey::new("f64_narrow/c/0/0").unwrap())
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let visited = std::sync::Mutex::new(Vec::new());
+    decode_chunk_subchunks_with(&raw_enc, 4, |tid, origin, shape, tile_le| -> Result<(), String> {
+        assert_eq!(shape, &[8, 8]);
+        assert_eq!(tile_le.len(), 64 * 8);
+        visited.lock().unwrap().push((tid, origin.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    let mut visited_vec = visited.into_inner().unwrap();
+    visited_vec.sort_by_key(|(t, _)| *t);
+    assert_eq!(visited_vec.len(), 16);
+    assert_eq!(visited_vec[0], (0, vec![0, 0]));
+    assert_eq!(visited_vec[15], (15, vec![24, 24]));
+
+    let early = decode_chunk_subchunks_as_with(
+        &raw_enc,
+        32 * 32,
+        2,
+        out_spec_f16,
+        |tid, _origin, _shape, tile_le| -> Result<(), &'static str> {
+            assert_eq!(tile_le.len(), 64 * 2);
+            if tid == 3 {
+                return Err("stop_at_3");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(early, Err(SubchunkVisitError::Callback("stop_at_3")));
+}
+
+

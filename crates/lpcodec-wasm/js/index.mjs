@@ -266,6 +266,167 @@ function ensureUint8Array(input) {
   throw new TypeError("Expected Uint8Array, ArrayBufferView, or ArrayBuffer");
 }
 
+function normalizeDecodeOptions(options = {}) {
+  const rawOutDtype = options.outDtype ?? options.out_dtype ?? null;
+  let outDtypeId = -1;
+  if (rawOutDtype !== null && rawOutDtype !== undefined) {
+    const mapped = DTYPE_TO_ID.get(rawOutDtype);
+    if (mapped === undefined) {
+      throw new Error(`Unsupported LPCodec outDtype: ${rawOutDtype}`);
+    }
+    outDtypeId = mapped;
+  }
+  const roundingName = options.rounding ?? "nearest_even";
+  let roundingId;
+  if (roundingName === "nearest_even") roundingId = 0;
+  else if (roundingName === "truncate") roundingId = 1;
+  else if (roundingName === "stochastic") roundingId = 2;
+  else throw new Error(`Invalid rounding mode: ${roundingName}`);
+
+  const rawSeed = options.roundingSeed ?? options.rounding_seed ?? null;
+  let seedKey = null;
+  if (rawSeed !== null && rawSeed !== undefined) {
+    if (roundingId !== 2) {
+      throw new Error("roundingSeed is only valid when rounding === 'stochastic'");
+    }
+    seedKey = Array.isArray(rawSeed) || rawSeed instanceof Uint32Array
+      ? Uint32Array.from(rawSeed)
+      : u128BigIntToKey4(rawSeed);
+    if (seedKey.length !== 4) {
+      throw new Error("roundingSeed key array must have 4 uint32 words");
+    }
+  } else if (roundingId === 2) {
+    seedKey = randomKey4();
+  }
+
+  const saturateOverflow = (options.saturateOverflow ?? options.saturate_overflow ?? false) ? 1 : 0;
+  const nodataToNan = (options.nodataToNan ?? options.nodata_to_nan ?? false) ? 1 : 0;
+  const isDefault =
+    outDtypeId === -1 && roundingId === 0 && saturateOverflow === 0 && nodataToNan === 0;
+  return {
+    outDtypeId,
+    roundingId,
+    seedKey,
+    saturateOverflow,
+    nodataToNan,
+    isDefault,
+  };
+}
+
+function readCurrentTile(w, copyData = false) {
+  const dtypeId = w.lpw_tile_dtype() >>> 0;
+  const dtype = ID_TO_DTYPE[dtypeId];
+  const bw = DTYPE_BYTE_WIDTH[dtypeId];
+  const tileId = w.lpw_tile_id() >>> 0;
+  const ndim = w.lpw_tile_ndim() >>> 0;
+  const tileCoords = new Array(ndim);
+  const chunkOffset = new Array(ndim);
+  const boxOffset = new Array(ndim);
+  const shape = new Array(ndim);
+  for (let d = 0; d < ndim; d++) {
+    tileCoords[d] = w.lpw_tile_coord_at(d) >>> 0;
+    chunkOffset[d] = w.lpw_tile_chunk_offset_at(d) >>> 0;
+    boxOffset[d] = w.lpw_tile_box_offset_at(d) >>> 0;
+    shape[d] = w.lpw_tile_shape_at(d) >>> 0;
+  }
+  const hasDither = (w.lpw_tile_has_dither_key() >>> 0) !== 0;
+  let ditherKey = null;
+  if (hasDither) {
+    const k0 = BigInt(w.lpw_tile_dither_key_word(0) >>> 0);
+    const k1 = BigInt(w.lpw_tile_dither_key_word(1) >>> 0);
+    const k2 = BigInt(w.lpw_tile_dither_key_word(2) >>> 0);
+    const k3 = BigInt(w.lpw_tile_dither_key_word(3) >>> 0);
+    ditherKey = k0 | (k1 << 32n) | (k2 << 64n) | (k3 << 96n);
+  }
+  const ptr = w.lpw_tile_ptr() >>> 0;
+  const byteLen = w.lpw_tile_len() >>> 0;
+  const Ctr = getTypedArrayConstructor(dtype);
+  let bytes;
+  let data;
+  if (byteLen === 0) {
+    bytes = new Uint8Array(0);
+    data = new Ctr(0);
+  } else if (!copyData && HOST_IS_LE && ptr % bw === 0) {
+    // Zero-copy view directly over WASM's reused single-tile buffer (valid during callback).
+    bytes = new Uint8Array(w.memory.buffer, ptr, byteLen);
+    data = new Ctr(w.memory.buffer, ptr, byteLen / bw);
+  } else {
+    const rawView = new Uint8Array(w.memory.buffer, ptr, byteLen);
+    bytes = HOST_IS_LE ? rawView.slice() : byteswapCopy(rawView, bw);
+    data = new Ctr(bytes.buffer, bytes.byteOffset, bytes.byteLength / bw);
+  }
+  return {
+    tileId,
+    tileCoords,
+    chunkOffset,
+    boxOffset,
+    shape,
+    stride: getCStrides(shape),
+    dtype,
+    bytes,
+    data,
+    ditherKey,
+  };
+}
+
+/**
+ * Convert a single scalar `fillValue` of `srcDtype` using the Verus-verified `cast_raw_element` rules.
+ */
+export function castScalarSync(srcDtype, fillValue, nodataSpec = null, options = {}) {
+  const w = requireWasm();
+  const srcId = DTYPE_TO_ID.get(srcDtype);
+  if (srcId === undefined) throw new Error(`Unsupported LPCodec dtype: ${srcDtype}`);
+  const decOpts = normalizeDecodeOptions(options);
+  const outId = decOpts.outDtypeId < 0 ? srcId : decOpts.outDtypeId;
+  const outDtype = ID_TO_DTYPE[outId];
+  const outBw = DTYPE_BYTE_WIDTH[outId];
+
+  const nd = scalarToNodata(srcDtype, nodataSpec);
+  let rawBits = 0n;
+  if (fillValue !== null && fillValue !== undefined) {
+    const fvParsed = scalarToNodata(srcDtype, fillValue);
+    if (fvParsed.kind === 2) {
+      rawBits =
+        srcDtype === "float16" ? 0x7e00n :
+        srcDtype === "bfloat16" ? 0x7fc0n :
+        srcDtype === "float32" ? 0x7fc00000n :
+        0x7ff8000000000000n;
+    } else {
+      rawBits = fvParsed.bits;
+    }
+  }
+
+  const outPtr = w.lpw_alloc(8) >>> 0;
+  if (outPtr === 0) throw new Error("WASM memory allocation failed");
+  try {
+    const rc = withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+      w.lpw_cast_scalar(
+        Number(rawBits & 0xffff_ffffn),
+        Number((rawBits >> 32n) & 0xffff_ffffn),
+        srcId,
+        nd.kind,
+        Number(nd.bits & 0xffff_ffffn),
+        Number((nd.bits >> 32n) & 0xffff_ffffn),
+        decOpts.outDtypeId,
+        decOpts.roundingId,
+        decOpts.roundingId === 2 ? seedPtr : 0,
+        decOpts.saturateOverflow,
+        decOpts.nodataToNan,
+        outPtr
+      ) >>> 0
+    );
+    if (rc !== LPW_OK) throw readLastError(w, rc);
+    const outSlice = new Uint8Array(w.memory.buffer, outPtr, outBw).slice();
+    return {
+      dtype: outDtype,
+      bytes: outSlice,
+      data: leBytesToTypedArray(outSlice, outDtype),
+    };
+  } finally {
+    w.lpw_free(outPtr, 8);
+  }
+}
+
 /**
  * Synchronously decode an `LPCodec1` chunk (requires `await initLpcodec()` beforehand).
  */
@@ -273,16 +434,34 @@ export function decodeSync(encoded, options = {}) {
   const w = requireWasm();
   const u8 = ensureUint8Array(encoded);
   const maxElements = options.maxElements ?? DEFAULT_MAX_ELEMENTS;
-  const rc = withWasmBytes(w, u8, (ptr, len) => w.lpw_decode(ptr, len, maxElements) >>> 0);
+  const decOpts = normalizeDecodeOptions(options);
+  const rc = withWasmBytes(w, u8, (ptr, len) => {
+    if (decOpts.isDefault) {
+      return w.lpw_decode(ptr, len, maxElements) >>> 0;
+    }
+    return withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+      w.lpw_decode_ex(
+        ptr,
+        len,
+        maxElements,
+        decOpts.outDtypeId,
+        decOpts.roundingId,
+        decOpts.roundingId === 2 ? seedPtr : 0,
+        decOpts.saturateOverflow,
+        decOpts.nodataToNan
+      ) >>> 0
+    );
+  });
   if (rc !== LPW_OK) throw readLastError(w, rc);
   const meta = readLastMeta(w);
+  const outDtype = ID_TO_DTYPE[w.lpw_out_dtype() >>> 0];
   const bytes = readLastOut(w);
   return {
-    dtype: meta.dtype,
+    dtype: outDtype,
     shape: meta.shape,
     stride: getCStrides(meta.shape),
     bytes,
-    data: leBytesToTypedArray(bytes, meta.dtype),
+    data: leBytesToTypedArray(bytes, outDtype),
     meta,
   };
 }
@@ -340,6 +519,7 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
   const maxElements = options.maxElements ?? DEFAULT_MAX_ELEMENTS;
   const maxPrefixBytes = options.maxPrefixBytes ?? 64 * 1024 * 1024;
   let windowBytes = options.initialPrefixBytes ?? 16_384;
+  const decOpts = normalizeDecodeOptions(options);
 
   let prefix;
   let handle = 0;
@@ -367,18 +547,19 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
       throw readLastError(w, status);
     }
 
-    const dtypeId = w.lpw_box_plan_dtype(handle) >>> 0;
-    const dtype = ID_TO_DTYPE[dtypeId];
+    const storedDtypeId = w.lpw_box_plan_dtype(handle) >>> 0;
+    const storedDtype = ID_TO_DTYPE[storedDtypeId];
     const numTiles = w.lpw_box_plan_num_tiles(handle) >>> 0;
 
     if (numTiles === 0) {
+      const check = castScalarSync(storedDtype, null, null, options);
       const empty = new Uint8Array(0);
       return {
-        dtype,
+        dtype: check.dtype,
         shape: Array.from(boxShape),
         stride: getCStrides(boxShape),
         bytes: empty,
-        data: leBytesToTypedArray(empty, dtype),
+        data: leBytesToTypedArray(empty, check.dtype),
         tilesFetched: 0,
       };
     }
@@ -417,19 +598,287 @@ export async function readSubchunkBox(getRange, boxStart, boxShape, options = {}
     }
 
     const gatherRc = withWasmBytes(w, concat, (cPtr, cLen) =>
-      withWasmU32(w, tileLens, (lPtr, lNum) => w.lpw_box_plan_gather(handle, cPtr, cLen, lPtr, lNum) >>> 0)
+      withWasmU32(w, tileLens, (lPtr, lNum) => {
+        if (decOpts.isDefault) {
+          return w.lpw_box_plan_gather(handle, cPtr, cLen, lPtr, lNum) >>> 0;
+        }
+        return withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+          w.lpw_box_plan_gather_ex(
+            handle,
+            cPtr,
+            cLen,
+            lPtr,
+            lNum,
+            decOpts.outDtypeId,
+            decOpts.roundingId,
+            decOpts.roundingId === 2 ? seedPtr : 0,
+            decOpts.saturateOverflow,
+            decOpts.nodataToNan
+          ) >>> 0
+        );
+      })
     );
     if (gatherRc !== LPW_OK) throw readLastError(w, gatherRc);
 
+    const outDtype = decOpts.isDefault ? storedDtype : ID_TO_DTYPE[w.lpw_out_dtype() >>> 0];
     const bytes = readLastOut(w);
     const outShape = Array.from(boxShape);
     return {
-      dtype,
+      dtype: outDtype,
       shape: outShape,
       stride: getCStrides(outShape),
       bytes,
-      data: leBytesToTypedArray(bytes, dtype),
+      data: leBytesToTypedArray(bytes, outDtype),
       tilesFetched: numTiles,
+    };
+  } finally {
+    if (handle !== 0) w.lpw_box_plan_free(handle);
+  }
+}
+
+function openDirHandleFromBytes(w, u8, maxElements) {
+  let windowBytes = Math.min(u8.byteLength, 65_536);
+  if (windowBytes === 0) windowBytes = 0;
+  while (true) {
+    const slice = u8.subarray(0, windowBytes);
+    const h = withWasmBytes(w, slice, (ptr, len) => w.lpw_dir_create(ptr, len, maxElements) >>> 0);
+    if (h !== 0) return h;
+    const status = w.lpw_last_status() >>> 0;
+    if (status === LPW_ERR_TRUNCATED && windowBytes < u8.byteLength) {
+      windowBytes = Math.min(u8.byteLength, Math.max(windowBytes * 4, 65_536));
+      continue;
+    }
+    throw readLastError(w, status);
+  }
+}
+
+/**
+ * Synchronously stream every sub-chunk of `encoded` through `onSubchunk(sc)` using a single reused
+ * WASM tile buffer (`O(sc_bytes)` peak memory). Returning `false` from `onSubchunk` stops early.
+ */
+export function decodeSubchunksSync(encoded, onSubchunk, options = {}) {
+  if (typeof onSubchunk !== "function") {
+    throw new TypeError("onSubchunk must be a function");
+  }
+  const w = requireWasm();
+  const u8 = ensureUint8Array(encoded);
+  const maxElements = options.maxElements ?? DEFAULT_MAX_ELEMENTS;
+  const copyData = Boolean(options.copySubchunkData ?? false);
+  const decOpts = normalizeDecodeOptions(options);
+
+  const dirHandle = openDirHandleFromBytes(w, u8, maxElements);
+  try {
+    const meta = readLastMeta(w);
+    if (meta.numSubchunks === 0) {
+      castScalarSync(meta.dtype, null, null, options);
+      return meta;
+    }
+    let visited = 0;
+    for (let tileId = 0; tileId < meta.numSubchunks; tileId++) {
+      const off = w.lpw_dir_tile_byte_offset_f64(dirHandle, tileId);
+      const lenOrNeg = w.lpw_dir_tile_byte_len_f64(dirHandle, tileId);
+      if (off < 0 || lenOrNeg < -1) {
+        throw new Error(`Invalid sub-chunk directory entry at tile ${tileId}`);
+      }
+      const end = lenOrNeg < 0 ? u8.byteLength : off + lenOrNeg;
+      if (end > u8.byteLength) {
+        throw new TruncatedInputError("LPCodec1 sub-chunk extends past buffer end");
+      }
+      const scSlice = u8.subarray(off, end);
+      const rc = withWasmBytes(w, scSlice, (scPtr, scLen) =>
+        withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+          w.lpw_dir_decode_tile(
+            dirHandle,
+            scPtr,
+            scLen,
+            tileId,
+            decOpts.outDtypeId,
+            decOpts.roundingId,
+            decOpts.roundingId === 2 ? seedPtr : 0,
+            decOpts.saturateOverflow,
+            decOpts.nodataToNan
+          ) >>> 0
+        )
+      );
+      if (rc !== LPW_OK) throw readLastError(w, rc);
+      const sc = readCurrentTile(w, copyData);
+      visited++;
+      if (onSubchunk(sc) === false) break;
+    }
+    return { ...meta, tilesVisited: visited };
+  } finally {
+    w.lpw_dir_free(dirHandle);
+  }
+}
+
+/**
+ * Stream every sub-chunk of `encoded` through sync or async `onSubchunk(sc)` using a single reused
+ * WASM tile buffer (`O(sc_bytes)` peak memory). Returning `false` from `onSubchunk` stops early.
+ */
+export async function decodeSubchunks(encoded, onSubchunk, options = {}) {
+  if (typeof onSubchunk !== "function") {
+    throw new TypeError("onSubchunk must be a function");
+  }
+  await initLpcodec();
+  const w = requireWasm();
+  const u8 = ensureUint8Array(encoded);
+  const maxElements = options.maxElements ?? DEFAULT_MAX_ELEMENTS;
+  const copyData = Boolean(options.copySubchunkData ?? false);
+  const decOpts = normalizeDecodeOptions(options);
+
+  const dirHandle = openDirHandleFromBytes(w, u8, maxElements);
+  try {
+    const meta = readLastMeta(w);
+    if (meta.numSubchunks === 0) {
+      castScalarSync(meta.dtype, null, null, options);
+      return { ...meta, tilesVisited: 0 };
+    }
+    let visited = 0;
+    for (let tileId = 0; tileId < meta.numSubchunks; tileId++) {
+      const off = w.lpw_dir_tile_byte_offset_f64(dirHandle, tileId);
+      const lenOrNeg = w.lpw_dir_tile_byte_len_f64(dirHandle, tileId);
+      const end = lenOrNeg < 0 ? u8.byteLength : off + lenOrNeg;
+      if (off < 0 || lenOrNeg < -1 || end > u8.byteLength) {
+        throw new TruncatedInputError("LPCodec1 sub-chunk extends past buffer end");
+      }
+      const scSlice = u8.subarray(off, end);
+      const rc = withWasmBytes(w, scSlice, (scPtr, scLen) =>
+        withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+          w.lpw_dir_decode_tile(
+            dirHandle,
+            scPtr,
+            scLen,
+            tileId,
+            decOpts.outDtypeId,
+            decOpts.roundingId,
+            decOpts.roundingId === 2 ? seedPtr : 0,
+            decOpts.saturateOverflow,
+            decOpts.nodataToNan
+          ) >>> 0
+        )
+      );
+      if (rc !== LPW_OK) throw readLastError(w, rc);
+      const sc = readCurrentTile(w, copyData);
+      visited++;
+      if ((await onSubchunk(sc)) === false) break;
+    }
+    return { ...meta, tilesVisited: visited };
+  } finally {
+    w.lpw_dir_free(dirHandle);
+  }
+}
+
+/**
+ * Fetch only the sub-chunks intersecting `[boxStart..+boxShape)` via `getRange`, decode each slot
+ * into a single reused WASM tile buffer (clipped to its exact overlap with the box), and invoke
+ * sync or async `onSubchunk(sc)`. Returns `undefined` if the chunk does not exist.
+ */
+export async function iterSubchunkBoxByRange(getRange, boxStart, boxShape, onSubchunk, options = {}) {
+  if (typeof onSubchunk !== "function") {
+    throw new TypeError("onSubchunk must be a function");
+  }
+  await initLpcodec();
+  const w = requireWasm();
+  const maxElements = options.maxElements ?? DEFAULT_MAX_ELEMENTS;
+  const maxPrefixBytes = options.maxPrefixBytes ?? 64 * 1024 * 1024;
+  let windowBytes = options.initialPrefixBytes ?? 16_384;
+  const copyData = Boolean(options.copySubchunkData ?? false);
+  const batchSize = Math.max(1, options.fetchConcurrency ?? 8);
+  const decOpts = normalizeDecodeOptions(options);
+
+  let prefix;
+  let handle = 0;
+  try {
+    while (true) {
+      const chunkPrefix = await getRange(0, windowBytes);
+      if (chunkPrefix === undefined) return undefined;
+      prefix = ensureUint8Array(chunkPrefix);
+      handle = withWasmBytes(w, prefix, (prePtr, preLen) =>
+        withWasmU32(w, boxStart, (sPtr, ndim) =>
+          withWasmU32(w, boxShape, (shPtr, shNdim) => {
+            if (ndim !== shNdim) {
+              throw new Error(`boxStart length (${ndim}) != boxShape length (${shNdim})`);
+            }
+            return w.lpw_box_plan_create(prePtr, preLen, maxElements, sPtr, shPtr, ndim) >>> 0;
+          })
+        )
+      );
+      if (handle !== 0) break;
+      const status = w.lpw_last_status() >>> 0;
+      if (status === LPW_ERR_TRUNCATED && prefix.byteLength >= windowBytes && windowBytes < maxPrefixBytes) {
+        windowBytes = Math.min(windowBytes * 4, maxPrefixBytes);
+        continue;
+      }
+      throw readLastError(w, status);
+    }
+
+    const storedDtypeId = w.lpw_box_plan_dtype(handle) >>> 0;
+    const storedDtype = ID_TO_DTYPE[storedDtypeId];
+    const check = castScalarSync(storedDtype, null, null, options);
+    const numTiles = w.lpw_box_plan_num_tiles(handle) >>> 0;
+    if (numTiles === 0) {
+      return { dtype: check.dtype, tilesFetched: 0, tilesVisited: 0 };
+    }
+
+    let tilesFetched = 0;
+    let tilesVisited = 0;
+    for (let baseSlot = 0; baseSlot < numTiles; baseSlot += batchSize) {
+      const batchEnd = Math.min(baseSlot + batchSize, numTiles);
+      const batchRanges = [];
+      for (let slot = baseSlot; slot < batchEnd; slot++) {
+        const offset = w.lpw_box_plan_tile_offset_f64(handle, slot);
+        const lenOrNeg = w.lpw_box_plan_tile_length_f64(handle, slot);
+        batchRanges.push({ slot, offset, length: lenOrNeg < 0 ? undefined : lenOrNeg });
+      }
+      const batchSlices = await Promise.all(
+        batchRanges.map(async ({ offset, length }) => {
+          if (length !== undefined && offset + length <= prefix.byteLength) {
+            return prefix.subarray(offset, offset + length);
+          }
+          const part = await getRange(offset, length);
+          if (part === undefined) {
+            throw new TruncatedInputError("unexpected missing byte range in LPCodec1 chunk");
+          }
+          return ensureUint8Array(part);
+        })
+      );
+      tilesFetched += batchSlices.length;
+
+      let stopped = false;
+      for (let i = 0; i < batchSlices.length; i++) {
+        const slot = baseSlot + i;
+        const scSlice = batchSlices[i];
+        const rc = withWasmBytes(w, scSlice, (scPtr, scLen) =>
+          withWasmU32(w, decOpts.seedKey ?? [], (seedPtr) =>
+            w.lpw_box_plan_decode_slot(
+              handle,
+              slot,
+              scPtr,
+              scLen,
+              decOpts.outDtypeId,
+              decOpts.roundingId,
+              decOpts.roundingId === 2 ? seedPtr : 0,
+              decOpts.saturateOverflow,
+              decOpts.nodataToNan
+            ) >>> 0
+          )
+        );
+        if (rc !== LPW_OK) throw readLastError(w, rc);
+        const sc = readCurrentTile(w, copyData);
+        sc.slot = slot;
+        tilesVisited++;
+        if ((await onSubchunk(sc)) === false) {
+          stopped = true;
+          break;
+        }
+      }
+      if (stopped) break;
+    }
+
+    return {
+      dtype: check.dtype,
+      tilesFetched,
+      tilesVisited,
     };
   } finally {
     if (handle !== 0) w.lpw_box_plan_free(handle);

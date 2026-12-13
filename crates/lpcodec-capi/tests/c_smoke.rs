@@ -15,6 +15,45 @@ const C99_TEST_PROGRAM: &str = r#"
 #define LPC_EXPECTED_VER \
     LPC_STR(LPCODEC_VERSION_MAJOR) "." LPC_STR(LPCODEC_VERSION_MINOR) "." LPC_STR(LPCODEC_VERSION_PATCH)
 
+static int test_subchunk_visit_all(
+    size_t tile_idx,
+    size_t ndim,
+    const size_t *origin,
+    const size_t *shape,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    void *user_ctx
+) {
+    size_t *cnt = (size_t *)user_ctx;
+    assert(tile_idx == *cnt);
+    assert(ndim == 2);
+    assert(origin != NULL && shape != NULL && data_ptr != NULL);
+    assert(shape[0] == 2 && shape[1] == 2);
+    assert(data_len == 4 * sizeof(double));
+    *cnt += 1;
+    return 0;
+}
+
+static int test_subchunk_abort_after_2(
+    size_t tile_idx,
+    size_t ndim,
+    const size_t *origin,
+    const size_t *shape,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    void *user_ctx
+) {
+    (void)tile_idx;
+    (void)ndim;
+    (void)origin;
+    (void)shape;
+    (void)data_ptr;
+    (void)data_len;
+    size_t *cnt = (size_t *)user_ctx;
+    *cnt += 1;
+    return (*cnt >= 2) ? 7 : 0;
+}
+
 int main(void) {
     assert(strcmp(lpcodec_version(), LPC_EXPECTED_VER) == 0);
     assert(lpcodec_dtype_byte_width(LPCODEC_DTYPE_I16) == 2);
@@ -145,6 +184,87 @@ int main(void) {
     }
     lpcodec_buffer_free(&hdec);
     lpcodec_buffer_free(&henc);
+
+    /* 5. Extended decode_ex / decode_into_ex / box_gather_ex & subchunk visitor callback */
+    double ovf_in[16];
+    ovf_in[0] = 70000.0;
+    ovf_in[1] = INFINITY;
+    ovf_in[2] = NAN;
+    for (size_t i = 3; i < 16; ++i) {
+        ovf_in[i] = (double)i * 1.5;
+    }
+    size_t shape16[2] = {4, 4};
+    size_t sc16[2] = {2, 2};
+    lpcodec_encode_config_init(&cfg);
+    cfg.nodata_kind = LPCODEC_NODATA_FLOAT_NAN;
+    cfg.subchunk_shape = sc16;
+    cfg.subchunk_shape_ndim = 2;
+
+    lpcodec_buffer_t enc16 = {NULL, 0, 0};
+    assert(lpcodec_encode(ovf_in, sizeof(ovf_in), LPCODEC_DTYPE_F64, shape16, 2, &cfg, &enc16, NULL) == LPCODEC_OK);
+
+    lpcodec_decode_options_t dopts;
+    lpcodec_decode_options_init(&dopts);
+    dopts.has_out_dtype = true;
+    dopts.out_dtype = LPCODEC_DTYPE_F16;
+    dopts.rounding = LPCODEC_ROUND_STOCHASTIC;
+    dopts.rounding_seed[0] = 42u;
+    dopts.saturate_overflow = true;
+    dopts.num_threads = 2;
+
+    uint16_t f16_out[16];
+    assert(lpcodec_decode_into_ex(
+        enc16.data, enc16.len, &dopts, f16_out, sizeof(f16_out), &info
+    ) == LPCODEC_OK);
+    assert(info.dtype == LPCODEC_DTYPE_F64);
+    assert(f16_out[0] == 0x7BFFu); /* +65504.0 saturated */
+    assert(f16_out[1] == 0x7C00u); /* +Inf preserved */
+    assert(f16_out[2] == 0x7E00u); /* qNaN */
+
+    lpcodec_buffer_t ex_buf = {NULL, 0, 0};
+    assert(lpcodec_decode_ex(enc16.data, enc16.len, &dopts, &ex_buf, NULL) == LPCODEC_OK);
+    assert(ex_buf.len == sizeof(f16_out));
+    assert(memcmp(ex_buf.data, f16_out, sizeof(f16_out)) == 0);
+    lpcodec_buffer_free(&ex_buf);
+
+    /* Box gather with out_dtype = F16 */
+    size_t bstart2[2] = {0, 0};
+    size_t bshape2[2] = {2, 3};
+    lpcodec_box_plan_t *bplan2 = NULL;
+    assert(lpcodec_box_plan_create(enc16.data, enc16.len, 16, bstart2, bshape2, 2, &bplan2) == LPCODEC_OK);
+    size_t nt2 = lpcodec_box_plan_num_tiles(bplan2);
+    const uint8_t *tptrs2[4];
+    size_t tlens2[4];
+    for (size_t i = 0; i < nt2; ++i) {
+        size_t tid = 0;
+        uint64_t off = 0, len = 0;
+        bool to_end = false;
+        assert(lpcodec_box_plan_tile_range(bplan2, i, &tid, &off, &len, &to_end) == LPCODEC_OK);
+        tptrs2[i] = enc16.data + (size_t)off;
+        tlens2[i] = to_end ? (enc16.len - (size_t)off) : (size_t)len;
+    }
+    lpcodec_buffer_t box_f16 = {NULL, 0, 0};
+    assert(lpcodec_box_gather_ex(bplan2, tptrs2, tlens2, nt2, &dopts, &box_f16) == LPCODEC_OK);
+    assert(box_f16.len == 6 * sizeof(uint16_t));
+    const uint16_t *bf16_ptr = (const uint16_t *)box_f16.data;
+    assert(bf16_ptr[0] == 0x7BFFu && bf16_ptr[1] == 0x7C00u && bf16_ptr[2] == 0x7E00u);
+    lpcodec_box_plan_free(bplan2);
+    lpcodec_buffer_free(&box_f16);
+
+    /* Subchunk visitor callback: full traversal + early abort */
+    size_t cb_count = 0;
+    assert(lpcodec_decode_subchunks_cb(
+        enc16.data, enc16.len, 16, 2, test_subchunk_visit_all, &cb_count
+    ) == LPCODEC_OK);
+    assert(cb_count == 4);
+
+    cb_count = 0;
+    assert(lpcodec_decode_subchunks_cb(
+        enc16.data, enc16.len, 16, 2, test_subchunk_abort_after_2, &cb_count
+    ) == LPCODEC_ERR_CALLBACK_ABORTED);
+    assert(cb_count == 2);
+
+    lpcodec_buffer_free(&enc16);
     return 0;
 }
 "#;

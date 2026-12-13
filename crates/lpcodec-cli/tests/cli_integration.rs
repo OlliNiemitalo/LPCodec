@@ -349,3 +349,139 @@ fn cli_stdin_stdout_raw_pipeline_complex_and_bounded_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_decode_out_dtype_rounding_saturate_and_nodata_to_nan() {
+    let dir = temp_dir("out_dtype");
+    let bin = env!("CARGO_BIN_EXE_lpcodec");
+
+    // 1. F32 chunk with finite >65504, +Inf, and NaN -> F16 with --saturate-overflow (full + --box)
+    let f32_vals = [
+        70_000.0_f32,
+        f32::INFINITY,
+        f32::NAN,
+        1.0,
+        -70_000.0,
+        f32::NEG_INFINITY,
+        -0.0,
+        2.5,
+    ];
+    let f32_raw: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    let in_npy = dir.join("f32_in.npy");
+    let lpc_path = dir.join("f32.lpc");
+    let out_f16_raw = dir.join("out_f16.raw");
+    let out_box_f16_raw = dir.join("box_f16.raw");
+    write_test_npy(&in_npy, "<f4", "(2, 4)", &f32_raw);
+
+    assert!(
+        Command::new(bin)
+            .args([
+                "encode",
+                in_npy.to_str().unwrap(),
+                "-o",
+                lpc_path.to_str().unwrap(),
+                "--nodata",
+                "nan",
+                "--subchunk-shape",
+                "1,4",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(
+        Command::new(bin)
+            .args([
+                "decode",
+                lpc_path.to_str().unwrap(),
+                "-o",
+                out_f16_raw.to_str().unwrap(),
+                "--format",
+                "raw",
+                "--out-dtype",
+                "f16",
+                "--rounding",
+                "stochastic:0123456789abcdef0123456789abcdef",
+                "--saturate-overflow",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let got_f16 = fs::read(&out_f16_raw).unwrap();
+    assert_eq!(got_f16.len(), 8 * 2);
+    assert_eq!(u16::from_le_bytes([got_f16[0], got_f16[1]]), 0x7BFF); // +65504.0
+    assert_eq!(u16::from_le_bytes([got_f16[2], got_f16[3]]), 0x7C00); // +Inf preserved!
+    assert_eq!(u16::from_le_bytes([got_f16[4], got_f16[5]]), 0x7E00); // qNaN
+    assert_eq!(u16::from_le_bytes([got_f16[8], got_f16[9]]), 0xFBFF); // -65504.0
+    assert_eq!(u16::from_le_bytes([got_f16[10], got_f16[11]]), 0xFC00); // -Inf preserved!
+
+    assert!(
+        Command::new(bin)
+            .args([
+                "decode",
+                lpc_path.to_str().unwrap(),
+                "-o",
+                out_box_f16_raw.to_str().unwrap(),
+                "--format",
+                "raw",
+                "--box",
+                "1:2,0:3",
+                "--out-dtype",
+                "f16",
+                "--rounding",
+                "stochastic:0123456789abcdef0123456789abcdef",
+                "--saturate-overflow",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let got_box = fs::read(&out_box_f16_raw).unwrap();
+    assert_eq!(got_box, &got_f16[8..14]);
+
+    // 2. I16 chunk with nodata=-9999 -> BF16 with --nodata-to-nan
+    let i16_vals: [i16; 4] = [-9999, 0, 128, -64];
+    let i16_raw: Vec<u8> = i16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let i16_in = dir.join("i16.npy");
+    let i16_lpc = dir.join("i16.lpc");
+    let bf16_raw = dir.join("bf16.raw");
+    write_test_npy(&i16_in, "<i2", "(4,)", &i16_raw);
+    assert!(
+        Command::new(bin)
+            .args([
+                "encode",
+                i16_in.to_str().unwrap(),
+                "-o",
+                i16_lpc.to_str().unwrap(),
+                "--nodata",
+                "-9999",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args([
+                "decode",
+                i16_lpc.to_str().unwrap(),
+                "-o",
+                bf16_raw.to_str().unwrap(),
+                "--format",
+                "raw",
+                "--out-dtype",
+                "bf16",
+                "--nodata-to-nan",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let got_bf16 = fs::read(&bf16_raw).unwrap();
+    assert_eq!(u16::from_le_bytes([got_bf16[0], got_bf16[1]]), 0x7FC0);
+    assert_eq!(u16::from_le_bytes([got_bf16[2], got_bf16[3]]), 0x0000);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -25,8 +25,9 @@ lpcodec encode pressure.npy -o pressure.lpc --keepbits 10
 # Fast header/directory inspection without decoding payload bytes
 lpcodec inspect temperature.lpc --json
 
-# Sub-chunk partial box read (seeks and decodes only intersecting sub-chunks)
-lpcodec decode temperature.lpc -o subset.npy --box 0:4,16:48,16:48
+# Sub-chunk partial box read + reader-side dtype conversion (L1/L3 scratch, zero full-chunk f64 buffer)
+lpcodec decode temperature.lpc -o subset_f16.npy --box 0:4,16:48,16:48 --out-dtype bf16 --rounding stochastic
+lpcodec decode dem_i16.lpc -o dem_f32.npy --out-dtype f32 --nodata-to-nan
 
 # Raw little-endian binary stream pipeline
 lpcodec encode raw.bin -o - --dtype i16 --shape 64,128,128 | lpcodec decode - -o out.raw --format raw
@@ -34,6 +35,14 @@ lpcodec encode raw.bin -o - --dtype i16 --shape 64,128,128 | lpcodec decode - -o
 # Bit-exact verification against a reference file
 lpcodec verify temperature.lpc --expected temperature.npy
 ```
+
+## Reader-Side `--out-dtype` & `--rounding` Guidance
+
+Encode-time flags (`--abs-error`, `--rel-error`, `--keepbits`) shrink compressed `.lpc` size, whereas `lpcodec decode --out-dtype <DTYPE>` converts inside L1/L3 sub-chunk scratch (`<= 16 MiB` live packed bytes, zero full-chunk source-dtype buffer) to shrink output file/memory footprint:
+- `--rounding nearest-even` *(default)*: IEEE-754 `roundTiesToEven` (lowest pointwise MSE).
+- `--rounding stochastic[:HEX128]`: Unbiased `Threefry-4x32-12` rounding — use before spatial/temporal averaging so `bf16`/`f16` rounding bias cancels.
+- `--rounding truncate` & `--saturate-overflow`: Clamp finite overflow (e.g. `> 65504` on `f16`) to `±MAX_FINITE` while preserving stored `±Inf` and `NaN`.
+- `--nodata-to-nan`: Maps stored integer/bit `nodata` sentinels directly to `NaN` when `--out-dtype` is `f16`, `bf16`, `f32`, or `f64`.
 
 ## License
 

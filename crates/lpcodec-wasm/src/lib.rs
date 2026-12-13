@@ -16,11 +16,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use lpcodec::{
-    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
-    LpcodecError, NodataValue, OrderStrategy, Tolerance, decode_array_with_threads,
-    derive_chunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
-    plan_box_partial_decode,
+    BoxPartialDecodePlan, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort,
+    EncodeConfig, LpcodecError, NodataValue, OrderStrategy, RoundingMode, Tolerance,
+    cast_raw_element, decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key,
+    encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
+    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
 };
 
 pub const LPW_OK: u32 = 0;
@@ -45,12 +46,28 @@ struct BoxPlanEntry {
     plan: BoxPartialDecodePlan,
 }
 
+#[derive(Clone, Default)]
+struct TileState {
+    dtype_id: u32,
+    tile_id: usize,
+    tile_coords: Vec<usize>,
+    chunk_offset: Vec<usize>,
+    box_offset: Vec<usize>,
+    shape: Vec<usize>,
+    has_dither_key: u32,
+    dither_key: [u32; 4],
+}
+
 #[derive(Default)]
 struct WasmState {
     last_status: u32,
     last_out: Vec<u8>,
+    last_out_dtype_id: u32,
     last_err: String,
     last_meta: MetaState,
+    tile_buf: Vec<u8>,
+    tile_meta: TileState,
+    dir_entries: Vec<Option<ChunkDirectory>>,
     box_plans: Vec<Option<BoxPlanEntry>>,
 }
 
@@ -80,12 +97,84 @@ fn set_ok_out(out: Vec<u8>, meta: Option<MetaState>) -> u32 {
         let mut st = cell.borrow_mut();
         st.last_status = LPW_OK;
         st.last_err.clear();
+        if let Some(m) = meta {
+            st.last_out_dtype_id = m.dtype_id;
+            st.last_meta = m;
+        }
         st.last_out = out;
+    });
+    LPW_OK
+}
+
+fn set_ok_out_with_dtype(out: Vec<u8>, out_dtype_id: u32, meta: Option<MetaState>) -> u32 {
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.last_status = LPW_OK;
+        st.last_err.clear();
         if let Some(m) = meta {
             st.last_meta = m;
         }
+        st.last_out_dtype_id = out_dtype_id;
+        st.last_out = out;
     });
     LPW_OK
+}
+
+unsafe fn parse_wasm_out_spec(
+    default_dtype: Dtype,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+) -> Result<DecodeOutputSpec, String> {
+    let out_dtype = if out_dtype_id < 0 {
+        default_dtype
+    } else if out_dtype_id > u8::MAX as i32 {
+        return Err("unsupported out_dtype_id".into());
+    } else {
+        Dtype::from_id(out_dtype_id as u8).ok_or_else(|| "unsupported out_dtype_id".to_string())?
+    };
+    let rounding = match rounding_id {
+        0 => RoundingMode::NearestEven,
+        1 => RoundingMode::Truncate,
+        2 => {
+            let ks = unsafe { raw_slice(seed_ptr, 4)? };
+            RoundingMode::Stochastic {
+                seed: [ks[0], ks[1], ks[2], ks[3]],
+            }
+        }
+        _ => return Err("invalid rounding_id".into()),
+    };
+    Ok(DecodeOutputSpec {
+        out_dtype,
+        rounding,
+        saturate_overflow: saturate_overflow != 0,
+        nodata_to_nan: nodata_to_nan != 0,
+    })
+}
+
+fn read_sc_dither_key_words(sc_bytes: &[u8]) -> Option<[u32; 4]> {
+    if sc_bytes.len() >= 36 && sc_bytes[0] == 0xA6 {
+        let mut words = [0u32; 4];
+        for (i, dst) in words.iter_mut().enumerate() {
+            let off = 4 + i * 4;
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&sc_bytes[off..off + 4]);
+            *dst = u32::from_le_bytes(b);
+        }
+        Some(words)
+    } else {
+        None
+    }
+}
+
+fn compute_tile_coords(origin: &[usize], clamped_sc: &[usize]) -> Vec<usize> {
+    origin
+        .iter()
+        .zip(clamped_sc.iter())
+        .map(|(&o, &sc)| o.checked_div(sc).unwrap_or(0))
+        .collect()
 }
 
 fn set_ok_meta(meta: MetaState) -> u32 {
@@ -206,11 +295,78 @@ pub extern "C" fn lpw_out_len() -> usize {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn lpw_out_dtype() -> u32 {
+    STATE.with(|c| c.borrow().last_out_dtype_id)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn lpw_clear_out() {
     STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.last_out = Vec::new();
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_ptr() -> *const u8 {
+    STATE.with(|c| {
+        let st = c.borrow();
+        if st.tile_buf.is_empty() {
+            ptr::null()
+        } else {
+            st.tile_buf.as_ptr()
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_len() -> usize {
+    STATE.with(|c| c.borrow().tile_buf.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_dtype() -> u32 {
+    STATE.with(|c| c.borrow().tile_meta.dtype_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_id() -> usize {
+    STATE.with(|c| c.borrow().tile_meta.tile_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_ndim() -> usize {
+    STATE.with(|c| c.borrow().tile_meta.shape.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_coord_at(axis: usize) -> usize {
+    STATE.with(|c| c.borrow().tile_meta.tile_coords.get(axis).copied().unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_chunk_offset_at(axis: usize) -> usize {
+    STATE.with(|c| c.borrow().tile_meta.chunk_offset.get(axis).copied().unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_box_offset_at(axis: usize) -> usize {
+    STATE.with(|c| c.borrow().tile_meta.box_offset.get(axis).copied().unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_shape_at(axis: usize) -> usize {
+    STATE.with(|c| c.borrow().tile_meta.shape.get(axis).copied().unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_has_dither_key() -> u32 {
+    STATE.with(|c| c.borrow().tile_meta.has_dither_key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_tile_dither_key_word(idx: usize) -> u32 {
+    STATE.with(|c| c.borrow().tile_meta.dither_key.get(idx).copied().unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
@@ -310,6 +466,247 @@ pub unsafe extern "C" fn lpw_decode(
             Err(e) => return set_lp_err(e),
         };
         set_ok_out(decoded.data, Some(meta))
+    })
+}
+
+/// Decode a full `LPCodec1` chunk buffer with reader-side `out_dtype`, `rounding`,
+/// `saturate_overflow`, and `nodata_to_nan` into `LAST_OUT` and `LAST_META`.
+///
+/// - `out_dtype_id`: `-1` to keep stored dtype, or `0..=11`
+/// - `rounding_id`: `0 = NearestEven`, `1 = Truncate`, `2 = Stochastic(seed_ptr[0..4])`
+///
+/// # Safety
+/// `enc_ptr` must point to `enc_len` readable bytes when `enc_len > 0`, and `seed_ptr` must point
+/// to 4 readable `u32` words when `rounding_id == 2`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lpw_decode_ex(
+    enc_ptr: *const u8,
+    enc_len: usize,
+    max_elements: usize,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+) -> u32 {
+    guard_u32(|| {
+        let encoded = match unsafe { raw_slice(enc_ptr, enc_len) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let dir = match parse_chunk_directory(encoded, max_elements) {
+            Ok(d) => d,
+            Err(e) => return set_lp_err(e),
+        };
+        let spec = match unsafe {
+            parse_wasm_out_spec(
+                dir.dtype(),
+                out_dtype_id,
+                rounding_id,
+                seed_ptr,
+                saturate_overflow,
+                nodata_to_nan,
+            )
+        } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let meta = meta_from_dir(&dir);
+        let decoded = match decode_array_as_with_threads(encoded, max_elements, 1, spec) {
+            Ok(d) => d,
+            Err(e) => return set_lp_err(e),
+        };
+        set_ok_out_with_dtype(decoded.data, dtype_to_id(decoded.dtype), Some(meta))
+    })
+}
+
+/// Parse an `LPCodec1` chunk directory and store it in a reusable handle (`>= 1`, `0` on error)
+/// for streaming `decodeSubchunks` without copying the full compressed chunk on every tile.
+///
+/// # Safety
+/// `pre_ptr` must point to `pre_len` readable bytes when `pre_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpw_dir_create(
+    pre_ptr: *const u8,
+    pre_len: usize,
+    max_elements: usize,
+) -> u32 {
+    match catch_unwind(AssertUnwindSafe(|| -> u32 {
+        let prefix = match unsafe { raw_slice(pre_ptr, pre_len) } {
+            Ok(s) => s,
+            Err(m) => {
+                set_err(LPW_ERR_GENERAL, m);
+                return 0;
+            }
+        };
+        let dir = match parse_chunk_directory_prefix(prefix, max_elements) {
+            Ok(d) => d,
+            Err(e) => {
+                set_lp_err(e);
+                return 0;
+            }
+        };
+        let meta = meta_from_dir(&dir);
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.last_status = LPW_OK;
+            st.last_err.clear();
+            st.last_meta = meta;
+            if let Some((idx, slot)) = st
+                .dir_entries
+                .iter_mut()
+                .enumerate()
+                .find(|(_, s)| s.is_none())
+            {
+                *slot = Some(dir);
+                (idx + 1) as u32
+            } else {
+                st.dir_entries.push(Some(dir));
+                st.dir_entries.len() as u32
+            }
+        })
+    })) {
+        Ok(h) => h,
+        Err(_) => {
+            set_err(LPW_ERR_GENERAL, "unexpected panic in lpw_dir_create");
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_dir_free(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if let Some(slot) = st.dir_entries.get_mut((handle - 1) as usize) {
+            *slot = None;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_dir_tile_byte_offset_f64(handle: u32, tile_id: usize) -> f64 {
+    if handle == 0 {
+        return -1.0;
+    }
+    STATE.with(|cell| {
+        let st = cell.borrow();
+        let Some(Some(dir)) = st.dir_entries.get((handle - 1) as usize) else {
+            return -1.0;
+        };
+        dir.tile_meta(tile_id)
+            .map(|m| m.byte_offset as f64)
+            .unwrap_or(-1.0)
+    })
+}
+
+/// Returns byte length of `tile_id`, or `-1.0` when a single sub-chunk extends to EOF (`< -1.0` on error).
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_dir_tile_byte_len_f64(handle: u32, tile_id: usize) -> f64 {
+    if handle == 0 {
+        return -2.0;
+    }
+    STATE.with(|cell| {
+        let st = cell.borrow();
+        let Some(Some(dir)) = st.dir_entries.get((handle - 1) as usize) else {
+            return -2.0;
+        };
+        match dir.tile_meta(tile_id) {
+            Ok(m) => {
+                if dir.sc_lens().len() == 1 && m.byte_len == 0 {
+                    -1.0
+                } else {
+                    m.byte_len as f64
+                }
+            }
+            Err(_) => -2.0,
+        }
+    })
+}
+
+/// Decode a single sub-chunk `tile_id` from `sc_ptr[..sc_len]` into the reusable WASM `tile_buf`
+/// (reusing existing capacity across tiles without reallocating when `tile_buf` fits).
+///
+/// # Safety
+/// `sc_ptr` must point to `sc_len` readable bytes when `sc_len > 0`, and `seed_ptr` to 4 `u32` words
+/// when `rounding_id == 2`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lpw_dir_decode_tile(
+    handle: u32,
+    sc_ptr: *const u8,
+    sc_len: usize,
+    tile_id: usize,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+) -> u32 {
+    guard_u32(|| {
+        if handle == 0 {
+            return set_err(LPW_ERR_GENERAL, "invalid directory handle");
+        }
+        let sc_slice = match unsafe { raw_slice(sc_ptr, sc_len) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let dkey = read_sc_dither_key_words(sc_slice);
+
+        enum StepErr {
+            Lp(LpcodecError),
+            Msg(String),
+        }
+
+        let res = STATE.with(|cell| -> Result<(), StepErr> {
+            let mut st = cell.borrow_mut();
+            let Some(Some(dir)) = st.dir_entries.get((handle - 1) as usize) else {
+                return Err(StepErr::Msg("directory handle not found".into()));
+            };
+            let spec = unsafe {
+                parse_wasm_out_spec(
+                    dir.dtype(),
+                    out_dtype_id,
+                    rounding_id,
+                    seed_ptr,
+                    saturate_overflow,
+                    nodata_to_nan,
+                )
+            }
+            .map_err(StepErr::Msg)?;
+            let meta = dir.tile_meta(tile_id).map_err(StepErr::Lp)?;
+            let tcoords = compute_tile_coords(&meta.origin, dir.clamped_sc());
+            let decoded = dir
+                .decode_tile_as_le(sc_slice, tile_id, spec)
+                .map_err(StepErr::Lp)?;
+            let out_dt_id = dtype_to_id(spec.out_dtype);
+
+            st.tile_buf.clear();
+            st.tile_buf.extend_from_slice(&decoded);
+            st.tile_meta = TileState {
+                dtype_id: out_dt_id,
+                tile_id: meta.tile_index,
+                tile_coords: tcoords,
+                chunk_offset: meta.origin.clone(),
+                box_offset: meta.origin,
+                shape: meta.shape,
+                has_dither_key: u32::from(dkey.is_some()),
+                dither_key: dkey.unwrap_or([0; 4]),
+            };
+            st.last_status = LPW_OK;
+            st.last_err.clear();
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => LPW_OK,
+            Err(StepErr::Lp(e)) => set_lp_err(e),
+            Err(StepErr::Msg(m)) => set_err(LPW_ERR_GENERAL, m),
+        }
     })
 }
 
@@ -591,6 +988,250 @@ pub unsafe extern "C" fn lpw_box_plan_gather(
             Err(Ok(lp_err)) => set_lp_err(lp_err),
             Err(Err(msg)) => set_err(LPW_ERR_GENERAL, msg),
         }
+    })
+}
+
+/// Gather and decode intersecting sub-chunks with reader-side `out_dtype`, `rounding`,
+/// `saturate_overflow`, and `nodata_to_nan` into `LAST_OUT`.
+///
+/// # Safety
+/// `concat_ptr` must point to `concat_len` readable bytes, `lens_ptr` to `num_tiles` readable `u32`
+/// words, and `seed_ptr` to 4 `u32` words when `rounding_id == 2`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lpw_box_plan_gather_ex(
+    handle: u32,
+    concat_ptr: *const u8,
+    concat_len: usize,
+    lens_ptr: *const u32,
+    num_tiles: usize,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+) -> u32 {
+    guard_u32(|| {
+        if handle == 0 {
+            return set_err(LPW_ERR_GENERAL, "invalid box partial-decode handle");
+        }
+        let concat_bytes = match unsafe { raw_slice(concat_ptr, concat_len) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let lens = match unsafe { raw_slice(lens_ptr, num_tiles) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(num_tiles);
+        let mut pos = 0usize;
+        for &l_u32 in lens {
+            let l = l_u32 as usize;
+            let end = match pos.checked_add(l) {
+                Some(e) if e <= concat_bytes.len() => e,
+                _ => return set_err(LPW_ERR_GENERAL, "concatenated tile slice bounds mismatch"),
+            };
+            slices.push(&concat_bytes[pos..end]);
+            pos = end;
+        }
+        if pos != concat_bytes.len() {
+            return set_err(LPW_ERR_GENERAL, "unused trailing bytes in concatenated tile buffer");
+        }
+
+        enum GatherErr {
+            Lp(LpcodecError),
+            Msg(String),
+        }
+
+        let res = STATE.with(|cell| -> Result<(Vec<u8>, u32), GatherErr> {
+            let st = cell.borrow();
+            let Some(Some(entry)) = st.box_plans.get((handle - 1) as usize) else {
+                return Err(GatherErr::Msg("box plan handle not found".into()));
+            };
+            let spec = unsafe {
+                parse_wasm_out_spec(
+                    entry.dir.dtype(),
+                    out_dtype_id,
+                    rounding_id,
+                    seed_ptr,
+                    saturate_overflow,
+                    nodata_to_nan,
+                )
+            }
+            .map_err(GatherErr::Msg)?;
+            let bytes =
+                gather_box_partial_decode_as_with_threads(&entry.dir, &entry.plan, &slices, 1, spec)
+                    .map_err(GatherErr::Lp)?;
+            Ok((bytes, dtype_to_id(spec.out_dtype)))
+        });
+
+        match res {
+            Ok((bytes, dt_id)) => set_ok_out_with_dtype(bytes, dt_id, None),
+            Err(GatherErr::Lp(lp_err)) => set_lp_err(lp_err),
+            Err(GatherErr::Msg(msg)) => set_err(LPW_ERR_GENERAL, msg),
+        }
+    })
+}
+
+/// Decode one intersecting box slot `slot` from `sc_ptr[..sc_len]` directly into the reusable
+/// WASM `tile_buf`, cropping to its exact box intersection (`overlap_shape`).
+///
+/// # Safety
+/// `sc_ptr` must point to `sc_len` readable bytes when `sc_len > 0`, and `seed_ptr` to 4 `u32`
+/// words when `rounding_id == 2`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lpw_box_plan_decode_slot(
+    handle: u32,
+    slot: usize,
+    sc_ptr: *const u8,
+    sc_len: usize,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+) -> u32 {
+    guard_u32(|| {
+        if handle == 0 {
+            return set_err(LPW_ERR_GENERAL, "invalid box partial-decode handle");
+        }
+        let sc_slice = match unsafe { raw_slice(sc_ptr, sc_len) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let dkey = read_sc_dither_key_words(sc_slice);
+
+        enum SlotErr {
+            Lp(LpcodecError),
+            Msg(String),
+        }
+
+        let res = STATE.with(|cell| -> Result<(), SlotErr> {
+            let mut st = cell.borrow_mut();
+            let Some(Some(entry)) = st.box_plans.get((handle - 1) as usize) else {
+                return Err(SlotErr::Msg("box plan handle not found".into()));
+            };
+            let spec = unsafe {
+                parse_wasm_out_spec(
+                    entry.dir.dtype(),
+                    out_dtype_id,
+                    rounding_id,
+                    seed_ptr,
+                    saturate_overflow,
+                    nodata_to_nan,
+                )
+            }
+            .map_err(SlotErr::Msg)?;
+            let tcoords_sc = entry.dir.clamped_sc().to_vec();
+            let (ov, decoded) = entry
+                .dir
+                .decode_box_slot_overlap_as_le(&entry.plan, slot, sc_slice, spec)
+                .map_err(SlotErr::Lp)?;
+            let tcoords = compute_tile_coords(&ov.tile_origin, &tcoords_sc);
+            let chunk_start: Vec<usize> = ov
+                .tile_origin
+                .iter()
+                .zip(ov.tile_local_origin.iter())
+                .map(|(&o, &lo)| o + lo)
+                .collect();
+            let out_dt_id = dtype_to_id(spec.out_dtype);
+
+            st.tile_buf.clear();
+            st.tile_buf.extend_from_slice(&decoded);
+            st.tile_meta = TileState {
+                dtype_id: out_dt_id,
+                tile_id: ov.tile_index,
+                tile_coords: tcoords,
+                chunk_offset: chunk_start,
+                box_offset: ov.box_local_origin,
+                shape: ov.overlap_shape,
+                has_dither_key: u32::from(dkey.is_some()),
+                dither_key: dkey.unwrap_or([0; 4]),
+            };
+            st.last_status = LPW_OK;
+            st.last_err.clear();
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => LPW_OK,
+            Err(SlotErr::Lp(e)) => set_lp_err(e),
+            Err(SlotErr::Msg(m)) => set_err(LPW_ERR_GENERAL, m),
+        }
+    })
+}
+
+/// Convert a single raw scalar element via `lpcodec::cast_raw_element` (writing `[lo, hi]` to `out_bits_ptr`).
+///
+/// # Safety
+/// `out_bits_ptr` must point to 2 writable `u32` words, and `seed_ptr` to 4 `u32` words when `rounding_id == 2`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lpw_cast_scalar(
+    raw_lo: u32,
+    raw_hi: u32,
+    src_dtype_id: u32,
+    nodata_kind: u32,
+    nodata_lo: u32,
+    nodata_hi: u32,
+    out_dtype_id: i32,
+    rounding_id: u32,
+    seed_ptr: *const u32,
+    saturate_overflow: u32,
+    nodata_to_nan: u32,
+    out_bits_ptr: *mut u32,
+) -> u32 {
+    guard_u32(|| {
+        if out_bits_ptr.is_null() || !out_bits_ptr.is_aligned() {
+            return set_err(LPW_ERR_GENERAL, "null out_bits_ptr");
+        }
+        if src_dtype_id > u8::MAX as u32 {
+            return set_err(LPW_ERR_GENERAL, "unsupported src_dtype_id");
+        }
+        let Some(src_dt) = Dtype::from_id(src_dtype_id as u8) else {
+            return set_err(LPW_ERR_GENERAL, "unsupported src_dtype_id");
+        };
+        let nodata_bits = (nodata_lo as u64) | ((nodata_hi as u64) << 32);
+        let nodata = match nodata_kind {
+            0 => NodataValue::None,
+            1 => NodataValue::Bits(nodata_bits & src_dt.width_mask()),
+            2 => {
+                if !src_dt.is_float() {
+                    return set_err(LPW_ERR_GENERAL, "float_nan requires float dtype");
+                }
+                NodataValue::FloatNaN
+            }
+            _ => return set_err(LPW_ERR_GENERAL, "invalid nodata_kind"),
+        };
+        let spec = match unsafe {
+            parse_wasm_out_spec(
+                src_dt,
+                out_dtype_id,
+                rounding_id,
+                seed_ptr,
+                saturate_overflow,
+                nodata_to_nan,
+            )
+        } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let rand_u64 = match spec.rounding {
+            RoundingMode::Stochastic { seed } => ((seed[1] as u64) << 32) | (seed[0] as u64),
+            _ => 0,
+        };
+        let raw_u64 = ((raw_hi as u64) << 32) | (raw_lo as u64);
+        let cast_val = match cast_raw_element(src_dt, spec, nodata, raw_u64, rand_u64) {
+            Ok(v) => v,
+            Err(e) => return set_lp_err(e),
+        };
+        // SAFETY: `out_bits_ptr` is non-null and aligned for 2 `u32` words.
+        unsafe {
+            ptr::write(out_bits_ptr, cast_val as u32);
+            ptr::write(out_bits_ptr.add(1), (cast_val >> 32) as u32);
+        }
+        set_err(LPW_OK, String::new())
     })
 }
 

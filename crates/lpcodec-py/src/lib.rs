@@ -5,11 +5,13 @@
 use std::borrow::Cow;
 
 use lpcodec::{
-    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
-    EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
-    PartialDecodePlan, Tolerance, decode_array_with_threads, decode_one_subchunk, derive_chunk_key,
-    encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_with_threads, gather_partial_decode_with_threads, pack_key_u128,
+    BoxPartialDecodePlan, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort,
+    EncodeConfig, EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue,
+    OrderStrategy, PartialDecodePlan, RoundingMode, Tolerance, cast_raw_element,
+    decode_array_as_with_threads, decode_array_with_threads, decode_one_subchunk,
+    derive_chunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
+    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
+    gather_partial_decode_as_with_threads, gather_partial_decode_with_threads, pack_key_u128,
     parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
     plan_partial_decode, reencode_preserving_dither,
 };
@@ -217,6 +219,119 @@ fn parse_nodata(kind: &str, bits: u64, dtype: Dtype) -> PyResult<NodataValue> {
         other => Err(PyValueError::new_err(format!(
             "invalid nodata kind {other:?}: expected 'none', 'float_nan', or 'bits'"
         ))),
+    }
+}
+
+fn unpack_u128_key(seed: u128) -> [u32; 4] {
+    [
+        seed as u32,
+        (seed >> 32) as u32,
+        (seed >> 64) as u32,
+        (seed >> 96) as u32,
+    ]
+}
+
+fn compute_tile_coords(origin: &[usize], clamped_sc: &[usize]) -> Vec<usize> {
+    origin
+        .iter()
+        .zip(clamped_sc.iter())
+        .map(|(&o, &sc)| o.checked_div(sc).unwrap_or(0))
+        .collect()
+}
+
+fn fresh_stochastic_seed() -> [u32; 4] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BASE_KEY: OnceLock<[u64; 2]> = OnceLock::new();
+    static CALL_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    let base = *BASE_KEY.get_or_init(|| {
+        let s0 = RandomState::new();
+        let s1 = RandomState::new();
+        let mut h0 = s0.build_hasher();
+        h0.write_u64(0x243F_6A88_85A3_08D3);
+        let mut h1 = s1.build_hasher();
+        h1.write_u64(0x1319_8A2E_0370_7344);
+        [h0.finish(), h1.finish()]
+    });
+    let nonce = CALL_NONCE.fetch_add(1, Ordering::Relaxed);
+    let lo = base[0] ^ nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let hi = base[1] ^ nonce.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    unpack_u128_key(((hi as u128) << 64) | (lo as u128))
+}
+
+fn parse_rounding_mode(rounding: &str, rounding_seed: Option<u128>) -> PyResult<RoundingMode> {
+    match rounding {
+        "nearest_even" => {
+            if rounding_seed.is_some() {
+                return Err(PyValueError::new_err(
+                    "rounding_seed is only valid when rounding == 'stochastic'",
+                ));
+            }
+            Ok(RoundingMode::NearestEven)
+        }
+        "truncate" => {
+            if rounding_seed.is_some() {
+                return Err(PyValueError::new_err(
+                    "rounding_seed is only valid when rounding == 'stochastic'",
+                ));
+            }
+            Ok(RoundingMode::Truncate)
+        }
+        "stochastic" => {
+            let seed = match rounding_seed {
+                Some(s) => unpack_u128_key(s),
+                None => fresh_stochastic_seed(),
+            };
+            Ok(RoundingMode::Stochastic { seed })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid rounding mode {other:?}: expected 'nearest_even', 'truncate', or 'stochastic'"
+        ))),
+    }
+}
+
+fn build_decode_spec(
+    default_dtype: Dtype,
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+) -> PyResult<DecodeOutputSpec> {
+    let dt = match out_dtype {
+        Some(s) => parse_dtype(s)?,
+        None => default_dtype,
+    };
+    let rm = parse_rounding_mode(rounding, rounding_seed)?;
+    Ok(DecodeOutputSpec {
+        out_dtype: dt,
+        rounding: rm,
+        saturate_overflow,
+        nodata_to_nan,
+    })
+}
+
+fn read_standalone_sc_dither_key(sc_bytes: &[u8]) -> Option<u128> {
+    if sc_bytes.len() >= 36 && sc_bytes[0] == 0xA6 {
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&sc_bytes[4..20]);
+        Some(u128::from_le_bytes(raw))
+    } else {
+        None
+    }
+}
+
+fn resolve_worker_threads(num_threads: usize) -> usize {
+    if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
     }
 }
 
@@ -495,6 +610,50 @@ impl PyBoxPartialDecodePlan {
         self.inner.tile_byte_ranges().to_vec()
     }
 
+    /// Clipped ND shapes of each intersecting sub-chunk in `tile_ids`.
+    #[getter]
+    fn tile_clipped_shapes(&self) -> Vec<Vec<usize>> {
+        self.inner.tile_clipped_shapes().to_vec()
+    }
+
+    /// Return `(tile_id, tile_coords, tile_origin, tile_shape, chunk_start, box_offset, overlap_shape)`
+    /// for slot `slot_idx` in `0..len(tile_ids)`.
+    #[allow(clippy::type_complexity)]
+    fn tile_overlap(
+        &self,
+        dir: &PyChunkDirectory,
+        slot_idx: usize,
+    ) -> PyResult<(
+        usize,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+    )> {
+        let ov = self
+            .inner
+            .tile_overlap(&dir.inner, slot_idx)
+            .map_err(map_lpcodec_err)?;
+        let tile_coords = compute_tile_coords(&ov.tile_origin, dir.inner.clamped_sc());
+        let chunk_start: Vec<usize> = ov
+            .tile_origin
+            .iter()
+            .zip(ov.tile_local_origin.iter())
+            .map(|(&o, &lo)| o + lo)
+            .collect();
+        Ok((
+            ov.tile_index,
+            tile_coords,
+            ov.tile_origin,
+            ov.tile_shape,
+            chunk_start,
+            ov.box_local_origin,
+            ov.overlap_shape,
+        ))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "BoxPartialDecodePlan(num_elems={}, num_tiles={}, box_start={:?}, box_shape={:?})",
@@ -649,17 +808,55 @@ fn encode_bytes<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (encoded, max_elements = usize::MAX, num_threads = 0))]
+#[pyo3(signature = (
+    encoded,
+    max_elements = usize::MAX,
+    num_threads = 0,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+))]
+#[allow(clippy::too_many_arguments)]
 fn decode_bytes<'py>(
     py: Python<'py>,
     encoded: &Bound<'py, PyAny>,
     max_elements: usize,
     num_threads: usize,
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
 ) -> PyResult<(String, Vec<usize>, Bound<'py, PyByteArray>)> {
     let raw = extract_bytes(py, encoded)?;
-    let decoded = py
-        .detach(|| decode_array_with_threads(raw.as_ref(), max_elements, num_threads))
-        .map_err(map_lpcodec_err)?;
+    let use_default = out_dtype.is_none()
+        && rounding == "nearest_even"
+        && rounding_seed.is_none()
+        && !saturate_overflow
+        && !nodata_to_nan;
+    let decoded = if use_default {
+        py.detach(|| decode_array_with_threads(raw.as_ref(), max_elements, num_threads))
+            .map_err(map_lpcodec_err)?
+    } else {
+        let rm = parse_rounding_mode(rounding, rounding_seed)?;
+        let explicit_dt = out_dtype.map(parse_dtype).transpose()?;
+        py.detach(|| {
+            let dt = match explicit_dt {
+                Some(d) => d,
+                None => parse_chunk_directory(raw.as_ref(), max_elements)?.dtype(),
+            };
+            let spec = DecodeOutputSpec {
+                out_dtype: dt,
+                rounding: rm,
+                saturate_overflow,
+                nodata_to_nan,
+            };
+            decode_array_as_with_threads(raw.as_ref(), max_elements, num_threads, spec)
+        })
+        .map_err(map_lpcodec_err)?
+    };
     let dtype_name = dtype_to_name(decoded.dtype).to_string();
     Ok((
         dtype_name,
@@ -738,14 +935,31 @@ fn py_plan_partial_decode<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dir, plan, fetched_tiles, *, num_threads = 0))]
+#[pyo3(signature = (
+    dir,
+    plan,
+    fetched_tiles,
+    *,
+    num_threads = 0,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+))]
+#[allow(clippy::too_many_arguments)]
 fn py_gather_partial_decode<'py>(
     py: Python<'py>,
     dir: &PyChunkDirectory,
     plan: &PyPartialDecodePlan,
     fetched_tiles: &Bound<'py, PySequence>,
     num_threads: usize,
-) -> PyResult<Bound<'py, PyByteArray>> {
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+) -> PyResult<(String, Bound<'py, PyByteArray>)> {
     let n = fetched_tiles.len()?;
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -758,10 +972,36 @@ fn py_gather_partial_decode<'py>(
     let slices: Vec<&[u8]> = cows.iter().map(|c| c.as_ref()).collect();
     let dir_ref = &dir.inner;
     let plan_ref = &plan.inner;
-    let out = py
-        .detach(|| gather_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads))
-        .map_err(map_lpcodec_err)?;
-    Ok(PyByteArray::new(py, &out))
+    let use_default = out_dtype.is_none()
+        && rounding == "nearest_even"
+        && rounding_seed.is_none()
+        && !saturate_overflow
+        && !nodata_to_nan;
+    let (res_dt, out) = if use_default {
+        let bytes = py
+            .detach(|| gather_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads))
+            .map_err(map_lpcodec_err)?;
+        (dir_ref.dtype(), bytes)
+    } else {
+        let spec = build_decode_spec(
+            dir_ref.dtype(),
+            out_dtype,
+            rounding,
+            rounding_seed,
+            saturate_overflow,
+            nodata_to_nan,
+        )?;
+        let bytes = py
+            .detach(|| {
+                gather_partial_decode_as_with_threads(dir_ref, plan_ref, &slices, num_threads, spec)
+            })
+            .map_err(map_lpcodec_err)?;
+        (spec.out_dtype, bytes)
+    };
+    Ok((
+        dtype_to_name(res_dt).to_string(),
+        PyByteArray::new(py, &out),
+    ))
 }
 
 #[pyfunction]
@@ -779,14 +1019,31 @@ fn py_plan_box_partial_decode(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dir, plan, fetched_tiles, *, num_threads = 0))]
+#[pyo3(signature = (
+    dir,
+    plan,
+    fetched_tiles,
+    *,
+    num_threads = 0,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+))]
+#[allow(clippy::too_many_arguments)]
 fn py_gather_box_partial_decode<'py>(
     py: Python<'py>,
     dir: &PyChunkDirectory,
     plan: &PyBoxPartialDecodePlan,
     fetched_tiles: &Bound<'py, PySequence>,
     num_threads: usize,
-) -> PyResult<Bound<'py, PyByteArray>> {
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+) -> PyResult<(String, Bound<'py, PyByteArray>)> {
     let n = fetched_tiles.len()?;
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -799,10 +1056,278 @@ fn py_gather_box_partial_decode<'py>(
     let slices: Vec<&[u8]> = cows.iter().map(|c| c.as_ref()).collect();
     let dir_ref = &dir.inner;
     let plan_ref = &plan.inner;
-    let out = py
-        .detach(|| gather_box_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads))
-        .map_err(map_lpcodec_err)?;
-    Ok(PyByteArray::new(py, &out))
+    let use_default = out_dtype.is_none()
+        && rounding == "nearest_even"
+        && rounding_seed.is_none()
+        && !saturate_overflow
+        && !nodata_to_nan;
+    let (res_dt, out) = if use_default {
+        let bytes = py
+            .detach(|| {
+                gather_box_partial_decode_with_threads(dir_ref, plan_ref, &slices, num_threads)
+            })
+            .map_err(map_lpcodec_err)?;
+        (dir_ref.dtype(), bytes)
+    } else {
+        let spec = build_decode_spec(
+            dir_ref.dtype(),
+            out_dtype,
+            rounding,
+            rounding_seed,
+            saturate_overflow,
+            nodata_to_nan,
+        )?;
+        let bytes = py
+            .detach(|| {
+                gather_box_partial_decode_as_with_threads(
+                    dir_ref,
+                    plan_ref,
+                    &slices,
+                    num_threads,
+                    spec,
+                )
+            })
+            .map_err(map_lpcodec_err)?;
+        (spec.out_dtype, bytes)
+    };
+    Ok((
+        dtype_to_name(res_dt).to_string(),
+        PyByteArray::new(py, &out),
+    ))
+}
+
+type PyDecodedTileItem<'py> = (
+    usize,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+    Option<u128>,
+    Bound<'py, PyByteArray>,
+);
+
+/// Decode a batch of full sub-chunks `[start_tile .. min(start_tile + count, num_subchunks))`
+/// without holding the GIL, parallelizing across `num_threads` when `count > 1`.
+#[pyfunction]
+#[pyo3(signature = (
+    dir,
+    encoded,
+    start_tile,
+    count,
+    *,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+    num_threads = 0,
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn py_decode_tile_batch<'py>(
+    py: Python<'py>,
+    dir: &PyChunkDirectory,
+    encoded: &Bound<'py, PyAny>,
+    start_tile: usize,
+    count: usize,
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+    num_threads: usize,
+) -> PyResult<(String, Vec<PyDecodedTileItem<'py>>)> {
+    let raw = extract_bytes(py, encoded)?;
+    let dir_ref = &dir.inner;
+    let spec = build_decode_spec(
+        dir_ref.dtype(),
+        out_dtype,
+        rounding,
+        rounding_seed,
+        saturate_overflow,
+        nodata_to_nan,
+    )?;
+    let total_tiles = dir_ref.sc_lens().len();
+    if start_tile >= total_tiles || count == 0 {
+        return Ok((dtype_to_name(spec.out_dtype).to_string(), Vec::new()));
+    }
+    let end_tile = start_tile.saturating_add(count).min(total_tiles);
+    let batch_len = end_tile - start_tile;
+    let workers = resolve_worker_threads(num_threads).min(batch_len).max(1);
+
+    type RawTileRes = Result<(usize, Vec<usize>, Vec<usize>, Vec<usize>, Option<u128>, Vec<u8>), LpcodecError>;
+    let raw_slice = raw.as_ref();
+    let results: Vec<RawTileRes> = py.detach(|| {
+        let clamped_sc = dir_ref.clamped_sc();
+        let decode_one = |tile_id: usize| -> RawTileRes {
+            let meta = dir_ref.tile_meta(tile_id)?;
+            let sc_slice = if total_tiles == 1 && meta.byte_len == 0 {
+                if meta.byte_offset > raw_slice.len() {
+                    return Err(LpcodecError::TruncatedInput);
+                }
+                &raw_slice[meta.byte_offset..]
+            } else {
+                let end = meta
+                    .byte_offset
+                    .checked_add(meta.byte_len)
+                    .ok_or(LpcodecError::TruncatedInput)?;
+                if end > raw_slice.len() {
+                    return Err(LpcodecError::TruncatedInput);
+                }
+                &raw_slice[meta.byte_offset..end]
+            };
+            let dkey = read_standalone_sc_dither_key(sc_slice);
+            let tcoords = compute_tile_coords(&meta.origin, clamped_sc);
+            let data = dir_ref.decode_tile_as_le(sc_slice, tile_id, spec)?;
+            Ok((
+                meta.tile_index,
+                tcoords,
+                meta.origin,
+                meta.shape,
+                dkey,
+                data,
+            ))
+        };
+        if workers <= 1 {
+            (start_tile..end_tile).map(decode_one).collect()
+        } else {
+            let mut slots: Vec<Option<RawTileRes>> = (0..batch_len).map(|_| None).collect();
+            let chunk_size = batch_len.div_ceil(workers);
+            std::thread::scope(|s| {
+                for (c_idx, slot_chunk) in slots.chunks_mut(chunk_size).enumerate() {
+                    let base = start_tile + c_idx * chunk_size;
+                    s.spawn(move || {
+                        for (off, dst) in slot_chunk.iter_mut().enumerate() {
+                            *dst = Some(decode_one(base + off));
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, opt)| opt.unwrap_or_else(|| decode_one(start_tile + i)))
+                .collect()
+        }
+    });
+
+    let mut out_items = Vec::with_capacity(batch_len);
+    for res in results {
+        let (tid, tcoords, coff, shp, dkey, bytes) = res.map_err(map_lpcodec_err)?;
+        out_items.push((tid, tcoords, coff, shp, dkey, PyByteArray::new(py, &bytes)));
+    }
+    Ok((dtype_to_name(spec.out_dtype).to_string(), out_items))
+}
+
+/// Decode a batch of box-plan slots `[start_slot .. start_slot + len(batch_tiles))` into
+/// clipped overlap sub-chunks without holding the GIL.
+#[pyfunction]
+#[pyo3(signature = (
+    dir,
+    plan,
+    batch_tiles,
+    start_slot,
+    *,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+    num_threads = 0,
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn py_decode_box_slot_batch<'py>(
+    py: Python<'py>,
+    dir: &PyChunkDirectory,
+    plan: &PyBoxPartialDecodePlan,
+    batch_tiles: &Bound<'py, PySequence>,
+    start_slot: usize,
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+    num_threads: usize,
+) -> PyResult<(String, Vec<PyDecodedTileItem<'py>>)> {
+    let dir_ref = &dir.inner;
+    let plan_ref = &plan.inner;
+    let spec = build_decode_spec(
+        dir_ref.dtype(),
+        out_dtype,
+        rounding,
+        rounding_seed,
+        saturate_overflow,
+        nodata_to_nan,
+    )?;
+    let n = batch_tiles.len()?;
+    if n == 0 {
+        return Ok((dtype_to_name(spec.out_dtype).to_string(), Vec::new()));
+    }
+    let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(n);
+    for i in 0..n {
+        items.push(batch_tiles.get_item(i)?);
+    }
+    let mut cows: Vec<Cow<'_, [u8]>> = Vec::with_capacity(n);
+    for item in &items {
+        cows.push(extract_bytes(py, item)?);
+    }
+    let slices: Vec<&[u8]> = cows.iter().map(|c| c.as_ref()).collect();
+    let workers = resolve_worker_threads(num_threads).min(n).max(1);
+
+    type RawSlotRes = Result<(usize, Vec<usize>, Vec<usize>, Vec<usize>, Option<u128>, Vec<u8>), LpcodecError>;
+    let results: Vec<RawSlotRes> = py.detach(|| {
+        let clamped_sc = dir_ref.clamped_sc();
+        let decode_slot = |idx: usize| -> RawSlotRes {
+            let slot = start_slot
+                .checked_add(idx)
+                .ok_or(LpcodecError::InvalidHeader("slot index overflow"))?;
+            let sc_bytes = slices[idx];
+            let dkey = read_standalone_sc_dither_key(sc_bytes);
+            let (ov, data) =
+                dir_ref.decode_box_slot_overlap_as_le(plan_ref, slot, sc_bytes, spec)?;
+            let tcoords = compute_tile_coords(&ov.tile_origin, clamped_sc);
+            let cstart: Vec<usize> = ov
+                .tile_origin
+                .iter()
+                .zip(ov.tile_local_origin.iter())
+                .map(|(&o, &lo)| o + lo)
+                .collect();
+            Ok((
+                ov.tile_index,
+                tcoords,
+                cstart,
+                ov.overlap_shape,
+                dkey,
+                data,
+            ))
+        };
+        if workers <= 1 {
+            (0..n).map(decode_slot).collect()
+        } else {
+            let mut slots: Vec<Option<RawSlotRes>> = (0..n).map(|_| None).collect();
+            let chunk_size = n.div_ceil(workers);
+            std::thread::scope(|s| {
+                for (c_idx, slot_chunk) in slots.chunks_mut(chunk_size).enumerate() {
+                    let base = c_idx * chunk_size;
+                    s.spawn(move || {
+                        for (off, dst) in slot_chunk.iter_mut().enumerate() {
+                            *dst = Some(decode_slot(base + off));
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, opt)| opt.unwrap_or_else(|| decode_slot(i)))
+                .collect()
+        }
+    });
+
+    let mut out_items = Vec::with_capacity(n);
+    for res in results {
+        let (tid, tcoords, cstart, oshape, dkey, bytes) = res.map_err(map_lpcodec_err)?;
+        out_items.push((tid, tcoords, cstart, oshape, dkey, PyByteArray::new(py, &bytes)));
+    }
+    Ok((dtype_to_name(spec.out_dtype).to_string(), out_items))
 }
 
 #[pyfunction]
@@ -840,6 +1365,48 @@ fn py_validate_dim_order(perm: Vec<usize>) -> PyResult<()> {
 #[pyfunction]
 fn py_derive_chunk_key(dataset_seed: u128, chunk_coords: Vec<u64>) -> u128 {
     derive_chunk_key(dataset_seed, &chunk_coords)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    raw_bits,
+    src_dtype,
+    *,
+    nodata_kind = "none",
+    nodata_bits = 0,
+    out_dtype = None,
+    rounding = "nearest_even",
+    rounding_seed = None,
+    saturate_overflow = false,
+    nodata_to_nan = false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_cast_raw_element(
+    raw_bits: u64,
+    src_dtype: &str,
+    nodata_kind: &str,
+    nodata_bits: u64,
+    out_dtype: Option<&str>,
+    rounding: &str,
+    rounding_seed: Option<u128>,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+) -> PyResult<u64> {
+    let src_dt = parse_dtype(src_dtype)?;
+    let nodata = parse_nodata(nodata_kind, nodata_bits, src_dt)?;
+    let spec = build_decode_spec(
+        src_dt,
+        out_dtype,
+        rounding,
+        rounding_seed,
+        saturate_overflow,
+        nodata_to_nan,
+    )?;
+    let rand_u64 = match spec.rounding {
+        RoundingMode::Stochastic { seed } => ((seed[1] as u64) << 32) | (seed[0] as u64),
+        _ => 0,
+    };
+    cast_raw_element(src_dt, spec, nodata, raw_bits, rand_u64).map_err(map_lpcodec_err)
 }
 
 #[pyfunction]
@@ -959,9 +1526,12 @@ fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gather_partial_decode, m)?)?;
     m.add_function(wrap_pyfunction!(py_plan_box_partial_decode, m)?)?;
     m.add_function(wrap_pyfunction!(py_gather_box_partial_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_tile_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_box_slot_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_one_subchunk, m)?)?;
     m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_chunk_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cast_raw_element, m)?)?;
     m.add_function(wrap_pyfunction!(py_reencode_bytes, m)?)?;
     Ok(())
 }

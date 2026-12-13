@@ -429,6 +429,23 @@ fn theorem_audit_sentinels_execute_at_runtime() {
         );
     assert_eq!(re_dec.data, orig_r.data);
     assert_eq!(opt_any.unwrap().data, orig_r.data);
+
+    let out_spec_bf16 = crate::dtype::DecodeOutputSpec::new(Dtype::BF16)
+        .with_rounding(crate::dtype::RoundingMode::stochastic_u128(42))
+        .with_saturate_overflow(true);
+    let (dec_as_1, dec_as_2, t0_le, t0_as_le) =
+        crate::theorem_audit::audit_e2e_decode_as_and_tile_decode(
+            &f32_bytes,
+            Dtype::F32,
+            &[2, 3],
+            &EncodeConfig::default(),
+            out_spec_bf16,
+            6,
+            2,
+        );
+    assert_eq!(dec_as_1.dtype, Dtype::BF16);
+    assert_eq!(dec_as_1.data, dec_as_2.data);
+    assert!(!t0_le.is_empty() && !t0_as_le.is_empty());
 }
 
 #[test]

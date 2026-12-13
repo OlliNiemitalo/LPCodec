@@ -22,16 +22,21 @@ import os
 import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Any, Self
 
 import numpy as np
 from zarr.abc.codec import ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin
-from zarr.abc.store import ByteGetter, OffsetByteRequest, RangeByteRequest
-from zarr.core.array_spec import ArraySpec
-from zarr.core.buffer import Buffer, NDBuffer
+from zarr.abc.store import ByteGetter, ByteRequest, OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.codecs.sharding import ShardingCodec
+from zarr.core.array_spec import ArrayConfig, ArraySpec
+from zarr.core.buffer import Buffer, BufferPrototype, NDBuffer, default_buffer_prototype
 from zarr.core.common import JSON
+from zarr.core.config import config as zarr_config
 from zarr.core.dtype import ZDType
-from zarr.registry import register_codec
+from zarr.core.dtype.npy.int import UInt64
+from zarr.core.sync import sync as zarr_sync
+from zarr.registry import get_pipeline_class, register_codec
 from zarr.storage import StorePath
 
 from ._lpcodec import (
@@ -44,6 +49,8 @@ from ._lpcodec import (
     TruncatedInputError,
     decode_bytes,
     encode_bytes,
+    py_cast_raw_element,
+    py_decode_box_slot_batch,
     py_gather_box_partial_decode,
     py_gather_partial_decode,
     py_parse_chunk_directory_prefix,
@@ -51,13 +58,16 @@ from ._lpcodec import (
     py_plan_partial_decode,
 )
 from ._types import (
+    DecodedSubchunk,
     Dither,
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
     lpcodec_dtype_to_numpy,
     map_fill_value_to_nodata_args,
+    normalize_decode_options,
     numpy_dtype_to_lpcodec,
+    scalar_to_nodata_args,
     validate_bool_flag,
     validate_dim_order,
     validate_effort,
@@ -629,9 +639,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         tile_bytes_list: list[bytes],
     ) -> bytearray:
         with _claim_zarr_threads(self.num_threads) as threads:
-            return py_gather_box_partial_decode(
+            _dt, raw = py_gather_box_partial_decode(
                 directory, plan, tile_bytes_list, num_threads=threads
             )
+            return raw
 
     def _gather_coords_sync(
         self,
@@ -640,9 +651,10 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         tile_bytes_list: list[bytes],
     ) -> bytearray:
         with _claim_zarr_threads(self.num_threads) as threads:
-            return py_gather_partial_decode(
+            _dt, raw = py_gather_partial_decode(
                 directory, plan, tile_bytes_list, num_threads=threads
             )
+            return raw
 
     async def _decode_partial_single(
         self,
@@ -816,6 +828,937 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         return chunk_spec.prototype.nd_buffer.from_ndarray_like(arr)
 
 
+@dataclass(frozen=True)
+class _SubrangeByteGetter(ByteGetter):
+    """View a `[base_start, base_stop)` inner-chunk byte slice inside a Zarr v3 shard object."""
+
+    store_path: StorePath
+    base_start: int
+    base_stop: int
+
+    async def get(
+        self, prototype: BufferPrototype, byte_range: ByteRequest | None = None
+    ) -> Buffer | None:
+        if self.base_stop <= self.base_start:
+            return prototype.buffer.create_zero_length()
+        if byte_range is None:
+            req = RangeByteRequest(self.base_start, self.base_stop)
+        elif isinstance(byte_range, RangeByteRequest):
+            s = self.base_start + byte_range.start
+            e = min(self.base_start + byte_range.end, self.base_stop)
+            if s >= e:
+                return prototype.buffer.create_zero_length()
+            req = RangeByteRequest(s, e)
+        elif isinstance(byte_range, OffsetByteRequest):
+            s = self.base_start + byte_range.offset
+            if s >= self.base_stop:
+                return prototype.buffer.create_zero_length()
+            req = RangeByteRequest(s, self.base_stop)
+        elif isinstance(byte_range, SuffixByteRequest):
+            s = max(self.base_start, self.base_stop - byte_range.suffix)
+            req = RangeByteRequest(s, self.base_stop)
+        else:
+            raise TypeError(f"Unsupported byte_range request: {byte_range!r}")
+        return await self.store_path.get(prototype, req)
+
+
+_SHARD_EMPTY_SENTINEL: int = (1 << 64) - 1
+
+
+def _inspect_lpcodec_zarr_array(
+    zarr_array: Any,
+) -> tuple[Any, LpcodecCodec, ShardingCodec | None, str, bool, tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]:
+    """Validate that `zarr_array` is a Zarr v3 array backed by `LpcodecCodec` (unsharded or sharded)."""
+    aa = getattr(zarr_array, "async_array", zarr_array)
+    metadata = getattr(aa, "metadata", None)
+    if metadata is None or not hasattr(metadata, "codecs") or not hasattr(aa, "store_path"):
+        raise TypeError(
+            "Expected a Zarr v3 zarr.Array or zarr.AsyncArray backed by LpcodecCodec, "
+            f"got {type(zarr_array).__name__}"
+        )
+    codecs = tuple(metadata.codecs)
+    lp_codec: LpcodecCodec | None = None
+    shard_codec: ShardingCodec | None = None
+    if len(codecs) == 1 and isinstance(codecs[0], LpcodecCodec):
+        lp_codec = codecs[0]
+    elif len(codecs) == 1 and isinstance(codecs[0], ShardingCodec):
+        sc = codecs[0]
+        inner = tuple(sc.codecs)
+        if len(inner) == 1 and isinstance(inner[0], LpcodecCodec):
+            shard_codec = sc
+            lp_codec = inner[0]
+    if lp_codec is None:
+        raise ValueError(
+            "zarr_array must use LpcodecCodec directly (compressors=None) or as the sole inner "
+            f"codec of ShardingCodec; found codecs={codecs!r}"
+        )
+    stored_dtype, is_complex = _zdtype_to_lpcodec_ext(metadata.data_type)
+    arr_shape = tuple(int(s) for s in aa.shape)
+    chunk_shape = tuple(int(s) for s in aa.chunks)
+    shard_shape = tuple(int(s) for s in aa.shards) if aa.shards is not None else None
+    return aa, lp_codec, shard_codec, stored_dtype, is_complex, arr_shape, chunk_shape, shard_shape
+
+
+async def _load_shard_index_table(
+    aa: Any,
+    shard_codec: ShardingCodec,
+    chunks_per_shard: tuple[int, ...],
+    shard_coords: tuple[int, ...],
+    prototype: BufferPrototype,
+) -> np.ndarray[Any, Any] | None:
+    """Decode one Zarr v3 `sharding_indexed` `(..., 2)` `uint64` index table via public Zarr APIs."""
+    shard_key = aa.metadata.encode_chunk_key(shard_coords)
+    shard_sp: StorePath = aa.store_path / shard_key
+    index_shape = (*chunks_per_shard, 2)
+    index_spec = ArraySpec(
+        shape=index_shape,
+        dtype=UInt64(),
+        fill_value=_SHARD_EMPTY_SENTINEL,
+        config=ArrayConfig(order="C", write_empty_chunks=True),
+        prototype=prototype,
+    )
+    index_pipeline = get_pipeline_class().from_codecs(shard_codec.index_codecs)
+    raw_idx_bytes = int(np.prod(index_shape, dtype=np.int64)) * 8
+    idx_nbytes = index_pipeline.compute_encoded_size(raw_idx_bytes, index_spec)
+    req: ByteRequest = (
+        RangeByteRequest(0, idx_nbytes)
+        if shard_codec.index_location == "start"
+        else SuffixByteRequest(idx_nbytes)
+    )
+    idx_buf = await shard_sp.get(prototype, req)
+    if idx_buf is None:
+        return None
+    decoded_batch = await index_pipeline.decode([(idx_buf, index_spec)])
+    first = next(iter(decoded_batch), None)
+    if first is None:
+        return None
+    return np.asarray(first.as_ndarray_like(), dtype=np.uint64).reshape(index_shape)
+
+
+async def _prefetch_shard_indices(
+    aa: Any,
+    shard_codec: ShardingCodec | None,
+    chunk_shape: tuple[int, ...],
+    shard_shape: tuple[int, ...] | None,
+    chunk_coords_list: Sequence[tuple[int, ...]],
+    prototype: BufferPrototype,
+) -> dict[tuple[int, ...], np.ndarray[Any, Any] | None]:
+    """Fetch all distinct intersecting shard index footers/headers concurrently."""
+    if shard_codec is None or shard_shape is None or not chunk_coords_list:
+        return {}
+    chunks_per_shard = tuple(s // c for s, c in zip(shard_shape, chunk_shape, strict=True))
+    unique_shards = sorted(
+        {
+            tuple(cc // cps for cc, cps in zip(chunk_coords, chunks_per_shard, strict=True))
+            for chunk_coords in chunk_coords_list
+        }
+    )
+    sem = asyncio.Semaphore(max(1, int(zarr_config.get("async.concurrency", 10) or 10)))
+
+    async def _one(sc: tuple[int, ...]) -> tuple[tuple[int, ...], np.ndarray[Any, Any] | None]:
+        async with sem:
+            tbl = await _load_shard_index_table(aa, shard_codec, chunks_per_shard, sc, prototype)
+            return sc, tbl
+
+    pairs = await asyncio.gather(*(_one(sc) for sc in unique_shards))
+    return dict(pairs)
+
+
+def _resolve_chunk_byte_getter_from_cache(
+    aa: Any,
+    shard_codec: ShardingCodec | None,
+    chunk_shape: tuple[int, ...],
+    shard_shape: tuple[int, ...] | None,
+    chunk_coords: tuple[int, ...],
+    shard_index_cache: dict[tuple[int, ...], np.ndarray[Any, Any] | None],
+) -> ByteGetter | None:
+    """Return a `ByteGetter` for `chunk_coords` using pre-fetched `shard_index_cache`."""
+    if shard_codec is None:
+        key = aa.metadata.encode_chunk_key(chunk_coords)
+        return aa.store_path / key
+
+    assert shard_shape is not None
+    chunks_per_shard = tuple(s // c for s, c in zip(shard_shape, chunk_shape, strict=True))
+    shard_coords = tuple(cc // cps for cc, cps in zip(chunk_coords, chunks_per_shard, strict=True))
+    inner_coords = tuple(cc % cps for cc, cps in zip(chunk_coords, chunks_per_shard, strict=True))
+    tbl = shard_index_cache.get(shard_coords)
+    if tbl is None:
+        return None
+    offset_u64, nbytes_u64 = tbl[inner_coords]
+    offset = int(offset_u64)
+    nbytes = int(nbytes_u64)
+    if offset == _SHARD_EMPTY_SENTINEL and nbytes == _SHARD_EMPTY_SENTINEL:
+        return None
+    shard_key = aa.metadata.encode_chunk_key(shard_coords)
+    shard_sp: StorePath = aa.store_path / shard_key
+    return _SubrangeByteGetter(shard_sp, offset, offset + nbytes)
+
+
+async def _fetch_tile_ranges_from_getter(
+    byte_getter: ByteGetter,
+    prototype: BufferPrototype,
+    prefix: bytes,
+    prefix_len: int,
+    ranges: Sequence[tuple[int, int | None]],
+) -> list[bytes] | None:
+    """Fetch any sub-chunk byte ranges not already covered by `prefix`."""
+    prefix_is_whole_chunk = len(prefix) < prefix_len
+    fetched_tiles: list[bytes | None] = [None] * len(ranges)
+    missing_indices: list[int] = []
+    missing_requests: list[RangeByteRequest | OffsetByteRequest] = []
+
+    for idx, (off, length) in enumerate(ranges):
+        if length is None:
+            if prefix_is_whole_chunk and off <= len(prefix):
+                fetched_tiles[idx] = prefix[off:]
+            else:
+                missing_indices.append(idx)
+                missing_requests.append(OffsetByteRequest(off))
+        else:
+            end = off + length
+            if end <= len(prefix):
+                fetched_tiles[idx] = prefix[off:end]
+            else:
+                missing_indices.append(idx)
+                missing_requests.append(RangeByteRequest(off, end))
+
+    if missing_indices:
+        store_path: StorePath | None = None
+        base_offset = 0
+        if isinstance(byte_getter, StorePath):
+            store_path = byte_getter
+        elif isinstance(byte_getter, _SubrangeByteGetter):
+            store_path = byte_getter.store_path
+            base_offset = byte_getter.base_start
+
+        if store_path is not None and all(isinstance(r, RangeByteRequest) for r in missing_requests):
+            range_reqs: list[RangeByteRequest] = [
+                RangeByteRequest(base_offset + r.start, base_offset + r.end)
+                for r in missing_requests
+                if isinstance(r, RangeByteRequest)
+            ]
+            try:
+                async for group in store_path.store.get_ranges(
+                    store_path.path,
+                    range_reqs,
+                    prototype=prototype,
+                    max_gap_bytes=zarr_config.get("array.sharding_coalesce_max_gap_bytes", 65536),
+                    max_coalesced_bytes=zarr_config.get("array.sharding_coalesce_max_bytes", 1048576),
+                ):
+                    for req_pos, buf in group:
+                        if buf is None:
+                            return None
+                        fetched_tiles[missing_indices[req_pos]] = buf.to_bytes()
+            except BaseExceptionGroup as eg:
+                _, rest = eg.split(FileNotFoundError)
+                if rest is not None:
+                    raise rest from None
+                return None
+        else:
+            results = await asyncio.gather(
+                *(byte_getter.get(prototype, req) for req in missing_requests)
+            )
+            for req_pos, buf in enumerate(results):
+                if buf is None:
+                    return None
+                fetched_tiles[missing_indices[req_pos]] = buf.to_bytes()
+
+    if any(t is None for t in fetched_tiles):
+        return None
+    return [t for t in fetched_tiles if t is not None]
+
+
+async def _fetch_chunk_directory(
+    byte_getter: ByteGetter,
+    prototype: BufferPrototype,
+    expected_elems: int,
+    expected_dtype: str,
+    expected_shape: tuple[int, ...],
+) -> tuple[ChunkDirectory, bytes, int] | None:
+    prefix_len = _INITIAL_PREFIX_BYTES
+    while True:
+        buf = await byte_getter.get(prototype, RangeByteRequest(0, prefix_len))
+        if buf is None:
+            return None
+        prefix = buf.to_bytes()
+        if len(prefix) == 0:
+            return None
+        try:
+            directory = py_parse_chunk_directory_prefix(prefix, expected_elems)
+            break
+        except TruncatedInputError:
+            if len(prefix) == prefix_len and prefix_len < _MAX_PREFIX_BYTES:
+                prefix_len = min(prefix_len * 4, _MAX_PREFIX_BYTES)
+                continue
+            raise
+    if directory.dtype != expected_dtype:
+        raise ValueError(
+            f"lpcodec dtype mismatch: chunk has {directory.dtype!r}, expected {expected_dtype!r}"
+        )
+    if tuple(directory.shape) != expected_shape:
+        raise ValueError(
+            f"lpcodec shape mismatch: chunk has {tuple(directory.shape)}, expected {expected_shape}"
+        )
+    return directory, prefix, prefix_len
+
+
+def _compute_cast_fill_scalar(
+    stored_dtype: str,
+    is_complex: bool,
+    fill_value: Any,
+    nodata_mode: str,
+    eff_lp_out_dtype: str,
+    out_np_dtype: np.dtype[Any],
+    rounding: str,
+    rounding_seed: int | None,
+    saturate_overflow: bool,
+    nodata_to_nan: bool,
+    bfloat16_as_uint16: bool,
+) -> np.ndarray[Any, Any]:
+    """Compute a 1-element NumPy array holding the converted `fill_value` for missing Zarr chunks."""
+    if is_complex:
+        if fill_value is None:
+            return np.zeros((1,), dtype=out_np_dtype)
+        c_src = np.dtype("<c8") if stored_dtype == "float32" else np.dtype("<c16")
+        f_src = np.dtype("<f4") if stored_dtype == "float32" else np.dtype("<f8")
+        nd_kind, nd_bits = _map_complex_fill_value(stored_dtype, fill_value, nodata_mode)
+        comp = np.asarray(fill_value, dtype=c_src).reshape(1).view(f_src)
+        re_raw = int.from_bytes(comp[0:1].tobytes(), "little")
+        im_raw = int.from_bytes(comp[1:2].tobytes(), "little")
+        re_cast = py_cast_raw_element(
+            re_raw,
+            stored_dtype,
+            nodata_kind=nd_kind,
+            nodata_bits=nd_bits,
+            out_dtype=eff_lp_out_dtype,
+            rounding=rounding,
+            rounding_seed=rounding_seed,
+            saturate_overflow=saturate_overflow,
+            nodata_to_nan=nodata_to_nan,
+        )
+        im_cast = py_cast_raw_element(
+            im_raw,
+            stored_dtype,
+            nodata_kind=nd_kind,
+            nodata_bits=nd_bits,
+            out_dtype=eff_lp_out_dtype,
+            rounding=rounding,
+            rounding_seed=rounding_seed,
+            saturate_overflow=saturate_overflow,
+            nodata_to_nan=nodata_to_nan,
+        )
+        bw = 4 if eff_lp_out_dtype == "float32" else 8
+        raw_pair = re_cast.to_bytes(bw, "little") + im_cast.to_bytes(bw, "little")
+        le_c = np.dtype("<c8") if bw == 4 else np.dtype("<c16")
+        return np.frombuffer(raw_pair, dtype=le_c).astype(out_np_dtype, copy=True)
+
+    nd_kind, nd_bits = map_fill_value_to_nodata_args(stored_dtype, fill_value, nodata_mode)
+    if fill_value is None:
+        raw_bits = 0
+    else:
+        _, raw_bits = scalar_to_nodata_args(stored_dtype, fill_value)
+        if nd_kind == "float_nan" and raw_bits == 0:
+            # Canonical quiet NaN raw bits in stored_dtype
+            raw_bits = {
+                "float16": 0x7E00,
+                "bfloat16": 0x7FC0,
+                "float32": 0x7FC0_0000,
+                "float64": 0x7FF8_0000_0000_0000,
+            }[stored_dtype]
+    cast_bits = py_cast_raw_element(
+        raw_bits,
+        stored_dtype,
+        nodata_kind=nd_kind,
+        nodata_bits=nd_bits,
+        out_dtype=eff_lp_out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+    )
+    bw = {
+        "int8": 1,
+        "uint8": 1,
+        "int16": 2,
+        "uint16": 2,
+        "float16": 2,
+        "bfloat16": 2,
+        "int32": 4,
+        "uint32": 4,
+        "float32": 4,
+        "int64": 8,
+        "uint64": 8,
+        "float64": 8,
+    }[eff_lp_out_dtype]
+    raw_le = cast_bits.to_bytes(bw, "little")
+    return le_bytes_to_array(
+        raw_le,
+        eff_lp_out_dtype,
+        (1,),
+        target_dtype=out_np_dtype,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+    )
+
+
+def _iter_intersecting_chunks(
+    box_start: Sequence[int],
+    box_shape: Sequence[int],
+    chunk_shape: Sequence[int],
+) -> Iterator[tuple[tuple[int, ...], list[int], list[int], list[int]]]:
+    """Yield `(chunk_coords, local_start, local_shape, box_offset)` for every intersecting chunk."""
+    if any(s == 0 for s in box_shape):
+        return
+    axis_ranges: list[range] = []
+    for bs, bl, cs in zip(box_start, box_shape, chunk_shape, strict=True):
+        c_first = bs // cs
+        c_last = (bs + bl - 1) // cs
+        axis_ranges.append(range(c_first, c_last + 1))
+    for chunk_coords in product(*axis_ranges):
+        local_start: list[int] = []
+        local_shape: list[int] = []
+        box_off: list[int] = []
+        for d, cc in enumerate(chunk_coords):
+            origin = cc * chunk_shape[d]
+            lo = max(origin, box_start[d])
+            hi = min(origin + chunk_shape[d], box_start[d] + box_shape[d])
+            local_start.append(lo - origin)
+            local_shape.append(hi - lo)
+            box_off.append(lo - box_start[d])
+        yield chunk_coords, local_start, local_shape, box_off
+
+
+class LpcodecZarrView:
+    """Lazy reader-side `out_dtype` view over a Zarr v3 `zarr.Array` (analogous to `h5py`'s `dset.astype(...)`).
+
+    Supports both unsharded `LpcodecCodec` arrays and `ShardingCodec(..., codecs=[LpcodecCodec()])`
+    arrays on any Zarr v3 store (local filesystem, memory, HTTP/S3, or Icechunk `session.store`),
+    exposing `.shape`, `.ndim`, `.dtype`, `.chunks`, `__getitem__`, and `__array__` for NumPy,
+    `dask.array.from_array`, and `xarray` compatibility while converting inside L1/L3 sub-chunk
+    scratch without allocating full-chunk source-dtype buffers.
+
+    For custom per-subchunk reductions or shape/ndim-changing user code, use `iter_zarr_subchunks`.
+    """
+
+    def __init__(
+        self,
+        zarr_array: Any,
+        *,
+        out_dtype: Any = None,
+        rounding: str = "nearest_even",
+        rounding_seed: int | None = None,
+        saturate_overflow: bool = False,
+        nodata_to_nan: bool = False,
+        bfloat16_as_uint16: bool = False,
+        num_threads: int | None = None,
+    ) -> None:
+        (
+            aa,
+            lp_codec,
+            shard_codec,
+            stored_dtype,
+            is_complex,
+            arr_shape,
+            chunk_shape,
+            shard_shape,
+        ) = _inspect_lpcodec_zarr_array(zarr_array)
+        nth = None if num_threads is None else validate_num_threads(num_threads)
+        lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _implied_complex = normalize_decode_options(
+            out_dtype=out_dtype,
+            rounding=rounding,
+            rounding_seed=rounding_seed,
+            saturate_overflow=saturate_overflow,
+            nodata_to_nan=nodata_to_nan,
+            bfloat16_as_uint16=bfloat16_as_uint16,
+            allow_complex=is_complex,
+            ensure_stochastic_seed=True,
+        )
+        if is_complex and bf16_u16:
+            raise ValueError("bfloat16_as_uint16 is not applicable to complex Zarr arrays")
+        eff_lp_dt = lp_out_dt if lp_out_dt is not None else stored_dtype
+        if is_complex and eff_lp_dt not in ("float32", "float64"):
+            raise ValueError(
+                f"Complex Zarr array only supports complex64/float32 or complex128/float64 out_dtype, got {out_dtype!r}"
+            )
+        # Validate conversion pair eagerly via a 0-cost scalar check so unsupported casts
+        # (such as Float -> Int) fail immediately on `zarr_view(...)` construction!
+        py_cast_raw_element(
+            0,
+            stored_dtype,
+            out_dtype=eff_lp_dt,
+            rounding=rnd,
+            rounding_seed=rnd_seed,
+            saturate_overflow=sat,
+            nodata_to_nan=nd_nan,
+        )
+
+        if is_complex:
+            exposed_dt = np.dtype(np.complex64 if eff_lp_dt == "float32" else np.complex128)
+        elif eff_lp_dt == "bfloat16" and bf16_u16:
+            exposed_dt = np.dtype(np.uint16)
+        else:
+            exposed_dt = lpcodec_dtype_to_numpy(eff_lp_dt)
+
+        self._zarr_array = zarr_array
+        self._aa = aa
+        self._lp_codec = lp_codec
+        self._shard_codec = shard_codec
+        self._stored_dtype = stored_dtype
+        self._is_complex = is_complex
+        self._shape = arr_shape
+        self._chunks = chunk_shape
+        self._shards = shard_shape
+        self._eff_lp_out_dtype = eff_lp_dt
+        self._rounding = rnd
+        self._rounding_seed = rnd_seed
+        self._saturate_overflow = sat
+        self._nodata_to_nan = nd_nan
+        self._bfloat16_as_uint16 = bf16_u16
+        self._dtype = exposed_dt
+        self._num_threads = nth
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self._shape)
+
+    @property
+    def size(self) -> int:
+        return int(np.prod(self._shape, dtype=np.int64)) if self._shape else 1
+
+    @property
+    def chunks(self) -> tuple[int, ...]:
+        return self._chunks
+
+    @property
+    def shards(self) -> tuple[int, ...] | None:
+        return self._shards
+
+    @property
+    def dtype(self) -> np.dtype[Any]:
+        return self._dtype
+
+    @property
+    def attrs(self) -> Any:
+        return self._zarr_array.attrs
+
+    @property
+    def name(self) -> Any:
+        return getattr(self._zarr_array, "name", None)
+
+    def __len__(self) -> int:
+        if not self._shape:
+            raise TypeError("len() of unsized 0D LpcodecZarrView")
+        return self._shape[0]
+
+    def __repr__(self) -> str:
+        return (
+            f"LpcodecZarrView(shape={self._shape}, chunks={self._chunks}, "
+            f"stored_dtype={self._stored_dtype!r}, dtype={self._dtype!r}, rounding={self._rounding!r})"
+        )
+
+    def __array__(
+        self, dtype: Any = None, copy: bool | None = None
+    ) -> np.ndarray[Any, Any]:
+        arr = self[...]
+        if dtype is not None and arr.dtype != np.dtype(dtype):
+            return arr.astype(dtype)
+        if copy:
+            return arr.copy()
+        return arr
+
+    async def _read_box_async(
+        self,
+        box_start: list[int],
+        box_shape: list[int],
+        squeeze_axes: tuple[bool, ...],
+    ) -> np.ndarray[Any, Any]:
+        prototype = default_buffer_prototype()
+        total = int(np.prod(box_shape, dtype=np.int64)) if box_shape else 1
+        out_squeezed_shape = tuple(
+            length for length, sq in zip(box_shape, squeeze_axes, strict=True) if not sq
+        )
+        if total == 0:
+            return np.empty(out_squeezed_shape, dtype=self._dtype)
+
+        fill_scalar = _compute_cast_fill_scalar(
+            self._stored_dtype,
+            self._is_complex,
+            self._aa.metadata.fill_value,
+            self._lp_codec.nodata_mode,
+            self._eff_lp_out_dtype,
+            self._dtype,
+            self._rounding,
+            self._rounding_seed,
+            self._saturate_overflow,
+            self._nodata_to_nan,
+            self._bfloat16_as_uint16,
+        )
+        out_full = np.empty(tuple(box_shape), dtype=self._dtype)
+        out_full[...] = fill_scalar[0]
+
+        chunk_specs = list(_iter_intersecting_chunks(box_start, box_shape, self._chunks))
+        if not chunk_specs:
+            return out_full
+
+        shard_index_cache = await _prefetch_shard_indices(
+            self._aa,
+            self._shard_codec,
+            self._chunks,
+            self._shards,
+            [cc for cc, *_ in chunk_specs],
+            prototype,
+        )
+        comp_chunk_shape = (*self._chunks, 2) if self._is_complex else self._chunks
+        expected_chunk_elems = int(np.prod(comp_chunk_shape, dtype=np.int64)) if comp_chunk_shape else 1
+        sem = asyncio.Semaphore(max(1, int(zarr_config.get("async.concurrency", 10) or 10)))
+
+        def _decode_full_chunk_sync(raw_encoded: bytes) -> tuple[str, list[int], bytearray]:
+            with _claim_zarr_threads(self._num_threads) as threads:
+                return decode_bytes(
+                    raw_encoded,
+                    expected_chunk_elems,
+                    threads,
+                    self._eff_lp_out_dtype,
+                    self._rounding,
+                    self._rounding_seed,
+                    self._saturate_overflow,
+                    self._nodata_to_nan,
+                )
+
+        def _gather_box_cast_sync(
+            directory: ChunkDirectory,
+            box_plan: BoxPartialDecodePlan,
+            tile_bytes_list: list[bytes],
+        ) -> tuple[str, bytearray]:
+            with _claim_zarr_threads(self._num_threads) as threads:
+                return py_gather_box_partial_decode(
+                    directory,
+                    box_plan,
+                    tile_bytes_list,
+                    num_threads=threads,
+                    out_dtype=self._eff_lp_out_dtype,
+                    rounding=self._rounding,
+                    rounding_seed=self._rounding_seed,
+                    saturate_overflow=self._saturate_overflow,
+                    nodata_to_nan=self._nodata_to_nan,
+                )
+
+        async def _load_one_chunk(
+            chunk_coords: tuple[int, ...],
+            local_start: list[int],
+            local_shape: list[int],
+            box_off: list[int],
+        ) -> None:
+            async with sem:
+                getter = _resolve_chunk_byte_getter_from_cache(
+                    self._aa,
+                    self._shard_codec,
+                    self._chunks,
+                    self._shards,
+                    chunk_coords,
+                    shard_index_cache,
+                )
+                if getter is None:
+                    return
+
+                is_full_chunk = (
+                    local_start == [0] * len(self._chunks)
+                    and local_shape == list(self._chunks)
+                )
+                dst_slices = tuple(
+                    slice(bo, bo + ls) for bo, ls in zip(box_off, local_shape, strict=True)
+                )
+
+                if is_full_chunk:
+                    buf = await getter.get(prototype)
+                    if buf is None:
+                        return
+                    raw_encoded = buf.to_bytes()
+                    if len(raw_encoded) == 0:
+                        return
+                    dec_dt, dec_shape, raw_le = await asyncio.to_thread(
+                        _decode_full_chunk_sync, raw_encoded
+                    )
+                    if tuple(dec_shape) != comp_chunk_shape:
+                        raise ValueError(
+                            f"lpcodec shape mismatch: chunk has {tuple(dec_shape)}, expected {comp_chunk_shape}"
+                        )
+                    if self._is_complex:
+                        le_c = np.dtype("<c8") if dec_dt == "float32" else np.dtype("<c16")
+                        chunk_arr = np.frombuffer(raw_le, dtype=le_c).reshape(self._chunks)
+                        if chunk_arr.dtype != self._dtype:
+                            chunk_arr = chunk_arr.astype(self._dtype, copy=False)
+                    else:
+                        chunk_arr = le_bytes_to_array(
+                            raw_le,
+                            dec_dt,
+                            self._chunks,
+                            target_dtype=self._dtype,
+                            bfloat16_as_uint16=self._bfloat16_as_uint16,
+                        )
+                    out_full[dst_slices] = chunk_arr
+                    return
+
+                dir_res = await _fetch_chunk_directory(
+                    getter, prototype, expected_chunk_elems, self._stored_dtype, comp_chunk_shape
+                )
+                if dir_res is None:
+                    return
+                directory, prefix, prefix_len = dir_res
+
+                comp_start = [*local_start, 0] if self._is_complex else local_start
+                comp_shape = [*local_shape, 2] if self._is_complex else local_shape
+                box_plan = await asyncio.to_thread(
+                    py_plan_box_partial_decode, directory, comp_start, comp_shape
+                )
+                tile_bytes_list = await _fetch_tile_ranges_from_getter(
+                    getter, prototype, prefix, prefix_len, box_plan.tile_byte_ranges
+                )
+                if tile_bytes_list is None:
+                    return
+
+                dec_dt, raw_le = await asyncio.to_thread(
+                    _gather_box_cast_sync, directory, box_plan, tile_bytes_list
+                )
+                if self._is_complex:
+                    le_c = np.dtype("<c8") if dec_dt == "float32" else np.dtype("<c16")
+                    part_arr = np.frombuffer(raw_le, dtype=le_c).reshape(tuple(local_shape))
+                    if part_arr.dtype != self._dtype:
+                        part_arr = part_arr.astype(self._dtype, copy=False)
+                else:
+                    part_arr = le_bytes_to_array(
+                        raw_le,
+                        dec_dt,
+                        tuple(local_shape),
+                        target_dtype=self._dtype,
+                        bfloat16_as_uint16=self._bfloat16_as_uint16,
+                    )
+                out_full[dst_slices] = part_arr
+
+        await asyncio.gather(
+            *(_load_one_chunk(cc, ls, lsh, bo) for cc, ls, lsh, bo in chunk_specs)
+        )
+
+        if any(squeeze_axes):
+            idx = tuple(0 if sq else slice(None) for sq in squeeze_axes)
+            res = out_full[idx]
+            return np.asarray(res) if res.ndim > 0 else np.array(res, dtype=out_full.dtype)
+        return out_full
+
+    def __getitem__(self, selection: Any) -> np.ndarray[Any, Any]:
+        box_info = _selection_to_box_and_shape(selection, self._shape)
+        if box_info is not None:
+            box_start, box_shape, _out_shape, _total = box_info
+            norm = _normalize_selection_tuple(selection, self.ndim)
+            assert norm is not None
+            squeeze_axes = tuple(not isinstance(s, slice) for s in norm)
+            return zarr_sync(self._read_box_async(box_start, box_shape, squeeze_axes))
+
+        # Non-unit-step slice or coordinate/mask indexing: compute minimal bounding box across
+        # selected indices along each axis, read only that bounding box in `out_dtype`, and slice!
+        coords_and_shape = _selection_to_coords_and_shape(selection, self._shape)
+        if coords_and_shape is not None:
+            coords, out_shape = coords_and_shape
+            if coords.shape[0] == 0:
+                return np.empty(out_shape, dtype=self._dtype)
+            mins = coords.min(axis=0).astype(np.int64)
+            maxs = coords.max(axis=0).astype(np.int64)
+            b_start = [int(lo) for lo in mins]
+            b_shape = [int(hi - lo + 1) for lo, hi in zip(mins, maxs, strict=True)]
+            bbox_arr = zarr_sync(
+                self._read_box_async(b_start, b_shape, (False,) * self.ndim)
+            )
+            rel = tuple((coords[:, d] - np.uint64(b_start[d])).astype(np.intp) for d in range(self.ndim))
+            gathered = bbox_arr[rel] if self.ndim > 0 else bbox_arr.reshape(1)[0:1]
+            return gathered.reshape(out_shape)
+
+        full = zarr_sync(
+            self._read_box_async([0] * self.ndim, list(self._shape), (False,) * self.ndim)
+        )
+        return np.ascontiguousarray(full[selection])
+
+
+def zarr_view(
+    zarr_array: Any,
+    *,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
+    num_threads: int | None = None,
+) -> LpcodecZarrView:
+    """Return a lazy `LpcodecZarrView` over a Zarr v3 `zarr.Array` (unsharded or sharded)."""
+    return LpcodecZarrView(
+        zarr_array,
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        num_threads=num_threads,
+    )
+
+
+def iter_zarr_subchunks(
+    zarr_array: Any,
+    selection: Any = Ellipsis,
+    *,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
+    batch_tiles: int = 16,
+    num_threads: int = 0,
+) -> Iterator[DecodedSubchunk]:
+    """Stream decoded `DecodedSubchunk` tiles intersecting `selection` from a Zarr v3 `zarr.Array`.
+
+    Fetches only the intersecting shard indices and `LPCodec1` sub-chunk byte ranges and decodes +
+    casts each batch without holding the GIL, keeping peak memory bounded to `batch_tiles` sub-chunks.
+    Each yielded `sc` exposes `sc.slices` (`sc.selection_slices`) relative to `selection`, plus
+    `sc.array_slices` and `sc.chunk_slices`.
+    """
+    (
+        aa,
+        _lp_codec,
+        shard_codec,
+        stored_dtype,
+        is_complex,
+        arr_shape,
+        chunk_shape,
+        shard_shape,
+    ) = _inspect_lpcodec_zarr_array(zarr_array)
+    if is_complex:
+        raise ValueError("iter_zarr_subchunks currently requires a scalar/real Zarr array")
+    if isinstance(batch_tiles, bool) or not isinstance(batch_tiles, int) or batch_tiles < 1:
+        raise ValueError(f"batch_tiles must be an integer >= 1, got {batch_tiles!r}")
+    threads = validate_num_threads(num_threads)
+    lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        ensure_stochastic_seed=True,
+    )
+    eff_lp_dt = lp_out_dt if lp_out_dt is not None else stored_dtype
+    py_cast_raw_element(
+        0,
+        stored_dtype,
+        out_dtype=eff_lp_dt,
+        rounding=rnd,
+        rounding_seed=rnd_seed,
+        saturate_overflow=sat,
+        nodata_to_nan=nd_nan,
+    )
+
+    if selection is None:
+        selection = Ellipsis
+    box_info = _selection_to_box_and_shape(selection, arr_shape)
+    if box_info is None:
+        raise ValueError(
+            "iter_zarr_subchunks requires a unit-step slice / bounding-box selection "
+            f"(e.g. `...` or `(slice(y0, y1), slice(x0, x1))`), got {selection!r}"
+        )
+    box_start, box_shape, _out_shape, total = box_info
+    if total == 0:
+        return
+    box_start_t = tuple(int(s) for s in box_start)
+
+    prototype = default_buffer_prototype()
+    chunk_specs = list(_iter_intersecting_chunks(box_start, box_shape, chunk_shape))
+    if not chunk_specs:
+        return
+    shard_index_cache = zarr_sync(
+        _prefetch_shard_indices(
+            aa, shard_codec, chunk_shape, shard_shape, [cc for cc, *_ in chunk_specs], prototype
+        )
+    )
+    expected_chunk_elems = int(np.prod(chunk_shape, dtype=np.int64)) if chunk_shape else 1
+
+    async def _fetch_chunk_plan_and_tiles(
+        chunk_coords: tuple[int, ...],
+        local_start: list[int],
+        local_shape: list[int],
+    ) -> tuple[ChunkDirectory, BoxPartialDecodePlan, list[bytes]] | None:
+        getter = _resolve_chunk_byte_getter_from_cache(
+            aa, shard_codec, chunk_shape, shard_shape, chunk_coords, shard_index_cache
+        )
+        if getter is None:
+            return None
+        dir_res = await _fetch_chunk_directory(
+            getter, prototype, expected_chunk_elems, stored_dtype, chunk_shape
+        )
+        if dir_res is None:
+            return None
+        directory, prefix, prefix_len = dir_res
+        plan = await asyncio.to_thread(
+            py_plan_box_partial_decode, directory, local_start, local_shape
+        )
+        tiles = await _fetch_tile_ranges_from_getter(
+            getter, prototype, prefix, prefix_len, plan.tile_byte_ranges
+        )
+        if tiles is None:
+            return None
+        return directory, plan, tiles
+
+    for chunk_coords, local_start, local_shape, _box_off in chunk_specs:
+        fetched = zarr_sync(_fetch_chunk_plan_and_tiles(chunk_coords, local_start, local_shape))
+        if fetched is None:
+            continue
+        directory, box_plan, tile_bytes_list = fetched
+        chunk_origin = tuple(cc * cs for cc, cs in zip(chunk_coords, chunk_shape, strict=True))
+        num_slots = len(tile_bytes_list)
+        for start_slot in range(0, num_slots, batch_tiles):
+            batch = tile_bytes_list[start_slot : start_slot + batch_tiles]
+            dec_dt, items = py_decode_box_slot_batch(
+                directory,
+                box_plan,
+                batch,
+                start_slot,
+                out_dtype=eff_lp_dt,
+                rounding=rnd,
+                rounding_seed=rnd_seed,
+                saturate_overflow=sat,
+                nodata_to_nan=nd_nan,
+                num_threads=threads,
+            )
+            for tid, tcoords, cstart, oshape, dkey, raw_le in items:
+                shp_t = tuple(int(x) for x in oshape)
+                cstart_t = tuple(int(x) for x in cstart)
+                tile_arr = le_bytes_to_array(
+                    raw_le,
+                    dec_dt,
+                    shp_t,
+                    bfloat16_as_uint16=bf16_u16,
+                )
+                arr_off = tuple(
+                    co + cs for co, cs in zip(chunk_origin, cstart_t, strict=True)
+                )
+                sel_off = tuple(
+                    ao - bs for ao, bs in zip(arr_off, box_start_t, strict=True)
+                )
+                yield DecodedSubchunk(
+                    tile_id=int(tid),
+                    tile_coords=tuple(int(x) for x in tcoords),
+                    chunk_offset=cstart_t,
+                    shape=shp_t,
+                    data=tile_arr,
+                    dither_key=dkey,
+                    chunk_coords=chunk_coords,
+                    array_offset=arr_off,
+                    selection_offset=sel_off,
+                )
+
+
 # Register immediately on import in addition to pyproject.toml entry points so interactive
 # imports work even without package metadata reload.
 register_codec(LPCODEC_V3_NAME, LpcodecCodec)
@@ -825,4 +1768,7 @@ __all__ = [
     "LPCODEC_V3_NAME",
     "LPCODEC_V3_URI",
     "LpcodecCodec",
+    "LpcodecZarrView",
+    "iter_zarr_subchunks",
+    "zarr_view",
 ]

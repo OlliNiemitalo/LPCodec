@@ -172,6 +172,14 @@ impl Dtype {
         }
     }
 
+    #[inline]
+    pub const fn eq_dtype(self, other: Self) -> (eq: bool)
+        ensures
+            eq == (self == other),
+    {
+        self.to_id() == other.to_id()
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::I8 => "int8",
@@ -1228,6 +1236,185 @@ impl NodataValue {
             Self::Bits(f64_bits_to_int_raw(bits, dtype))
         }
     }
+}
+
+/// Deterministic FPU-free rounding mode for reader-side `out_dtype` conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    /// IEEE-754 `roundTiesToEven` (default).
+    NearestEven,
+    /// Round toward zero (`roundTowardZero`; never overflows finite values to `±Inf`).
+    Truncate,
+    /// Unbiased stochastic rounding using `Threefry-4x32-12` keyed by `seed`.
+    Stochastic { seed: [u32; 4] },
+}
+
+impl RoundingMode {
+    #[inline]
+    pub const fn nearest_even() -> (res: Self)
+        ensures
+            res == RoundingMode::NearestEven,
+    {
+        Self::NearestEven
+    }
+
+    #[inline]
+    pub const fn truncate() -> (res: Self)
+        ensures
+            res == RoundingMode::Truncate,
+    {
+        Self::Truncate
+    }
+
+    #[inline]
+    pub const fn stochastic(seed: [u32; 4]) -> (res: Self)
+        ensures
+            res == (RoundingMode::Stochastic { seed }),
+    {
+        Self::Stochastic { seed }
+    }
+
+    #[inline]
+    pub const fn stochastic_u128(seed: u128) -> (res: Self)
+        ensures
+            res == (RoundingMode::Stochastic {
+                seed: [
+                    #[cfg_attr(verus_only, verifier::truncate)] (seed as u32),
+                    #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 32u32) as u32),
+                    #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 64u32) as u32),
+                    #[cfg_attr(verus_only, verifier::truncate)] ((seed >> 96u32) as u32),
+                ],
+            }),
+    {
+        Self::Stochastic {
+            seed: [
+                #[cfg_attr(verus_only, verifier::truncate)]
+                (seed as u32),
+                #[cfg_attr(verus_only, verifier::truncate)]
+                ((seed >> 32) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)]
+                ((seed >> 64) as u32),
+                #[cfg_attr(verus_only, verifier::truncate)]
+                ((seed >> 96) as u32),
+            ],
+        }
+    }
+}
+
+/// Reader-side target dtype and rounding specification for `decode_array_as*` and partial decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOutputSpec {
+    pub out_dtype: Dtype,
+    pub rounding: RoundingMode,
+    /// When `true`, finite inputs whose rounded magnitude exceeds `out_dtype`'s finite maximum
+    /// (e.g. `> 65504.0` for `F16`) clamp to `±MAX_FINITE` instead of becoming `±Inf`,
+    /// while true stored `±Inf` and `NaN` remain `±Inf` and canonical quiet `NaN`.
+    pub saturate_overflow: bool,
+    /// When `true` and `out_dtype` is floating-point, map stored `nodata` sentinels
+    /// (such as integer fill values or float `NodataValue::Bits`) to canonical quiet `NaN`.
+    pub nodata_to_nan: bool,
+}
+
+impl DecodeOutputSpec {
+    pub open spec fn is_supported_from_spec(self, src_dtype: Dtype) -> bool {
+        !(src_dtype.is_float_spec() && !self.out_dtype.is_float_spec())
+    }
+
+    #[inline]
+    pub const fn new(out_dtype: Dtype) -> (res: Self)
+        ensures
+            res.out_dtype == out_dtype,
+            res.rounding == RoundingMode::NearestEven,
+            !res.saturate_overflow,
+            !res.nodata_to_nan,
+    {
+        Self {
+            out_dtype,
+            rounding: RoundingMode::NearestEven,
+            saturate_overflow: false,
+            nodata_to_nan: false,
+        }
+    }
+
+    #[inline]
+    pub const fn with_rounding(self, rounding: RoundingMode) -> (res: Self)
+        ensures
+            res.out_dtype == self.out_dtype,
+            res.rounding == rounding,
+            res.saturate_overflow == self.saturate_overflow,
+            res.nodata_to_nan == self.nodata_to_nan,
+    {
+        Self {
+            out_dtype: self.out_dtype,
+            rounding,
+            saturate_overflow: self.saturate_overflow,
+            nodata_to_nan: self.nodata_to_nan,
+        }
+    }
+
+    #[inline]
+    pub const fn with_saturate_overflow(self, saturate_overflow: bool) -> (res: Self)
+        ensures
+            res.out_dtype == self.out_dtype,
+            res.rounding == self.rounding,
+            res.saturate_overflow == saturate_overflow,
+            res.nodata_to_nan == self.nodata_to_nan,
+    {
+        Self {
+            out_dtype: self.out_dtype,
+            rounding: self.rounding,
+            saturate_overflow,
+            nodata_to_nan: self.nodata_to_nan,
+        }
+    }
+
+    #[inline]
+    pub const fn with_nodata_to_nan(self, nodata_to_nan: bool) -> (res: Self)
+        ensures
+            res.out_dtype == self.out_dtype,
+            res.rounding == self.rounding,
+            res.saturate_overflow == self.saturate_overflow,
+            res.nodata_to_nan == nodata_to_nan,
+    {
+        Self {
+            out_dtype: self.out_dtype,
+            rounding: self.rounding,
+            saturate_overflow: self.saturate_overflow,
+            nodata_to_nan,
+        }
+    }
+
+    /// Returns `true` iff reader-side conversion `src_dtype -> self.out_dtype` is supported
+    /// (`Float -> Float`, `Int -> Float`, and `Int -> Int`; `Float -> Int` returns `false`).
+    #[inline]
+    pub const fn is_supported_from(self, src_dtype: Dtype) -> (res: bool)
+        ensures
+            res == self.is_supported_from_spec(src_dtype),
+    {
+        !(src_dtype.is_float() && !self.out_dtype.is_float())
+    }
+}
+
+/// Convert a single raw `src_dtype` element to `dst_spec` using 100% FPU-free integer arithmetic.
+#[inline]
+pub fn cast_raw_element(
+    src_dtype: Dtype,
+    dst_spec: DecodeOutputSpec,
+    nodata: NodataValue,
+    raw_bits: u64,
+    rand_u64: u64,
+) -> (res: Result<u64, LpcodecError>)
+    ensures
+        match res {
+            Ok(v) => {
+                dst_spec.is_supported_from_spec(src_dtype)
+                && v == crate::cast::spec_cast_elem(src_dtype, dst_spec, nodata, raw_bits, rand_u64)
+                && (v & dst_spec.out_dtype.width_mask_spec()) == v
+            }
+            Err(_) => !dst_spec.is_supported_from_spec(src_dtype),
+        },
+{
+    crate::cast::cast_elem_checked(src_dtype, dst_spec, nodata, raw_bits, rand_u64)
 }
 
 } // verus!

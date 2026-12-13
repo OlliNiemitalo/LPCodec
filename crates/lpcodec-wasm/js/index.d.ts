@@ -40,6 +40,36 @@ export interface ChunkMetadata {
   nodataBits: bigint | null;
 }
 
+/** Rounding modes supported by reader-side `outDtype` conversion. */
+export type LpcodecRoundingMode = "nearest_even" | "truncate" | "stochastic";
+
+/** Reader-side `outDtype` conversion and rounding options. */
+export interface DecodeOptions {
+  maxElements?: number;
+  outDtype?: LpcodecDtype | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f16" | "bf16" | "f32" | "f64" | null;
+  rounding?: LpcodecRoundingMode;
+  roundingSeed?: bigint | number | Uint32Array | readonly number[] | null;
+  saturateOverflow?: boolean;
+  nodataToNan?: boolean;
+}
+
+/** One decoded ND sub-chunk passed to `decodeSubchunks` / `iterSubchunkBox` callbacks. */
+export interface DecodedSubchunkTile {
+  slot?: number;
+  tileId: number;
+  tileCoords: number[];
+  chunkOffset: number[];
+  boxOffset: number[];
+  shape: number[];
+  stride: number[];
+  dtype: LpcodecDtype;
+  /** View into WASM linear memory (valid during `onSubchunk` unless `copySubchunkData: true`). */
+  bytes: Uint8Array;
+  /** TypedArray view into WASM linear memory (valid during `onSubchunk` unless `copySubchunkData: true`). */
+  data: LpcodecTypedArray;
+  ditherKey: bigint | null;
+}
+
 /** Decoded ND chunk or partial box slice returned by `decode` and `readSubchunkBox`. */
 export interface DecodedChunk {
   dtype: LpcodecDtype;
@@ -116,14 +146,28 @@ export declare function leBytesToTypedArray(leBytes: Uint8Array, dtype: LpcodecD
 /** Asynchronously decode a full `LPCodec1` chunk (initializes WASM automatically if needed). */
 export declare function decode(
   encoded: ArrayBufferView | ArrayBuffer,
-  options?: { maxElements?: number }
+  options?: DecodeOptions
 ): Promise<DecodedChunk>;
 
 /** Synchronously decode a full `LPCodec1` chunk (requires prior `await initLpcodec()`). */
 export declare function decodeSync(
   encoded: ArrayBufferView | ArrayBuffer,
-  options?: { maxElements?: number }
+  options?: DecodeOptions
 ): DecodedChunk;
+
+/** Stream every sub-chunk of `encoded` through sync or async `onSubchunk(sc)` using a single reused WASM tile buffer. */
+export declare function decodeSubchunks(
+  encoded: ArrayBufferView | ArrayBuffer,
+  onSubchunk: (sc: DecodedSubchunkTile) => boolean | void | Promise<boolean | void>,
+  options?: DecodeOptions & { copySubchunkData?: boolean }
+): Promise<ChunkMetadata & { tilesVisited: number }>;
+
+/** Synchronously stream every sub-chunk of `encoded` through `onSubchunk(sc)` using a single reused WASM tile buffer. */
+export declare function decodeSubchunksSync(
+  encoded: ArrayBufferView | ArrayBuffer,
+  onSubchunk: (sc: DecodedSubchunkTile) => boolean | void,
+  options?: DecodeOptions & { copySubchunkData?: boolean }
+): ChunkMetadata & { tilesVisited?: number };
 
 /** Inspect chunk metadata and sub-chunk directory from a complete `LPCodec1` chunk without decoding payload bytes. */
 export declare function inspectChunk(
@@ -154,8 +198,22 @@ export declare function readSubchunkBox(
   getRange: (offset: number, length?: number) => Promise<Uint8Array | undefined> | Uint8Array | undefined,
   boxStart: readonly number[],
   boxShape: readonly number[],
-  options?: { maxElements?: number; initialPrefixBytes?: number; maxPrefixBytes?: number }
+  options?: DecodeOptions & { initialPrefixBytes?: number; maxPrefixBytes?: number }
 ): Promise<DecodedChunk | undefined>;
+
+/** Stream only the sub-chunks intersecting `[boxStart .. boxStart + boxShape)` via `getRange` into `onSubchunk(sc)`. */
+export declare function iterSubchunkBoxByRange(
+  getRange: (offset: number, length?: number) => Promise<Uint8Array | undefined> | Uint8Array | undefined,
+  boxStart: readonly number[],
+  boxShape: readonly number[],
+  onSubchunk: (sc: DecodedSubchunkTile) => boolean | void | Promise<boolean | void>,
+  options?: DecodeOptions & {
+    initialPrefixBytes?: number;
+    maxPrefixBytes?: number;
+    copySubchunkData?: boolean;
+    fetchConcurrency?: number;
+  }
+): Promise<{ dtype: LpcodecDtype; tilesFetched: number; tilesVisited: number } | undefined>;
 
 /** Asynchronously encode a C-contiguous TypedArray or little-endian buffer into an `LPCodec1` chunk. */
 export declare function encode(

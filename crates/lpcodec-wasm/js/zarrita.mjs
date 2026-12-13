@@ -6,10 +6,13 @@
 import {
   LPCODEC_V3_NAME,
   LPCODEC_V3_URI,
+  castScalarSync,
   decodeSync,
   encodeSync,
   getCStrides,
+  getTypedArrayConstructor,
   initLpcodec,
+  iterSubchunkBoxByRange,
   readSubchunkBox,
 } from "./index.mjs";
 
@@ -253,18 +256,96 @@ export async function getSubchunkBox(
 
   await initLpcodec();
   const total = boxShape.reduce((a, b) => a * b, 1);
-  const { getTypedArrayConstructor } = await import("./index.mjs");
-  const Ctr = getTypedArrayConstructor(arr.dtype);
+  const nodata = mapZarritaFillValueToNodata(
+    arr.dtype,
+    arr.fillValue,
+    options.nodataMode ?? "fill_value"
+  );
+  const castFill = castScalarSync(arr.dtype, arr.fillValue, nodata, options);
+  const Ctr = getTypedArrayConstructor(castFill.dtype);
   const data = new Ctr(total);
-  if (arr.fillValue !== null && arr.fillValue !== undefined) {
-    data.fill(arr.fillValue);
+  if (total > 0) {
+    data.fill(castFill.data[0]);
   }
   return {
-    dtype: arr.dtype,
+    dtype: castFill.dtype,
     shape: Array.from(boxShape),
     stride: getCStrides(boxShape),
     bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
     data,
     tilesFetched: 0,
   };
+}
+
+/**
+ * Stream only the intersecting ND sub-chunks of `[boxStart..+boxShape)` from `chunkPath` in a
+ * `RangeReadableStore` through `onSubchunk(sc)` using a single reused WASM tile buffer.
+ */
+export async function iterSubchunkBoxFromStore(
+  store,
+  chunkPath,
+  boxStart,
+  boxShape,
+  onSubchunk,
+  options = {}
+) {
+  const normalizedPath = chunkPath.startsWith("/") ? chunkPath : `/${chunkPath}`;
+  if (typeof store.getRange !== "function") {
+    const full = await store.get(normalizedPath, options.storeOptions);
+    if (!full) return undefined;
+    return iterSubchunkBoxByRange(
+      (offset, length) =>
+        length === undefined ? full.subarray(offset) : full.subarray(offset, offset + length),
+      boxStart,
+      boxShape,
+      onSubchunk,
+      options
+    );
+  }
+
+  let cachedFull = null;
+  return iterSubchunkBoxByRange(
+    async (offset, length) => {
+      if (length === undefined) {
+        if (!cachedFull) {
+          cachedFull = await store.get(normalizedPath, options.storeOptions);
+        }
+        return cachedFull ? cachedFull.subarray(offset) : undefined;
+      }
+      return store.getRange(normalizedPath, { offset, length }, options.storeOptions);
+    },
+    boxStart,
+    boxShape,
+    onSubchunk,
+    options
+  );
+}
+
+/**
+ * Stream only the intersecting ND sub-chunks of `[boxStart..+boxShape)` inside chunk `chunkCoords`
+ * of a `zarrita.Array` through sync or async `onSubchunk(sc)` (e.g. WebGPU `writeBuffer` / WebGL2
+ * `texSubImage2D` tile uploads) without allocating a full-chunk output buffer.
+ */
+export async function iterSubchunkBox(
+  arr,
+  chunkCoords,
+  boxStart,
+  boxShape,
+  onSubchunk,
+  options = {}
+) {
+  const chunkPath = resolveChunkPath(
+    arr.path ?? "/",
+    chunkCoords,
+    options.chunkSeparator ?? "/",
+    options.v3DefaultChunkKey ?? true
+  );
+  return iterSubchunkBoxFromStore(
+    arr.store,
+    chunkPath,
+    boxStart,
+    boxShape,
+    onSubchunk,
+    options
+  );
 }

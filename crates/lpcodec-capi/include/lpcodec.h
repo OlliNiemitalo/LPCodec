@@ -40,7 +40,8 @@ typedef enum lpcodec_status_t {
     LPCODEC_ERR_ELEMENT_LIMIT_EXCEEDED = 6,
     LPCODEC_ERR_UNSUPPORTED_DTYPE = 7,
     LPCODEC_ERR_BUFFER_TOO_SMALL = 8,
-    LPCODEC_ERR_INTERNAL_PANIC = 9
+    LPCODEC_ERR_INTERNAL_PANIC = 9,
+    LPCODEC_ERR_CALLBACK_ABORTED = 10
 } lpcodec_status_t;
 
 /** Scalar element dtypes matching LPCodec1 wire dtype IDs 1-to-1. */
@@ -105,6 +106,47 @@ typedef enum lpcodec_dither_mode_t {
     LPCODEC_DITHER_SEEDED = 3,
     LPCODEC_DITHER_SEEDED_WITH_RELATIVE = 4
 } lpcodec_dither_mode_t;
+
+/** Deterministic FPU-free rounding modes for reader-side out_dtype conversions. */
+typedef enum lpcodec_rounding_mode_t {
+    /** IEEE-754 roundTiesToEven (default). */
+    LPCODEC_ROUND_NEAREST_EVEN = 0,
+    /** Round toward zero (bit truncation; never overflows finite values to +/-Inf). */
+    LPCODEC_ROUND_TRUNCATE = 1,
+    /** Unbiased stochastic rounding keyed by rounding_seed[4] via Threefry-4x32-12. */
+    LPCODEC_ROUND_STOCHASTIC = 2
+} lpcodec_rounding_mode_t;
+
+/** Reader-side decode options; initialize with lpcodec_decode_options_init(&opts) before overriding fields. */
+typedef struct lpcodec_decode_options_t {
+    /** Maximum allowed decoded elements (default: SIZE_MAX). */
+    size_t max_elements;
+    /** Worker threads (0 = automatic, 1 = single-threaded). */
+    size_t num_threads;
+    /** Set true to convert decoded elements directly into out_dtype inside L1 scratch; false keeps stored dtype. */
+    bool has_out_dtype;
+    lpcodec_dtype_t out_dtype;
+    lpcodec_rounding_mode_t rounding;
+    uint32_t rounding_seed[4];
+    /** Clamp finite overflow to +/-MAX_FINITE instead of +/-Inf while preserving stored +/-Inf. */
+    bool saturate_overflow;
+    /** Map stored nodata sentinels to canonical quiet NaN when out_dtype is floating-point. */
+    bool nodata_to_nan;
+} lpcodec_decode_options_t;
+
+/**
+ * Visitor callback invoked once per decoded ND sub-chunk by lpcodec_decode_subchunks_cb().
+ * Return 0 to continue or any non-zero value to abort immediately (returning LPCODEC_ERR_CALLBACK_ABORTED).
+ */
+typedef int (*lpcodec_subchunk_cb_t)(
+    size_t tile_idx,
+    size_t ndim,
+    const size_t *origin,
+    const size_t *shape,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    void *user_ctx
+);
 
 /** Heap-allocated byte buffer owned by liblpcodec; release with lpcodec_buffer_free(). */
 typedef struct lpcodec_buffer_t {
@@ -188,6 +230,9 @@ LPCODEC_API size_t lpcodec_dtype_byte_width(lpcodec_dtype_t dtype);
 
 /** Populate cfg with default lossless LPCodec1 encoder settings. */
 LPCODEC_API void lpcodec_encode_config_init(lpcodec_encode_config_t *cfg);
+
+/** Populate opts with default LPCodec1 decode settings (stored dtype, NearestEven, max_elements = SIZE_MAX). */
+LPCODEC_API void lpcodec_decode_options_init(lpcodec_decode_options_t *opts);
 
 /** Release memory held by a buffer returned from liblpcodec (safe to call on zeroed buffers). */
 LPCODEC_API void lpcodec_buffer_free(lpcodec_buffer_t *buf);
@@ -351,6 +396,61 @@ LPCODEC_API lpcodec_status_t lpcodec_box_plan_gather(
 
 /** Free a box partial-decode plan created by lpcodec_box_plan_create(). */
 LPCODEC_API void lpcodec_box_plan_free(lpcodec_box_plan_t *plan);
+
+/**
+ * Decode an LPCodec1 chunk with extended reader-side options (including out_dtype rounding);
+ * pass opts == NULL for default settings. Free out_data with lpcodec_buffer_free().
+ */
+LPCODEC_API lpcodec_status_t lpcodec_decode_ex(
+    const uint8_t *encoded,
+    size_t encoded_len,
+    const lpcodec_decode_options_t *opts,
+    lpcodec_buffer_t *out_data,
+    lpcodec_chunk_info_t *out_info
+);
+
+/** Decode an LPCodec1 chunk directly into caller-allocated out_buf with extended reader-side options. */
+LPCODEC_API lpcodec_status_t lpcodec_decode_into_ex(
+    const uint8_t *encoded,
+    size_t encoded_len,
+    const lpcodec_decode_options_t *opts,
+    void *out_buf,
+    size_t out_buf_len,
+    lpcodec_chunk_info_t *out_info
+);
+
+/** Gather a planned ND box with extended reader-side options (including out_dtype rounding). */
+LPCODEC_API lpcodec_status_t lpcodec_box_gather_ex(
+    const lpcodec_box_plan_t *plan,
+    const uint8_t *const *tile_ptrs,
+    const size_t *tile_lens,
+    size_t num_tiles,
+    const lpcodec_decode_options_t *opts,
+    lpcodec_buffer_t *out_data
+);
+
+/**
+ * Stream decoded ND sub-chunks (in stored wire dtype, little-endian) to visitor callback `cb`.
+ * Decodes tiles in parallel when num_threads != 1 and invokes `cb` sequentially in tile_idx order
+ * (0 .. num_subchunks - 1). Non-zero return from `cb` aborts cleanly with LPCODEC_ERR_CALLBACK_ABORTED.
+ */
+LPCODEC_API lpcodec_status_t lpcodec_decode_subchunks_cb(
+    const uint8_t *encoded,
+    size_t encoded_len,
+    size_t max_elements,
+    size_t num_threads,
+    lpcodec_subchunk_cb_t cb,
+    void *user_ctx
+);
+
+/** Stream decoded ND sub-chunks with extended reader-side options (including out_dtype conversion) to `cb`. */
+LPCODEC_API lpcodec_status_t lpcodec_decode_subchunks_ex_cb(
+    const uint8_t *encoded,
+    size_t encoded_len,
+    const lpcodec_decode_options_t *opts,
+    lpcodec_subchunk_cb_t cb,
+    void *user_ctx
+);
 
 #ifdef __cplusplus
 }

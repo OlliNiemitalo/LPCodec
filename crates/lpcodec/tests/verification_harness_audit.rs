@@ -39,8 +39,9 @@ use std::fs;
 use std::path::Path;
 
 use lpcodec::{
-    DimPlan, Dtype, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, decode_array, decode_one_subchunk,
-    gather_partial_decode, parse_chunk_directory, parse_chunk_directory_prefix,
+    DecodeOutputSpec, DimPlan, Dtype, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue, RoundingMode,
+    decode_array, decode_array_as, decode_one_subchunk, gather_partial_decode,
+    gather_partial_decode_as, parse_chunk_directory, parse_chunk_directory_prefix,
     plan_partial_decode, rel_db_ceil_f64_bits,
 };
 
@@ -1063,6 +1064,7 @@ fn tcb_and_verification_loophole_audit() {
         "audit_corrupt_input_decoder_no_panic",
         "audit_e2e_partial_decode",
         "audit_e2e_box_partial_decode",
+        "audit_e2e_decode_as_and_tile_decode",
     ] {
         let marker = format!("fn {sentinel}(");
         let idx = audit_src
@@ -1086,15 +1088,27 @@ fn tcb_and_verification_loophole_audit() {
             for dec_fn in [
                 "decode_array",
                 "decode_array_with_threads",
+                "decode_array_as",
+                "decode_array_as_with_threads",
                 "parse_chunk_directory",
                 "parse_chunk_directory_prefix",
                 "decode_one_subchunk",
                 "plan_partial_decode",
                 "gather_partial_decode",
                 "gather_partial_decode_with_threads",
+                "gather_partial_decode_as",
+                "gather_partial_decode_as_with_threads",
                 "plan_box_partial_decode",
                 "gather_box_partial_decode",
                 "gather_box_partial_decode_with_threads",
+                "gather_box_partial_decode_as",
+                "gather_box_partial_decode_as_with_threads",
+                "tile_meta",
+                "decode_tile_le",
+                "decode_tile_as_le",
+                "decode_box_slot_overlap_as_le",
+                "tile_overlap",
+                "cast_raw_element",
             ] {
                 assert!(
                     contains_ident(body, dec_fn),
@@ -1113,6 +1127,7 @@ fn tcb_and_verification_loophole_audit() {
                     | "audit_e2e_relative_max_error_and_db"
                     | "audit_e2e_cf_physical_and_noise_sigma"
                     | "audit_e2e_heteroscedastic_and_sigma_map"
+                    | "audit_e2e_decode_as_and_tile_decode"
             ) {
                 4
             } else {
@@ -1516,11 +1531,23 @@ fn corrupt_and_adversarial_inputs_never_panic() {
             }
         }
         let max_elems = budgets[iter % budgets.len()];
+        let dt = all_dtypes[iter % all_dtypes.len()];
+        let out_spec = DecodeOutputSpec::new(dt)
+            .with_rounding(RoundingMode::stochastic_u128(0xDEAD_BEEF_CAFE_BABEu128))
+            .with_saturate_overflow(iter % 2 == 0)
+            .with_nodata_to_nan(iter % 3 == 0);
         if let Ok(arr) = decode_array(&buf, max_elems) {
             assert!(arr.data.len() <= max_elems.saturating_mul(arr.dtype.byte_width()));
         }
+        if let Ok(arr_as) = decode_array_as(&buf, max_elems, out_spec) {
+            assert_eq!(arr_as.dtype, dt);
+            assert!(arr_as.data.len() <= max_elems.saturating_mul(dt.byte_width()));
+        }
         let _ = parse_chunk_directory(&buf, max_elems);
         if let Ok(pdir) = parse_chunk_directory_prefix(&buf, max_elems) {
+            let _ = pdir.tile_meta(0);
+            let _ = pdir.decode_tile_le(&buf, 0);
+            let _ = pdir.decode_tile_as_le(&buf, 0, out_spec);
             for reqs in [
                 0usize,
                 1,
@@ -1530,11 +1557,10 @@ fn corrupt_and_adversarial_inputs_never_panic() {
             ] {
                 if let Ok(plan) = plan_partial_decode(&pdir, reqs, &[]) {
                     let _ = gather_partial_decode(&pdir, &plan, &[]);
+                    let _ = gather_partial_decode_as(&pdir, &plan, &[], out_spec);
                 }
             }
         }
-
-        let dt = all_dtypes[iter % all_dtypes.len()];
         let sh = shapes[iter % shapes.len()];
         let pl = &plans[iter % plans.len()];
         let nd = match iter % 4 {

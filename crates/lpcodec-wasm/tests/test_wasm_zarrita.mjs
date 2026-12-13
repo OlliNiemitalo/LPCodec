@@ -8,13 +8,16 @@ import { createRequire } from "node:module";
 import {
   LPCODEC_V3_NAME,
   decode,
+  decodeSubchunks,
   deriveChunkKey,
   encode,
   inspectChunk,
+  iterSubchunkBoxByRange,
   readSubchunkBox,
 } from "../js/index.mjs";
 import {
   getSubchunkBox,
+  iterSubchunkBox,
   readSubchunkBoxFromStore,
   registerLpcodec,
 } from "../js/zarrita.mjs";
@@ -303,3 +306,166 @@ assert rel <= (1.0 / 2049.0) + 1e-6, f"rel err too high: {rel}"
 }
 
 console.log("lpcodec-wasm + zarrita Zarr v3 tests passed!");
+
+// 3. Reader-side outDtype rounding, saturation, nodataToNan, decodeSubchunks & iterSubchunkBox
+{
+  const f64 = new Float64Array(8 * 12);
+  for (let i = 0; i < f64.length; i++) {
+    if (i === 0) f64[i] = 70000.0;
+    else if (i === 1) f64[i] = -70000.0;
+    else if (i === 2) f64[i] = Number.POSITIVE_INFINITY;
+    else if (i === 3) f64[i] = Number.NEGATIVE_INFINITY;
+    else if (i === 4) f64[i] = Number.NaN;
+    else f64[i] = (i - 40) * 0.125 + 0.0009765625;
+  }
+  const encF64 = await encode(f64, "float64", [8, 12], {
+    nodata: "nan",
+    subchunkShape: [4, 6],
+    tolerance: { mode: "lossless" },
+  });
+
+  // 3a. saturateOverflow clamps finite 70000 -> ±65504 (0x7bff / 0xfbff) while keeping ±Inf exact
+  const satF16 = await decode(encF64, { outDtype: "float16", saturateOverflow: true });
+  assert.equal(satF16.dtype, "float16");
+  const satBits = new Uint16Array(satF16.bytes.buffer, satF16.bytes.byteOffset, f64.length);
+  assert.equal(satBits[0], 0x7bff);
+  assert.equal(satBits[1], 0xfbff);
+  assert.equal(satBits[2], 0x7c00);
+  assert.equal(satBits[3], 0xfc00);
+  assert.equal(satBits[4] & 0x7c00, 0x7c00);
+  assert.notEqual(satBits[4] & 0x03ff, 0);
+
+  // 3b. int16 -> float32 with nodata=-9999 and nodataToNan=true
+  const i16 = new Int16Array([10, -9999, 25, -30, -9999, 42]);
+  const encI16 = await encode(i16, "int16", [2, 3], { nodata: -9999, subchunkShape: [2, 2] });
+  const i16AsF32 = await decode(encI16, { outDtype: "float32", nodataToNan: true });
+  assert.equal(i16AsF32.dtype, "float32");
+  assert.equal(i16AsF32.data[0], 10.0);
+  assert.ok(Number.isNaN(i16AsF32.data[1]));
+  assert.equal(i16AsF32.data[2], 25.0);
+  assert.ok(Number.isNaN(i16AsF32.data[4]));
+
+  // Float -> Int is rejected cleanly
+  await assert.rejects(() => decode(encF64, { outDtype: "int16" }));
+
+  // 3c. Stochastic rounding parity between full decode, readSubchunkBox, decodeSubchunks & iterSubchunkBoxByRange
+  const seed = 0xfeed_face_cafe_beef_1234n;
+  const fullBf16 = await decode(hetBytes, {
+    outDtype: "bfloat16",
+    rounding: "stochastic",
+    roundingSeed: seed,
+  });
+  const fullU16 = new Uint16Array(fullBf16.bytes.buffer, fullBf16.bytes.byteOffset, f32.length);
+
+  // Reassemble all 16 sub-chunks via streaming decodeSubchunks (verifying reused WASM tile buffer + ditherKey!)
+  const reassembled = new Uint16Array(f32.length);
+  let sawDitherKey = 0;
+  let firstPtr = null;
+  const scMeta = await decodeSubchunks(
+    hetBytes,
+    (sc) => {
+      assert.equal(sc.dtype, "bfloat16");
+      if (sc.ditherKey !== null) sawDitherKey++;
+      if (firstPtr === null) firstPtr = sc.bytes.byteOffset;
+      else assert.equal(sc.bytes.byteOffset, firstPtr, "expected single reused WASM tile buffer");
+      const [oz, oy, ox] = sc.chunkOffset;
+      const [sz, sy, sx] = sc.shape;
+      let p = 0;
+      for (let z = 0; z < sz; z++) {
+        for (let y = 0; y < sy; y++) {
+          for (let x = 0; x < sx; x++) {
+            reassembled[((oz + z) * 16 + (oy + y)) * 16 + (ox + x)] = sc.data[p++];
+          }
+        }
+      }
+    },
+    { outDtype: "bfloat16", rounding: "stochastic", roundingSeed: seed }
+  );
+  assert.equal(scMeta.tilesVisited, 16);
+  assert.ok(sawDitherKey > 0);
+  assert.deepEqual(reassembled, fullU16);
+
+  // Early stop on returning false
+  let earlyCount = 0;
+  await decodeSubchunks(hetBytes, () => {
+    earlyCount++;
+    return earlyCount < 3;
+  });
+  assert.equal(earlyCount, 3);
+
+  // Box partial decode + iterSubchunkBoxByRange parity in bfloat16 with stochastic rounding!
+  const boxStart = [1, 3, 5];
+  const boxShape = [5, 9, 8];
+  const getHetRange = (off, len) =>
+    len === undefined ? hetBytes.subarray(off) : hetBytes.subarray(off, off + len);
+  const boxBf16 = await readSubchunkBox(getHetRange, boxStart, boxShape, {
+    outDtype: "bfloat16",
+    rounding: "stochastic",
+    roundingSeed: seed,
+  });
+  const streamedBox = new Uint16Array(5 * 9 * 8);
+  const iterInfo = await iterSubchunkBoxByRange(
+    getHetRange,
+    boxStart,
+    boxShape,
+    (sc) => {
+      const [bz, by, bx] = sc.boxOffset;
+      const [sz, sy, sx] = sc.shape;
+      let p = 0;
+      for (let z = 0; z < sz; z++) {
+        for (let y = 0; y < sy; y++) {
+          for (let x = 0; x < sx; x++) {
+            streamedBox[((bz + z) * 9 + (by + y)) * 8 + (bx + x)] = sc.data[p++];
+          }
+        }
+      }
+    },
+    { outDtype: "bfloat16", rounding: "stochastic", roundingSeed: seed, fetchConcurrency: 2 }
+  );
+  assert.equal(iterInfo.tilesFetched, boxBf16.tilesFetched);
+  assert.deepEqual(streamedBox, boxBf16.data);
+
+  // Verify against sliced fullU16 bit-for-bit!
+  let idx = 0;
+  for (let z = 1; z < 6; z++) {
+    for (let y = 3; y < 12; y++) {
+      for (let x = 5; x < 13; x++) {
+        assert.equal(boxBf16.data[idx++], fullU16[(z * 16 + y) * 16 + x]);
+      }
+    }
+  }
+
+  // Missing chunk via getSubchunkBox with int16 fillValue=-9999 -> float32 + nodataToNan=true
+  const emptyStore = { get: () => undefined, getRange: () => undefined };
+  const fakeArr = { store: emptyStore, path: "/var", dtype: "int16", fillValue: -9999 };
+  const missingBox = await getSubchunkBox(fakeArr, [0, 0], [0, 0], [2, 2], {
+    outDtype: "float32",
+    nodataToNan: true,
+  });
+  assert.equal(missingBox.dtype, "float32");
+  assert.equal(missingBox.data.length, 4);
+  for (let i = 0; i < 4; i++) assert.ok(Number.isNaN(missingBox.data[i]));
+
+  // Also exercise zarrita iterSubchunkBox wrapper on a populated store
+  const oneStore = {
+    get: () => hetBytes,
+    getRange: (_k, r) =>
+      "suffixLength" in r
+        ? hetBytes.subarray(Math.max(0, hetBytes.byteLength - r.suffixLength))
+        : hetBytes.subarray(r.offset, r.offset + r.length),
+  };
+  let zVisited = 0;
+  await iterSubchunkBox(
+    { store: oneStore, path: "/" },
+    [0, 0, 0],
+    [0, 0, 0],
+    [2, 8, 8],
+    () => {
+      zVisited++;
+    },
+    { outDtype: "float16" }
+  );
+  assert.equal(zVisited, 1);
+}
+console.log("lpcodec-wasm outDtype & sub-chunk streaming tests passed!");
+

@@ -11760,7 +11760,7 @@ pub(crate) fn encode_array_relative_with_plan_verified(
 }
 
 #[cfg_attr(verus_only, verifier::spinoff_prover)]
-#[cfg_attr(verus_only, verifier::rlimit(80))]
+#[cfg_attr(verus_only, verifier::rlimit(110))]
 #[allow(clippy::too_many_arguments)]
 fn encode_array_relative_dither_verified(
     data: &[u8],

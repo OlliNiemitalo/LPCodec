@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,7 @@ FLOAT_DTYPES: frozenset[str] = frozenset({"float16", "bfloat16", "float32", "flo
 
 VALID_EFFORTS: frozenset[str] = frozenset({"fast", "default", "best"})
 VALID_NODATA_MODES: frozenset[str] = frozenset({"fill_value", "nan_only", "none"})
+VALID_ROUNDING_MODES: frozenset[str] = frozenset({"nearest_even", "truncate", "stochastic"})
 VALID_TOLERANCE_MODES: frozenset[str] = frozenset(
     {
         "lossless",
@@ -149,8 +151,17 @@ def le_bytes_to_array(
     shape: tuple[int, ...],
     *,
     target_dtype: np.dtype[Any] | None = None,
+    bfloat16_as_uint16: bool = False,
 ) -> np.ndarray[Any, Any]:
     """Reinterpret little-endian decoded bytes as a NumPy ndarray in native (or target) dtype."""
+    if lp_dtype == "bfloat16" and bfloat16_as_uint16:
+        arr_u16 = np.frombuffer(raw_le, dtype=np.dtype("<u2")).reshape(shape)
+        out_u16 = target_dtype if target_dtype is not None else np.dtype(np.uint16)
+        if arr_u16.dtype != out_u16:
+            return arr_u16.astype(out_u16, copy=True)
+        if isinstance(raw_le, bytearray):
+            return arr_u16
+        return arr_u16.copy()
     le_dt = lpcodec_dtype_to_numpy(lp_dtype, little_endian=True)
     arr = np.frombuffer(raw_le, dtype=le_dt).reshape(shape)
     out_dt = target_dtype if target_dtype is not None else lpcodec_dtype_to_numpy(lp_dtype)
@@ -745,7 +756,197 @@ def error_map_to_f64_le_bytes(
     return arr.reshape(-1).view(np.uint8).data
 
 
+_DTYPE_ALIASES: dict[str, str] = {
+    "int8": "int8",
+    "i8": "int8",
+    "i1": "int8",
+    "uint8": "uint8",
+    "u8": "uint8",
+    "u1": "uint8",
+    "int16": "int16",
+    "i16": "int16",
+    "i2": "int16",
+    "uint16": "uint16",
+    "u16": "uint16",
+    "u2": "uint16",
+    "int32": "int32",
+    "i32": "int32",
+    "i4": "int32",
+    "uint32": "uint32",
+    "u32": "uint32",
+    "u4": "uint32",
+    "int64": "int64",
+    "i64": "int64",
+    "i8_le": "int64",
+    "uint64": "uint64",
+    "u64": "uint64",
+    "float16": "float16",
+    "f16": "float16",
+    "f2": "float16",
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "float32": "float32",
+    "f32": "float32",
+    "f4": "float32",
+    "float64": "float64",
+    "f64": "float64",
+    "f8": "float64",
+}
+
+
+def coerce_out_dtype(
+    out_dtype: Any,
+    *,
+    allow_complex: bool = False,
+) -> tuple[str | None, bool]:
+    """Normalize an `out_dtype` argument into `(lpcodec_dtype_or_none, implied_as_complex)`."""
+    if out_dtype is None:
+        return None, False
+    if isinstance(out_dtype, str):
+        key = out_dtype.strip().lower()
+        if key in ("bfloat16", "bf16"):
+            return "bfloat16", False
+        if allow_complex and key in ("complex64", "c64", "<c8", ">c8", "c8"):
+            return "float32", True
+        if allow_complex and key in ("complex128", "c128", "<c16", ">c16", "c16"):
+            return "float64", True
+        if key in _DTYPE_ALIASES:
+            return _DTYPE_ALIASES[key], False
+    dt = np.dtype(out_dtype)
+    if allow_complex and dt.name == "complex64":
+        return "float32", True
+    if allow_complex and dt.name == "complex128":
+        return "float64", True
+    return numpy_dtype_to_lpcodec(dt), False
+
+
+def normalize_decode_options(
+    *,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
+    out: np.ndarray[Any, Any] | None = None,
+    allow_complex: bool = False,
+    ensure_stochastic_seed: bool = False,
+) -> tuple[str | None, str, int | None, bool, bool, bool, bool]:
+    """Validate and normalize reader-side decode/casting options.
+
+    Returns `(lp_out_dtype, rounding, rounding_seed, saturate_overflow, nodata_to_nan, bfloat16_as_uint16, implied_complex)`.
+    """
+    if not isinstance(rounding, str) or rounding not in VALID_ROUNDING_MODES:
+        raise ValueError(
+            f"Invalid rounding mode {rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
+        )
+    sat = validate_bool_flag(saturate_overflow, "saturate_overflow")
+    nd_nan = validate_bool_flag(nodata_to_nan, "nodata_to_nan")
+    bf16_u16 = validate_bool_flag(bfloat16_as_uint16, "bfloat16_as_uint16")
+
+    seed_val: int | None = None
+    if rounding_seed is not None:
+        if isinstance(rounding_seed, bool) or not isinstance(rounding_seed, int):
+            raise TypeError(f"rounding_seed must be an int or None, got {type(rounding_seed).__name__}")
+        if rounding_seed < 0 or rounding_seed >= (1 << 128):
+            raise ValueError(f"rounding_seed must be in 0..2^128, got {rounding_seed!r}")
+        if rounding != "stochastic":
+            raise ValueError("rounding_seed is only valid when rounding='stochastic'")
+        seed_val = int(rounding_seed)
+    elif ensure_stochastic_seed and rounding == "stochastic":
+        seed_val = int.from_bytes(os.urandom(16), "little")
+
+    if out is not None and not isinstance(out, np.ndarray):
+        raise TypeError(f"out must be a numpy.ndarray or None, got {type(out).__name__}")
+
+    lp_dt, implied_complex = coerce_out_dtype(out_dtype, allow_complex=allow_complex)
+    if out is not None and lp_dt is None:
+        if bf16_u16 and out.dtype == np.dtype(np.uint16):
+            lp_dt = "bfloat16"
+        else:
+            lp_dt, implied_complex = coerce_out_dtype(out.dtype, allow_complex=allow_complex)
+
+    return lp_dt, rounding, seed_val, sat, nd_nan, bf16_u16, implied_complex
+
+
+def copy_into_out_array(
+    decoded: np.ndarray[Any, Any],
+    out: np.ndarray[Any, Any] | None,
+) -> np.ndarray[Any, Any]:
+    """Validate shape & dtype of `out` when provided, copy `decoded` into `out`, and return `out`."""
+    if out is None:
+        return decoded
+    if out.shape != decoded.shape:
+        raise ValueError(
+            f"out array shape {out.shape} does not match decoded shape {decoded.shape}"
+        )
+    if out.dtype != decoded.dtype:
+        # Allow endianness-only difference of the exact same scalar type (e.g. `>f4` vs `<f4`).
+        if out.dtype.newbyteorder("=") != decoded.dtype.newbyteorder("="):
+            raise ValueError(
+                f"out array dtype {out.dtype!r} does not match decoded dtype {decoded.dtype!r}"
+            )
+    np.copyto(out, decoded, casting="equiv")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedSubchunk:
+    """One decoded ND sub-chunk yielded by `iter_subchunks` or `iter_zarr_subchunks`.
+
+    Attributes:
+        tile_id: Linear sub-chunk index (`0 .. num_subchunks - 1`) within its chunk.
+        tile_coords: ND grid coordinates of the sub-chunk within its chunk.
+        chunk_offset: Starting element coordinates within the containing chunk.
+        shape: Shape of `data` (clipped to chunk/array/selection bounds).
+        data: Decoded NumPy ndarray for this sub-chunk (in `out_dtype` when requested).
+        dither_key: 128-bit `Threefry-4x32-12` key if encoded with `0xA6` subtractive dithering, else `None`.
+        chunk_coords: ND Zarr chunk grid coordinates (or `(0, ...)` for standalone chunks).
+        array_offset: Starting element coordinates in the full Zarr array (or `chunk_offset` for standalone chunks).
+        selection_offset: Starting element coordinates relative to the requested `box` / `selection` window.
+    """
+
+    tile_id: int
+    tile_coords: tuple[int, ...]
+    chunk_offset: tuple[int, ...]
+    shape: tuple[int, ...]
+    data: np.ndarray[Any, Any]
+    dither_key: int | None
+    chunk_coords: tuple[int, ...] | None = None
+    array_offset: tuple[int, ...] | None = None
+    selection_offset: tuple[int, ...] | None = None
+
+    @property
+    def chunk_slices(self) -> tuple[slice, ...]:
+        """Tuple of `slice`s locating this sub-chunk within its containing chunk."""
+        return tuple(
+            slice(o, o + s) for o, s in zip(self.chunk_offset, self.shape, strict=True)
+        )
+
+    @property
+    def array_slices(self) -> tuple[slice, ...]:
+        """Tuple of `slice`s locating this sub-chunk within the full array."""
+        base = self.array_offset if self.array_offset is not None else self.chunk_offset
+        return tuple(slice(o, o + s) for o, s in zip(base, self.shape, strict=True))
+
+    @property
+    def selection_slices(self) -> tuple[slice, ...]:
+        """Tuple of `slice`s locating this sub-chunk within the requested `box` / `selection`."""
+        base = (
+            self.selection_offset
+            if self.selection_offset is not None
+            else (self.array_offset if self.array_offset is not None else self.chunk_offset)
+        )
+        return tuple(slice(o, o + s) for o, s in zip(base, self.shape, strict=True))
+
+    @property
+    def slices(self) -> tuple[slice, ...]:
+        """Alias for `selection_slices` (`out[sc.slices] = ...` works for full, `box`, and Zarr window reads)."""
+        return self.selection_slices
+
+
 __all__ = [
+    "DecodedSubchunk",
     "Dither",
     "FLOAT_DTYPES",
     "LPCODEC_V3_NAME",
@@ -755,9 +956,13 @@ __all__ = [
     "Tolerance",
     "VALID_EFFORTS",
     "VALID_NODATA_MODES",
+    "VALID_ROUNDING_MODES",
     "VALID_TOLERANCE_MODES",
     "array_to_le_bytes",
+    "coerce_out_dtype",
+    "copy_into_out_array",
     "error_map_to_f64_le_bytes",
+    "normalize_decode_options",
     "is_float_nan_bits",
     "le_bytes_to_array",
     "lpcodec_dtype_to_numpy",

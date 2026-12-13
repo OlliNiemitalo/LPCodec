@@ -19,25 +19,33 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 pub use lpcodec::{
-    BoxPartialDecodePlan, ChunkDirectory, DimPlan, DitherMode, Dtype, Effort, EncodeConfig,
-    MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, Tolerance,
-    decode_array, decode_array_with_threads, derive_chunk_key, derive_subchunk_key, encode_array,
-    gather_box_partial_decode, gather_box_partial_decode_with_threads, gather_partial_decode,
-    gather_partial_decode_with_threads, parse_chunk_directory_prefix, plan_box_partial_decode,
-    plan_partial_decode, threefry4x32_12,
+    BoxPartialDecodePlan, BoxTileOverlap, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode,
+    Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
+    PartialDecodePlan, RoundingMode, SubchunkTileMeta, Tolerance, cast_raw_element, decode_array,
+    decode_array_as, decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key,
+    derive_subchunk_key, encode_array, gather_box_partial_decode, gather_box_partial_decode_as,
+    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
+    gather_partial_decode, gather_partial_decode_as, gather_partial_decode_as_with_threads,
+    gather_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_box_partial_decode, plan_partial_decode, threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
-use zarrs::array::{ArrayBytes, ArrayBytesRaw, ChunkShapeTraits, DataType, FillValue, Indexer, data_type};
-use zarrs::metadata::Configuration;
+use zarrs::array::codec::{CodecChain, ShardingCodecConfiguration};
+use zarrs::array::{
+    Array, ArrayBytes, ArrayBytesRaw, ArrayError, ArrayShardedExt, ArrayShardedReadableExt,
+    ArrayShardedReadableExtCache, ArraySubset, ArraySubsetTraits, ChunkShapeTraits, DataType,
+    FillValue, Indexer, StoragePartialDecoder, data_type,
+};
+use zarrs::metadata::{Configuration, ConfigurationSerialize};
 use zarrs::metadata::v3::MetadataV3;
 use zarrs::plugin::{PluginCreateError, ZarrVersion};
-use zarrs::storage::StorageError;
 use zarrs::storage::byte_range::ByteRange;
+use zarrs::storage::{ReadableStorageTraits, StorageError, StorageHandle};
 use zarrs_codec::{
     ArrayCodecTraits, ArrayPartialDecoderTraits, ArrayToBytesCodecTraits,
-    BytesPartialDecoderTraits, BytesRepresentation, Codec, CodecError, CodecMetadataOptions,
-    CodecOptions, CodecPluginV3, CodecTraits, CodecTraitsV3, PartialDecoderCapability,
-    PartialEncoderCapability, RecommendedConcurrency,
+    ByteIntervalPartialDecoder, BytesPartialDecoderTraits, BytesRepresentation, Codec, CodecError,
+    CodecMetadataOptions, CodecOptions, CodecPluginV3, CodecTraits, CodecTraitsV3,
+    PartialDecoderCapability, PartialEncoderCapability, RecommendedConcurrency,
 };
 
 /// Zarr v3 codec identifier for the frozen `LPCodec1` bitstream.
@@ -773,6 +781,7 @@ impl ArrayToBytesCodecTraits for LpcodecCodec {
             input_handle,
             data_type: data_type.clone(),
             fill_value: fill_value.clone(),
+            nodata_mode: self.config.nodata_mode,
             dtype,
             is_complex,
             ndim: logical_ndim,
@@ -882,6 +891,7 @@ pub struct LpcodecPartialDecoder {
     input_handle: Arc<dyn BytesPartialDecoderTraits>,
     data_type: DataType,
     fill_value: FillValue,
+    nodata_mode: LpcodecNodataMode,
     dtype: Dtype,
     is_complex: bool,
     ndim: usize,
@@ -1092,5 +1102,740 @@ impl ArrayPartialDecoderTraits for LpcodecPartialDecoder {
 
         Ok(ArrayBytes::from(le_to_ne_vec(out_le, bw)))
     }
+}
+
+#[inline]
+fn u64_to_ne_bytes_vec(val: u64, bw: usize) -> Vec<u8> {
+    match bw {
+        1 => vec![val as u8],
+        2 => (val as u16).to_ne_bytes().to_vec(),
+        4 => (val as u32).to_ne_bytes().to_vec(),
+        8 => val.to_ne_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn convert_fill_value_ne_bytes(
+    src_dtype: Dtype,
+    is_complex: bool,
+    fill_value: &FillValue,
+    nodata_mode: LpcodecNodataMode,
+    out_spec: DecodeOutputSpec,
+) -> Result<Vec<u8>, CodecError> {
+    if !out_spec.is_supported_from(src_dtype) {
+        return Err(CodecError::Other(format!(
+            "unsupported reader-side out_dtype conversion {:?} -> {:?}",
+            src_dtype, out_spec.out_dtype
+        )));
+    }
+    let nodata = map_fill_value_to_nodata_ext(src_dtype, is_complex, fill_value, nodata_mode)?;
+    let src_bw = src_dtype.byte_width();
+    let out_bw = out_spec.out_dtype.byte_width();
+    let fv_ne = fill_value.as_ne_bytes();
+    let comps = if is_complex { 2usize } else { 1usize };
+    if fv_ne.len() != comps * src_bw {
+        return Err(CodecError::Other(format!(
+            "fill_value byte width {} != expected {}",
+            fv_ne.len(),
+            comps * src_bw
+        )));
+    }
+    let mut out = Vec::with_capacity(comps * out_bw);
+    for c in 0..comps {
+        let raw_le = native_bytes_to_le_u64(&fv_ne[c * src_bw..(c + 1) * src_bw]);
+        let cast_v = cast_raw_element(src_dtype, out_spec, nodata, raw_le, 0)
+            .map_err(|e| CodecError::Other(format!("lpcodec fill_value cast error: {e}")))?;
+        out.extend_from_slice(&u64_to_ne_bytes_vec(cast_v, out_bw));
+    }
+    Ok(out)
+}
+
+impl LpcodecPartialDecoder {
+    /// Partially decode an `Indexer` directly into `out_spec.out_dtype` native-endian bytes
+    /// sub-chunk by sub-chunk, without allocating a full-chunk intermediate source-dtype buffer.
+    pub fn partial_decode_as(
+        &self,
+        indexer: &dyn Indexer,
+        out_spec: DecodeOutputSpec,
+        options: &CodecOptions,
+    ) -> Result<Vec<u8>, CodecError> {
+        if indexer.dimensionality() != self.ndim {
+            return Err(CodecError::Other(format!(
+                "indexer dimensionality {} != chunk dimensionality {}",
+                indexer.dimensionality(),
+                self.ndim
+            )));
+        }
+        if !out_spec.is_supported_from(self.dtype) {
+            return Err(CodecError::Other(format!(
+                "unsupported reader-side out_dtype conversion {:?} -> {:?}",
+                self.dtype, out_spec.out_dtype
+            )));
+        }
+
+        let out_bw = out_spec.out_dtype.byte_width();
+        let comp_factor = if self.is_complex { 2usize } else { 1usize };
+        let logical_elems = usize::try_from(indexer.len())
+            .map_err(|_| CodecError::Other("indexer length exceeds usize".into()))?;
+        let out_elems = logical_elems
+            .checked_mul(comp_factor)
+            .ok_or_else(|| CodecError::Other("partial decode component count overflow".into()))?;
+        if out_elems > (isize::MAX as usize) / out_bw {
+            return Err(CodecError::Other(
+                "partial decode output exceeds layout limit".into(),
+            ));
+        }
+
+        let Some(ref dir) = self.dir else {
+            let fv_cast = convert_fill_value_ne_bytes(
+                self.dtype,
+                self.is_complex,
+                &self.fill_value,
+                self.nodata_mode,
+                out_spec,
+            )?;
+            let mut out = Vec::with_capacity(logical_elems.saturating_mul(fv_cast.len()));
+            for _ in 0..logical_elems {
+                out.extend_from_slice(&fv_cast);
+            }
+            return Ok(out);
+        };
+
+        if out_elems == 0 {
+            return Ok(Vec::new());
+        }
+        if out_elems > MAX_PARTIAL_DECODE_REQS {
+            return Err(CodecError::Other(
+                "partial decode request count exceeds layout limit".into(),
+            ));
+        }
+
+        let threads = options.concurrent_target().max(1);
+        let dir_ndim = dir.shape().len();
+
+        if let Some(subset) = indexer.as_array_subset() {
+            let start_cow = subset.start();
+            let shape_cow = subset.shape();
+            if start_cow.len() != self.ndim || shape_cow.len() != self.ndim {
+                return Err(CodecError::Other(
+                    "array subset dimensionality mismatch".into(),
+                ));
+            }
+            let mut box_start = Vec::with_capacity(dir_ndim);
+            let mut box_shape = Vec::with_capacity(dir_ndim);
+            for (&s_u64, &len_u64) in start_cow.iter().zip(shape_cow.iter()) {
+                let s = usize::try_from(s_u64)
+                    .map_err(|_| CodecError::Other(format!("subset start {s_u64} exceeds usize")))?;
+                let len = usize::try_from(len_u64)
+                    .map_err(|_| CodecError::Other(format!("subset len {len_u64} exceeds usize")))?;
+                box_start.push(s);
+                box_shape.push(len);
+            }
+            if self.is_complex {
+                box_start.push(0);
+                box_shape.push(2);
+            }
+            let plan = plan_box_partial_decode(dir, &box_start, &box_shape)
+                .map_err(|e| CodecError::Other(format!("lpcodec box partial decode plan error: {e}")))?;
+            let out_le = self.fetch_and_gather(plan.tile_byte_ranges(), options, |slices| {
+                gather_box_partial_decode_as_with_threads(dir, &plan, slices, threads, out_spec)
+            })?;
+            return Ok(le_to_ne_vec(out_le, out_bw));
+        }
+
+        let coords_cap = out_elems
+            .checked_mul(dir_ndim)
+            .ok_or_else(|| CodecError::Other("coordinate buffer length overflow".into()))?;
+        if std::alloc::Layout::array::<usize>(coords_cap).is_err() {
+            return Err(CodecError::Other(
+                "coordinate buffer exceeds layout limit".into(),
+            ));
+        }
+        let mut coords_flat = Vec::with_capacity(coords_cap);
+        let mut count = 0usize;
+        for coord_u64 in indexer.iter_indices() {
+            if coord_u64.len() != self.ndim {
+                return Err(CodecError::Other(
+                    "indexer yielded coordinate with wrong dimensionality".into(),
+                ));
+            }
+            if self.is_complex {
+                for comp in 0..2usize {
+                    for &c_u64 in &coord_u64 {
+                        let c = usize::try_from(c_u64)
+                            .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
+                        coords_flat.push(c);
+                    }
+                    coords_flat.push(comp);
+                }
+            } else {
+                for &c_u64 in &coord_u64 {
+                    let c = usize::try_from(c_u64)
+                        .map_err(|_| CodecError::Other(format!("index {c_u64} exceeds usize")))?;
+                    coords_flat.push(c);
+                }
+            }
+            count += 1;
+        }
+        if count != logical_elems {
+            return Err(CodecError::Other(format!(
+                "indexer yielded {count} coordinates but reported len {logical_elems}"
+            )));
+        }
+
+        let plan = plan_partial_decode(dir, out_elems, &coords_flat)
+            .map_err(|e| CodecError::Other(format!("lpcodec partial decode plan error: {e}")))?;
+        let out_le = self.fetch_and_gather(plan.tile_byte_ranges(), options, |slices| {
+            gather_partial_decode_as_with_threads(dir, &plan, slices, threads, out_spec)
+        })?;
+        Ok(le_to_ne_vec(out_le, out_bw))
+    }
+}
+
+fn compute_row_major_strides(shape: &[usize]) -> Result<Vec<usize>, CodecError> {
+    let mut strides = vec![1usize; shape.len()];
+    for d in (0..shape.len().saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1]
+            .checked_mul(shape[d + 1])
+            .ok_or_else(|| CodecError::Other("subset stride overflow".into()))?;
+    }
+    Ok(strides)
+}
+
+fn copy_patch_into_subset(
+    dst: &mut [u8],
+    dst_shape: &[usize],
+    dst_strides: &[usize],
+    patch_origin_in_dst: &[usize],
+    patch_shape: &[usize],
+    patch_bytes: &[u8],
+    elem_bytes: usize,
+) -> Result<(), CodecError> {
+    let patch_elems: usize = patch_shape.iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| CodecError::Other("patch element count overflow".into()))
+    })?;
+    if patch_elems == 0 {
+        return Ok(());
+    }
+    if patch_bytes.len() != patch_elems.saturating_mul(elem_bytes) {
+        return Err(CodecError::Other(format!(
+            "patch byte length {} != expected {}",
+            patch_bytes.len(),
+            patch_elems.saturating_mul(elem_bytes)
+        )));
+    }
+    if dst_shape.is_empty() {
+        dst[..elem_bytes].copy_from_slice(&patch_bytes[..elem_bytes]);
+        return Ok(());
+    }
+    let ndim = dst_shape.len();
+    let row_elems = patch_shape[ndim - 1];
+    let row_bytes = row_elems * elem_bytes;
+    let outer_rows = patch_elems / row_elems;
+    let mut coord = vec![0usize; ndim];
+    for r in 0..outer_rows {
+        let mut dst_flat = 0usize;
+        for d in 0..ndim {
+            dst_flat += (patch_origin_in_dst[d] + coord[d]) * dst_strides[d];
+        }
+        let dst_off = dst_flat * elem_bytes;
+        let src_off = r * row_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&patch_bytes[src_off..src_off + row_bytes]);
+        if r + 1 < outer_rows {
+            for d in (0..ndim - 1).rev() {
+                coord[d] += 1;
+                if coord[d] < patch_shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fill_patch_into_subset(
+    dst: &mut [u8],
+    dst_shape: &[usize],
+    dst_strides: &[usize],
+    patch_origin_in_dst: &[usize],
+    patch_shape: &[usize],
+    elem_fill_bytes: &[u8],
+) -> Result<(), CodecError> {
+    let elem_bytes = elem_fill_bytes.len();
+    let patch_elems: usize = patch_shape.iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| CodecError::Other("patch element count overflow".into()))
+    })?;
+    if patch_elems == 0 {
+        return Ok(());
+    }
+    if dst_shape.is_empty() {
+        dst[..elem_bytes].copy_from_slice(elem_fill_bytes);
+        return Ok(());
+    }
+    let ndim = dst_shape.len();
+    let row_elems = patch_shape[ndim - 1];
+    let mut row_buf = Vec::with_capacity(row_elems * elem_bytes);
+    for _ in 0..row_elems {
+        row_buf.extend_from_slice(elem_fill_bytes);
+    }
+    let row_bytes = row_buf.len();
+    let outer_rows = patch_elems / row_elems;
+    let mut coord = vec![0usize; ndim];
+    for r in 0..outer_rows {
+        let mut dst_flat = 0usize;
+        for d in 0..ndim {
+            dst_flat += (patch_origin_in_dst[d] + coord[d]) * dst_strides[d];
+        }
+        let dst_off = dst_flat * elem_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&row_buf);
+        if r + 1 < outer_rows {
+            for d in (0..ndim - 1).rev() {
+                coord[d] += 1;
+                if coord[d] < patch_shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_exclusive_sharded_lpcodec<TStorage: ?Sized>(
+    array: &Array<TStorage>,
+) -> Option<(Arc<LpcodecCodec>, Vec<NonZeroU64>)> {
+    if !array.is_exclusively_sharded() {
+        return None;
+    }
+    let cfg = array
+        .codecs()
+        .array_to_bytes_codec()
+        .configuration(ZarrVersion::V3, &CodecMetadataOptions::default())?;
+    let ShardingCodecConfiguration::V1(sharding_cfg) =
+        ShardingCodecConfiguration::try_from_configuration(cfg).ok()?
+    else {
+        return None;
+    };
+    let inner_chain = CodecChain::from_metadata(&sharding_cfg.codecs).ok()?;
+    if !inner_chain.array_to_array_codecs().is_empty()
+        || !inner_chain.bytes_to_bytes_codecs().is_empty()
+    {
+        return None;
+    }
+    let lp_ref = inner_chain
+        .array_to_bytes_codec()
+        .as_any()
+        .downcast_ref::<LpcodecCodec>()?;
+    Some((Arc::new(lp_ref.clone()), sharding_cfg.chunk_shape))
+}
+
+/// Read an axis-aligned `subset` from a Zarr v3 `Array` (unsharded or `sharding_indexed`) directly
+/// into `out_spec.out_dtype` native-endian bytes (`Vec<u8>`), fetching ONLY intersecting shards,
+/// chunks, and `LPCodec1` ND sub-chunks via byte-range requests and converting inside L1 scratch
+/// without allocating full-chunk source-dtype buffers.
+pub fn retrieve_subset_as<TStorage: ?Sized + ReadableStorageTraits + 'static>(
+    array: &Array<TStorage>,
+    subset: &dyn ArraySubsetTraits,
+    out_spec: DecodeOutputSpec,
+    options: &CodecOptions,
+) -> Result<Vec<u8>, ArrayError> {
+    if subset.dimensionality() != array.dimensionality() {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    }
+    if !subset.inbounds_shape(array.shape()) {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    }
+
+    let (src_dtype, is_complex) =
+        zarrs_to_lpcodec_dtype_ext(array.data_type()).map_err(ArrayError::CodecError)?;
+    if !out_spec.is_supported_from(src_dtype) {
+        return Err(ArrayError::CodecError(CodecError::Other(format!(
+            "unsupported reader-side out_dtype conversion {:?} -> {:?}",
+            src_dtype, out_spec.out_dtype
+        ))));
+    }
+
+    let comp_factor = if is_complex { 2usize } else { 1usize };
+    let out_bw = out_spec.out_dtype.byte_width();
+    let elem_out_bytes = comp_factor * out_bw;
+    let dst_shape: Vec<usize> = subset
+        .shape()
+        .iter()
+        .map(|&d| usize::try_from(d))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ArrayError::CodecError(CodecError::Other("subset dim exceeds usize".into())))?;
+    let total_elems: usize = dst_shape.iter().try_fold(1usize, |a, &b| {
+        a.checked_mul(b)
+            .ok_or_else(|| ArrayError::CodecError(CodecError::Other("subset count overflow".into())))
+    })?;
+    let total_bytes = total_elems
+        .checked_mul(elem_out_bytes)
+        .ok_or_else(|| ArrayError::CodecError(CodecError::Other("subset byte count overflow".into())))?;
+    if total_bytes > isize::MAX as usize {
+        return Err(ArrayError::CodecError(CodecError::Other(
+            "subset output exceeds layout limit".into(),
+        )));
+    }
+    if total_elems == 0 {
+        return Ok(Vec::new());
+    }
+
+    let dst_strides = compute_row_major_strides(&dst_shape).map_err(ArrayError::CodecError)?;
+    let sharded_lp = extract_exclusive_sharded_lpcodec(array);
+    let direct_nodata_mode = if sharded_lp.is_none()
+        && array.codecs().array_to_array_codecs().is_empty()
+        && array.codecs().bytes_to_bytes_codecs().is_empty()
+    {
+        array
+            .codecs()
+            .array_to_bytes_codec()
+            .as_any()
+            .downcast_ref::<LpcodecCodec>()
+            .map(|c| c.config.nodata_mode)
+    } else {
+        None
+    };
+    let nodata_mode = if let Some((ref inner_lp, _)) = sharded_lp {
+        inner_lp.config.nodata_mode
+    } else if let Some(nm) = direct_nodata_mode {
+        nm
+    } else {
+        return Err(ArrayError::CodecError(CodecError::Other(
+            "retrieve_subset_as requires an Array backed directly by LpcodecCodec or by sharding_indexed with inner LpcodecCodec".into(),
+        )));
+    };
+    let fv_cast_ne = convert_fill_value_ne_bytes(
+        src_dtype,
+        is_complex,
+        array.fill_value(),
+        nodata_mode,
+        out_spec,
+    )
+    .map_err(ArrayError::CodecError)?;
+
+    let mut dst = vec![0u8; total_bytes];
+
+    // Fast path for `sharding_indexed` Zarr v3 arrays backed by inner `LpcodecCodec`:
+    // uses `ArrayShardedReadableExtCache` to read each shard index once and byte-range-slices
+    // only intersecting inner `LPCodec1` chunks and sub-chunks!
+    if let Some((inner_lp_codec, inner_chunk_shape)) = sharded_lp {
+        let subchunk_grid = array.subchunk_grid();
+        let Some(inner_chunks) = subchunk_grid
+            .chunks_in_array_subset(subset)
+            .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?
+        else {
+            return Err(ArrayError::InvalidArraySubset(
+                subset.to_array_subset(),
+                array.shape().to_vec(),
+            ));
+        };
+        let shard_cache = ArrayShardedReadableExtCache::new(array);
+        let storage_handle = Arc::new(StorageHandle::new(array.storage()));
+        let storage_transformer = array
+            .storage_transformers()
+            .create_readable_transformer(storage_handle)?;
+        let shard_shape_grid = array.chunk_grid();
+
+        for inner_indices in inner_chunks.indices().into_iter() {
+            let Some(unit_subset) = subchunk_grid
+                .subset(&inner_indices)
+                .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?
+            else {
+                continue;
+            };
+            let overlap = unit_subset.overlap(subset)?;
+            let rel_in_unit = overlap.relative_to(unit_subset.start())?;
+            let rel_in_dst = overlap.relative_to(&subset.start())?;
+            let patch_origin: Vec<usize> = rel_in_dst
+                .start()
+                .iter()
+                .map(|&v| v as usize)
+                .collect();
+            let patch_shape: Vec<usize> = rel_in_dst
+                .shape()
+                .iter()
+                .map(|&v| v as usize)
+                .collect();
+
+            match array.subchunk_byte_range(&shard_cache, &inner_indices)? {
+                None => {
+                    fill_patch_into_subset(
+                        &mut dst,
+                        &dst_shape,
+                        &dst_strides,
+                        &patch_origin,
+                        &patch_shape,
+                        &fv_cast_ne,
+                    )
+                    .map_err(ArrayError::CodecError)?;
+                }
+                Some(byte_range) => {
+                    let ByteRange::FromStart(byte_off, Some(byte_len)) = byte_range else {
+                        return Err(ArrayError::CodecError(CodecError::Other(
+                            "unexpected unbounded shard subchunk byte range".into(),
+                        )));
+                    };
+                    // Compute containing outer shard indices from `unit_subset.start()`.
+                    let Some(shard_indices) = shard_shape_grid
+                        .chunk_indices(unit_subset.start())
+                        .map_err(|e| ArrayError::CodecError(CodecError::Other(e.to_string())))?
+                    else {
+                        return Err(ArrayError::InvalidChunkGridIndicesError(
+                            inner_indices.to_vec(),
+                        ));
+                    };
+                    let shard_input: Arc<dyn BytesPartialDecoderTraits> =
+                        Arc::new(StoragePartialDecoder::new(
+                            storage_transformer.clone(),
+                            array.chunk_key(&shard_indices),
+                        ));
+                    let interval_handle: Arc<dyn BytesPartialDecoderTraits> =
+                        Arc::new(ByteIntervalPartialDecoder::new(
+                            shard_input,
+                            byte_off,
+                            byte_len,
+                        ));
+                    let inner_pd_dyn = inner_lp_codec
+                        .clone()
+                        .partial_decoder(
+                            interval_handle,
+                            &inner_chunk_shape,
+                            array.data_type(),
+                            array.fill_value(),
+                            options,
+                        )
+                        .map_err(ArrayError::CodecError)?;
+                    let lp_pd = (inner_pd_dyn.as_ref() as &dyn std::any::Any)
+                        .downcast_ref::<LpcodecPartialDecoder>()
+                        .expect("LpcodecCodec::partial_decoder returns LpcodecPartialDecoder");
+                    let patch_bytes = lp_pd
+                        .partial_decode_as(&rel_in_unit, out_spec, options)
+                        .map_err(ArrayError::CodecError)?;
+                    copy_patch_into_subset(
+                        &mut dst,
+                        &dst_shape,
+                        &dst_strides,
+                        &patch_origin,
+                        &patch_shape,
+                        &patch_bytes,
+                        elem_out_bytes,
+                    )
+                    .map_err(ArrayError::CodecError)?;
+                }
+            }
+        }
+        return Ok(dst);
+    }
+
+    // Standard unsharded `LpcodecCodec` chunk grid path:
+    let Some(chunks) = array.chunks_in_array_subset(subset)? else {
+        return Err(ArrayError::InvalidArraySubset(
+            subset.to_array_subset(),
+            array.shape().to_vec(),
+        ));
+    };
+
+    for chunk_indices in chunks.indices().into_iter() {
+        let chunk_subset = array.chunk_subset(&chunk_indices)?;
+        let overlap = chunk_subset.overlap(subset)?;
+        let rel_in_chunk: ArraySubset = overlap.relative_to(chunk_subset.start())?;
+        let rel_in_dst = overlap.relative_to(&subset.start())?;
+        let patch_origin: Vec<usize> = rel_in_dst.start().iter().map(|&v| v as usize).collect();
+        let patch_shape: Vec<usize> = rel_in_dst.shape().iter().map(|&v| v as usize).collect();
+
+        let pd = array.partial_decoder_opt(&chunk_indices, options)?;
+        let lp_pd = (pd.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<LpcodecPartialDecoder>()
+            .ok_or_else(|| {
+                ArrayError::CodecError(CodecError::Other(
+                    "expected LpcodecPartialDecoder on LpcodecCodec-backed Array".into(),
+                ))
+            })?;
+        let patch_bytes = lp_pd
+            .partial_decode_as(&rel_in_chunk, out_spec, options)
+            .map_err(ArrayError::CodecError)?;
+
+        copy_patch_into_subset(
+            &mut dst,
+            &dst_shape,
+            &dst_strides,
+            &patch_origin,
+            &patch_shape,
+            &patch_bytes,
+            elem_out_bytes,
+        )
+        .map_err(ArrayError::CodecError)?;
+    }
+
+    Ok(dst)
+}
+
+/// Error returned by [`decode_chunk_subchunks_with`] and [`decode_chunk_subchunks_as_with`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SubchunkVisitError<E> {
+    /// Failed to parse or decode the `LPCodec1` chunk or sub-chunk.
+    Codec(lpcodec::LpcodecError),
+    /// User visitor callback returned `Err(E)`.
+    Callback(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for SubchunkVisitError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Codec(e) => write!(f, "lpcodec decode error: {e}"),
+            Self::Callback(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SubchunkVisitError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Codec(e) => Some(e),
+            Self::Callback(e) => Some(e),
+        }
+    }
+}
+
+/// Stream every decoded ND sub-chunk of an `LPCodec1` chunk (in stored wire `dtype`) to visitor `f`
+/// `(tile_index, origin, shape, tile_le_bytes)` using up to `num_threads` worker threads
+/// (`0` = automatic `available_parallelism()`, `1` = single-threaded).
+pub fn decode_chunk_subchunks_with<E, F>(
+    encoded: &[u8],
+    num_threads: usize,
+    f: F,
+) -> Result<(), SubchunkVisitError<E>>
+where
+    E: Send,
+    F: Fn(usize, &[usize], &[usize], &[u8]) -> Result<(), E> + Sync,
+{
+    let dir = parse_chunk_directory(encoded, usize::MAX).map_err(SubchunkVisitError::Codec)?;
+    decode_directory_subchunks_as_with(
+        &dir,
+        encoded,
+        num_threads,
+        DecodeOutputSpec::new(dir.dtype()),
+        f,
+    )
+}
+
+/// Stream every decoded ND sub-chunk of an `LPCodec1` chunk converted into `out_spec.out_dtype`
+/// to visitor `f` `(tile_index, origin, shape, tile_le_bytes)` using up to `num_threads` threads.
+pub fn decode_chunk_subchunks_as_with<E, F>(
+    encoded: &[u8],
+    max_elements: usize,
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+    f: F,
+) -> Result<(), SubchunkVisitError<E>>
+where
+    E: Send,
+    F: Fn(usize, &[usize], &[usize], &[u8]) -> Result<(), E> + Sync,
+{
+    let dir = parse_chunk_directory(encoded, max_elements).map_err(SubchunkVisitError::Codec)?;
+    decode_directory_subchunks_as_with(&dir, encoded, num_threads, out_spec, f)
+}
+
+fn decode_directory_subchunks_as_with<E, F>(
+    dir: &ChunkDirectory,
+    encoded: &[u8],
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+    f: F,
+) -> Result<(), SubchunkVisitError<E>>
+where
+    E: Send,
+    F: Fn(usize, &[usize], &[usize], &[u8]) -> Result<(), E> + Sync,
+{
+    if !out_spec.is_supported_from(dir.dtype()) {
+        return Err(SubchunkVisitError::Codec(
+            lpcodec::LpcodecError::UnsupportedDtype,
+        ));
+    }
+    let n_tiles = dir.sc_lens().len();
+    if dir.num_elems() == 0 || n_tiles == 0 {
+        return Ok(());
+    }
+
+    let eff_threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(n_tiles)
+    } else {
+        num_threads.min(n_tiles)
+    };
+
+    if eff_threads <= 1 {
+        for tid in 0..n_tiles {
+            let meta = dir.tile_meta(tid).map_err(SubchunkVisitError::Codec)?;
+            let tile_slice = encoded
+                .get(meta.byte_offset..meta.byte_offset + meta.byte_len)
+                .ok_or(SubchunkVisitError::Codec(
+                    lpcodec::LpcodecError::TruncatedInput,
+                ))?;
+            let tile_bytes = dir
+                .decode_tile_as_le(tile_slice, tid, out_spec)
+                .map_err(SubchunkVisitError::Codec)?;
+            f(tid, &meta.origin, &meta.shape, &tile_bytes).map_err(SubchunkVisitError::Callback)?;
+        }
+        return Ok(());
+    }
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let next_tid = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<(usize, SubchunkVisitError<E>)>> =
+        std::sync::Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..eff_threads {
+            let stop_ref = &stop;
+            let next_ref = &next_tid;
+            let err_ref = &first_err;
+            let f_ref = &f;
+            s.spawn(move || {
+                while !stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tid = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if tid >= n_tiles {
+                        break;
+                    }
+                    let res: Result<(), SubchunkVisitError<E>> = (|| {
+                        let meta = dir.tile_meta(tid).map_err(SubchunkVisitError::Codec)?;
+                        let tile_slice = encoded
+                            .get(meta.byte_offset..meta.byte_offset + meta.byte_len)
+                            .ok_or(SubchunkVisitError::Codec(
+                                lpcodec::LpcodecError::TruncatedInput,
+                            ))?;
+                        let tile_bytes = dir
+                            .decode_tile_as_le(tile_slice, tid, out_spec)
+                            .map_err(SubchunkVisitError::Codec)?;
+                        f_ref(tid, &meta.origin, &meta.shape, &tile_bytes)
+                            .map_err(SubchunkVisitError::Callback)
+                    })();
+                    if let Err(err) = res {
+                        stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.as_ref().is_none_or(|(prev_tid, _)| tid < *prev_tid) {
+                            *guard = Some((tid, err));
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some((_, err)) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(())
 }
 

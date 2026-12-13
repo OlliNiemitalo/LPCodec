@@ -94,3 +94,34 @@ def test_numcodecs_zarr_v2_roundtrip_and_entrypoint(tmp_path: Any) -> None:
     b4 = c4.encode(sample)
     assert b1 == b4
     assert np.array_equal(c4.decode(b4), sample)
+
+
+def test_numcodecs_reader_out_dtype_from_out_buffer_and_config() -> None:
+    src = (np.linspace(-50.0, 50.0, 128, dtype=np.float64)).reshape(8, 16)
+    src[2, 3] = np.nan
+    codec = LPCodec(effort="fast", nodata="nan", subchunk_shape=(4, 8))
+    enc = codec.encode(src)
+
+    # Passing `out` of a narrower dtype (`float16`) converts per sub-chunk in Rust:
+    out_f16 = np.empty(src.shape, dtype=np.float16)
+    ret = codec.decode(enc, out=out_f16)
+    assert ret is out_f16
+    expected_f16 = src.astype(np.float16)
+    assert np.isnan(out_f16[2, 3])
+    assert np.array_equal(out_f16[~np.isnan(src)], expected_f16[~np.isnan(src)])
+
+    # Raw flat `uint8` byte destination (`size == num_elems * 8`) still receives raw stored f64 bytes:
+    raw_dst = np.empty(src.nbytes, dtype=np.uint8)
+    codec.decode(enc, out=raw_dst)
+    reinterpreted = raw_dst.view(np.float64).reshape(src.shape)
+    assert np.isnan(reinterpreted[2, 3])
+    assert np.array_equal(reinterpreted[~np.isnan(src)], src[~np.isnan(src)])
+
+    # Reader-side `out_dtype` + `nodata_to_nan` works per decode call without polluting Zarr v2 `.zarray` config:
+    c_i16 = LPCodec(effort="fast", nodata=-9999)
+    assert "out_dtype" not in c_i16.get_config()
+    i16 = np.array([[10, -9999, 25]], dtype=np.int16)
+    dec = c_i16.decode(c_i16.encode(i16), out_dtype="float32", nodata_to_nan=True)
+    assert dec.dtype == np.float32
+    assert dec[0, 0] == 10.0 and np.isnan(dec[0, 1]) and dec[0, 2] == 25.0
+

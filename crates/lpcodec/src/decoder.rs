@@ -16,7 +16,7 @@ use crate::cascade_proofs::{
     lemma_ar2_coefs_prefix_roundtrip, read_ar2_coefs_spec, write_ar2_coefs_bits,
 };
 use crate::dtype::{
-    Dtype, NodataValue, checked_num_elements, read_raw_element, write_raw_element,
+    DecodeOutputSpec, Dtype, NodataValue, checked_num_elements, read_raw_element, write_raw_element,
 };
 #[cfg(verus_only)]
 use crate::dtype::{le_bytes_to_u64_spec, shape_prod_spec};
@@ -2892,7 +2892,7 @@ proof fn lemma_prefix_sum_eq(a: Seq<usize>, b: Seq<usize>, k: int)
     }
 }
 
-proof fn lemma_parsed_header_nonempty_props(
+pub(crate) proof fn lemma_parsed_header_nonempty_props(
     encoded: Seq<u8>,
     max_elements: usize,
     hdr: ChunkHeaderSpec,
@@ -3065,7 +3065,7 @@ pub open spec fn out_matches_tiles_before_spec(
 }
 
 #[allow(clippy::too_many_arguments)]
-proof fn lemma_out_matches_tiles_step(
+pub(crate) proof fn lemma_out_matches_tiles_step(
     prev_out: Seq<u8>,
     next_out: Seq<u8>,
     tile_raws: Seq<Seq<u64>>,
@@ -3145,7 +3145,7 @@ proof fn lemma_out_matches_tiles_step(
     };
 }
 
-proof fn lemma_out_matches_tiles_finish(
+pub(crate) proof fn lemma_out_matches_tiles_finish(
     out: Seq<u8>,
     tile_raws: Seq<Seq<u64>>,
     full_shape: Seq<usize>,
@@ -3327,10 +3327,10 @@ pub(crate) fn clip_slice<'a>(tc: &'a TileCoord15, ndim: usize) -> (s: &'a [usize
 }
 
 #[derive(Clone, Copy)]
-struct DecodeTileMeta {
-    tc: TileCoord15,
-    off: usize,
-    len: usize,
+pub(crate) struct DecodeTileMeta {
+    pub tc: TileCoord15,
+    pub off: usize,
+    pub len: usize,
 }
 
 pub(crate) fn reverse_vec<T>(mut v: Vec<T>) -> (out: Vec<T>)
@@ -3358,7 +3358,7 @@ pub(crate) fn reverse_vec<T>(mut v: Vec<T>) -> (out: Vec<T>)
 /// Maximum live `u64` elements across a parallel decode batch (`2M * 8 = 16 MiB` L3-resident cap).
 /// Maximum live packed decoded-tile bytes held across one parallel batch (`16 MiB` total —
 /// fits inside L3 cache and keeps up to 16 MiB chunks in a single `par::run` dispatch).
-const MAX_PAR_DECODE_BATCH_BYTES: usize = 16_777_216;
+pub(crate) const MAX_PAR_DECODE_BATCH_BYTES: usize = 16_777_216;
 
 #[allow(clippy::too_many_arguments)]
 fn decode_subchunks_parallel(
@@ -6140,12 +6140,12 @@ pub fn plan_partial_decode(
 }
 
 #[inline]
-fn sat_add_usize_dec(a: usize, b: usize) -> usize {
+pub(crate) fn sat_add_usize_dec(a: usize, b: usize) -> usize {
     if a <= usize::MAX - b { a + b } else { usize::MAX }
 }
 
 #[inline]
-fn sat_mul_usize_dec(a: usize, b: usize) -> usize {
+pub(crate) fn sat_mul_usize_dec(a: usize, b: usize) -> usize {
     match a.checked_mul(b) {
         Some(p) => p,
         None => usize::MAX,
@@ -6780,7 +6780,7 @@ pub fn gather_partial_decode(
     gather_partial_decode_with_threads(dir, plan, fetched_tiles, 0)
 }
 
-proof fn lemma_decode_all_subchunks_at(
+pub(crate) proof fn lemma_decode_all_subchunks_at(
     encoded: Seq<u8>,
     data_offset: usize,
     sc_lens: Seq<usize>,
@@ -7225,7 +7225,7 @@ pub(crate) proof fn lemma_spec_decode_core_subchunk_len(
     }
 }
 
-proof fn lemma_spec_decode_one_subchunk_len(
+pub(crate) proof fn lemma_spec_decode_one_subchunk_len(
     sc_bytes: Seq<u8>,
     clipped: Seq<usize>,
     perm: Seq<usize>,
@@ -8537,7 +8537,7 @@ pub fn plan_box_partial_decode(
 
 #[cfg_attr(verus_only, verifier::spinoff_prover)]
 #[cfg_attr(verus_only, verifier::rlimit(50))]
-fn validate_box_plan_against_dir(
+pub(crate) fn validate_box_plan_against_dir(
     dir: &ChunkDirectory,
     plan: &BoxPartialDecodePlan,
 ) -> (res: Result<Option<(Vec<usize>, usize)>, LpcodecError>)
@@ -8892,7 +8892,7 @@ fn validate_box_plan_against_dir(
 
 #[cfg_attr(verus_only, verifier::spinoff_prover)]
 #[cfg_attr(verus_only, verifier::rlimit(25))]
-proof fn lemma_box_axis_div_mod_props(
+pub(crate) proof fn lemma_box_axis_div_mod_props(
     b0: nat,
     bl: nat,
     bc: nat,
@@ -9560,7 +9560,7 @@ fn decode_box_tiles_packed(
     Ok((packed_tiles, Ghost(tile_raws)))
 }
 
-proof fn lemma_box_plan_geom_wf_gather_props(plan: BoxPartialDecodePlan, dir: ChunkDirectory)
+pub(crate) proof fn lemma_box_plan_geom_wf_gather_props(plan: BoxPartialDecodePlan, dir: ChunkDirectory)
     requires
         box_plan_geom_wf_spec(plan, dir),
     ensures
@@ -9992,7 +9992,7 @@ pub fn gather_box_partial_decode(
 #[cfg_attr(verus_only, verifier::spinoff_prover)]
 #[cfg_attr(verus_only, verifier::rlimit(60))]
 #[allow(clippy::too_many_arguments)]
-proof fn lemma_box_slot_matches_global_tile(
+pub(crate) proof fn lemma_box_slot_matches_global_tile(
     shape: Seq<usize>,
     grid: Seq<usize>,
     clamped_sc: Seq<usize>,
@@ -10540,6 +10540,711 @@ pub proof fn lemma_box_partial_decode_matches_full_decode(
             q,
         );
     };
+}
+
+// =========================================================================
+// Reader-Side `out_dtype` Rounding & Single-Tile Streaming Helpers
+// =========================================================================
+
+#[cfg(verus_only)]
+pub use crate::decode_as::{
+    lemma_box_partial_decode_as_matches_full_decode_as,
+    lemma_partial_decode_as_matches_full_decode_as,
+    lemma_spec_decode_array_as_identity,
+    spec_decode_array_as,
+};
+
+/// Coordinates and byte location of a single ND sub-chunk inside a `ChunkDirectory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubchunkTileMeta {
+    pub tile_index: usize,
+    pub origin: Vec<usize>,
+    pub shape: Vec<usize>,
+    pub byte_offset: usize,
+    /// Compressed byte length (`0` when `dir` was parsed via `parse_chunk_directory_prefix`
+    /// on a single-subchunk chunk whose payload extends to end-of-chunk).
+    pub byte_len: usize,
+}
+
+/// Overlap geometry for one intersecting sub-chunk slot in a `BoxPartialDecodePlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxTileOverlap {
+    pub slot: usize,
+    pub tile_index: usize,
+    pub tile_origin: Vec<usize>,
+    pub tile_shape: Vec<usize>,
+    pub box_local_origin: Vec<usize>,
+    pub tile_local_origin: Vec<usize>,
+    pub overlap_shape: Vec<usize>,
+}
+
+/// Decode an `LPCodec1` chunk directly into `out_spec.out_dtype` sub-chunk by sub-chunk inside
+/// L1/L3 scratch (`O(threads * sc_bytes)`), never allocating a full-chunk intermediate buffer in
+/// the stored wire `dtype`.
+pub fn decode_array_as(
+    encoded: &[u8],
+    max_elements: usize,
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<DecodedArray, LpcodecError>)
+    ensures
+        match res {
+            Ok(arr) => {
+                arr.dtype == out_spec.out_dtype
+                && arr.data@.len() <= max_elements * out_spec.out_dtype.byte_width_spec()
+                && arr.data@.len() <= isize::MAX as usize
+                && crate::decode_as::spec_decode_array_as(encoded@, max_elements, out_spec)
+                    == Some((arr.dtype, arr.shape@, arr.data@))
+            }
+            Err(_) => {
+                crate::decode_as::spec_decode_array_as(encoded@, max_elements, out_spec).is_none()
+            }
+        },
+{
+    crate::decode_as::decode_array_as_exec(encoded, max_elements, 0, out_spec)
+}
+
+/// Decode an `LPCodec1` chunk directly into `out_spec.out_dtype` with explicit thread-count control
+/// (`0` = automatic `available_parallelism()`, `1` = single-threaded, `N >= 2` = up to `N` threads).
+/// Output is 100% byte-for-bit identical across all thread counts, including `RoundingMode::Stochastic`.
+pub fn decode_array_as_with_threads(
+    encoded: &[u8],
+    max_elements: usize,
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<DecodedArray, LpcodecError>)
+    ensures
+        match res {
+            Ok(arr) => {
+                arr.dtype == out_spec.out_dtype
+                && arr.data@.len() <= max_elements * out_spec.out_dtype.byte_width_spec()
+                && arr.data@.len() <= isize::MAX as usize
+                && crate::decode_as::spec_decode_array_as(encoded@, max_elements, out_spec)
+                    == Some((arr.dtype, arr.shape@, arr.data@))
+            }
+            Err(_) => {
+                crate::decode_as::spec_decode_array_as(encoded@, max_elements, out_spec).is_none()
+            }
+        },
+{
+    crate::decode_as::decode_array_as_exec(encoded, max_elements, num_threads, out_spec)
+}
+
+/// Gather point coordinates directly into `out_spec.out_dtype` using automatic parallelism.
+pub fn gather_partial_decode_as(
+    dir: &ChunkDirectory,
+    plan: &PartialDecodePlan,
+    fetched_tiles: &[&[u8]],
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    ensures
+        match res {
+            Ok(out) => {
+                let out_dtype = out_spec.out_dtype;
+                let out_bw = out_dtype.byte_width_spec() as int;
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                out_spec.is_supported_from_spec(dir.dtype_spec())
+                && out@.len() == plan.num_reqs_spec() * out_dtype.byte_width_spec()
+                && fetched_tiles@.len() == plan.tile_ids_spec().len()
+                && (forall|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len() ==>
+                    crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_some())
+                && (forall|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() ==> ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    let loc = plan.req_local_flats_spec()[r] as int;
+                    let tid = plan.tile_ids_spec()[slot] as u64;
+                    let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).unwrap();
+                    0 <= slot < fetched_tiles@.len()
+                    && 0 <= loc < tile_raw.len()
+                    && le_bytes_to_u64_spec(out@, out_dtype, r * out_bw)
+                        == crate::cast::spec_cast_elem(
+                            dir.dtype_spec(),
+                            out_spec,
+                            dir.nodata_spec(),
+                            tile_raw[loc],
+                            crate::cast::rounding_rand_u64_spec(out_spec.rounding, tid, loc as nat),
+                        )
+                }))
+            }
+            Err(_) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_bw = out_spec.out_dtype.byte_width_spec();
+                !out_spec.is_supported_from_spec(dir.dtype_spec())
+                || !dir.plan_spec().wf(dir.shape_spec().len())
+                || plan.num_reqs_spec() > (isize::MAX as usize) / out_bw
+                || fetched_tiles@.len() != plan.tile_ids_spec().len()
+                || plan.tile_clipped_shapes_spec().len() != plan.tile_ids_spec().len()
+                || plan.req_tile_slots_spec().len() != plan.num_reqs_spec()
+                || plan.req_local_flats_spec().len() != plan.num_reqs_spec()
+                || (exists|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len()
+                    && (plan.tile_clipped_shapes_spec()[slot].len() != dir.shape_spec().len()
+                        || crate::lp_decode::spec_decode_one_subchunk_seq(
+                            fetched_tiles@[slot]@,
+                            plan.tile_clipped_shapes_spec()[slot],
+                            dir.plan_spec().perm_spec(),
+                            dir.plan_spec().groups_spec(),
+                            dir.dtype_spec(),
+                            dir.nodata_spec(),
+                            def_nd,
+                        ).is_none()))
+                || (exists|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() && ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    slot >= fetched_tiles@.len()
+                    || match crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ) {
+                        Some(tr) => (plan.req_local_flats_spec()[r] as int) >= tr.len(),
+                        None => true,
+                    }
+                }))
+            }
+        },
+{
+    crate::decode_as::gather_partial_decode_as_exec(dir, plan, fetched_tiles, 0, out_spec)
+}
+
+/// Gather point coordinates directly into `out_spec.out_dtype` with explicit thread-count control.
+pub fn gather_partial_decode_as_with_threads(
+    dir: &ChunkDirectory,
+    plan: &PartialDecodePlan,
+    fetched_tiles: &[&[u8]],
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    ensures
+        match res {
+            Ok(out) => {
+                let out_dtype = out_spec.out_dtype;
+                let out_bw = out_dtype.byte_width_spec() as int;
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                out_spec.is_supported_from_spec(dir.dtype_spec())
+                && out@.len() == plan.num_reqs_spec() * out_dtype.byte_width_spec()
+                && fetched_tiles@.len() == plan.tile_ids_spec().len()
+                && (forall|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len() ==>
+                    crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_some())
+                && (forall|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() ==> ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    let loc = plan.req_local_flats_spec()[r] as int;
+                    let tid = plan.tile_ids_spec()[slot] as u64;
+                    let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).unwrap();
+                    0 <= slot < fetched_tiles@.len()
+                    && 0 <= loc < tile_raw.len()
+                    && le_bytes_to_u64_spec(out@, out_dtype, r * out_bw)
+                        == crate::cast::spec_cast_elem(
+                            dir.dtype_spec(),
+                            out_spec,
+                            dir.nodata_spec(),
+                            tile_raw[loc],
+                            crate::cast::rounding_rand_u64_spec(out_spec.rounding, tid, loc as nat),
+                        )
+                }))
+            }
+            Err(_) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_bw = out_spec.out_dtype.byte_width_spec();
+                !out_spec.is_supported_from_spec(dir.dtype_spec())
+                || !dir.plan_spec().wf(dir.shape_spec().len())
+                || plan.num_reqs_spec() > (isize::MAX as usize) / out_bw
+                || fetched_tiles@.len() != plan.tile_ids_spec().len()
+                || plan.tile_clipped_shapes_spec().len() != plan.tile_ids_spec().len()
+                || plan.req_tile_slots_spec().len() != plan.num_reqs_spec()
+                || plan.req_local_flats_spec().len() != plan.num_reqs_spec()
+                || (exists|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len()
+                    && (plan.tile_clipped_shapes_spec()[slot].len() != dir.shape_spec().len()
+                        || crate::lp_decode::spec_decode_one_subchunk_seq(
+                            fetched_tiles@[slot]@,
+                            plan.tile_clipped_shapes_spec()[slot],
+                            dir.plan_spec().perm_spec(),
+                            dir.plan_spec().groups_spec(),
+                            dir.dtype_spec(),
+                            dir.nodata_spec(),
+                            def_nd,
+                        ).is_none()))
+                || (exists|r: int| #![trigger plan.req_tile_slots_spec()[r]] 0 <= r < plan.num_reqs_spec() && ({
+                    let slot = plan.req_tile_slots_spec()[r] as int;
+                    slot >= fetched_tiles@.len()
+                    || match crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ) {
+                        Some(tr) => (plan.req_local_flats_spec()[r] as int) >= tr.len(),
+                        None => true,
+                    }
+                }))
+            }
+        },
+{
+    crate::decode_as::gather_partial_decode_as_exec(dir, plan, fetched_tiles, num_threads, out_spec)
+}
+
+/// Gather an axis-aligned box directly into `out_spec.out_dtype` using automatic parallelism.
+pub fn gather_box_partial_decode_as(
+    dir: &ChunkDirectory,
+    plan: &BoxPartialDecodePlan,
+    fetched_tiles: &[&[u8]],
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    ensures
+        match res {
+            Ok(out) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_dtype = out_spec.out_dtype;
+                out_spec.is_supported_from_spec(dir.dtype_spec())
+                && box_plan_geom_wf_spec(*plan, *dir)
+                && out@.len() == plan.num_elems_spec() * out_dtype.byte_width_spec()
+                && fetched_tiles@.len() == plan.tile_ids_spec().len()
+                && plan.tile_clipped_shapes_spec().len() == plan.tile_ids_spec().len()
+                && (forall|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len() ==>
+                    crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_some())
+                && (forall|q: int|
+                    #![trigger elem_u64_at_spec(out@, out_dtype, q)]
+                    #![trigger crate::tile_proof::box_elem_slot_and_loc_spec(
+                        dir.shape_spec(),
+                        plan.box_start_spec(),
+                        plan.box_shape_spec(),
+                        plan.tc_lo_spec(),
+                        plan.sub_grid_spec(),
+                        dir.clamped_sc_spec(),
+                        q,
+                    )]
+                    0 <= q < plan.num_elems_spec() ==> ({
+                        let (slot, loc) = crate::tile_proof::box_elem_slot_and_loc_spec(
+                            dir.shape_spec(),
+                            plan.box_start_spec(),
+                            plan.box_shape_spec(),
+                            plan.tc_lo_spec(),
+                            plan.sub_grid_spec(),
+                            dir.clamped_sc_spec(),
+                            q,
+                        );
+                        (slot as int) < fetched_tiles@.len()
+                        && ({
+                            let tid = plan.tile_ids_spec()[slot as int] as u64;
+                            let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                                fetched_tiles@[slot as int]@,
+                                plan.tile_clipped_shapes_spec()[slot as int],
+                                dir.plan_spec().perm_spec(),
+                                dir.plan_spec().groups_spec(),
+                                dir.dtype_spec(),
+                                dir.nodata_spec(),
+                                def_nd,
+                            ).unwrap();
+                            (loc as int) < tile_raw.len()
+                            && elem_u64_at_spec(out@, out_dtype, q)
+                                == crate::cast::spec_cast_elem(
+                                    dir.dtype_spec(),
+                                    out_spec,
+                                    dir.nodata_spec(),
+                                    tile_raw[loc as int],
+                                    crate::cast::rounding_rand_u64_spec(out_spec.rounding, tid, loc),
+                                )
+                        })
+                    }))
+            }
+            Err(_) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_bw = out_spec.out_dtype.byte_width_spec();
+                !out_spec.is_supported_from_spec(dir.dtype_spec())
+                || !box_plan_geom_wf_spec(*plan, *dir)
+                || plan.num_elems_spec() > (isize::MAX as usize) / out_bw
+                || (plan.num_elems_spec() > 0
+                    && dir.shape_spec().len() >= 1
+                    && crate::order::shape_suffix_prod(dir.shape_spec(), 0) * (out_bw as nat) > isize::MAX as nat)
+                || fetched_tiles@.len() != plan.tile_ids_spec().len()
+                || plan.tile_clipped_shapes_spec().len() != plan.tile_ids_spec().len()
+                || (exists|slot: int| #![trigger fetched_tiles@[slot]]
+                    0 <= slot < fetched_tiles@.len()
+                    && slot < plan.tile_clipped_shapes_spec().len()
+                    && crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_none())
+            }
+        },
+{
+    crate::decode_as::gather_box_partial_decode_as_exec(dir, plan, fetched_tiles, 0, out_spec)
+}
+
+/// Gather an axis-aligned box directly into `out_spec.out_dtype` with explicit thread-count control.
+pub fn gather_box_partial_decode_as_with_threads(
+    dir: &ChunkDirectory,
+    plan: &BoxPartialDecodePlan,
+    fetched_tiles: &[&[u8]],
+    num_threads: usize,
+    out_spec: DecodeOutputSpec,
+) -> (res: Result<Vec<u8>, LpcodecError>)
+    ensures
+        match res {
+            Ok(out) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_dtype = out_spec.out_dtype;
+                out_spec.is_supported_from_spec(dir.dtype_spec())
+                && box_plan_geom_wf_spec(*plan, *dir)
+                && out@.len() == plan.num_elems_spec() * out_dtype.byte_width_spec()
+                && fetched_tiles@.len() == plan.tile_ids_spec().len()
+                && plan.tile_clipped_shapes_spec().len() == plan.tile_ids_spec().len()
+                && (forall|slot: int| #![trigger fetched_tiles@[slot]] 0 <= slot < fetched_tiles@.len() ==>
+                    crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_some())
+                && (forall|q: int|
+                    #![trigger elem_u64_at_spec(out@, out_dtype, q)]
+                    #![trigger crate::tile_proof::box_elem_slot_and_loc_spec(
+                        dir.shape_spec(),
+                        plan.box_start_spec(),
+                        plan.box_shape_spec(),
+                        plan.tc_lo_spec(),
+                        plan.sub_grid_spec(),
+                        dir.clamped_sc_spec(),
+                        q,
+                    )]
+                    0 <= q < plan.num_elems_spec() ==> ({
+                        let (slot, loc) = crate::tile_proof::box_elem_slot_and_loc_spec(
+                            dir.shape_spec(),
+                            plan.box_start_spec(),
+                            plan.box_shape_spec(),
+                            plan.tc_lo_spec(),
+                            plan.sub_grid_spec(),
+                            dir.clamped_sc_spec(),
+                            q,
+                        );
+                        (slot as int) < fetched_tiles@.len()
+                        && ({
+                            let tid = plan.tile_ids_spec()[slot as int] as u64;
+                            let tile_raw = crate::lp_decode::spec_decode_one_subchunk_seq(
+                                fetched_tiles@[slot as int]@,
+                                plan.tile_clipped_shapes_spec()[slot as int],
+                                dir.plan_spec().perm_spec(),
+                                dir.plan_spec().groups_spec(),
+                                dir.dtype_spec(),
+                                dir.nodata_spec(),
+                                def_nd,
+                            ).unwrap();
+                            (loc as int) < tile_raw.len()
+                            && elem_u64_at_spec(out@, out_dtype, q)
+                                == crate::cast::spec_cast_elem(
+                                    dir.dtype_spec(),
+                                    out_spec,
+                                    dir.nodata_spec(),
+                                    tile_raw[loc as int],
+                                    crate::cast::rounding_rand_u64_spec(out_spec.rounding, tid, loc),
+                                )
+                        })
+                    }))
+            }
+            Err(_) => {
+                let def_nd = crate::lp_encode::default_nodata_bits_spec(dir.dtype_spec(), dir.nodata_spec());
+                let out_bw = out_spec.out_dtype.byte_width_spec();
+                !out_spec.is_supported_from_spec(dir.dtype_spec())
+                || !box_plan_geom_wf_spec(*plan, *dir)
+                || plan.num_elems_spec() > (isize::MAX as usize) / out_bw
+                || (plan.num_elems_spec() > 0
+                    && dir.shape_spec().len() >= 1
+                    && crate::order::shape_suffix_prod(dir.shape_spec(), 0) * (out_bw as nat) > isize::MAX as nat)
+                || fetched_tiles@.len() != plan.tile_ids_spec().len()
+                || plan.tile_clipped_shapes_spec().len() != plan.tile_ids_spec().len()
+                || (exists|slot: int| #![trigger fetched_tiles@[slot]]
+                    0 <= slot < fetched_tiles@.len()
+                    && slot < plan.tile_clipped_shapes_spec().len()
+                    && crate::lp_decode::spec_decode_one_subchunk_seq(
+                        fetched_tiles@[slot]@,
+                        plan.tile_clipped_shapes_spec()[slot],
+                        dir.plan_spec().perm_spec(),
+                        dir.plan_spec().groups_spec(),
+                        dir.dtype_spec(),
+                        dir.nodata_spec(),
+                        def_nd,
+                    ).is_none())
+            }
+        },
+{
+    crate::decode_as::gather_box_partial_decode_as_exec(dir, plan, fetched_tiles, num_threads, out_spec)
+}
+
+impl ChunkDirectory {
+    /// Compute origin, clipped shape, and byte range metadata for `tile_index` in `O(ndim)`.
+    pub fn tile_meta(&self, tile_index: usize) -> (res: Result<SubchunkTileMeta, LpcodecError>)
+        ensures
+            match res {
+                Ok(meta) => {
+                    meta.tile_index == tile_index
+                    && tile_index < self.sc_lens_spec().len()
+                    && meta.origin@.len() == self.shape_spec().len()
+                    && meta.shape@.len() == self.shape_spec().len()
+                    && meta.byte_len == self.sc_lens_spec()[tile_index as int]
+                    && (forall|d: int| 0 <= d < meta.shape@.len() ==>
+                        #[trigger] meta.shape@[d] >= 1
+                        && (meta.origin@[d] as nat) + (meta.shape@[d] as nat) <= self.shape_spec()[d] as nat)
+                    && ((self.wf_spec() && self.shape_spec().len() <= 15) ==> (
+                        meta.origin@ =~= crate::tile_proof::grid_tile_origin_spec(
+                            self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        )
+                        && meta.shape@ =~= crate::tile_proof::grid_tile_clipped_spec(
+                            self.shape_spec(), self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        )
+                        && meta.byte_offset as nat == (self.data_offset_spec() as nat)
+                            + (if self.sc_lens_spec().len() == 1 && self.sc_lens_spec()[0] == 0 {
+                                0nat
+                            } else {
+                                seq_usize_prefix_sum(self.sc_lens_spec(), tile_index as int)
+                            })
+                    ))
+                }
+                Err(_) => {
+                    !self.wf_spec()
+                    || self.shape_spec().len() > 15
+                    || tile_index >= self.sc_lens_spec().len()
+                }
+            },
+    {
+        crate::decode_as::dir_tile_meta_exec(self, tile_index)
+    }
+
+    /// Decode a single sub-chunk `tile_index` from its compressed `tile_bytes` slice into
+    /// C-contiguous little-endian bytes of shape `self.tile_meta(tile_index)?.shape`.
+    pub fn decode_tile_le(
+        &self,
+        tile_bytes: &[u8],
+        tile_index: usize,
+    ) -> (res: Result<Vec<u8>, LpcodecError>)
+        ensures
+            match res {
+                Ok(bytes) => {
+                    let def_nd = crate::lp_encode::default_nodata_bits_spec(self.dtype_spec(), self.nodata_spec());
+                    tile_index < self.sc_lens_spec().len()
+                    && ((self.wf_spec() && self.shape_spec().len() <= 15) ==> ({
+                        let clip = crate::tile_proof::grid_tile_clipped_spec(
+                            self.shape_spec(), self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        );
+                        match crate::lp_decode::spec_decode_one_subchunk_seq(
+                            tile_bytes@, clip,
+                            self.plan_spec().perm_spec(), self.plan_spec().groups_spec(),
+                            self.dtype_spec(), self.nodata_spec(), def_nd,
+                        ) {
+                            Some(raw) => {
+                                let cast_seq = crate::cast::spec_cast_tile_elems(
+                                    self.dtype_spec(),
+                                    DecodeOutputSpec {
+                                        out_dtype: self.dtype_spec(),
+                                        rounding: crate::dtype::RoundingMode::NearestEven,
+                                        saturate_overflow: false,
+                                        nodata_to_nan: false,
+                                    },
+                                    self.nodata_spec(),
+                                    tile_index as u64,
+                                    raw,
+                                );
+                                bytes@ == crate::tile_proof::u64_elems_to_le_bytes_spec(cast_seq, self.dtype_spec())
+                            }
+                            None => false,
+                        }
+                    }))
+                }
+                Err(_) => {
+                    let def_nd = crate::lp_encode::default_nodata_bits_spec(self.dtype_spec(), self.nodata_spec());
+                    !self.wf_spec()
+                    || self.shape_spec().len() > 15
+                    || tile_index >= self.sc_lens_spec().len()
+                    || crate::lp_decode::spec_decode_one_subchunk_seq(
+                        tile_bytes@,
+                        crate::tile_proof::grid_tile_clipped_spec(
+                            self.shape_spec(), self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        ),
+                        self.plan_spec().perm_spec(),
+                        self.plan_spec().groups_spec(),
+                        self.dtype_spec(),
+                        self.nodata_spec(),
+                        def_nd,
+                    ).is_none()
+                }
+            },
+    {
+        crate::decode_as::dir_decode_tile_as_le_exec(
+            self,
+            tile_bytes,
+            tile_index,
+            DecodeOutputSpec::new(self.dtype),
+        )
+    }
+
+    /// Decode a single sub-chunk `tile_index` directly into `out_spec.out_dtype` C-contiguous
+    /// little-endian bytes of shape `self.tile_meta(tile_index)?.shape`.
+    pub fn decode_tile_as_le(
+        &self,
+        tile_bytes: &[u8],
+        tile_index: usize,
+        out_spec: DecodeOutputSpec,
+    ) -> (res: Result<Vec<u8>, LpcodecError>)
+        ensures
+            match res {
+                Ok(bytes) => {
+                    let def_nd = crate::lp_encode::default_nodata_bits_spec(self.dtype_spec(), self.nodata_spec());
+                    out_spec.is_supported_from_spec(self.dtype_spec())
+                    && tile_index < self.sc_lens_spec().len()
+                    && ((self.wf_spec() && self.shape_spec().len() <= 15) ==> ({
+                        let clip = crate::tile_proof::grid_tile_clipped_spec(
+                            self.shape_spec(), self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        );
+                        match crate::lp_decode::spec_decode_one_subchunk_seq(
+                            tile_bytes@, clip,
+                            self.plan_spec().perm_spec(), self.plan_spec().groups_spec(),
+                            self.dtype_spec(), self.nodata_spec(), def_nd,
+                        ) {
+                            Some(raw) => {
+                                let cast_seq = crate::cast::spec_cast_tile_elems(
+                                    self.dtype_spec(), out_spec, self.nodata_spec(), tile_index as u64, raw,
+                                );
+                                bytes@ == crate::tile_proof::u64_elems_to_le_bytes_spec(cast_seq, out_spec.out_dtype)
+                            }
+                            None => false,
+                        }
+                    }))
+                }
+                Err(_) => {
+                    let def_nd = crate::lp_encode::default_nodata_bits_spec(self.dtype_spec(), self.nodata_spec());
+                    !out_spec.is_supported_from_spec(self.dtype_spec())
+                    || !self.wf_spec()
+                    || self.shape_spec().len() > 15
+                    || tile_index >= self.sc_lens_spec().len()
+                    || crate::lp_decode::spec_decode_one_subchunk_seq(
+                        tile_bytes@,
+                        crate::tile_proof::grid_tile_clipped_spec(
+                            self.shape_spec(), self.grid_dims_spec(), self.clamped_sc_spec(), tile_index as nat,
+                        ),
+                        self.plan_spec().perm_spec(),
+                        self.plan_spec().groups_spec(),
+                        self.dtype_spec(),
+                        self.nodata_spec(),
+                        def_nd,
+                    ).is_none()
+                }
+            },
+    {
+        crate::decode_as::dir_decode_tile_as_le_exec(self, tile_bytes, tile_index, out_spec)
+    }
+
+    /// Decode intersecting slot `slot` of `plan` directly into `out_spec.out_dtype` and crop to
+    /// its box intersection `overlap_shape` (returning C-contiguous little-endian bytes).
+    pub fn decode_box_slot_overlap_as_le(
+        &self,
+        plan: &BoxPartialDecodePlan,
+        slot: usize,
+        tile_bytes: &[u8],
+        out_spec: DecodeOutputSpec,
+    ) -> (res: Result<(BoxTileOverlap, Vec<u8>), LpcodecError>)
+        ensures
+            match res {
+                Ok((ov, bytes)) => {
+                    ov.slot == slot
+                    && slot < plan.tile_ids_spec().len()
+                    && ov.tile_index == plan.tile_ids_spec()[slot as int]
+                    && bytes@.len() as nat
+                        == shape_prod_spec(ov.overlap_shape@, ov.overlap_shape@.len() as int)
+                            * (out_spec.out_dtype.byte_width_spec() as nat)
+                }
+                Err(_) => true,
+            },
+    {
+        crate::decode_as::dir_decode_box_slot_overlap_as_le_exec(
+            self, plan, slot, tile_bytes, out_spec,
+        )
+    }
+}
+
+impl BoxPartialDecodePlan {
+    /// Clipped shapes of each intersecting sub-chunk in sub-grid slot order.
+    #[inline]
+    pub fn tile_clipped_shapes(&self) -> (res: &[Vec<usize>])
+        ensures
+            res@.len() == self.tile_clipped_shapes_spec().len(),
+    {
+        self.tile_clipped_shapes.as_slice()
+    }
+
+    /// Compute intersection geometry `(tile_origin, tile_shape, box_local_origin, tile_local_origin, overlap_shape)`
+    /// for intersecting sub-chunk slot `slot` (`0..self.tile_ids().len()`).
+    pub fn tile_overlap(
+        &self,
+        dir: &ChunkDirectory,
+        slot: usize,
+    ) -> (res: Result<BoxTileOverlap, LpcodecError>)
+        ensures
+            match res {
+                Ok(ov) => {
+                    ov.slot == slot
+                    && slot < self.tile_ids_spec().len()
+                    && ov.tile_index == self.tile_ids_spec()[slot as int]
+                    && ov.tile_origin@.len() == dir.shape_spec().len()
+                    && ov.tile_shape@.len() == dir.shape_spec().len()
+                    && ov.box_local_origin@.len() == dir.shape_spec().len()
+                    && ov.tile_local_origin@.len() == dir.shape_spec().len()
+                    && ov.overlap_shape@.len() == dir.shape_spec().len()
+                }
+                Err(_) => true,
+            },
+    {
+        crate::decode_as::box_plan_tile_overlap_exec(self, dir, slot)
+    }
 }
 
 } // verus!

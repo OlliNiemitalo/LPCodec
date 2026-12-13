@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -21,7 +21,9 @@ from ._lpcodec import (
     TruncatedInputError,
     decode_bytes,
     encode_bytes,
+    py_decode_box_slot_batch,
     py_decode_one_subchunk,
+    py_decode_tile_batch,
     py_derive_chunk_key,
     py_gather_box_partial_decode,
     py_gather_partial_decode,
@@ -33,11 +35,15 @@ from ._lpcodec import (
 )
 from ._types import (
     SUPPORTED_DTYPES,
+    VALID_ROUNDING_MODES,
+    DecodedSubchunk,
     Dither,
     Tolerance,
     array_to_le_bytes,
+    copy_into_out_array,
     error_map_to_f64_le_bytes,
     le_bytes_to_array,
+    normalize_decode_options,
     resolve_exact_special_bits,
     scalar_to_nodata_args,
     validate_bool_flag,
@@ -221,30 +227,76 @@ def encode(
 def decode(
     encoded: bytes | bytearray | memoryview,
     *,
+    out: np.ndarray[Any, Any] | None = None,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
     max_elements: int | None = None,
     num_threads: int = 0,
     as_complex: bool = False,
 ) -> np.ndarray[Any, Any]:
-    """Decode an `LPCodec1` chunk buffer into a NumPy ndarray.
+    """Decode an `LPCodec1` chunk buffer into a NumPy ndarray (with optional reader-side `out_dtype`).
 
-    Pass `as_complex=True` when decoding a trailing `(..., 2)` `float32`/`float64` chunk as
-    `complex64`/`complex128`.
+    When `out_dtype` (or `out`) differs from the stored dtype, conversion + rounding
+    (`"nearest_even"`, `"truncate"`, or `"stochastic"`) run per sub-chunk inside L1/L3 scratch in
+    Rust without ever allocating a full-chunk source-dtype buffer.
+    Pass `bfloat16_as_uint16=True` with `out_dtype="bfloat16"` to obtain a `uint16` ndarray of raw
+    `BF16` bit patterns without requiring `ml_dtypes` (e.g. `torch.from_numpy(u16).view(torch.bfloat16)`).
+    Pass `as_complex=True` (or `out_dtype=np.complex64`/`np.complex128`) when decoding a trailing
+    `(..., 2)` `float32`/`float64` chunk as `complex64`/`complex128`.
     """
     threads = validate_num_threads(num_threads)
-    eff_max = max_elements * 2 if (as_complex and max_elements is not None) else max_elements
+    as_cplx = validate_bool_flag(as_complex, "as_complex")
+    lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, implied_cplx = normalize_decode_options(
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        out=out,
+        allow_complex=True,
+    )
+    use_complex = as_cplx or implied_cplx
+    eff_max = max_elements * 2 if (use_complex and max_elements is not None) else max_elements
     if eff_max is None:
-        lp_dtype, shape, raw_le = decode_bytes(encoded, num_threads=threads)
+        lp_dtype, shape, raw_le = decode_bytes(
+            encoded,
+            num_threads=threads,
+            out_dtype=lp_out_dt,
+            rounding=rnd,
+            rounding_seed=rnd_seed,
+            saturate_overflow=sat,
+            nodata_to_nan=nd_nan,
+        )
     else:
-        lp_dtype, shape, raw_le = decode_bytes(encoded, eff_max, num_threads=threads)
-    out = le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
-    if as_complex:
+        lp_dtype, shape, raw_le = decode_bytes(
+            encoded,
+            eff_max,
+            num_threads=threads,
+            out_dtype=lp_out_dt,
+            rounding=rnd,
+            rounding_seed=rnd_seed,
+            saturate_overflow=sat,
+            nodata_to_nan=nd_nan,
+        )
+    if use_complex:
         if len(shape) == 0 or shape[-1] != 2 or lp_dtype not in ("float32", "float64"):
             raise ValueError(
                 f"as_complex=True requires a trailing (..., 2) float32/float64 chunk, got {lp_dtype} {tuple(shape)}"
             )
+        arr_f = le_bytes_to_array(raw_le, lp_dtype, tuple(shape))
         cplx_dt = np.complex64 if lp_dtype == "float32" else np.complex128
-        return np.ascontiguousarray(out).view(cplx_dt).reshape(tuple(shape[:-1]))
-    return out
+        decoded_c = np.ascontiguousarray(arr_f).view(cplx_dt).reshape(tuple(shape[:-1]))
+        return copy_into_out_array(decoded_c, out)
+
+    decoded = le_bytes_to_array(
+        raw_le, lp_dtype, tuple(shape), bfloat16_as_uint16=bf16_u16
+    )
+    return copy_into_out_array(decoded, out)
 
 
 def parse_chunk_directory(
@@ -287,14 +339,41 @@ def gather_partial_decode(
     plan: PartialDecodePlan,
     fetched_tiles: Sequence[bytes | bytearray | memoryview],
     *,
+    out: np.ndarray[Any, Any] | None = None,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
     num_threads: int = 0,
 ) -> np.ndarray[Any, Any]:
     """Decode fetched sub-chunks and gather the 1D array of requested elements."""
     threads = validate_num_threads(num_threads)
-    raw_le = py_gather_partial_decode(
-        directory, plan, list(fetched_tiles), num_threads=threads
+    lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        out=out,
     )
-    return le_bytes_to_array(raw_le, directory.dtype, (plan.num_reqs,))
+    res_dt, raw_le = py_gather_partial_decode(
+        directory,
+        plan,
+        list(fetched_tiles),
+        num_threads=threads,
+        out_dtype=lp_out_dt,
+        rounding=rnd,
+        rounding_seed=rnd_seed,
+        saturate_overflow=sat,
+        nodata_to_nan=nd_nan,
+    )
+    decoded = le_bytes_to_array(
+        raw_le, res_dt, (plan.num_reqs,), bfloat16_as_uint16=bf16_u16
+    )
+    return copy_into_out_array(decoded, out)
 
 
 def plan_box_partial_decode(
@@ -317,14 +396,170 @@ def gather_box_partial_decode(
     plan: BoxPartialDecodePlan,
     fetched_tiles: Sequence[bytes | bytearray | memoryview],
     *,
+    out: np.ndarray[Any, Any] | None = None,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
     num_threads: int = 0,
 ) -> np.ndarray[Any, Any]:
     """Decode fetched sub-chunks and gather the ND array of `[box_start..+box_shape)`."""
     threads = validate_num_threads(num_threads)
-    raw_le = py_gather_box_partial_decode(
-        directory, plan, list(fetched_tiles), num_threads=threads
+    lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        out=out,
     )
-    return le_bytes_to_array(raw_le, directory.dtype, tuple(plan.box_shape))
+    res_dt, raw_le = py_gather_box_partial_decode(
+        directory,
+        plan,
+        list(fetched_tiles),
+        num_threads=threads,
+        out_dtype=lp_out_dt,
+        rounding=rnd,
+        rounding_seed=rnd_seed,
+        saturate_overflow=sat,
+        nodata_to_nan=nd_nan,
+    )
+    decoded = le_bytes_to_array(
+        raw_le, res_dt, tuple(plan.box_shape), bfloat16_as_uint16=bf16_u16
+    )
+    return copy_into_out_array(decoded, out)
+
+
+def iter_subchunks(
+    encoded: bytes | bytearray | memoryview,
+    *,
+    box: tuple[Sequence[int], Sequence[int]] | None = None,
+    out_dtype: Any = None,
+    rounding: str = "nearest_even",
+    rounding_seed: int | None = None,
+    saturate_overflow: bool = False,
+    nodata_to_nan: bool = False,
+    bfloat16_as_uint16: bool = False,
+    batch_tiles: int = 16,
+    max_elements: int | None = None,
+    num_threads: int = 0,
+) -> Iterator[DecodedSubchunk]:
+    """Stream decoded `DecodedSubchunk` tiles from an `LPCodec1` chunk in GIL-released batches.
+
+    When `box=(box_start, box_shape)` is provided, only intersecting sub-chunks are decoded and each
+    yielded `DecodedSubchunk` is clipped to its exact overlap `[chunk_offset .. chunk_offset + shape)`
+    with `box`.
+    """
+    if isinstance(batch_tiles, bool) or not isinstance(batch_tiles, int) or batch_tiles < 1:
+        raise ValueError(f"batch_tiles must be an integer >= 1, got {batch_tiles!r}")
+    threads = validate_num_threads(num_threads)
+    lp_out_dt, rnd, rnd_seed, sat, nd_nan, bf16_u16, _ = normalize_decode_options(
+        out_dtype=out_dtype,
+        rounding=rounding,
+        rounding_seed=rounding_seed,
+        saturate_overflow=saturate_overflow,
+        nodata_to_nan=nodata_to_nan,
+        bfloat16_as_uint16=bfloat16_as_uint16,
+        ensure_stochastic_seed=True,
+    )
+    directory = (
+        parse_chunk_directory(encoded)
+        if max_elements is None
+        else parse_chunk_directory(encoded, max_elements=max_elements)
+    )
+    ndim = len(directory.shape)
+    zero_chunk_coords = (0,) * ndim
+
+    if box is None:
+        total_tiles = directory.num_subchunks
+        for start_tile in range(0, total_tiles, batch_tiles):
+            dec_dt, items = py_decode_tile_batch(
+                directory,
+                encoded,
+                start_tile,
+                batch_tiles,
+                out_dtype=lp_out_dt,
+                rounding=rnd,
+                rounding_seed=rnd_seed,
+                saturate_overflow=sat,
+                nodata_to_nan=nd_nan,
+                num_threads=threads,
+            )
+            for tid, tcoords, coff, shp, dkey, raw_le in items:
+                shp_t = tuple(int(x) for x in shp)
+                coff_t = tuple(int(x) for x in coff)
+                arr = le_bytes_to_array(
+                    raw_le, dec_dt, shp_t, bfloat16_as_uint16=bf16_u16
+                )
+                yield DecodedSubchunk(
+                    tile_id=int(tid),
+                    tile_coords=tuple(int(x) for x in tcoords),
+                    chunk_offset=coff_t,
+                    shape=shp_t,
+                    data=arr,
+                    dither_key=dkey,
+                    chunk_coords=zero_chunk_coords,
+                    array_offset=coff_t,
+                    selection_offset=coff_t,
+                )
+        return
+
+    if not isinstance(box, tuple) or len(box) != 2:
+        raise ValueError("box must be a (box_start, box_shape) 2-tuple or None")
+    box_start, box_shape = box
+    box_start_t = tuple(int(s) for s in box_start)
+    plan = plan_box_partial_decode(directory, box_start, box_shape)
+    if plan.num_elems == 0:
+        return
+    mv = memoryview(encoded)
+    ranges = plan.tile_byte_ranges
+    num_slots = len(ranges)
+    for start_slot in range(0, num_slots, batch_tiles):
+        end_slot = min(start_slot + batch_tiles, num_slots)
+        batch_slices = []
+        for off, length in ranges[start_slot:end_slot]:
+            if length is None:
+                if off > len(mv):
+                    raise TruncatedInputError("subchunk offset exceeds encoded buffer length")
+                batch_slices.append(mv[off:])
+            else:
+                end = off + length
+                if end > len(mv):
+                    raise TruncatedInputError("subchunk range exceeds encoded buffer length")
+                batch_slices.append(mv[off:end])
+        dec_dt, items = py_decode_box_slot_batch(
+            directory,
+            plan,
+            batch_slices,
+            start_slot,
+            out_dtype=lp_out_dt,
+            rounding=rnd,
+            rounding_seed=rnd_seed,
+            saturate_overflow=sat,
+            nodata_to_nan=nd_nan,
+            num_threads=threads,
+        )
+        for tid, tcoords, cstart, oshape, dkey, raw_le in items:
+            shp_t = tuple(int(x) for x in oshape)
+            cstart_t = tuple(int(x) for x in cstart)
+            sel_off_t = tuple(cs - bs for cs, bs in zip(cstart_t, box_start_t, strict=True))
+            arr = le_bytes_to_array(
+                raw_le, dec_dt, shp_t, bfloat16_as_uint16=bf16_u16
+            )
+            yield DecodedSubchunk(
+                tile_id=int(tid),
+                tile_coords=tuple(int(x) for x in tcoords),
+                chunk_offset=cstart_t,
+                shape=shp_t,
+                data=arr,
+                dither_key=dkey,
+                chunk_coords=zero_chunk_coords,
+                array_offset=cstart_t,
+                selection_offset=sel_off_t,
+            )
 
 
 def reencode_with_stats(
@@ -422,6 +657,7 @@ __all__ = [
     "__version__",
     "BoxPartialDecodePlan",
     "ChunkDirectory",
+    "DecodedSubchunk",
     "Dither",
     "EncodeStats",
     "LPCODEC_V3_NAME",
@@ -432,6 +668,7 @@ __all__ = [
     "SUPPORTED_DTYPES",
     "Tolerance",
     "TruncatedInputError",
+    "VALID_ROUNDING_MODES",
     "decode",
     "decode_one_subchunk",
     "derive_chunk_key",
@@ -439,6 +676,7 @@ __all__ = [
     "encode_with_stats",
     "gather_box_partial_decode",
     "gather_partial_decode",
+    "iter_subchunks",
     "parse_chunk_directory",
     "parse_chunk_directory_prefix",
     "plan_box_partial_decode",
@@ -449,8 +687,11 @@ __all__ = [
 
 try:
     from .zarr3 import LpcodecCodec as LpcodecCodec
+    from .zarr3 import LpcodecZarrView as LpcodecZarrView
+    from .zarr3 import iter_zarr_subchunks as iter_zarr_subchunks
+    from .zarr3 import zarr_view as zarr_view
 
-    __all__.append("LpcodecCodec")
+    __all__.extend(["LpcodecCodec", "LpcodecZarrView", "iter_zarr_subchunks", "zarr_view"])
 except ModuleNotFoundError as _exc:
     if _exc.name != "zarr":
         raise

@@ -421,6 +421,200 @@ def test_dither_key_inspection_and_zero_degradation_reencode() -> None:
     assert np.array_equal(decode(enc_het_best), dec_het_fast)
 
 
+def test_reader_out_dtype_rounding_saturation_nodata_and_bf16_u16() -> None:
+    # 1. float64 -> float16 / bfloat16 / float32 with rounding modes, overflow saturation, ±inf & NaN.
+    f64 = np.array(
+        [
+            [0.0, -0.0, 1.0, 1.0 + 2.0**-11],  # exact half-way tie in float16
+            [70000.0, -70000.0, np.inf, -np.inf],
+            [np.nan, 1e-8, 3.141592653589793, -273.15],
+        ],
+        dtype=np.float64,
+    )
+    enc_f64 = encode(f64, effort="fast", nodata="nan", subchunk_shape=(2, 2))
+
+    # Nearest-even without saturation: 70000 -> +inf, stored ±inf -> ±inf, NaN -> NaN.
+    d_f16 = decode(enc_f64, out_dtype="float16")
+    assert d_f16.dtype == np.float16
+    assert d_f16[0, 3] == np.float16(1.0)  # tie to even (LSB 0)
+    assert np.isposinf(d_f16[1, 0]) and np.isneginf(d_f16[1, 1])
+    assert np.isposinf(d_f16[1, 2]) and np.isneginf(d_f16[1, 3])
+    assert np.isnan(d_f16[2, 0])
+
+    # Nearest-even WITH saturate_overflow=True: finite 70000 clamps to ±65504, stored ±inf stays ±inf!
+    d_f16_sat = decode(enc_f64, out_dtype=np.float16, saturate_overflow=True)
+    assert d_f16_sat[1, 0] == np.float16(65504.0)
+    assert d_f16_sat[1, 1] == np.float16(-65504.0)
+    assert np.isposinf(d_f16_sat[1, 2]) and np.isneginf(d_f16_sat[1, 3])
+
+    # Truncate never promotes finite values to ±inf:
+    d_f16_trunc = decode(enc_f64, out_dtype="f16", rounding="truncate")
+    assert d_f16_trunc[1, 0] == np.float16(65504.0)
+    assert d_f16_trunc[1, 1] == np.float16(-65504.0)
+
+    # bfloat16_as_uint16=True returns raw 16-bit BF16 words without ml_dtypes dependency:
+    bf_u16 = decode(enc_f64, out_dtype="bfloat16", bfloat16_as_uint16=True)
+    assert bf_u16.dtype == np.uint16
+    bf_ml = decode(enc_f64, out_dtype=ml_dtypes.bfloat16)
+    assert np.array_equal(bf_u16, bf_ml.view(np.uint16))
+
+    # Pre-allocated `out` infers `out_dtype` automatically (including `bfloat16_as_uint16=True`):
+    out_u16 = np.empty(f64.shape, dtype=np.uint16)
+    ret_u16 = decode(enc_f64, out=out_u16, bfloat16_as_uint16=True)
+    assert ret_u16 is out_u16
+    assert np.array_equal(out_u16, bf_u16)
+
+    # 2. Stochastic rounding unbiasedness + deterministic `rounding_seed` across thread counts:
+    mid = np.full((32, 32), 1.0 + 0.25 * (2.0**-7), dtype=np.float32)  # 25% of 1 BF16 ULP above 1.0
+    enc_mid = encode(mid, effort="fast", subchunk_shape=(8, 8))
+    s1 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding="stochastic", rounding_seed=12345, num_threads=1)
+    s4 = decode(enc_mid, out_dtype=ml_dtypes.bfloat16, rounding="stochastic", rounding_seed=12345, num_threads=4)
+    assert np.array_equal(s1.view(np.uint16), s4.view(np.uint16))
+    mean_val = float(s1.astype(np.float64).mean())
+    assert abs(mean_val - (1.0 + 0.25 * (2.0**-7))) < 0.0015
+
+    # 3. int16 -> float32 with nodata=-9999 and nodata_to_nan=True vs False:
+    i16 = (np.arange(48, dtype=np.int16) * 10 - 100).reshape(6, 8)
+    i16[1, 2] = -9999
+    i16[4, 5] = -9999
+    enc_i16 = encode(i16, effort="fast", nodata=-9999, subchunk_shape=(3, 4))
+    as_f32_nan = decode(enc_i16, out_dtype="float32", nodata_to_nan=True)
+    assert as_f32_nan.dtype == np.float32
+    assert np.isnan(as_f32_nan[1, 2]) and np.isnan(as_f32_nan[4, 5])
+    valid_mask = i16 != -9999
+    assert np.array_equal(as_f32_nan[valid_mask], i16[valid_mask].astype(np.float32))
+    as_f32_keep = decode(enc_i16, out_dtype="float32", nodata_to_nan=False)
+    assert as_f32_keep[1, 2] == np.float32(-9999.0)
+
+    # 4. int32 -> int16 / uint8 saturating integer narrowing:
+    i32 = np.array([[-50000, -10, 0, 200, 40000]], dtype=np.int32)
+    enc_i32 = encode(i32, effort="fast")
+    assert np.array_equal(
+        decode(enc_i32, out_dtype="int16"),
+        np.array([[-32768, -10, 0, 200, 32767]], dtype=np.int16),
+    )
+    assert np.array_equal(
+        decode(enc_i32, out_dtype="uint8"),
+        np.array([[0, 0, 0, 200, 255]], dtype=np.uint8),
+    )
+
+    # 5. complex128 -> complex64 reader-side narrowing:
+    c128 = (np.linspace(-2.0, 2.0, 24) + 1j * np.linspace(1.0, -1.0, 24)).reshape(4, 6).astype(np.complex128)
+    enc_c128 = encode(c128, effort="fast")
+    c64 = decode(enc_c128, out_dtype=np.complex64)
+    assert c64.dtype == np.complex64 and c64.shape == (4, 6)
+    assert np.allclose(c64, c128.astype(np.complex64))
+
+    # 6. Float -> Int is explicitly rejected:
+    with pytest.raises(ValueError):
+        decode(enc_f64, out_dtype="int16")
+
+
+def test_partial_decode_as_and_iter_subchunks_exact_parity() -> None:
+    rng = np.random.default_rng(77)
+    arr = rng.normal(10.0, 4.0, size=(20, 26)).astype(np.float64)
+    arr[3, 4] = np.nan
+    arr[15, 21] = np.nan
+    enc, stats = encode_with_stats(
+        arr,
+        effort="default",
+        tolerance=Tolerance.absolute(0.01),
+        dither=lpcodec.Dither.seeded(987654321),
+        nodata="nan",
+        subchunk_shape=(6, 8),
+    )
+    assert stats.num_subchunks == 16
+    directory = lpcodec.parse_chunk_directory(enc)
+    expected_keys = directory.subchunk_dither_keys(enc)
+
+    # Full chunk decode with stochastic rounding to float16:
+    seed = 0xCAFE_BABE_1234_5678
+    full_f16 = decode(
+        enc,
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=seed,
+        num_threads=4,
+    )
+
+    # Box partial decode must match full_f16[box] bit-for-bit (including NaN & stochastic PRNG!):
+    box_start, box_shape = (3, 5), (13, 17)
+    bplan = lpcodec.plan_box_partial_decode(directory, box_start, box_shape)
+    btiles = [
+        enc[off:] if length is None else enc[off : off + length]
+        for off, length in bplan.tile_byte_ranges
+    ]
+    box_f16 = lpcodec.gather_box_partial_decode(
+        directory,
+        bplan,
+        btiles,
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=seed,
+        num_threads=2,
+    )
+    ref_box = full_f16[3:16, 5:22]
+    assert np.array_equal(box_f16.view(np.uint16), ref_box.view(np.uint16))
+
+    # Point coordinate partial decode must also match bit-for-bit:
+    coords = np.array([[3, 4], [0, 0], [7, 9], [19, 25], [15, 21]], dtype=np.uint64)
+    pplan = lpcodec.plan_partial_decode(directory, coords)
+    ptiles = [
+        enc[off:] if length is None else enc[off : off + length]
+        for off, length in pplan.tile_byte_ranges
+    ]
+    pts_f16 = lpcodec.gather_partial_decode(
+        directory,
+        pplan,
+        ptiles,
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=seed,
+    )
+    ref_pts = full_f16[coords[:, 0], coords[:, 1]]
+    assert np.array_equal(pts_f16.view(np.uint16), ref_pts.view(np.uint16))
+
+    # Full `iter_subchunks` reassembly + metadata + dither_key parity:
+    reassembled = np.empty_like(full_f16)
+    seen_keys: list[int | None] = []
+    count = 0
+    for sc in lpcodec.iter_subchunks(
+        enc,
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=seed,
+        batch_tiles=3,
+        num_threads=2,
+    ):
+        assert sc.data.dtype == np.float16
+        assert sc.data.shape == sc.shape
+        assert sc.slices == sc.chunk_slices == sc.array_slices
+        reassembled[sc.slices] = sc.data
+        seen_keys.append(sc.dither_key)
+        count += 1
+    assert count == 16
+    assert seen_keys == expected_keys
+    assert np.array_equal(reassembled.view(np.uint16), full_f16.view(np.uint16))
+
+    # Box-clipped `iter_subchunks(enc, box=(box_start, box_shape))` reassembly parity via `sc.slices`:
+    box_reassembled = np.empty_like(ref_box)
+    box_count = 0
+    for sc in lpcodec.iter_subchunks(
+        enc,
+        box=(box_start, box_shape),
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=seed,
+        batch_tiles=2,
+        num_threads=2,
+    ):
+        box_reassembled[sc.slices] = sc.data
+        box_count += 1
+    assert box_count == len(bplan.tile_ids)
+    assert np.array_equal(box_reassembled.view(np.uint16), ref_box.view(np.uint16))
+
+
+
 
 
 

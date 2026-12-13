@@ -7,8 +7,8 @@ Formally verified, FPU-free, zero-dependency Rust core implementing the frozen *
 - **True N-D linear prediction (`0D`–`15D`):** Automatic axis ordering (`Effort::Fast`, `Default`, `Best`), correlation-aware sub-chunking, recursive anchor peeling, and native `NaN` / `±Inf` / `nodata` mask coding.
 - **12 scalar scientific dtypes:** `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `F16`, `BF16`, `F32`, `F64`.
 - **Lossless, accuracy-bounded & zero-degradation recompression modes:** Bit-exact `Lossless`, `Absolute`, `Relative` (`keepbits`, `relative_max_error`, `relative_db`), `from_cf_physical_error`, `from_scale_offset_error`, `from_noise_sigma`, heteroscedastic per-element maps (`encode_array_heteroscedastic`, `encode_array_noise_sigma_map`), and wire-compatible dither-seed replay (`reencode_preserving_dither`, `encode_array_with_subchunk_dither`, `ChunkDirectory::subchunk_dither_keys`).
-- **Sub-chunk partial decoding & deterministic parallelism:** Byte-aligned sub-chunks with a compact byte-length directory enable coordinate-list (`plan_partial_decode` / `gather_partial_decode_with_threads`) and axis-aligned box (`plan_box_partial_decode` / `gather_box_partial_decode_with_threads`) partial chunk reads, with byte-identical output across thread counts.
-- **Deductively verified in Verus (`2,876 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
+- **Sub-chunk partial decoding, tile streaming & reader-side `out_dtype` rounding:** Byte-aligned sub-chunks with a compact byte-length directory enable coordinate-list (`plan_partial_decode` / `gather_partial_decode*_as*`), axis-aligned box (`plan_box_partial_decode` / `gather_box_partial_decode*_as*`), single-tile streaming (`ChunkDirectory::{tile_meta, decode_tile_as_le, decode_box_slot_overlap_as_le}`), and FPU-free reader-side `DecodeOutputSpec` conversion (`NearestEven`, `Truncate`, and `Threefry-4x32-12` `Stochastic` rounding, `saturate_overflow`, and `nodata_to_nan`) inside L1/L3 scratch without allocating full-chunk source-dtype buffers.
+- **Deductively verified in Verus (`3,090 verified, 0 errors`):** Zero `unsafe`, zero `assume`/`admit`, zero runtime dependencies (`vstd` proof annotations erase completely under standard `rustc`). Proved crash-free, overflow-free, sound, and complete on arbitrary untrusted `&[u8]`.
 
 ## Quick Start
 
@@ -26,7 +26,17 @@ let cfg = EncodeConfig {
 let (encoded, _stats) = encode_array(&raw, Dtype::I16, &shape, &cfg)?;
 let decoded = decode_array(&encoded, shape.iter().product())?;
 assert_eq!(decoded.data, raw);
+
+// Reader-side `out_dtype` conversion inside L1/L3 scratch (`int16` -> `float32` with `-9999 -> NaN`):
+use lpcodec::{DecodeOutputSpec, decode_array_as};
+let f32_spec = DecodeOutputSpec::new(Dtype::F32).with_nodata_to_nan(true);
+let decoded_f32 = decode_array_as(&encoded, shape.iter().product(), f32_spec)?;
+assert_eq!(decoded_f32.dtype, Dtype::F32);
 ```
+
+### When to Use `DecodeOutputSpec` & Tile Streaming
+- **`decode_array_as*` / `gather_*_partial_decode_as*`:** Shrinks client RAM (`F64/F32 -> BF16/F16`) or promotes `Int -> Float` (`with_nodata_to_nan(true)`) per sub-chunk without allocating a full-chunk source-dtype buffer. Choose `RoundingMode::NearestEven` (default) for lowest MSE, `RoundingMode::Stochastic { seed }` when averaging downstream so rounding bias cancels, and `with_saturate_overflow(true)` when narrowing to `F16` alongside semantic `±Inf` sentinels.
+- **`ChunkDirectory::{tile_meta, decode_tile_as_le, decode_box_slot_overlap_as_le}`:** Verified zero-precondition primitives for streaming individual L1-sized sub-chunks into custom user reductions or quantizers.
 
 ## Ecosystem & Specifications
 

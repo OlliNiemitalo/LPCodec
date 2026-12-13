@@ -446,3 +446,121 @@ def test_zarr_v3_scale_offset_and_fixedscaleoffset_pipelines() -> None:
     grid_data = (np.arange(64 * 64, dtype=np.int16) * 3 - 1000).reshape(64, 64)
     a_mt[:] = grid_data
     assert np.array_equal(zarr.open_array(store=s_mt, mode="r")[:], grid_data)
+
+
+def test_zarr_view_and_iter_zarr_subchunks_unsharded_and_sharded() -> None:
+    import lpcodec
+
+    # 1. Unsharded multi-chunk int16 Zarr array with missing chunks + nodata_to_nan -> float32:
+    store_u = CountingStore()
+    arr_u = zarr.create_array(
+        store=store_u,
+        shape=(32, 48),
+        chunks=(16, 16),
+        dtype="int16",
+        fill_value=-9999,
+        serializer=LpcodecCodec(effort="fast", subchunk_shape=(8, 8)),
+        compressors=None,
+    )
+    src_i16 = (np.arange(32 * 48, dtype=np.int16) * 2 - 300).reshape(32, 48)
+    src_i16[2, 3] = -9999
+    # Write only the first 2 columns of chunks (`[:, :32]`), leaving `[:, 32:48]` uninitialized!
+    arr_u[:, :32] = src_i16[:, :32]
+
+    view_f32 = lpcodec.zarr_view(arr_u, out_dtype="float32", nodata_to_nan=True)
+    assert view_f32.shape == (32, 48)
+    assert view_f32.chunks == (16, 16)
+    assert view_f32.dtype == np.float32
+
+    got_slice = view_f32[1:20, 2:40]
+    assert got_slice.shape == (19, 38)
+    assert got_slice.dtype == np.float32
+    assert np.isnan(got_slice[2 - 1, 3 - 2])
+    assert np.all(np.isnan(got_slice[:, 30:]))  # uninitialized chunk filled with cast fill_value (NaN)
+    valid_left = src_i16[1:20, 2:32] != -9999
+    assert np.array_equal(
+        got_slice[:, :30][valid_left], src_i16[1:20, 2:32][valid_left].astype(np.float32)
+    )
+
+    # Scalar & strided indexing + np.asarray(__array__) on zarr_view:
+    assert float(view_f32[0, 0]) == float(src_i16[0, 0])
+    assert np.isnan(view_f32[2, 3])
+    strided = view_f32[0:16:3, 0:20:4]
+    ref_full = np.asarray(view_f32)
+    assert np.array_equal(strided, ref_full[0:16:3, 0:20:4], equal_nan=True)
+
+    # Streaming shape-changing user reduction via `iter_zarr_subchunks` (e.g. row-sum / dot product
+    # over initialized sub-chunks using `sc.slices` without materializing the full float32 window):
+    win_u = (slice(0, 12), slice(0, 20))
+    row_acc = np.zeros((12,), dtype=np.float64)
+    for sc in lpcodec.iter_zarr_subchunks(
+        arr_u, selection=win_u, out_dtype="float32", nodata_to_nan=True
+    ):
+        row_acc[sc.slices[0]] += np.nansum(sc.data, axis=1, dtype=np.float64)
+    assert np.allclose(row_acc, np.nansum(ref_full[0:12, 0:20], axis=1, dtype=np.float64))
+
+    # 2. Sharded (`ShardingCodec`) float64 Zarr array -> float16 / bfloat16_as_uint16 partial reads:
+    store_s = CountingStore()
+    arr_s = zarr.create_array(
+        store=store_s,
+        shape=(64, 64),
+        shards=(32, 32),
+        chunks=(16, 16),
+        dtype="float64",
+        fill_value=np.nan,
+        serializer=LpcodecCodec(effort="fast", subchunk_shape=(4, 4)),
+        compressors=None,
+    )
+    y = np.linspace(-10.0, 10.0, 64)[:, None]
+    x = np.linspace(0.0, 20.0, 64)[None, :]
+    f64_grid = (280.0 + 3.5 * np.sin(y) + 2.1 * np.cos(x)).astype(np.float64)
+    f64_grid[5, 6] = np.nan
+    arr_s[:32, :] = f64_grid[:32, :]  # leave bottom shards `[32:64, :]` unwritten
+
+    shard_bytes = len(store_s._store_dict["c/0/0"])
+    store_s.reset_counters()
+
+    view_s_f16 = lpcodec.zarr_view(
+        arr_s,
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=424242,
+    )
+    sub_f16 = view_s_f16[4:10, 5:11]
+    assert sub_f16.shape == (6, 6) and sub_f16.dtype == np.float16
+    assert np.isnan(sub_f16[1, 1])
+    assert store_s.full_gets == 0, "sharded zarr_view must use byte-range reads, not full shard get"
+    assert store_s.bytes_read < shard_bytes, (
+        f"expected partial shard read < {shard_bytes} B, got {store_s.bytes_read} B"
+    )
+
+    # Missing bottom shard returns NaN in float16:
+    missing_f16 = view_s_f16[40:44, 10:14]
+    assert np.all(np.isnan(missing_f16))
+
+    # `iter_zarr_subchunks` over a cross-chunk/cross-shard window matches `zarr_view` bit-for-bit via `sc.slices`!
+    win_y, win_x = slice(12, 28), slice(20, 44)
+    win_ref = view_s_f16[win_y, win_x]
+    win_assembled = np.empty_like(win_ref)
+    sc_seen = 0
+    for sc in lpcodec.iter_zarr_subchunks(
+        arr_s,
+        selection=(win_y, win_x),
+        out_dtype="float16",
+        rounding="stochastic",
+        rounding_seed=424242,
+        batch_tiles=2,
+        num_threads=2,
+    ):
+        assert sc.array_offset is not None and sc.chunk_coords is not None
+        win_assembled[sc.slices] = sc.data
+        sc_seen += 1
+    assert sc_seen > 0
+    assert np.array_equal(win_assembled.view(np.uint16), win_ref.view(np.uint16))
+
+    # `bfloat16_as_uint16=True` on sharded Zarr view:
+    view_bf16_u16 = lpcodec.zarr_view(arr_s, out_dtype="bfloat16", bfloat16_as_uint16=True)
+    assert view_bf16_u16.dtype == np.uint16
+    got_bf = view_bf16_u16[0:8, 0:8]
+    assert got_bf.dtype == np.uint16 and got_bf.shape == (8, 8)
+
