@@ -8,7 +8,8 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ## Unreleased (`v1.4` Draft — In-Repository Only)
 
-- *(No unreleased changes yet — synchronized with `v1.3`.)*
+- **Section 4.1 (`\label{sec:lossy_bitdepth}` — *"When pre-casting is preferable"* updated for reader-side `out_dtype` & tile streaming):**
+  - Updated item 5 (and fixed the four-advantage lead-in count) to reflect `v0.3.0`'s strip-mined reader-side `out_dtype` decoding (`decode_array_as`, `zarr_view`, `retrieve_subset_as`, `getSubchunkBox`) and L1-tile streaming (`iter_subchunks`, `decodeSubchunks`): halving decoded host/GPU buffer footprint (`2 B` vs. `4 B/element`) no longer requires baking `float16`/`bfloat16` into `zarr.json` at the expense of `float32` dynamic range and subgrid dither, narrowing native `float16`/`bfloat16` schemas to native mixed-precision producer outputs, generic schema-`dtype`-only Zarr consumers on pre-normalized $\mathcal{O}(1)$ fields, and capping `SC_MODE_RAW` wire fallback at `2 B/element` on uncompressible white noise.
 
 ---
 

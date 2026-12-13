@@ -930,8 +930,8 @@ fn zarrs_v3_retrieve_subset_as_unsharded_sharded_and_subchunk_visitor() {
     // Missing chunk [1, 1] returns converted NaN fill_value (0x7E00):
     let sub_missing = ArraySubset::new_with_ranges(&[40..42, 40..42]);
     let missing_f16 = retrieve_subset_as(&reopened, &sub_missing, out_spec_f16, &opts).unwrap();
-    for ch in missing_f16.chunks_exact(2) {
-        assert_eq!(u16::from_ne_bytes([ch[0], ch[1]]), 0x7E00);
+    for &ch in missing_f16.as_chunks::<2>().0 {
+        assert_eq!(u16::from_ne_bytes(ch), 0x7E00);
     }
 
     // 2. Sharded (`sharding_indexed`) I16 Zarr v3 array -> BF16 with `nodata_to_nan = true`!
