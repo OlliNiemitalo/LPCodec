@@ -8,7 +8,7 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ## Unreleased (`v1.6` Draft — In-Repository Only)
 
-- *(No unreleased changes yet — synchronized with `v1.5`.)*
+- **Table 5 label clarification (Section 5.3):** Renamed the misleading truncated label `Holistic LP1 Exact-int8 (0.015, SubDith)` to `Holistic LP1 Matched-RMSE (0.015, SubDith)` (reflecting that this row compresses the single native `float32` array with `Tolerance::Absolute(0.015)` + `Threefry` subtractive dithering so $\mathrm{RMSE} = \Delta / \sqrt{12} \approx 0.0086$ matches `int8 + scale`'s `0.0086` RMSE, whereas lossless `int8 + scale` is the `Int8 + Scale + Lossless LPCodec1` row directly above).
 
 ---
 

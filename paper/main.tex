@@ -477,7 +477,7 @@ Product Structure / Codec & Arr & Store & Land B/px & $K{=}16$ 1yr & $64^2$ $K{=
 \texttt{Lloyd-Max int8 + scale + Zstd3} & 2 & 54.0M & 100.9 B & --- & --- & 0.0085 & 0.518 & 0.370 & 0.953 / 0.971 & --- & --- \\
 \texttt{Int8 + Scale} + Lossless \texttt{LPCodec1} & 2 & \textbf{36.8M} & \textbf{68.6 B} & 2{,}128K & 93.8K & 0.0086 & 0.520 & 0.371 & 0.952 / 0.970 & 38.34\% & 0.310\% \\
 \midrule
-\textbf{Holistic \texttt{LP1} Exact-\texttt{int8} ($0.015$, SubDith)} & \textbf{1} & \textbf{36.1M} & \textbf{67.5 B} & \textbf{1{,}676K} & \textbf{61.8K} & \textbf{0.0086} & \textbf{0.521} & \textbf{0.371} & \textbf{0.950 / 0.969} & --- & $<0.01\%$ \\
+\textbf{Holistic \texttt{LP1} Matched-RMSE ($0.015$, SubDith)} & \textbf{1} & \textbf{36.1M} & \textbf{67.5 B} & \textbf{1{,}676K} & \textbf{61.8K} & \textbf{0.0086} & \textbf{0.521} & \textbf{0.371} & \textbf{0.950 / 0.969} & --- & $<0.01\%$ \\
 \texttt{LP1} $0.5\sigma_{\text{obs}}$ ($0.0408$, \emph{Undithered}) & 1 & 24.3M & 45.3 B & 1{,}164K & 43.0K & 0.0235 & 0.513 & 0.371 & 0.872 / 0.921 & 38.46\% & \textbf{28.85\%} \\
 \textbf{Holistic \texttt{LP1} $0.5\sigma_{\text{obs}}$ ($0.0408$, SubDith)} & \textbf{1} & \textbf{25.6M} & \textbf{47.9 B} & \textbf{1{,}212K} & \textbf{44.7K} & 0.0235 & \textbf{0.514} & 0.370 & \textbf{0.881 / 0.924} & \textbf{38.49\%} & \textbf{0.007\%} \\
 \quad $\hookrightarrow$ \emph{same store} via \texttt{zarr\_view(bf16, stoch)} & \textbf{1} & \emph{25.6M} & \emph{47.9 B*} & \emph{1{,}212K} & \emph{44.7K} & 0.0236 & 0.511 & \textbf{0.372} & 0.878 / 0.922 & --- & 1.149\% \\

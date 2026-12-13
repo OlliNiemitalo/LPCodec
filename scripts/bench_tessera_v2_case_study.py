@@ -994,7 +994,7 @@ def main() -> None:
     e_1p5_sig = round(1.5 * sigma_obs_ca, 4)
 
     for lp_name, emax, dith, t_chk in [
-        ("LP1-ExactInt8-SubDith(0.015)", 0.015, "auto", 1),
+        ("LP1-MatchedRMSE-SubDith(0.015)", 0.015, "auto", 1),
         ("LP1-MatchInt8-Undith(0.025)", 0.025, "none", 1),
         ("LP1-MatchInt8-SubDith(0.025)", 0.025, "auto", 1),
         (f"LP1-0.5sig-Undith({e_half_sig})", e_half_sig, "none", 1),

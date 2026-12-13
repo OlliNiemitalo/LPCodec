@@ -129,7 +129,7 @@ def main() -> None:
 
     # LPCodec1 SubDith curve across tolerances
     lp_curve_keys = [
-        "LP1-ExactInt8-SubDith(0.015)",
+        "LP1-MatchedRMSE-SubDith(0.015)",
         "LP1-MatchInt8-SubDith(0.025)",
         "LP1-0.5sig-SubDith(0.0408)",
         "LP1-1.0sig-SubDith(0.0816)",

@@ -787,7 +787,7 @@
       "temporal_change_spearman_vs_fp32": 0.9999999999999999,
       "invariant_perennial_dcos_mae": 0.0
     },
-    "LP1-ExactInt8-SubDith(0.015)": {
+    "LP1-MatchedRMSE-SubDith(0.015)": {
       "compressed_bytes": 36123823,
       "grid_ratio_vs_f32": 11.146472066370162,
       "land_bytes_per_px": 67.45194744085042,
