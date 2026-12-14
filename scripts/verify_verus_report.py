@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-EXPECTED_VERIFIED_COUNT = 3120
+EXPECTED_VERIFIED_COUNT = 3243
 
 REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_lossless",
@@ -36,12 +36,15 @@ REQUIRED_SENTINELS = (
     "lpcodec::theorem_audit::audit_e2e_box_partial_decode",
     "lpcodec::theorem_audit::audit_e2e_reencode_zero_additional_error",
     "lpcodec::theorem_audit::audit_e2e_decode_as_and_tile_decode",
+    "lpcodec::theorem_audit::audit_e2e_dither_no_undithered_fallback",
 )
 
 REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::nd::encode_array",
     "lpcodec::nd::encode_array_heteroscedastic",
+    "lpcodec::nd::encode_array_heteroscedastic_with_policy",
     "lpcodec::nd::encode_array_noise_sigma_map",
+    "lpcodec::nd::encode_array_noise_sigma_map_with_policy",
     "lpcodec::nd::encode_array_with_subchunk_dither",
     "lpcodec::nd::encode_then_decode_lossless_verified",
     "lpcodec::nd::reencode_preserving_dither",
@@ -74,6 +77,8 @@ REQUIRED_PUBLIC_ENTRYPOINTS = (
     "lpcodec::decoder::gather_box_partial_decode_as_with_threads",
     "lpcodec::quant::Tolerance::relative_max_error",
     "lpcodec::quant::Tolerance::relative_db",
+    "lpcodec::quant::Tolerance::resolved_keepbits",
+    "lpcodec::quant::Tolerance::effective_max_rel_error",
     "lpcodec::quant::Tolerance::from_cf_physical_error",
     "lpcodec::quant::Tolerance::from_scale_offset_error",
     "lpcodec::quant::Tolerance::from_noise_sigma",

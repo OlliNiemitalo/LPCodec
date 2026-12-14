@@ -6,14 +6,15 @@ use std::borrow::Cow;
 
 use lpcodec::{
     BoxPartialDecodePlan, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort,
-    EncodeConfig, EncodeStats, LpcodecError, MAGIC, MAX_PARTIAL_DECODE_REQS, NodataValue,
-    OrderStrategy, PartialDecodePlan, RoundingMode, Tolerance, cast_raw_element,
-    decode_array_as_with_threads, decode_array_with_threads, decode_one_subchunk,
-    derive_chunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
-    gather_partial_decode_as_with_threads, gather_partial_decode_with_threads, pack_key_u128,
-    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
-    plan_partial_decode, reencode_preserving_dither,
+    EncodeConfig, EncodeStats, InvalidMapEntryPolicy, LpcodecError, MAGIC,
+    MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy, PartialDecodePlan, RoundingMode,
+    Tolerance, cast_raw_element, decode_array_as_with_threads, decode_array_with_threads,
+    decode_one_subchunk, derive_chunk_key, encode_array, encode_array_heteroscedastic_with_policy,
+    encode_array_noise_sigma_map_with_policy, gather_box_partial_decode_as_with_threads,
+    gather_box_partial_decode_with_threads, gather_partial_decode_as_with_threads,
+    gather_partial_decode_with_threads, pack_key_u128, parse_chunk_directory,
+    parse_chunk_directory_prefix, plan_box_partial_decode, plan_partial_decode,
+    reencode_preserving_dither,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
@@ -204,6 +205,16 @@ fn parse_dither(mode: &str, key: Option<[u32; 4]>) -> PyResult<DitherMode> {
     }
 }
 
+fn parse_invalid_map_policy(name: &str) -> PyResult<InvalidMapEntryPolicy> {
+    match name {
+        "error" => Ok(InvalidMapEntryPolicy::Error),
+        "lossless" => Ok(InvalidMapEntryPolicy::Lossless),
+        other => Err(PyValueError::new_err(format!(
+            "invalid nan_sigma_policy {other:?}: expected 'error' or 'lossless'"
+        ))),
+    }
+}
+
 fn parse_nodata(kind: &str, bits: u64, dtype: Dtype) -> PyResult<NodataValue> {
     match kind {
         "none" => Ok(NodataValue::None),
@@ -373,6 +384,9 @@ struct PyEncodeStats {
     /// Number of sub-chunks encoded with `SC_MODE_LP` linear prediction.
     #[pyo3(get)]
     mode_lp: usize,
+    /// Number of sub-chunks emitted with `SC_TAG_DITHERED` (`0xA6`) active subtractive dithering.
+    #[pyo3(get)]
+    mode_dithered: usize,
     /// 128-bit chunk-level `Threefry-4x32-12` dither key when subtractive dithering was active, else `None`.
     #[pyo3(get)]
     dither_chunk_key: Option<u128>,
@@ -390,6 +404,7 @@ impl From<EncodeStats> for PyEncodeStats {
             mode_constant: s.mode_constant,
             mode_raw: s.mode_raw,
             mode_lp: s.mode_lp,
+            mode_dithered: s.mode_dithered,
             dither_chunk_key,
         }
     }
@@ -399,7 +414,7 @@ impl From<EncodeStats> for PyEncodeStats {
 impl PyEncodeStats {
     fn __repr__(&self) -> String {
         format!(
-            "EncodeStats(perm={:?}, groups={:?}, subchunk_shape={:?}, num_subchunks={}, mode_all_nodata={}, mode_constant={}, mode_raw={}, mode_lp={})",
+            "EncodeStats(perm={:?}, groups={:?}, subchunk_shape={:?}, num_subchunks={}, mode_all_nodata={}, mode_constant={}, mode_raw={}, mode_lp={}, mode_dithered={})",
             self.perm,
             self.groups,
             self.subchunk_shape,
@@ -407,7 +422,8 @@ impl PyEncodeStats {
             self.mode_all_nodata,
             self.mode_constant,
             self.mode_raw,
-            self.mode_lp
+            self.mode_lp,
+            self.mode_dithered
         )
     }
 }
@@ -692,6 +708,7 @@ impl PyBoxPartialDecodePlan {
     nodata_bits = 0,
     subchunk_target_elems = 16384,
     subchunk_shape = None,
+    max_subchunk_shape = None,
     dim_order = None,
     dither_mode = "auto",
     dither_key = None,
@@ -704,6 +721,7 @@ impl PyBoxPartialDecodePlan {
     noise_sigma_map_f64_le = None,
     noise_sigma_map_shape = None,
     noise_sigma_step_over_sigma = None,
+    nan_sigma_policy = "error",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_bytes<'py>(
@@ -720,6 +738,7 @@ fn encode_bytes<'py>(
     nodata_bits: u64,
     subchunk_target_elems: usize,
     subchunk_shape: Option<Vec<usize>>,
+    max_subchunk_shape: Option<Vec<usize>>,
     dim_order: Option<Vec<usize>>,
     dither_mode: &str,
     dither_key: Option<[u32; 4]>,
@@ -732,9 +751,11 @@ fn encode_bytes<'py>(
     noise_sigma_map_f64_le: Option<&Bound<'py, PyAny>>,
     noise_sigma_map_shape: Option<Vec<usize>>,
     noise_sigma_step_over_sigma: Option<f64>,
+    nan_sigma_policy: &str,
 ) -> PyResult<(Bound<'py, PyBytes>, PyEncodeStats)> {
     let dt = parse_dtype(dtype)?;
     let eff = parse_effort(effort)?;
+    let map_policy = parse_invalid_map_policy(nan_sigma_policy)?;
     let base_tol = parse_tolerance(
         tolerance_mode,
         tolerance_param_a,
@@ -769,6 +790,15 @@ fn encode_bytes<'py>(
             ));
         }
     }
+    if let Some(ref msc) = max_subchunk_shape
+        && msc.len() != shape.len()
+    {
+        return Err(PyValueError::new_err(format!(
+            "max_subchunk_shape length {} does not match shape dimensionality {}",
+            msc.len(),
+            shape.len()
+        )));
+    }
 
     let mut cfg = EncodeConfig::with_effort(eff);
     cfg.tolerance = tol;
@@ -779,6 +809,7 @@ fn encode_bytes<'py>(
     cfg.exact_special_bits = exact_special_bits;
     cfg.subchunk_target_elems = subchunk_target_elems;
     cfg.subchunk_shape = subchunk_shape;
+    cfg.max_subchunk_shape = max_subchunk_shape;
     cfg.num_threads = num_threads;
     if let Some(perm) = dim_order {
         let plan = DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
@@ -802,7 +833,15 @@ fn encode_bytes<'py>(
         let err_raw = extract_bytes(py, err_obj)?;
         let err_sh = max_error_map_shape.as_deref().unwrap_or(&shape);
         py.detach(|| {
-            encode_array_heteroscedastic(raw.as_ref(), dt, &shape, &cfg, err_raw.as_ref(), err_sh)
+            encode_array_heteroscedastic_with_policy(
+                raw.as_ref(),
+                dt,
+                &shape,
+                &cfg,
+                err_raw.as_ref(),
+                err_sh,
+                map_policy,
+            )
         })
         .map_err(map_lpcodec_err)?
     } else if let Some(sig_obj) = noise_sigma_map_f64_le {
@@ -810,7 +849,7 @@ fn encode_bytes<'py>(
         let sig_raw = extract_bytes(py, sig_obj)?;
         let sig_sh = noise_sigma_map_shape.as_deref().unwrap_or(&shape);
         py.detach(|| {
-            encode_array_noise_sigma_map(
+            encode_array_noise_sigma_map_with_policy(
                 raw.as_ref(),
                 dt,
                 &shape,
@@ -818,6 +857,7 @@ fn encode_bytes<'py>(
                 sig_raw.as_ref(),
                 sig_sh,
                 step_over_sigma,
+                map_policy,
             )
         })
         .map_err(map_lpcodec_err)?
@@ -1432,6 +1472,56 @@ fn py_cast_raw_element(
 
 #[pyfunction]
 #[pyo3(signature = (
+    dtype,
+    tolerance_mode,
+    tolerance_param_a = None,
+    tolerance_param_b = None,
+    tolerance_keepbits = None,
+))]
+fn py_resolved_keepbits(
+    dtype: &str,
+    tolerance_mode: &str,
+    tolerance_param_a: Option<f64>,
+    tolerance_param_b: Option<f64>,
+    tolerance_keepbits: Option<u32>,
+) -> PyResult<Option<u32>> {
+    let dt = parse_dtype(dtype)?;
+    let tol = parse_tolerance(
+        tolerance_mode,
+        tolerance_param_a,
+        tolerance_param_b,
+        tolerance_keepbits,
+    )?;
+    Ok(tol.resolved_keepbits(dt))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    dtype,
+    tolerance_mode,
+    tolerance_param_a = None,
+    tolerance_param_b = None,
+    tolerance_keepbits = None,
+))]
+fn py_effective_max_rel_error(
+    dtype: &str,
+    tolerance_mode: &str,
+    tolerance_param_a: Option<f64>,
+    tolerance_param_b: Option<f64>,
+    tolerance_keepbits: Option<u32>,
+) -> PyResult<Option<f64>> {
+    let dt = parse_dtype(dtype)?;
+    let tol = parse_tolerance(
+        tolerance_mode,
+        tolerance_param_a,
+        tolerance_param_b,
+        tolerance_keepbits,
+    )?;
+    Ok(tol.effective_max_rel_error(dt))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
     encoded,
     *,
     max_elements = usize::MAX,
@@ -1442,6 +1532,7 @@ fn py_cast_raw_element(
     tolerance_keepbits = None,
     subchunk_target_elems = 16_384,
     subchunk_shape = None,
+    max_subchunk_shape = None,
     dim_order = None,
     preserve_signed_zero = true,
     preserve_zero_in_lossy = true,
@@ -1460,6 +1551,7 @@ fn py_reencode_bytes<'py>(
     tolerance_keepbits: Option<u32>,
     subchunk_target_elems: usize,
     subchunk_shape: Option<Vec<usize>>,
+    max_subchunk_shape: Option<Vec<usize>>,
     dim_order: Option<Vec<usize>>,
     preserve_signed_zero: bool,
     preserve_zero_in_lossy: bool,
@@ -1501,6 +1593,15 @@ fn py_reencode_bytes<'py>(
             return Err(PyValueError::new_err("subchunk_shape entries must be >= 1"));
         }
     }
+    if let Some(ref msc) = max_subchunk_shape
+        && msc.len() != ndim
+    {
+        return Err(PyValueError::new_err(format!(
+            "max_subchunk_shape length {} does not match shape dimensionality {}",
+            msc.len(),
+            ndim
+        )));
+    }
 
     let mut cfg = EncodeConfig::with_effort(eff);
     cfg.tolerance = tol;
@@ -1509,6 +1610,7 @@ fn py_reencode_bytes<'py>(
     cfg.exact_special_bits = exact_special_bits;
     cfg.subchunk_target_elems = subchunk_target_elems;
     cfg.subchunk_shape = subchunk_shape;
+    cfg.max_subchunk_shape = max_subchunk_shape;
     cfg.num_threads = num_threads;
     if let Some(perm) = dim_order {
         let plan = DimPlan::from_perm(perm).map_err(map_lpcodec_err)?;
@@ -1553,6 +1655,8 @@ fn _lpcodec(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_validate_dim_order, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_chunk_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_cast_raw_element, m)?)?;
+    m.add_function(wrap_pyfunction!(py_resolved_keepbits, m)?)?;
+    m.add_function(wrap_pyfunction!(py_effective_max_rel_error, m)?)?;
     m.add_function(wrap_pyfunction!(py_reencode_bytes, m)?)?;
     Ok(())
 }

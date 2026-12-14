@@ -70,6 +70,7 @@ from ._types import (
     le_bytes_to_array,
     lpcodec_dtype_to_numpy,
     map_fill_value_to_nodata_args,
+    max_subchunk_shape_to_rust,
     normalize_decode_options,
     numpy_dtype_to_lpcodec,
     scalar_to_nodata_args,
@@ -78,6 +79,8 @@ from ._types import (
     validate_dim_order,
     validate_effort,
     validate_exact_special_bits,
+    validate_max_subchunk_shape,
+    validate_nan_sigma_policy,
     validate_nodata_mode,
     validate_num_threads,
     validate_subchunk_shape,
@@ -91,6 +94,7 @@ _ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "nodata_mode",
         "subchunk_target_elems",
         "subchunk_shape",
+        "max_subchunk_shape",
         "dim_order",
         "dither",
         "preserve_signed_zero",
@@ -349,6 +353,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
     nodata_mode: str = "fill_value"
     subchunk_target_elems: int = 16_384
     subchunk_shape: tuple[int, ...] | None = None
+    max_subchunk_shape: tuple[int | None, ...] | None = None
     dim_order: tuple[int, ...] | None = None
     dither: Dither = Dither()
     preserve_signed_zero: bool = True
@@ -364,20 +369,23 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         nodata_mode: str = "fill_value",
         subchunk_target_elems: int = 16_384,
         subchunk_shape: Sequence[int] | None = None,
+        max_subchunk_shape: Sequence[int | None] | None = None,
         dim_order: Sequence[int] | None = None,
         dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
         preserve_signed_zero: bool = True,
         preserve_zero_in_lossy: bool = True,
         exact_special_bits: int | None = None,
         num_threads: int | None = None,
+        _allow_unknown_encoder_modes: bool = False,
     ) -> None:
         eff = validate_effort(effort)
-        tol = Tolerance.from_dict(tolerance)
+        tol = Tolerance.from_dict(tolerance, allow_unknown_mode=_allow_unknown_encoder_modes)
         nm = validate_nodata_mode(nodata_mode)
         target = validate_subchunk_target_elems(subchunk_target_elems)
         sc = validate_subchunk_shape(subchunk_shape)
+        msc = validate_max_subchunk_shape(max_subchunk_shape)
         order = validate_dim_order(dim_order)
-        dith = Dither.coerce(dither)
+        dith = Dither.coerce(dither, allow_unknown_mode=_allow_unknown_encoder_modes)
         psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
         pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
         esb = validate_exact_special_bits(exact_special_bits)
@@ -387,6 +395,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         object.__setattr__(self, "nodata_mode", nm)
         object.__setattr__(self, "subchunk_target_elems", target)
         object.__setattr__(self, "subchunk_shape", sc)
+        object.__setattr__(self, "max_subchunk_shape", msc)
         object.__setattr__(self, "dim_order", order)
         object.__setattr__(self, "dither", dith)
         object.__setattr__(self, "preserve_signed_zero", psz)
@@ -424,11 +433,13 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             nodata_mode=cfg.get("nodata_mode", "fill_value"),  # type: ignore[arg-type]
             subchunk_target_elems=cfg.get("subchunk_target_elems", 16_384),  # type: ignore[arg-type]
             subchunk_shape=cfg.get("subchunk_shape"),  # type: ignore[arg-type]
+            max_subchunk_shape=cfg.get("max_subchunk_shape"),  # type: ignore[arg-type]
             dim_order=cfg.get("dim_order"),  # type: ignore[arg-type]
             dither=cfg.get("dither", "auto"),  # type: ignore[arg-type]
             preserve_signed_zero=cfg.get("preserve_signed_zero", True),  # type: ignore[arg-type]
             preserve_zero_in_lossy=cfg.get("preserve_zero_in_lossy", True),  # type: ignore[arg-type]
             exact_special_bits=cfg.get("exact_special_bits"),  # type: ignore[arg-type]
+            _allow_unknown_encoder_modes=True,
         )
 
     def to_dict(self) -> dict[str, JSON]:
@@ -437,23 +448,29 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
             "tolerance": self.tolerance.to_dict(),
             "nodata_mode": self.nodata_mode,
             "subchunk_target_elems": self.subchunk_target_elems,
+            "dither": self.dither.to_dict(),
+            "preserve_signed_zero": self.preserve_signed_zero,
+            "preserve_zero_in_lossy": self.preserve_zero_in_lossy,
         }
         if self.subchunk_shape is not None:
             cfg["subchunk_shape"] = list(self.subchunk_shape)
+        if self.max_subchunk_shape is not None:
+            cfg["max_subchunk_shape"] = list(self.max_subchunk_shape)
         if self.dim_order is not None:
             cfg["dim_order"] = list(self.dim_order)
-        if not self.dither.is_default():
-            cfg["dither"] = self.dither.to_dict()
-        if not self.preserve_signed_zero:
-            cfg["preserve_signed_zero"] = False
-        if not self.preserve_zero_in_lossy:
-            cfg["preserve_zero_in_lossy"] = False
         if self.exact_special_bits is not None:
             cfg["exact_special_bits"] = self.exact_special_bits
         return {
             "name": LPCODEC_V3_NAME,
             "configuration": cfg,
         }
+
+    @property
+    def configuration(self) -> dict[str, JSON]:
+        """Return the complete `zarr.json` codec `configuration` dictionary."""
+        res = self.to_dict()["configuration"]
+        assert isinstance(res, dict)
+        return res
 
     def validate(
         self,
@@ -472,6 +489,12 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
         ):
             raise ValueError(
                 f"subchunk_shape length {len(self.subchunk_shape)} != array ndim {ndim}"
+            )
+        if self.max_subchunk_shape is not None and len(self.max_subchunk_shape) not in (
+            (ndim, ndim + 1) if is_complex else (ndim,)
+        ):
+            raise ValueError(
+                f"max_subchunk_shape length {len(self.max_subchunk_shape)} != array ndim {ndim}"
             )
         if self.dim_order is not None and len(self.dim_order) not in (
             (ndim, ndim + 1) if is_complex else (ndim,)
@@ -540,6 +563,11 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
 
         per_axis_pair = self.tolerance.per_axis_map_for_shape(expected_shape, is_complex=is_complex)
         err_map_bytes, err_map_shape = per_axis_pair if per_axis_pair is not None else (None, None)
+        msc_list = max_subchunk_shape_to_rust(
+            self.max_subchunk_shape,
+            is_complex=is_complex,
+            logical_ndim=len(expected_shape),
+        )
         tol_mode, tol_a, tol_b, tol_kb = self.tolerance.to_rust_args()
         dith_mode, dith_key = self.dither.to_rust_args()
         with _claim_zarr_threads(self.num_threads) as threads:
@@ -556,6 +584,7 @@ class LpcodecCodec(ArrayBytesCodec, ArrayBytesCodecPartialDecodeMixin):
                 nodata_bits=nodata_bits,
                 subchunk_target_elems=target_elems,
                 subchunk_shape=sc_list,
+                max_subchunk_shape=msc_list,
                 dim_order=order_list,
                 dither_mode=dith_mode,
                 dither_key=dith_key,
@@ -1353,6 +1382,16 @@ class LpcodecZarrView:
         return self._zarr_array.attrs
 
     @property
+    def codec(self) -> LpcodecCodec:
+        """Return the underlying `LpcodecCodec` configured in `zarr.json` (unsharded or sharded)."""
+        return self._lp_codec
+
+    @property
+    def codec_config(self) -> dict[str, Any]:
+        """Return the `LpcodecCodec` compression options dictionary stored in `zarr.json`."""
+        return dict(self._lp_codec.configuration)
+
+    @property
     def name(self) -> Any:
         return getattr(self._zarr_array, "name", None)
 
@@ -1589,6 +1628,17 @@ class LpcodecZarrView:
         return np.ascontiguousarray(full[selection])
 
 
+def get_zarr_codec(zarr_array: Any) -> LpcodecCodec:
+    """Return the `LpcodecCodec` configured on `zarr_array` (unwrapping `ShardingCodec` automatically)."""
+    _, lp_codec, *_ = _inspect_lpcodec_zarr_array(zarr_array)
+    return lp_codec
+
+
+def zarr_codec_config(zarr_array: Any) -> dict[str, Any]:
+    """Read back the complete `LpcodecCodec` compression options dictionary stored in `zarr.json`."""
+    return dict(get_zarr_codec(zarr_array).configuration)
+
+
 def zarr_view(
     zarr_array: Any,
     *,
@@ -1817,6 +1867,61 @@ def _is_all_fill_chunk(
     return bool(np.all(raw_u == fv_u))
 
 
+def sharded_codec(
+    chunk_shape: Sequence[int],
+    *,
+    index_location: str = "start",
+    index_codecs: Sequence[Any] | None = None,
+    **lpcodec_kwargs: Any,
+) -> ShardingCodec:
+    """Construct a cloud-friendly Zarr v3 `ShardingCodec` wrapping `LpcodecCodec` with `index_location="start"`.
+
+    Why `index_location="start"` defaults here:
+        Zarr-Python's `zarr.create_array(..., chunks=inner, shards=outer, serializer=LpcodecCodec())`
+        defaults `ShardingCodec.index_location` to `"end"`, which issues HTTP suffix range requests
+        (`Range: bytes=-N`) that Azure Blob Storage and several HTTP proxies ignore or turn into
+        full-blob downloads. Placing the shard index at `"start"` enables single-prefix / forward
+        HTTP `Range` reads across AWS S3, GCS, Azure Blob Storage, and browser `zarrita` viewers.
+
+    Usage with `zarr.create_array`:
+        Pass the **outer shard shape** as `chunks=shard_shape`, `shards=None`, and `compressors=None`:
+
+        ```python
+        z = zarr.create_array(
+            store,
+            shape=(3035, 600, 900),
+            chunks=(16, 600, 900),  # outer shard shape
+            dtype="float32",
+            fill_value=np.nan,
+            serializer=lpcodec.sharded_codec(
+                chunk_shape=(16, 200, 225),  # inner LPCodec chunk shape
+                tolerance=lpcodec.Tolerance.heteroscedastic_noise_sigma(
+                    step_over_sigma=1.0, ancillary_variable="ch4_uncertainty"
+                ),
+                dither=lpcodec.Dither.dataset_seeded(20260101),
+            ),
+            compressors=None,
+        )
+        ```
+    """
+    inner = validate_subchunk_shape(chunk_shape)
+    if inner is None or len(inner) == 0:
+        raise ValueError("sharded_codec requires a non-empty positive integer chunk_shape")
+    if index_location not in ("start", "end"):
+        raise ValueError(
+            f"index_location must be 'start' or 'end', got {index_location!r}"
+        )
+    lp_codec = LpcodecCodec(**lpcodec_kwargs)
+    kwargs: dict[str, Any] = {
+        "chunk_shape": inner,
+        "codecs": [lp_codec],
+        "index_location": index_location,
+    }
+    if index_codecs is not None:
+        kwargs["index_codecs"] = list(index_codecs)
+    return ShardingCodec(**kwargs)
+
+
 def write_zarr(
     zarr_array: Any,
     data: Any,
@@ -1824,7 +1929,8 @@ def write_zarr(
     selection: Any = Ellipsis,
     max_error_map: Any = None,
     noise_sigma_map: Any = None,
-    step_over_sigma: float = 1.0,
+    step_over_sigma: float | None = None,
+    nan_sigma_policy: str | None = None,
     dataset_seed: int | None = None,
     elide_fill_chunks: bool = True,
     max_concurrency: int | None = None,
@@ -1834,20 +1940,27 @@ def write_zarr(
 
     Supports:
         - Zero-expansion broadcasted `max_error_map` or `noise_sigma_map` (any shape broadcastable
-          to `data.shape`, such as `(128,)`, `(H, W, 1)`, or `()`),
+          to `data.shape`, such as `(128,)`, `(H, W, 1)`, or `()`), where `0.0` forces 100% lossless
+          passthrough on that sub-chunk,
+        - Declarative `LpcodecCodec(tolerance=Tolerance.heteroscedastic_noise_sigma(..., nan_sigma_policy=...))`,
+          `Tolerance.heteroscedastic_max_error(..., nan_sigma_policy=...)`, and `Dither.dataset_seeded(seed)`
+          (inheriting `step_over_sigma`, `nan_sigma_policy`, and `dataset_seed` automatically from `zarr.json`
+          and rejecting conflicting write-time overrides so `zarr.json` stays 100% truthful),
         - Declarative `LpcodecCodec(tolerance=Tolerance.per_axis_absolute(...))` when no map is passed,
-        - Coordinate-deterministic per-chunk `Threefry-4x32-12` dithering via `dataset_seed`,
         - Automatic `0 B` elision of all-`fill_value`/`NaN` chunks, inner shard slots, and empty shards.
 
     Returns the total number of compressed bytes written to the Zarr store.
     """
     if max_error_map is not None and noise_sigma_map is not None:
         raise ValueError("Specify at most one of 'max_error_map' or 'noise_sigma_map'")
-    if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
-        raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
-    step_ratio = float(step_over_sigma)
-    if not np.isfinite(step_ratio) or step_ratio < 0.0:
-        raise ValueError(f"step_over_sigma must be finite and >= 0, got {step_over_sigma!r}")
+    explicit_policy = (
+        validate_nan_sigma_policy(nan_sigma_policy) if nan_sigma_policy is not None else None
+    )
+    if step_over_sigma is not None:
+        if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
+            raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
+        if not np.isfinite(float(step_over_sigma)) or float(step_over_sigma) < 0.0:
+            raise ValueError(f"step_over_sigma must be finite and >= 0, got {step_over_sigma!r}")
     if dataset_seed is not None:
         if isinstance(dataset_seed, bool) or not isinstance(dataset_seed, int) or dataset_seed < 0 or dataset_seed >= (1 << 128):
             raise ValueError(f"dataset_seed must be an integer in 0..2^128, got {dataset_seed!r}")
@@ -1866,6 +1979,81 @@ def write_zarr(
         chunk_shape,
         shard_shape,
     ) = _inspect_lpcodec_zarr_array(zarr_array)
+
+    # Enforce truthful `zarr.json` declarative metadata before writing any chunks:
+    cfg_seed = lp_codec.dither.dataset_seed_u128
+    if dataset_seed is not None:
+        if cfg_seed is None:
+            raise ValueError(
+                f"write_zarr received dataset_seed={dataset_seed}, but array LpcodecCodec metadata "
+                f"declares dither={lp_codec.dither.to_dict()!r}; configure LpcodecCodec("
+                "dither=Dither.dataset_seeded(seed)) so zarr.json truthfully records the seed"
+            )
+        if dataset_seed != cfg_seed:
+            raise ValueError(
+                f"write_zarr dataset_seed={dataset_seed} conflicts with codec metadata dataset_seed={cfg_seed}"
+            )
+    eff_dataset_seed = cfg_seed
+
+    if noise_sigma_map is not None:
+        if lp_codec.tolerance.mode != "heteroscedastic_noise_sigma":
+            raise ValueError(
+                f"write_zarr received noise_sigma_map, but array LpcodecCodec metadata declares "
+                f"tolerance={lp_codec.tolerance.to_dict()!r}; configure LpcodecCodec("
+                "tolerance=Tolerance.heteroscedastic_noise_sigma(...)) so zarr.json truthfully "
+                "records bounded-error compression"
+            )
+        assert lp_codec.tolerance.factor is not None
+        cfg_step = float(lp_codec.tolerance.factor)
+        if step_over_sigma is not None and float(step_over_sigma) != cfg_step:
+            raise ValueError(
+                f"write_zarr step_over_sigma={float(step_over_sigma)!r} conflicts with codec metadata "
+                f"step_over_sigma={cfg_step!r}"
+            )
+        eff_step_ratio = cfg_step
+        cfg_policy = lp_codec.tolerance.nan_sigma_policy or "error"
+        if explicit_policy is not None and explicit_policy != cfg_policy:
+            raise ValueError(
+                f"write_zarr nan_sigma_policy={explicit_policy!r} conflicts with codec metadata "
+                f"nan_sigma_policy={cfg_policy!r}; configure Tolerance.heteroscedastic_noise_sigma("
+                f"..., nan_sigma_policy={explicit_policy!r})"
+            )
+        map_policy = cfg_policy
+    elif max_error_map is not None:
+        if lp_codec.tolerance.mode != "heteroscedastic_max_error":
+            raise ValueError(
+                f"write_zarr received max_error_map, but array LpcodecCodec metadata declares "
+                f"tolerance={lp_codec.tolerance.to_dict()!r}; configure LpcodecCodec("
+                "tolerance=Tolerance.heteroscedastic_max_error(...)) so zarr.json truthfully "
+                "records bounded-error compression"
+            )
+        if step_over_sigma is not None:
+            raise ValueError("step_over_sigma is only valid with noise_sigma_map")
+        eff_step_ratio = 1.0
+        cfg_policy = lp_codec.tolerance.nan_sigma_policy or "error"
+        if explicit_policy is not None and explicit_policy != cfg_policy:
+            raise ValueError(
+                f"write_zarr nan_sigma_policy={explicit_policy!r} conflicts with codec metadata "
+                f"nan_sigma_policy={cfg_policy!r}; configure Tolerance.heteroscedastic_max_error("
+                f"..., nan_sigma_policy={explicit_policy!r})"
+            )
+        map_policy = cfg_policy
+    else:
+        if lp_codec.tolerance.mode in (
+            "heteroscedastic_noise_sigma",
+            "heteroscedastic_max_error",
+        ):
+            raise ValueError(
+                f"Array configures tolerance mode {lp_codec.tolerance.mode!r}; pass "
+                f"{'noise_sigma_map' if lp_codec.tolerance.mode == 'heteroscedastic_noise_sigma' else 'max_error_map'} "
+                "to write_zarr"
+            )
+        if step_over_sigma is not None:
+            raise ValueError("step_over_sigma requires noise_sigma_map")
+        if explicit_policy is not None:
+            raise ValueError("nan_sigma_policy requires noise_sigma_map or max_error_map")
+        eff_step_ratio = 1.0
+        map_policy = "error"
 
     if selection is None:
         selection = Ellipsis
@@ -1920,11 +2108,24 @@ def write_zarr(
             # Zero-copy stride-0 broadcast view!
             bcast_map = np.broadcast_to(m_arr, out_shape)
 
+    has_hetero_map = raw_map_arg is not None
+    if not has_hetero_map and lp_codec.tolerance.mode in (
+        "heteroscedastic_noise_sigma",
+        "heteroscedastic_max_error",
+    ):
+        raise ValueError(
+            f"Array configures tolerance mode {lp_codec.tolerance.mode!r}; pass noise_sigma_map or max_error_map to write_zarr"
+        )
     if total == 0:
         return 0
 
     fill_value = aa.metadata.fill_value
     comp_chunk_shape = (*chunk_shape, 2) if is_complex else chunk_shape
+    msc_list = max_subchunk_shape_to_rust(
+        lp_codec.max_subchunk_shape,
+        is_complex=is_complex,
+        logical_ndim=len(chunk_shape),
+    )
     if is_complex:
         nodata_kind, nodata_bits = _map_complex_fill_value(
             stored_dtype, fill_value, lp_codec.nodata_mode
@@ -1948,7 +2149,9 @@ def write_zarr(
         order_list = list(lp_codec.dim_order) if lp_codec.dim_order is not None else None
         target_elems = lp_codec.subchunk_target_elems
 
-    tol_mode, tol_a, tol_b, tol_kb = lp_codec.tolerance.to_rust_args()
+    tol_mode, tol_a, tol_b, tol_kb = lp_codec.tolerance.to_rust_args(
+        allow_hetero_placeholder=has_hetero_map
+    )
     per_axis_default = (
         lp_codec.tolerance.per_axis_map_for_shape(chunk_shape, is_complex=is_complex)
         if bcast_map is None
@@ -1957,13 +2160,19 @@ def write_zarr(
     eff_codec_threads = nth if nth is not None else lp_codec.num_threads
 
     def _dither_for_chunk(chunk_coords: tuple[int, ...]) -> tuple[str, list[int] | None]:
-        if dataset_seed is None:
+        if eff_dataset_seed is None:
+            return lp_codec.dither.to_rust_args()
+        if lp_codec.dither.unknown_fields is not None:
             return lp_codec.dither.to_rust_args()
         if lp_codec.dither.mode == "none":
             return ("none", None)
-        ck = py_derive_chunk_key(dataset_seed, list(chunk_coords))
+        ck = py_derive_chunk_key(eff_dataset_seed, list(chunk_coords))
         key4 = list(u128_to_key4(ck))
-        if lp_codec.dither.mode in ("auto_with_relative", "seeded_with_relative"):
+        if lp_codec.dither.mode in (
+            "auto_with_relative",
+            "seeded_with_relative",
+            "dataset_seeded_with_relative",
+        ):
             return ("seeded_with_relative", key4)
         return ("seeded", key4)
 
@@ -2051,6 +2260,7 @@ def write_zarr(
                 nodata_bits=nodata_bits,
                 subchunk_target_elems=target_elems,
                 subchunk_shape=sc_list,
+                max_subchunk_shape=msc_list,
                 dim_order=order_list,
                 dither_mode=dith_mode,
                 dither_key=dith_key,
@@ -2062,7 +2272,8 @@ def write_zarr(
                 max_error_map_shape=err_sh,
                 noise_sigma_map_f64_le=sig_mv,
                 noise_sigma_map_shape=sig_sh,
-                noise_sigma_step_over_sigma=step_ratio if sig_mv is not None else None,
+                noise_sigma_step_over_sigma=eff_step_ratio if sig_mv is not None else None,
+                nan_sigma_policy=map_policy,
             )
         return encoded
 
@@ -2217,6 +2428,7 @@ __all__ = [
     "LpcodecCodec",
     "LpcodecZarrView",
     "iter_zarr_subchunks",
+    "sharded_codec",
     "write_zarr",
     "zarr_view",
 ]

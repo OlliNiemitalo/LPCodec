@@ -1976,8 +1976,10 @@ fn float_scale_bits_le(dtype: Dtype, target: f64, ulp_margin: f64, max_two_err: 
 }
 
 /// Select data-independent `scale_bits` purely from `(dtype, max_error)` (`margin = max_two_err / 256`),
-/// stepping down to `ulp(max_abs_x)` ONLY when the bulk field itself (`> 3%` of finite samples) has
-/// `ulp(x) > margin` (eliminating bright-star sub-chunk/chunk `scale_bits` halos!).
+/// stepping down only when the bulk field itself (`> 50%` of finite samples) has `ulp(x) > margin`,
+/// and sizing that bulk margin from the 90th-percentile finite `ulp(x) < 2 * max_error` rather than
+/// `max_abs_x` so isolated coarse-ULP bright stars/outliers go to `0xA6` `pt_words` instead of
+/// dropping or shrinking the whole sub-chunk!
 fn select_float_abs_scale_bits(
     raw_vals: &[u64],
     valid: &[bool],
@@ -1993,21 +1995,28 @@ fn select_float_abs_scale_bits(
     let indep_margin = (two_err * (1.0 / 256.0)).max(min_ulp);
     let indep_opt = float_scale_bits_le(dtype, two_err - indep_margin, indep_margin, two_err);
 
-    let mut max_abs_x = 0.0f64;
+    let m = mantissa_bits(dtype);
+    let eb = exp_bits(dtype);
+    let exp_mask = (1u64 << eb) - 1;
+    let mut exp_hist = [0usize; 2048];
     let mut n_finite = 0usize;
+    let mut n_ditherable = 0usize;
     let mut n_exceed_indep = 0usize;
     let mut i = 0usize;
     while i < raw_vals.len() {
         if valid[i] {
-            let x = raw_float_to_f64(dtype, raw_vals[i]);
-            if x.is_finite() {
+            let r = raw_vals[i];
+            let exp = ((r >> m) & exp_mask) as usize;
+            if (exp as u64) < exp_mask {
+                let ax = raw_float_to_f64(dtype, r).abs();
                 n_finite += 1;
-                let ax = x.abs();
-                if ax > max_abs_x {
-                    max_abs_x = ax;
-                }
-                if dtype_ulp_at(dtype, ax) > indep_margin {
+                let u = dtype_ulp_at(dtype, ax);
+                if u > indep_margin {
                     n_exceed_indep += 1;
+                }
+                if u < two_err && exp < 2048 {
+                    exp_hist[exp] += 1;
+                    n_ditherable += 1;
                 }
             }
         }
@@ -2015,7 +2024,7 @@ fn select_float_abs_scale_bits(
     }
 
     if let Some(sb) = indep_opt
-        && n_exceed_indep * 2 <= n_finite
+        && (n_finite == 0 || n_exceed_indep * 2 <= n_finite)
     {
         let sc = raw_float_to_f64(dtype, sb);
         if sc > 0.0 && sc.is_finite() {
@@ -2023,11 +2032,34 @@ fn select_float_abs_scale_bits(
         }
     }
 
-    let ulp_max = dtype_ulp_at(dtype, max_abs_x);
-    if !ulp_max.is_finite() || two_err <= ulp_max {
+    if n_ditherable == 0 {
         return None;
     }
-    let sb = float_scale_bits_le(dtype, two_err - ulp_max, ulp_max, two_err)?;
+    // 90th-percentile biased exponent among finite samples whose `ulp(x) < 2 * max_error`:
+    let target_rank = ((n_ditherable as u128 * 9) / 10).max(1) as usize;
+    let mut acc = 0usize;
+    let mut chosen_exp = 0usize;
+    let mut e = 0usize;
+    while e < 2048 {
+        acc += exp_hist[e];
+        if exp_hist[e] > 0 {
+            chosen_exp = e;
+            if acc >= target_rank {
+                break;
+            }
+        }
+        e += 1;
+    }
+    let rep_raw = if chosen_exp == 0 {
+        1u64
+    } else {
+        (chosen_exp as u64) << m
+    };
+    let ulp_p90 = dtype_ulp_at(dtype, raw_float_to_f64(dtype, rep_raw).abs());
+    if !ulp_p90.is_finite() || two_err <= ulp_p90 {
+        return None;
+    }
+    let sb = float_scale_bits_le(dtype, two_err - ulp_p90, ulp_p90, two_err)?;
     let sc = raw_float_to_f64(dtype, sb);
     if sc > 0.0 && sc.is_finite() {
         Some((sb, sc))

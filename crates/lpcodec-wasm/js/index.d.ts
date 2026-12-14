@@ -49,6 +49,9 @@ export type RoundingSpec =
   | { mode: "nearest_even" | "truncate" }
   | { mode: "stochastic"; seed?: bigint | number | Uint32Array | readonly number[] | null };
 
+/** Custom WebAssembly module source accepted by `initLpcodec`, `configureLpcodec`, `registerLpcodec`, and async reader/writer options. */
+export type WasmInitInput = Response | BufferSource | WebAssembly.Module | URL | string;
+
 /** Reader-side `outDtype` conversion and rounding options. */
 export interface DecodeOptions {
   maxElements?: number;
@@ -56,6 +59,8 @@ export interface DecodeOptions {
   rounding?: RoundingSpec;
   saturateOverflow?: boolean;
   nodataToNan?: boolean;
+  /** Optional custom `lpcodec_wasm.wasm` URL / `Response` / `BufferSource` / `WebAssembly.Module`. */
+  wasmInput?: WasmInitInput;
 }
 
 /** One decoded ND sub-chunk passed to `decodeSubchunks` / `iterSubchunkBox` callbacks. */
@@ -93,6 +98,8 @@ export type ToleranceSpec =
   | { mode: "lossless_unsigned_zero" }
   | { mode: "absolute"; max_error?: number; maxError?: number }
   | { mode: "per_axis_absolute"; axis: number; max_errors?: readonly number[] | Float64Array; maxErrors?: readonly number[] | Float64Array }
+  | { mode: "heteroscedastic_noise_sigma"; step_over_sigma?: number; stepOverSigma?: number; factor?: number; ancillary_variable?: string; nan_sigma_policy?: "error" | "lossless" }
+  | { mode: "heteroscedastic_max_error"; ancillary_variable?: string; nan_sigma_policy?: "error" | "lossless" }
   | { mode: "relative_keepbits"; keepbits: number }
   | { mode: "relative_max_error"; max_rel_error?: number; maxRelError?: number }
   | { mode: "relative_db"; max_error_db?: number; maxErrorDb?: number }
@@ -126,14 +133,17 @@ export interface EncodeOptions {
   noiseSigmaMap?: BroadcastMapSpec;
   noiseSigmaMapShape?: readonly number[];
   stepOverSigma?: number;
+  nanSigmaPolicy?: "error" | "lossless";
   nodata?: number | bigint | "nan" | { kind: "none" | "float_nan" } | { kind: "bits"; bits: bigint | number } | null;
   subchunkTargetElems?: number;
   subchunkShape?: number[] | null;
+  maxSubchunkShape?: readonly (number | null | undefined)[] | null;
   dimOrder?: number[] | null;
   dither?: DitherSpec;
   preserveSignedZero?: boolean;
   preserveZeroInLossy?: boolean;
   exactSpecialBits?: bigint | number | null;
+  wasmInput?: WasmInitInput;
 }
 
 /** Canonical Zarr v3 codec identifier (`"lpcodec"`). */
@@ -148,9 +158,12 @@ export declare const DEFAULT_MAX_ELEMENTS: number;
 /** Thrown by `inspectChunkPrefix*` when a byte prefix is shorter than the chunk header + sub-chunk directory. */
 export declare class TruncatedInputError extends Error {}
 
+/** Set a default `wasmInput` used by subsequent `initLpcodec()` / partial-read calls when no per-call `wasmInput` is passed. */
+export declare function configureLpcodec(options?: { wasmInput?: WasmInitInput }): void;
+
 /** Initialize and cache the WebAssembly module (called automatically by async functions). */
 export declare function initLpcodec(
-  wasmInput?: Response | BufferSource | WebAssembly.Module | URL | string
+  wasmInput?: WasmInitInput
 ): Promise<void>;
 
 /** Compute row-major (C-contiguous) element strides for `shape`. */
@@ -187,7 +200,7 @@ export declare function decodeSubchunksSync(
 /** Inspect chunk metadata and sub-chunk directory from a complete `LPCodec1` chunk without decoding payload bytes. */
 export declare function inspectChunk(
   encoded: ArrayBufferView | ArrayBuffer,
-  options?: { maxElements?: number }
+  options?: { maxElements?: number; wasmInput?: WasmInitInput }
 ): Promise<ChunkMetadata>;
 
 /** Synchronously inspect chunk metadata from a complete `LPCodec1` chunk. */
@@ -199,7 +212,7 @@ export declare function inspectChunkSync(
 /** Inspect chunk header and sub-chunk directory from an HTTP Range prefix (throws `TruncatedInputError` if prefix is too short). */
 export declare function inspectChunkPrefix(
   prefix: ArrayBufferView | ArrayBuffer,
-  options?: { maxElements?: number }
+  options?: { maxElements?: number; wasmInput?: WasmInitInput }
 ): Promise<ChunkMetadata>;
 
 /** Synchronously inspect chunk header and sub-chunk directory from a byte prefix. */
@@ -213,7 +226,11 @@ export declare function readSubchunkBox(
   getRange: (offset: number, length?: number) => Promise<Uint8Array | undefined> | Uint8Array | undefined,
   boxStart: readonly number[],
   boxShape: readonly number[],
-  options?: DecodeOptions & { initialPrefixBytes?: number; maxPrefixBytes?: number }
+  options?: DecodeOptions & {
+    initialPrefixBytes?: number;
+    maxPrefixBytes?: number;
+    fetchConcurrency?: number;
+  }
 ): Promise<DecodedChunk | undefined>;
 
 /** Stream only the sub-chunks intersecting `[boxStart .. boxStart + boxShape)` via `getRange` into `onSubchunk(sc)`. */
@@ -249,5 +266,6 @@ export declare function encodeSync(
 /** Deterministically derive a 128-bit `Uint32Array(4)` chunk dither key from a dataset seed and ND chunk coordinates. */
 export declare function deriveChunkKey(
   datasetSeed: bigint | number | Uint32Array | readonly number[],
-  chunkCoords: readonly (number | bigint)[]
+  chunkCoords: readonly (number | bigint)[],
+  options?: { wasmInput?: WasmInitInput }
 ): Promise<Uint32Array>;

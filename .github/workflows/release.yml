@@ -464,3 +464,44 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+
+  publish-npm:
+    name: Publish lpcodec-wasm to npm
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built lpcodec-wasm npm tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-npm-package
+          path: npm-dist
+
+      - name: Set up Node.js for npm registry publishing
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm for OIDC Trusted Publishing & provenance support
+        run: npm install -g npm@latest
+
+      - name: Publish lpcodec-wasm to registry.npmjs.org
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          shopt -s nullglob
+          balls=(npm-dist/lpcodec-wasm-*.tgz)
+          if (( ${#balls[@]} != 1 )); then
+            echo "Expected exactly 1 lpcodec-wasm-*.tgz tarball, found ${#balls[@]}" >&2
+            exit 1
+          fi
+          if [[ -n "${NPM_TOKEN:-}" ]]; then
+            echo "Publishing lpcodec-wasm to npm using NPM_TOKEN..."
+            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
+          else
+            echo "NPM_TOKEN is not configured; publishing lpcodec-wasm via npm OIDC Trusted Publishing..."
+          fi
+          npm publish "${balls[0]}" --registry https://registry.npmjs.org --provenance --access public
+

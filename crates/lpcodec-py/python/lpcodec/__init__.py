@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from ._lpcodec import (
     LPCODEC_V3_NAME,
@@ -44,12 +44,15 @@ from ._types import (
     copy_into_out_array,
     error_map_to_f64_le_bytes,
     le_bytes_to_array,
+    max_subchunk_shape_to_rust,
     normalize_decode_options,
     resolve_exact_special_bits,
     scalar_to_nodata_args,
     validate_bool_flag,
     validate_dim_order,
     validate_effort,
+    validate_max_subchunk_shape,
+    validate_nan_sigma_policy,
     validate_num_threads,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
@@ -73,10 +76,12 @@ def encode_with_stats(
     tolerance: Tolerance | dict[str, Any] | None = None,
     max_error_map: np.ndarray[Any, Any] | None = None,
     noise_sigma_map: np.ndarray[Any, Any] | None = None,
-    step_over_sigma: float = 1.0,
+    step_over_sigma: float | None = None,
+    nan_sigma_policy: str = "error",
     nodata: Any = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
+    max_subchunk_shape: Sequence[int | None] | None = None,
     dim_order: Sequence[int] | None = None,
     dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
     preserve_signed_zero: bool = True,
@@ -89,19 +94,25 @@ def encode_with_stats(
 
     Heteroscedastic per-subchunk bounded-error options (zero wire-format change; decoded by
     standard `lpcodec.decode` and Zarr v3 decoders):
-        - `max_error_map`: real array of shape `array.shape` specifying per-element `max_error[i]`
-          (`NaN` allowed at `nodata` / non-finite positions). Each sub-chunk uses
-          `min_{valid i in subchunk} max_error[i]`, guaranteeing `|x_hat[i] - x[i]| <= max_error[i]`.
-        - `noise_sigma_map` + `step_over_sigma` (default `1.0`): real array of shape `array.shape`
-          specifying per-element standard uncertainty `sigma[i]`. Sets quantization step
-          `Δ_i = step_over_sigma * sigma[i]`, guaranteeing `|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`.
+        - `max_error_map`: real array broadcastable to `array.shape` specifying per-element `max_error[i]`
+          (`NaN` allowed at `nodata` / non-finite positions; `0.0` forces lossless on that sub-chunk).
+          Each sub-chunk uses `min_{valid i in subchunk} max_error[i]`, guaranteeing `|x_hat[i] - x[i]| <= max_error[i]`.
+        - `noise_sigma_map` + `step_over_sigma` (default `1.0`): real array broadcastable to `array.shape`
+          specifying per-element standard uncertainty `sigma[i]` (`0.0` forces lossless on that sub-chunk).
+          Sets quantization step `Δ_i = step_over_sigma * sigma[i]`, guaranteeing `|x_hat[i] - x[i]| <= 0.5 * step_over_sigma * sigma[i]`.
+        - `nan_sigma_policy`: `"error"` (default) raises `ValueError` if a valid finite element has `NaN`/`±Inf`/`< 0`
+          in `noise_sigma_map` / `max_error_map`; `"lossless"` promotes any such sub-chunk to 100% lossless passthrough
+          without allocating a sanitized copy of the map.
     """
     if max_error_map is not None and noise_sigma_map is not None:
         raise ValueError("Specify at most one of 'max_error_map' or 'noise_sigma_map'")
+    tol = Tolerance.from_dict(tolerance)
     if (max_error_map is not None or noise_sigma_map is not None) and tolerance is not None:
-        raise ValueError(
-            "Specify either 'tolerance' or heteroscedastic 'max_error_map'/'noise_sigma_map', not both"
-        )
+        if tol.mode not in ("heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+            raise ValueError(
+                "Specify either 'tolerance' or heteroscedastic 'max_error_map'/'noise_sigma_map', not both"
+            )
+    map_policy = validate_nan_sigma_policy(nan_sigma_policy)
     arr = np.asarray(array)
     is_complex = False
     logical_shape = tuple(int(s) for s in arr.shape)
@@ -137,11 +148,11 @@ def encode_with_stats(
             )
     le_raw, lp_dtype, shape = array_to_le_bytes(arr)
     eff = validate_effort(effort)
-    tol = Tolerance.from_dict(tolerance)
     err_map_bytes: memoryview | None = None
     err_map_shape: list[int] | None = None
     sig_map_bytes: memoryview | None = None
     sig_map_shape: list[int] | None = None
+    has_hetero_map = max_error_map is not None or noise_sigma_map is not None
     if max_error_map is not None:
         err_map_bytes, err_map_shape = error_map_to_f64_le_bytes(
             max_error_map, shape, "max_error_map", is_complex=is_complex
@@ -154,19 +165,30 @@ def encode_with_stats(
         pa = tol.per_axis_map_for_shape(logical_shape, is_complex=is_complex)
         if pa is not None:
             err_map_bytes, err_map_shape = pa
-    if isinstance(step_over_sigma, bool) or not isinstance(step_over_sigma, (int, float)):
-        raise TypeError(f"step_over_sigma must be a real number, got {type(step_over_sigma).__name__}")
-    step_ratio = float(step_over_sigma)
+    eff_step = (
+        step_over_sigma
+        if step_over_sigma is not None
+        else (tol.factor if tol.mode == "heteroscedastic_noise_sigma" and tol.factor is not None else 1.0)
+    )
+    if isinstance(eff_step, bool) or not isinstance(eff_step, (int, float)):
+        raise TypeError(f"step_over_sigma must be a real number, got {type(eff_step).__name__}")
+    step_ratio = float(eff_step)
     dith = Dither.coerce(dither)
     psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
     pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
     spec_bits = resolve_exact_special_bits(lp_dtype, exact_value, exact_special_bits)
     target = validate_subchunk_target_elems(subchunk_target_elems)
     sc = validate_subchunk_shape(subchunk_shape)
+    msc = validate_max_subchunk_shape(max_subchunk_shape)
+    msc_rust = max_subchunk_shape_to_rust(
+        msc, is_complex=is_complex, logical_ndim=len(logical_shape)
+    )
     order = validate_dim_order(dim_order)
     threads = validate_num_threads(num_threads)
     nodata_kind, nodata_bits = scalar_to_nodata_args(lp_dtype, nodata)
-    tol_mode, tol_a, tol_b, tol_kb = tol.to_rust_args()
+    tol_mode, tol_a, tol_b, tol_kb = tol.to_rust_args(
+        allow_hetero_placeholder=has_hetero_map
+    )
     dith_mode, dith_key = dith.to_rust_args()
     return encode_bytes(
         le_raw,
@@ -181,6 +203,7 @@ def encode_with_stats(
         nodata_bits=nodata_bits,
         subchunk_target_elems=target,
         subchunk_shape=list(sc) if sc is not None else None,
+        max_subchunk_shape=msc_rust,
         dim_order=list(order) if order is not None else None,
         dither_mode=dith_mode,
         dither_key=dith_key,
@@ -193,6 +216,7 @@ def encode_with_stats(
         noise_sigma_map_f64_le=sig_map_bytes,
         noise_sigma_map_shape=sig_map_shape,
         noise_sigma_step_over_sigma=step_ratio if sig_map_bytes is not None else None,
+        nan_sigma_policy=map_policy,
     )
 
 
@@ -203,10 +227,12 @@ def encode(
     tolerance: Tolerance | dict[str, Any] | None = None,
     max_error_map: np.ndarray[Any, Any] | None = None,
     noise_sigma_map: np.ndarray[Any, Any] | None = None,
-    step_over_sigma: float = 1.0,
+    step_over_sigma: float | None = None,
+    nan_sigma_policy: str = "error",
     nodata: Any = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
+    max_subchunk_shape: Sequence[int | None] | None = None,
     dim_order: Sequence[int] | None = None,
     dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
     preserve_signed_zero: bool = True,
@@ -223,9 +249,11 @@ def encode(
         max_error_map=max_error_map,
         noise_sigma_map=noise_sigma_map,
         step_over_sigma=step_over_sigma,
+        nan_sigma_policy=nan_sigma_policy,
         nodata=nodata,
         subchunk_target_elems=subchunk_target_elems,
         subchunk_shape=subchunk_shape,
+        max_subchunk_shape=max_subchunk_shape,
         dim_order=dim_order,
         dither=dither,
         preserve_signed_zero=preserve_signed_zero,
@@ -575,6 +603,7 @@ def reencode_with_stats(
     max_elements: int | None = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
+    max_subchunk_shape: Sequence[int | None] | None = None,
     dim_order: Sequence[int] | None = None,
     preserve_signed_zero: bool = True,
     preserve_zero_in_lossy: bool = True,
@@ -586,12 +615,14 @@ def reencode_with_stats(
     while preserving per-subchunk dither keys and avoiding multi-generation error accumulation."""
     eff = validate_effort(effort)
     tol = Tolerance.from_dict(tolerance)
-    if tol.mode == "per_axis_absolute":
-        raise ValueError("reencode requires a scalar Tolerance, not per_axis_absolute")
+    if tol.mode in ("per_axis_absolute", "heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+        raise ValueError(f"reencode requires a scalar Tolerance, not {tol.mode!r}")
     psz = validate_bool_flag(preserve_signed_zero, "preserve_signed_zero")
     pzl = validate_bool_flag(preserve_zero_in_lossy, "preserve_zero_in_lossy")
     target = validate_subchunk_target_elems(subchunk_target_elems)
     sc = validate_subchunk_shape(subchunk_shape)
+    msc = validate_max_subchunk_shape(max_subchunk_shape)
+    msc_rust = max_subchunk_shape_to_rust(msc)
     order = validate_dim_order(dim_order)
     threads = validate_num_threads(num_threads)
     dir_hdr = parse_chunk_directory(encoded) if max_elements is None else parse_chunk_directory(encoded, max_elements=max_elements)
@@ -605,6 +636,7 @@ def reencode_with_stats(
         "tolerance_keepbits": tol_kb,
         "subchunk_target_elems": target,
         "subchunk_shape": sc,
+        "max_subchunk_shape": msc_rust,
         "dim_order": order,
         "preserve_signed_zero": psz,
         "preserve_zero_in_lossy": pzl,
@@ -624,6 +656,7 @@ def reencode(
     max_elements: int | None = None,
     subchunk_target_elems: int = 16_384,
     subchunk_shape: Sequence[int] | None = None,
+    max_subchunk_shape: Sequence[int | None] | None = None,
     dim_order: Sequence[int] | None = None,
     preserve_signed_zero: bool = True,
     preserve_zero_in_lossy: bool = True,
@@ -639,6 +672,7 @@ def reencode(
         max_elements=max_elements,
         subchunk_target_elems=subchunk_target_elems,
         subchunk_shape=subchunk_shape,
+        max_subchunk_shape=max_subchunk_shape,
         dim_order=dim_order,
         preserve_signed_zero=preserve_signed_zero,
         preserve_zero_in_lossy=preserve_zero_in_lossy,
@@ -696,12 +730,24 @@ __all__ = [
 try:
     from .zarr3 import LpcodecCodec as LpcodecCodec
     from .zarr3 import LpcodecZarrView as LpcodecZarrView
+    from .zarr3 import get_zarr_codec as get_zarr_codec
     from .zarr3 import iter_zarr_subchunks as iter_zarr_subchunks
+    from .zarr3 import sharded_codec as sharded_codec
     from .zarr3 import write_zarr as write_zarr
+    from .zarr3 import zarr_codec_config as zarr_codec_config
     from .zarr3 import zarr_view as zarr_view
 
     __all__.extend(
-        ["LpcodecCodec", "LpcodecZarrView", "iter_zarr_subchunks", "write_zarr", "zarr_view"]
+        [
+            "LpcodecCodec",
+            "LpcodecZarrView",
+            "get_zarr_codec",
+            "iter_zarr_subchunks",
+            "sharded_codec",
+            "write_zarr",
+            "zarr_codec_config",
+            "zarr_view",
+        ]
     )
 except ModuleNotFoundError as _exc:
     if _exc.name != "zarr":

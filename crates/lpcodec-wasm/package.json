@@ -1,6 +1,6 @@
 {
   "name": "lpcodec-wasm",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Formally verified LPCodec1 WebAssembly codec and zarrita Zarr v3 plugin with sub-chunk HTTP range reads",
   "license": "CC0-1.0",
   "type": "module",
@@ -11,6 +11,14 @@
     "README.md",
     "LICENSE"
   ],
+  "imports": {
+    "#file-loader": {
+      "browser": "./js/_file_loader_web.mjs",
+      "worker": "./js/_file_loader_web.mjs",
+      "node": "./js/_file_loader_node.mjs",
+      "default": "./js/_file_loader_web.mjs"
+    }
+  },
   "exports": {
     ".": {
       "types": "./js/index.d.ts",
@@ -19,7 +27,8 @@
     "./zarrita": {
       "types": "./js/zarrita.d.ts",
       "default": "./js/zarrita.mjs"
-    }
+    },
+    "./lpcodec_wasm.wasm": "./pkg/lpcodec_wasm.wasm"
   },
   "peerDependencies": {
     "zarrita": ">=0.5.0"

@@ -16,6 +16,7 @@ from ._types import (
     Tolerance,
     array_to_le_bytes,
     le_bytes_to_array,
+    max_subchunk_shape_to_rust,
     normalize_decode_options,
     numpy_dtype_to_lpcodec,
     resolve_exact_special_bits,
@@ -24,6 +25,7 @@ from ._types import (
     validate_dim_order,
     validate_effort,
     validate_exact_special_bits,
+    validate_max_subchunk_shape,
     validate_num_threads,
     validate_subchunk_shape,
     validate_subchunk_target_elems,
@@ -47,6 +49,7 @@ class LPCodec(Codec):
         nodata: Any = None,
         subchunk_target_elems: int = 16_384,
         subchunk_shape: Sequence[int] | None = None,
+        max_subchunk_shape: Sequence[int | None] | None = None,
         dim_order: Sequence[int] | None = None,
         dither: Dither | dict[str, Any] | int | str | bool | None = "auto",
         preserve_signed_zero: bool = True,
@@ -62,6 +65,8 @@ class LPCodec(Codec):
         self.subchunk_target_elems = validate_subchunk_target_elems(subchunk_target_elems)
         sc = validate_subchunk_shape(subchunk_shape)
         self.subchunk_shape = list(sc) if sc is not None else None
+        msc = validate_max_subchunk_shape(max_subchunk_shape)
+        self.max_subchunk_shape = list(msc) if msc is not None else None
         order = validate_dim_order(dim_order)
         self.dim_order = list(order) if order is not None else None
         self._dither = Dither.coerce(dither)
@@ -89,6 +94,9 @@ class LPCodec(Codec):
         tol_mode, tol_a, tol_b, tol_kb = self._tolerance.to_rust_args()
         dith_mode, dith_key = self._dither.to_rust_args()
         spec_bits = resolve_exact_special_bits(lp_dtype, self.exact_value, self.exact_special_bits)
+        msc_rust = max_subchunk_shape_to_rust(
+            tuple(self.max_subchunk_shape) if self.max_subchunk_shape is not None else None
+        )
         encoded, _stats = encode_bytes(
             le_raw,
             lp_dtype,
@@ -102,6 +110,7 @@ class LPCodec(Codec):
             nodata_bits=nodata_bits,
             subchunk_target_elems=self.subchunk_target_elems,
             subchunk_shape=self.subchunk_shape,
+            max_subchunk_shape=msc_rust,
             dim_order=self.dim_order,
             dither_mode=dith_mode,
             dither_key=dith_key,
@@ -166,6 +175,8 @@ class LPCodec(Codec):
         }
         if self.subchunk_shape is not None:
             cfg["subchunk_shape"] = list(self.subchunk_shape)
+        if self.max_subchunk_shape is not None:
+            cfg["max_subchunk_shape"] = list(self.max_subchunk_shape)
         if self.dim_order is not None:
             cfg["dim_order"] = list(self.dim_order)
         if not self._dither.is_default():

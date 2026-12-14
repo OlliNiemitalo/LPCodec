@@ -4,9 +4,13 @@ Zero-dependency WebAssembly (`wasm32-unknown-unknown`) package and [`zarrita`](h
 
 ## Quick Start with `zarrita` (Browser / Vite / Next.js / Node)
 
+```sh
+npm install lpcodec-wasm zarrita
+```
+
 ```ts
 import * as zarr from "zarrita";
-import { registerLpcodec, getSubchunkBox } from "lpcodec-wasm/zarrita";
+import { registerLpcodec, get, getSubchunkBox, slice } from "lpcodec-wasm/zarrita";
 
 // 1. Register "lpcodec" in zarrita's Zarr v3 codec registry (WASM loads lazily on first read)
 registerLpcodec(zarr.registry);
@@ -14,13 +18,15 @@ registerLpcodec(zarr.registry);
 const store = new zarr.FetchStore("https://example.org/tropomi_ch4.zarr");
 const arr = await zarr.open(store, { kind: "array" });
 
-// 2. Standard zarrita chunk / region reads work seamlessly:
-const slice = await zarr.get(arr, [0, zarr.slice(0, 128), zarr.slice(0, 256)]);
+// 2. Drop-in array-level `get(arr, selection, options)` — automatically splits selections across
+//    chunks / `sharding_indexed` outer shards, uses sub-chunk HTTP Range reads (plus a 64 KiB
+//    single-RTT fast path on small sharded inner chunks), squeezes integer-indexed axes, and
+//    delegates non-"lpcodec" coordinate arrays transparently to `zarrita.get`:
+const dayPatch = await get(arr, [120, slice(64, 128), slice(128, 256)]);
 
-// 3. Sub-chunk HTTP range-request partial read inside an unsharded chunk OR a `sharding_indexed` Zarr v3 shard
-//    (fetches only the shard index + 16 KiB header prefix + intersecting ND sub-chunks,
-//    with optional FPU-free reader-side outDtype rounding!):
-const box = await getSubchunkBox(arr, [0, 0, 0], [120, 64, 128], [1, 64, 128], {
+// 3. Lower-level single-chunk / single-shard sub-chunk box read (e.g. on `[16, 600, 900]` outer shards,
+//    global day 120 = 7 * 16 + 8 lies in shard `[7, 0, 0]` at local offset `[8, 64, 128]`):
+const box = await getSubchunkBox(arr, [7, 0, 0], [8, 64, 128], [1, 64, 128], {
   outDtype: "float16",
   saturateOverflow: true,
 });
@@ -32,6 +38,8 @@ await iterSubchunkBox(arr, [0, 0, 0], [0, 0, 0], [4, 128, 128], (sc) => {
   // sc.data is a TypedArray view of shape sc.shape at sc.boxOffset
 }, { outDtype: "float32", nodataToNan: true });
 ```
+
+Custom CSP / explicit WASM asset URLs are exported cleanly via `"lpcodec-wasm/lpcodec_wasm.wasm"` (e.g. `import wasmUrl from "lpcodec-wasm/lpcodec_wasm.wasm?url"; registerLpcodec(zarr.registry, { wasmInput: wasmUrl });`, or pass `{ wasmInput: wasmUrl }` directly to `get`, `getSubchunkBox`, or `readSubchunkBox`), with zero Node.js built-ins imported in browser or Web Worker bundles. Use `inspectZarrCodec(arr)` to read back the full `"lpcodec"` compression options stored in `zarr.json` (unsharded or `sharding_indexed`).
 
 ## Direct Buffer API
 
@@ -72,7 +80,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p lpcodec-wasm
 cp target/wasm32-unknown-unknown/release/lpcodec_wasm.wasm crates/lpcodec-wasm/pkg/lpcodec_wasm.wasm
 ```
 
-Prebuilt `lpcodec-wasm-<version>.tgz` tarballs (ready for `npm install ./lpcodec-wasm-0.4.1.tgz`) are attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
+Prebuilt packages are published to npm (`npm install lpcodec-wasm`) and `lpcodec-wasm-<version>.tgz` tarballs are also attached to [GitHub Releases](https://github.com/OlliNiemitalo/LPCodec/releases).
 
 ## License
 

@@ -64,7 +64,8 @@ pub use dtype::{
 pub use error::LpcodecError;
 pub use nd::{
     Effort, EncodeConfig, EncodeStats, encode_array, encode_array_heteroscedastic,
-    encode_array_noise_sigma_map, encode_array_with_subchunk_dither,
+    encode_array_heteroscedastic_with_policy, encode_array_noise_sigma_map,
+    encode_array_noise_sigma_map_with_policy, encode_array_with_subchunk_dither,
     encode_then_decode_lossless_verified, reencode_preserving_dither,
 };
 #[cfg(verus_only)]
@@ -75,7 +76,7 @@ pub use nd::{
 };
 pub use order::{DimPlan, OrderStrategy, compute_strides_checked};
 pub use quant::{
-    Tolerance, bitround_buffer, bitround_raw, canonicalize_float_zero_raw,
+    InvalidMapEntryPolicy, Tolerance, bitround_buffer, bitround_raw, canonicalize_float_zero_raw,
     canonicalize_float_zeros_buffer, rel_db_ceil_f64_bits,
 };
 #[cfg(verus_only)]

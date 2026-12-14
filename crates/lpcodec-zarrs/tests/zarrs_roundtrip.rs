@@ -724,13 +724,19 @@ fn zarrs_v3_small_chunk_partial_decode_on_filesystem_and_memory_stores() {
 fn zarrs_v3_dither_signed_zero_exact_special_and_inf_metadata_roundtrip() {
     use lpcodec_zarrs::{LpcodecDitherConfig, derive_chunk_key};
 
-    // Default config omits all new optional keys from Zarr v3 JSON for 100% backward compatibility.
+    // Default config explicitly writes all active encoder options (`dither`, `preserve_signed_zero`,
+    // `preserve_zero_in_lossy`) into Zarr v3 JSON while deserializing older minimal `zarr.json` cleanly.
     let def_codec = LpcodecCodec::default();
     let def_json = serde_json::to_value(def_codec.configuration_typed()).unwrap();
-    assert!(def_json.get("dither").is_none());
-    assert!(def_json.get("preserve_signed_zero").is_none());
-    assert!(def_json.get("preserve_zero_in_lossy").is_none());
+    assert_eq!(def_json["dither"], serde_json::json!({"mode": "auto"}));
+    assert_eq!(def_json["preserve_signed_zero"], serde_json::json!(true));
+    assert_eq!(def_json["preserve_zero_in_lossy"], serde_json::json!(true));
     assert!(def_json.get("exact_special_bits").is_none());
+    let legacy_min: LpcodecCodecConfiguration = serde_json::from_str(
+        r#"{"effort":"default","tolerance":{"mode":"lossless"},"nodata_mode":"fill_value","subchunk_target_elems":16384}"#,
+    )
+    .unwrap();
+    assert_eq!(&legacy_min, def_codec.configuration_typed());
 
     // Configured dither + unsigned zero + exact_special_bits + ±Inf round-trips through Zarr v3 store & partial decode!
     let k128 = derive_chunk_key(42, &[0, 0]);
@@ -747,6 +753,7 @@ fn zarrs_v3_dither_signed_zero_exact_special_and_inf_metadata_roundtrip() {
         nodata_mode: LpcodecNodataMode::NanOnly,
         subchunk_target_elems: 256,
         subchunk_shape: Some(vec![16, 16]),
+        max_subchunk_shape: None,
         dim_order: None,
         dither: LpcodecDitherConfig::Seeded { key: key4 },
         preserve_signed_zero: false,
@@ -1062,6 +1069,10 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
                 "mode": "per_axis_absolute",
                 "axis": 2,
                 "max_errors": [0.002, 0.01, 0.05, 0.20]
+            },
+            "dither": {
+                "mode": "dataset_seeded",
+                "seed": [305419896, 3405691582, 0, 0]
             }
         }"#,
     )
@@ -1074,6 +1085,8 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
             max_errors: vec![0.002, 0.01, 0.05, 0.20],
         }
     );
+    let expected_seed_u128 = 0xCAFE_BABE_1234_5678u128;
+    assert_eq!(json_cfg.dither.dataset_seed_u128(), Some(expected_seed_u128));
     let codec = Arc::new(LpcodecCodec::new_with_configuration(&json_cfg).unwrap());
     let store = Arc::new(MemoryStore::new());
     let arr = ArrayBuilder::new(
@@ -1086,6 +1099,10 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
     .build(store.clone(), "/matryoshka")
     .unwrap();
     arr.store_metadata().unwrap();
+    assert_eq!(
+        lpcodec_zarrs::extract_array_lpcodec_config(&arr).as_ref(),
+        Some(&json_cfg)
+    );
 
     let ch_bounds = [0.002f64, 0.01, 0.05, 0.20];
     let mut vals = vec![0.0f32; 32 * 32 * 4];
@@ -1105,10 +1122,21 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
         ne_bytes.extend_from_slice(&v.to_ne_bytes());
     }
 
-    // Write via `store_subset_heteroscedastic` with `CodecDefault` (`PerAxisAbsolute`) + `dataset_seed` + fill elision:
+    // Write via `store_subset_heteroscedastic` with `CodecDefault` (`PerAxisAbsolute`) + matching `dataset_seed` + fill elision:
     let opts = CodecOptions::default();
-    let w_opts = HeteroWriteOptions::new().with_dataset_seed(0xCAFE_BABE_1234_5678u128);
+    let w_opts = HeteroWriteOptions::new().with_dataset_seed(expected_seed_u128);
     store_subset_heteroscedastic(&arr, &arr.subset_all(), &ne_bytes, w_opts, &opts).unwrap();
+    // Conflicting `dataset_seed` must be rejected rather than contradicting `zarr.json`:
+    assert!(
+        store_subset_heteroscedastic(
+            &arr,
+            &arr.subset_all(),
+            &ne_bytes,
+            HeteroWriteOptions::new().with_dataset_seed(999999),
+            &opts,
+        )
+        .is_err()
+    );
 
     // Verify all-NaN chunk [1, 1, 0] was elided (0 bytes in store!)
     assert!(
@@ -1164,14 +1192,20 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
     //    and both `End` and `Start` shard index locations + empty-shard / empty-inner-slot elision:
     for idx_loc in [ShardingIndexLocation::End, ShardingIndexLocation::Start] {
         let s_store = Arc::new(MemoryStore::new());
-        let inner_lp = Arc::new(
-            LpcodecCodec::new_with_configuration(&LpcodecCodecConfiguration {
-                effort: LpcodecEffortConfig::Fast,
-                subchunk_shape: Some(vec![8, 8, 4]),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
+        let inner_cfg = LpcodecCodecConfiguration {
+            effort: LpcodecEffortConfig::Fast,
+            tolerance: LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+                step_over_sigma: 1.0,
+                ancillary_variable: Some("sigma_spatial".to_string()),
+                nan_sigma_policy: lpcodec_zarrs::LpcodecNanSigmaPolicy::Error,
+            },
+            subchunk_shape: Some(vec![8, 8, 4]),
+            dither: lpcodec_zarrs::LpcodecDitherConfig::DatasetSeeded {
+                seed: [999, 0, 0, 0],
+            },
+            ..Default::default()
+        };
+        let inner_lp = Arc::new(LpcodecCodec::new_with_configuration(&inner_cfg).unwrap());
         let inner_nz = [
             std::num::NonZeroU64::new(16).unwrap(),
             std::num::NonZeroU64::new(16).unwrap(),
@@ -1251,6 +1285,257 @@ fn zarrs_v3_per_axis_absolute_and_heteroscedastic_store_unsharded_and_sharded() 
         }
     }
 }
+
+#[test]
+fn declarative_heteroscedastic_dataset_seeded_max_subchunk_and_forward_compat_metadata() {
+    use lpcodec_zarrs::{
+        HeteroWriteOptions, InvalidMapEntryPolicy, LpcodecDitherConfig, LpcodecNanSigmaPolicy,
+        extract_array_lpcodec_config, store_subset_heteroscedastic,
+    };
+    use zarrs::array::CodecOptions;
+    use zarrs::storage::{ReadableStorageTraits, StoreKey, WritableStorageTraits};
+
+    let cfg = LpcodecCodecConfiguration {
+        effort: LpcodecEffortConfig::Default,
+        tolerance: LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+            step_over_sigma: 1.0,
+            ancillary_variable: Some("ch4_uncertainty".to_string()),
+            nan_sigma_policy: LpcodecNanSigmaPolicy::Error,
+        },
+        nodata_mode: LpcodecNodataMode::FillValue,
+        subchunk_target_elems: 16_384,
+        subchunk_shape: None,
+        max_subchunk_shape: Some(vec![Some(2), None, None]),
+        dim_order: None,
+        dither: LpcodecDitherConfig::DatasetSeeded {
+            seed: [7, 11, 13, 17],
+        },
+        preserve_signed_zero: true,
+        preserve_zero_in_lossy: true,
+        exact_special_bits: None,
+    };
+    let codec = Arc::new(LpcodecCodec::new_with_configuration(&cfg).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let array = ArrayBuilder::new(
+        vec![8, 16, 16],
+        vec![8, 16, 16],
+        data_type::float32(),
+        FillValue::from(f32::NAN),
+    )
+    .array_to_bytes_codec(codec)
+    .build(store.clone(), "/tropomi")
+    .unwrap();
+    array.store_metadata().unwrap();
+
+    // Direct map-less chunk write MUST fail rather than silently claiming lossless or writing lossless!
+    let dummy = vec![1900.0f32; 8 * 16 * 16];
+    let direct_err = array.store_chunk(&[0, 0, 0], &dummy).unwrap_err();
+    assert!(
+        direct_err.to_string().contains("heteroscedastic"),
+        "unexpected direct_err: {direct_err}"
+    );
+
+    // Verify zarr.json records truthful heteroscedastic + nan_sigma_policy + dataset_seeded + max_subchunk_shape metadata.
+    let meta_bytes = store
+        .get(&StoreKey::new("tropomi/zarr.json").unwrap())
+        .unwrap()
+        .unwrap();
+    let meta_val: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    let codec_cfg = &meta_val["codecs"][0]["configuration"];
+    assert_eq!(
+        codec_cfg["tolerance"]["mode"],
+        "heteroscedastic_noise_sigma"
+    );
+    assert_eq!(
+        codec_cfg["tolerance"]["ancillary_variable"],
+        "ch4_uncertainty"
+    );
+    assert_eq!(codec_cfg["tolerance"]["nan_sigma_policy"], "error");
+    assert_eq!(codec_cfg["dither"]["mode"], "dataset_seeded");
+    assert_eq!(codec_cfg["preserve_signed_zero"], true);
+    assert_eq!(codec_cfg["preserve_zero_in_lossy"], true);
+    assert_eq!(
+        codec_cfg["max_subchunk_shape"],
+        serde_json::json!([2, null, null])
+    );
+
+    let mut data_ne = Vec::with_capacity(8 * 16 * 16 * 4);
+    let mut vals = Vec::with_capacity(8 * 16 * 16);
+    let mut sig_le = Vec::with_capacity(8 * 16 * 16 * 8);
+    for i in 0..(8 * 16 * 16) {
+        let v = 1850.0f32 + (i as f32) * 0.03125;
+        vals.push(v);
+        data_ne.extend_from_slice(&v.to_ne_bytes());
+        // Include NaN sigma on the first sub-chunk to exercise `LpcodecNanSigmaPolicy::Lossless`.
+        let sig = if i == 3 { f64::NAN } else { 0.4f64 };
+        sig_le.extend_from_slice(&sig.to_bits().to_le_bytes());
+    }
+
+    // 1. Default `Error` policy rejects NaN sigma at valid pixel, AND rejects conflicting write-time overrides!
+    let opts = CodecOptions::default();
+    let err_default = store_subset_heteroscedastic(
+        &array,
+        &array.subset_all(),
+        &data_ne,
+        HeteroWriteOptions::new().with_noise_sigma_map_from_codec(&sig_le, &[8, 16, 16]),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(err_default.to_string().contains("finite"));
+
+    // Conflicting `invalid_map_entry_policy = Lossless` when `zarr.json` declares `nan_sigma_policy = "error"` MUST fail:
+    assert!(
+        store_subset_heteroscedastic(
+            &array,
+            &array.subset_all(),
+            &data_ne,
+            HeteroWriteOptions::new()
+                .with_noise_sigma_map(&sig_le, &[8, 16, 16], 1.0)
+                .with_invalid_map_entry_policy(InvalidMapEntryPolicy::Lossless),
+            &opts,
+        )
+        .is_err()
+    );
+    // Conflicting `step_over_sigma = 2.0` vs `zarr.json` `1.0` MUST fail:
+    assert!(
+        store_subset_heteroscedastic(
+            &array,
+            &array.subset_all(),
+            &data_ne,
+            HeteroWriteOptions::new().with_noise_sigma_map(&sig_le, &[8, 16, 16], 2.0),
+            &opts,
+        )
+        .is_err()
+    );
+    // Passing `noise_sigma_map` to a `"lossless"` array MUST fail rather than leaving a lying `zarr.json`:
+    let lossless_store = Arc::new(MemoryStore::new());
+    let lossless_arr = ArrayBuilder::new(
+        vec![8, 16, 16],
+        vec![8, 16, 16],
+        data_type::float32(),
+        FillValue::from(f32::NAN),
+    )
+    .array_to_bytes_codec(Arc::new(LpcodecCodec::default()))
+    .build(lossless_store, "/lossless_lie")
+    .unwrap();
+    lossless_arr.store_metadata().unwrap();
+    assert!(
+        store_subset_heteroscedastic(
+            &lossless_arr,
+            &lossless_arr.subset_all(),
+            &data_ne,
+            HeteroWriteOptions::new().with_noise_sigma_map(&sig_le, &[8, 16, 16], 1.0),
+            &opts,
+        )
+        .is_err()
+    );
+
+    // 2. Configuring `nan_sigma_policy: LpcodecNanSigmaPolicy::Lossless` in `zarr.json` inherits both
+    //    `step_over_sigma`, `nan_sigma_policy`, and `DatasetSeeded` automatically with zero overrides!
+    let mut cfg_lossless_nan = cfg.clone();
+    cfg_lossless_nan.tolerance = LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+        step_over_sigma: 1.0,
+        ancillary_variable: Some("ch4_uncertainty".to_string()),
+        nan_sigma_policy: LpcodecNanSigmaPolicy::Lossless,
+    };
+    let store1 = Arc::new(MemoryStore::new());
+    let store2 = Arc::new(MemoryStore::new());
+    for st in [&store1, &store2] {
+        let arr_init = ArrayBuilder::new(
+            vec![8, 16, 16],
+            vec![8, 16, 16],
+            data_type::float32(),
+            FillValue::from(f32::NAN),
+        )
+        .array_to_bytes_codec(Arc::new(
+            LpcodecCodec::new_with_configuration(&cfg_lossless_nan).unwrap(),
+        ))
+        .build(st.clone(), "/tropomi")
+        .unwrap();
+        arr_init.store_metadata().unwrap();
+
+        let arr = Array::open(st.clone(), "/tropomi").unwrap();
+        assert_eq!(
+            extract_array_lpcodec_config(&arr).as_ref(),
+            Some(&cfg_lossless_nan)
+        );
+        store_subset_heteroscedastic(
+            &arr,
+            &arr.subset_all(),
+            &data_ne,
+            HeteroWriteOptions::new().with_noise_sigma_map_from_codec(&sig_le, &[8, 16, 16]),
+            &opts,
+        )
+        .unwrap();
+    }
+    let store = store1;
+    let c1 = store
+        .get(&StoreKey::new("tropomi/c/0/0/0").unwrap())
+        .unwrap()
+        .unwrap();
+    let c2 = store2
+        .get(&StoreKey::new("tropomi/c/0/0/0").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        c1.as_ref(),
+        c2.as_ref(),
+        "DatasetSeeded in codec metadata must yield deterministic chunk bytes without explicit dataset_seed"
+    );
+    let dir = lpcodec_zarrs::parse_chunk_directory(&c1, 8 * 16 * 16).unwrap();
+    assert!(
+        dir.sc_shape()[0] <= 2,
+        "max_subchunk_shape [2, null, null] must cap axis 0 <= 2, got {:?}",
+        dir.sc_shape()
+    );
+
+    let reopened = Array::open(store.clone(), "/tropomi").unwrap();
+    let dec: Vec<f32> = reopened
+        .retrieve_array_subset(&reopened.subset_all())
+        .unwrap();
+    // Element 3 was in the NaN-sigma tile -> 100% bit-exact lossless!
+    assert_eq!(dec[3].to_bits(), vals[3].to_bits());
+    for i in 0..vals.len() {
+        let err = (dec[i] as f64 - vals[i] as f64).abs();
+        assert!(err <= 0.2, "idx {i}: err {err} > 0.2");
+    }
+
+    // Forward-compatibility check: simulate a future LPCodec producer writing unknown encoder-only
+    // `tolerance` and `dither` modes into `zarr.json`. Read-only `Array::open` + full/partial decode MUST succeed!
+    let mut meta_json: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    meta_json["codecs"][0]["configuration"]["tolerance"] = serde_json::json!({
+        "mode": "future_v99_adaptive_field",
+        "alpha": 0.42
+    });
+    meta_json["codecs"][0]["configuration"]["dither"] = serde_json::json!({
+        "mode": "future_v99_blue_noise",
+        "radius": 3
+    });
+    store
+        .set(
+            &StoreKey::new("tropomi/zarr.json").unwrap(),
+            serde_json::to_vec(&meta_json).unwrap().into(),
+        )
+        .unwrap();
+    let fwd_opened = Array::open(store.clone(), "/tropomi").unwrap();
+    let fwd_dec: Vec<f32> = fwd_opened
+        .retrieve_array_subset(&fwd_opened.subset_all())
+        .unwrap();
+    assert_eq!(
+        fwd_dec
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        dec.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+    let fwd_slice: Vec<f32> = fwd_opened
+        .retrieve_array_subset(&ArraySubset::new_with_ranges(&[1..2, 0..8, 0..8]))
+        .unwrap();
+    assert_eq!(fwd_slice.len(), 64);
+    // Attempting to encode with an unrecognized future mode fails cleanly.
+    assert!(fwd_opened.store_chunk(&[0, 0, 0], &dummy).is_err());
+}
+
 
 
 

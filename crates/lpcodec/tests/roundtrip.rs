@@ -2633,4 +2633,255 @@ fn short_axis_ar1_length_2_body_and_length_3_delta_improvement() {
     );
 }
 
+#[test]
+fn float_rel_dither_octave_crossings_no_fallback_sigma_policy_and_max_subchunk_shape() {
+    use lpcodec::{
+        DitherMode, InvalidMapEntryPolicy, Tolerance, encode_array_noise_sigma_map_with_policy,
+        parse_chunk_directory,
+    };
+
+    // 1. Exact TROPOMI CH4_uncertainty reproducers (`2.0005`, `4.0005`, `8.00085`, plus upward
+    //    octave carries `1.9998`, `3.9998`, `7.9995`): must NEVER fall back to undithered `bitround`!
+    let tol = Tolerance::relative_max_error(0.01);
+    assert_eq!(tol.resolved_keepbits(Dtype::F32), Some(6));
+    assert_eq!(tol.resolved_keepbits(Dtype::BF16), Some(6));
+    assert_eq!(Tolerance::relative_keepbits(10).resolved_keepbits(Dtype::F16), None);
+    let eff_eps = tol.effective_max_rel_error(Dtype::F32).unwrap();
+    assert!((eff_eps - 1.0 / 129.0).abs() < 1e-15, "eff_eps={eff_eps}");
+    assert_eq!(Tolerance::Lossless.effective_max_rel_error(Dtype::F32), Some(0.0));
+    assert_eq!(Tolerance::Absolute { max_error: 0.1 }.effective_max_rel_error(Dtype::F32), None);
+
+    for &val in &[2.0005f32, 4.0005, 8.00085, 1.9998, 3.9998, 7.9995] {
+        let raw: Vec<u8> = std::iter::repeat_n(val, 256)
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        let cfg = EncodeConfig {
+            tolerance: tol,
+            dither: DitherMode::seeded_with_relative_u128(1),
+            ..EncodeConfig::default()
+        };
+        let (enc, stats) = encode_array(&raw, Dtype::F32, &[256], &cfg).unwrap();
+        assert_eq!(stats.num_subchunks, 1);
+        assert_eq!(stats.mode_dithered, 1, "expected 0xA6 dithered subchunk for {val}");
+        let dir = parse_chunk_directory(&enc, 256).unwrap();
+        let dkeys = dir.subchunk_dither_keys(&enc).unwrap();
+        assert!(dkeys[0].is_some(), "expected Some(sc_key) for {val}, got None!");
+        // Check `aux = drop_dith == (23 - 6) - 1 == 16` in the 0xA6 header!
+        let m0 = dir.tile_meta(0).unwrap();
+        assert_eq!(enc[m0.byte_offset], 0xA6);
+        assert_eq!(enc[m0.byte_offset + 2], 16, "expected drop_dith = 16 (p_wire = 7)");
+
+        let dec = decode_array(&enc, 256).unwrap();
+        let mut errs = Vec::with_capacity(256);
+        for c in dec.data.chunks_exact(4) {
+            let x_hat = f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())) as f64;
+            let rel = (x_hat - val as f64).abs() / (val as f64);
+            assert!(rel <= eff_eps, "rel error {rel} > {eff_eps} on {val}");
+            assert!(rel <= 0.0040, "expected p_wire=7 peak rel error < 0.40%, got {rel} on {val}");
+            errs.push(x_hat - val as f64);
+        }
+        let mean_e: f64 = errs.iter().sum::<f64>() / (errs.len() as f64);
+        let var_e: f64 = errs.iter().map(|e| (e - mean_e).powi(2)).sum::<f64>();
+        assert!(var_e > 0.0, "dithered constant array must not collapse to constant!");
+    }
+
+    // Smoothly varying field spanning octaves `[0.85 .. 10.0]` (`1.0`, `2.0`, `4.0`, `8.0` crossings):
+    let n_ramp = 4096usize;
+    let ramp_vals: Vec<f32> = (0..n_ramp)
+        .map(|i| 0.85f32 + 9.15f32 * (i as f32 / (n_ramp - 1) as f32))
+        .collect();
+    let ramp_raw: Vec<u8> = ramp_vals.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect();
+    let cfg_ramp = EncodeConfig {
+        tolerance: tol,
+        subchunk_shape: Some(vec![256]),
+        dither: DitherMode::seeded_with_relative_u128(42),
+        ..EncodeConfig::default()
+    };
+    let (enc_r, st_r) = encode_array(&ramp_raw, Dtype::F32, &[n_ramp], &cfg_ramp).unwrap();
+    assert_eq!(st_r.num_subchunks, 16);
+    assert_eq!(st_r.mode_dithered, 16, "0/16 subchunks may fall back on octave crossings");
+    let dec_r = decode_array(&enc_r, n_ramp).unwrap();
+    let r_errs: Vec<f64> = dec_r
+        .data
+        .chunks_exact(4)
+        .zip(ramp_vals.iter())
+        .map(|(c, &x0)| {
+            let x1 = f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())) as f64;
+            let rel = (x1 - x0 as f64).abs() / (x0 as f64);
+            assert!(rel <= eff_eps);
+            (x1 - x0 as f64) / (x0 as f64)
+        })
+        .collect();
+    let m_r = r_errs.iter().sum::<f64>() / (n_ramp as f64);
+    let num_ac: f64 = r_errs.windows(2).map(|w| (w[0] - m_r) * (w[1] - m_r)).sum();
+    let den_ac: f64 = r_errs.iter().map(|e| (e - m_r).powi(2)).sum();
+    let ac1 = num_ac / den_ac;
+    assert!(ac1.abs() < 0.06, "expected whitened lag-1 error autocorrelation, got {ac1}");
+
+    // 2. Pre-quantized exact decimal grid (`0.0001 * k`) with finer `max_error = 4e-5` and dither:
+    //    must encode losslessly (`0` error), NEVER re-quantizing onto an incommensurate undithered grid!
+    let dec_grid_raw: Vec<u8> = (0..64i32)
+        .flat_map(|k| (((k - 32) as f64) * 1e-4).to_bits().to_le_bytes())
+        .collect();
+    let cfg_dg = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 4e-5 },
+        dither: DitherMode::seeded_u128(99),
+        ..EncodeConfig::default()
+    };
+    let (enc_dg, st_dg) = encode_array(&dec_grid_raw, Dtype::F64, &[64], &cfg_dg).unwrap();
+    assert_eq!(st_dg.mode_dithered, 0);
+    assert_eq!(decode_array(&enc_dg, 64).unwrap().data, dec_grid_raw);
+
+    // 3. `InvalidMapEntryPolicy::Lossless` with `NaN` and negative `-9999.0` uncertainties at valid pixels:
+    let shape_h = [2usize, 64];
+    let mut h_data = Vec::with_capacity(128 * 4);
+    let mut h_sigma = Vec::with_capacity(128 * 8);
+    for t in 0..2usize {
+        for x in 0..64usize {
+            let val: f32 = if x < 8 { f32::NAN } else { 1850.0 + (x as f32) * 0.25 };
+            let sig: f64 = if x < 8 {
+                f64::NAN // NaN sigma at NaN data -> ignored on BOTHtiles!
+            } else if t == 0 && x == 20 {
+                f64::NAN // NaN sigma at valid data in tile 0 -> tile 0 becomes lossless!
+            } else if t == 0 && x == 21 {
+                -9999.0 // negative fill sentinel in sigma -> also lossless!
+            } else {
+                0.4 // tile 1 has valid sigma = 0.4 -> dithered at +-0.2!
+            };
+            h_data.extend_from_slice(&val.to_bits().to_le_bytes());
+            h_sigma.extend_from_slice(&sig.to_bits().to_le_bytes());
+        }
+    }
+    let cfg_h = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        subchunk_shape: Some(vec![1, 64]),
+        dither: DitherMode::seeded_u128(777),
+        ..EncodeConfig::default()
+    };
+    assert!(
+        lpcodec::encode_array_noise_sigma_map(&h_data, Dtype::F32, &shape_h, &cfg_h, &h_sigma, &shape_h, 1.0)
+            .is_err()
+    );
+    let (enc_h, st_h) = encode_array_noise_sigma_map_with_policy(
+        &h_data,
+        Dtype::F32,
+        &shape_h,
+        &cfg_h,
+        &h_sigma,
+        &shape_h,
+        1.0,
+        InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    assert_eq!(st_h.num_subchunks, 2);
+    assert_eq!(st_h.mode_dithered, 1, "tile 0 lossless, tile 1 dithered");
+    let dec_h = decode_array(&enc_h, 128).unwrap();
+    // Tile 0 (`0..64`) is bit-exact on all valid pixels (`8..64`):
+    assert_eq!(&dec_h.data[8 * 4..64 * 4], &h_data[8 * 4..64 * 4]);
+    // Tile 1 (`64..128`) obeys `|err| <= 0.2`:
+    for i in (64 + 8)..128 {
+        let orig = f32::from_bits(u32::from_le_bytes(h_data[i * 4..i * 4 + 4].try_into().unwrap()));
+        let rec = f32::from_bits(u32::from_le_bytes(dec_h.data[i * 4..i * 4 + 4].try_into().unwrap()));
+        assert!(((rec as f64) - (orig as f64)).abs() <= 0.2);
+    }
+
+    // 4. `max_subchunk_shape = Some(vec![4, 0, 0])` caps axis 0 (`T <= 4`) while keeping `(Y, X)` large:
+    let cube_shape = [16usize, 64, 64];
+    let cube_n = 16 * 64 * 64;
+    let cube_raw: Vec<u8> = (0..cube_n)
+        .map(|i| (((i / 4096) * 5 + ((i / 64) % 64) * 2 + (i % 64)) as i16).to_le_bytes())
+        .flatten()
+        .collect();
+    let cfg_cap = EncodeConfig {
+        max_subchunk_shape: Some(vec![4, 0, 0]),
+        subchunk_target_elems: 16384,
+        ..EncodeConfig::default()
+    };
+    let (enc_cap, st_cap) = encode_array(&cube_raw, Dtype::I16, &cube_shape, &cfg_cap).unwrap();
+    assert_eq!(st_cap.subchunk_shape, vec![4, 64, 64]);
+    assert_eq!(decode_array(&enc_cap, cube_n).unwrap().data, cube_raw);
+}
+
+#[test]
+fn dither_proxy_characterizations_catch_exp29_rail_pinning_and_bright_star_contagion() {
+    use std::collections::HashMap;
+    use lpcodec::{DitherMode, Tolerance, parse_chunk_directory};
+
+    // 1. Loophole caught by Klein 4-Group Orbit Min-Entropy Proxy (`H_inf >= 1 bit`):
+    //    In `F16` (`exp_mask = 31`), `0x77FE` (`32,736.0`, top of `exp == 29`, `16,384..32,768`)
+    //    previously carried `q_raw_loc >= 1 << p_wire` into `w_exp = 30 = exp_mask - 1`, hitting
+    //    the frozen decoder's `w_exp + 1 >= exp_mask` guard and rail-pinning `> 96%` of samples
+    //    to constant `32,768.0` (`0x7800`) without subtracting dither!
+    let f16_top_exp29: u16 = 0x77FE; // 32,736.0 in IEEE 754 binary16
+    let raw_f16: Vec<u8> = std::iter::repeat_n(f16_top_exp29, 256)
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    for keepbits in [0u32, 4u32] {
+        let tol = Tolerance::relative_keepbits(keepbits);
+        let eff_eps = tol.effective_max_rel_error(Dtype::F16).unwrap();
+        let cfg = EncodeConfig {
+            tolerance: tol,
+            dither: DitherMode::seeded_with_relative_u128(12345),
+            ..EncodeConfig::default()
+        };
+        let (enc, stats) = encode_array(&raw_f16, Dtype::F16, &[256], &cfg).unwrap();
+        assert_eq!(stats.mode_dithered, 1, "F16 exp==29 must stay actively 0xA6-dithered (kb={keepbits})");
+        let dec = decode_array(&enc, 256).unwrap();
+        let mut counts: HashMap<u16, usize> = HashMap::new();
+        for c in dec.data.chunks_exact(2) {
+            let w = u16::from_le_bytes([c[0], c[1]]);
+            assert_ne!(w, 0x7800, "must never rail-pin into w_exp = exp_mask - 1 (32,768.0)");
+            *counts.entry(w).or_insert(0) += 1;
+            // Convert positive normal F16 `w` (`1 <= exp <= 30`) to f64:
+            let exp = ((w >> 10) & 0x1F) as i32;
+            let mant = (w & 0x03FF) as f64;
+            let x_hat = (1.0 + mant / 1024.0) * 2.0f64.powi(exp - 15);
+            let x_orig = (1.0 + ((f16_top_exp29 & 0x03FF) as f64) / 1024.0) * 2.0f64.powi(29 - 15);
+            let rel = (x_hat - x_orig).abs() / x_orig;
+            assert!(rel <= eff_eps, "F16 exp==29 kb={keepbits} rel error {rel} > {eff_eps}");
+        }
+        let max_mult = *counts.values().max().unwrap();
+        assert!(
+            max_mult <= 148,
+            "expected Klein 4-group min-entropy bound (~<=50% multiplicity), got {max_mult}/256 at kb={keepbits}"
+        );
+        assert!(counts.len() >= 2, "must emit multiple dithered levels at exp==29 kb={keepbits}");
+    }
+
+    // 2. Loophole caught by Context-Independence / Outlier-Isolation Audit (`FloatAbs` P90 ULP):
+    //    255 background sky pixels at `200.0f32` (`ulp = 2^-16 = 1.526e-5 > 2*0.001/256 = 7.81e-6`)
+    //    plus 1 coarse-ULP bright star at `50,000.0f32` (`ulp = 2^-9 = 0.00390625 >= 2*0.001`).
+    //    Previously, `select_float_abs_scale_bits` checked `ulp(max_abs_x) < 2 * max_error`,
+    //    returned `None`, and silently dropped ALL 256 pixels to `0`-error lossless passthrough!
+    let mut sky_vals = vec![200.0f32; 256];
+    sky_vals[128] = 50_000.0f32;
+    let sky_raw: Vec<u8> = sky_vals.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect();
+    let cfg_sky = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.001 },
+        dither: DitherMode::seeded_u128(77),
+        ..EncodeConfig::default()
+    };
+    let (enc_sky, st_sky) = encode_array(&sky_raw, Dtype::F32, &[256], &cfg_sky).unwrap();
+    assert_eq!(st_sky.mode_dithered, 1, "single bright star must NOT drop tile to lossless!");
+    let dir_sky = parse_chunk_directory(&enc_sky, 256).unwrap();
+    assert!(dir_sky.subchunk_dither_keys(&enc_sky).unwrap()[0].is_some());
+    let dec_sky = decode_array(&enc_sky, 256).unwrap();
+    let mut sky_errs = Vec::with_capacity(255);
+    for (i, c) in dec_sky.data.chunks_exact(4).enumerate() {
+        let got = f32::from_bits(u32::from_le_bytes(c.try_into().unwrap()));
+        if i == 128 {
+            assert_eq!(got.to_bits(), 50_000.0f32.to_bits(), "bright star isolated in 0xA6 pt_words");
+        } else {
+            let err = (got as f64) - 200.0;
+            assert!(err.abs() <= 0.001, "sky err {} > 0.001", err.abs());
+            sky_errs.push(err);
+        }
+    }
+    let mean_sky = sky_errs.iter().sum::<f64>() / (sky_errs.len() as f64);
+    let var_sky = sky_errs.iter().map(|e| (e - mean_sky).powi(2)).sum::<f64>() / (sky_errs.len() as f64);
+    assert!(var_sky > 1e-8, "200.0f32 sky around bright star must remain actively dithered, got var={var_sky}");
+}
+
+
+
 

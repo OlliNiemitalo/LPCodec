@@ -17,11 +17,12 @@ use std::ptr;
 
 use lpcodec::{
     BoxPartialDecodePlan, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode, Dtype, Effort,
-    EncodeConfig, LpcodecError, NodataValue, OrderStrategy, RoundingMode, Tolerance,
-    cast_raw_element, decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key,
-    encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
-    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
+    EncodeConfig, InvalidMapEntryPolicy, LpcodecError, NodataValue, OrderStrategy, RoundingMode,
+    Tolerance, cast_raw_element, decode_array_as_with_threads, decode_array_with_threads,
+    derive_chunk_key, encode_array, encode_array_heteroscedastic_with_policy,
+    encode_array_noise_sigma_map_with_policy, gather_box_partial_decode_as_with_threads,
+    gather_box_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
+    plan_box_partial_decode,
 };
 
 pub const LPW_OK: u32 = 0;
@@ -65,6 +66,9 @@ struct WasmState {
     last_out_dtype_id: u32,
     last_err: String,
     last_meta: MetaState,
+    last_encode_mode_dithered: usize,
+    pending_max_sc_shape: Option<Vec<usize>>,
+    pending_map_policy: u32,
     tile_buf: Vec<u8>,
     tile_meta: TileState,
     dir_entries: Vec<Option<ChunkDirectory>>,
@@ -1322,6 +1326,42 @@ pub unsafe extern "C" fn lpw_derive_chunk_key(
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_last_encode_mode_dithered() -> usize {
+    STATE.with(|c| c.borrow().last_encode_mode_dithered)
+}
+
+/// Configure optional `max_subchunk_shape` (`0` = uncapped on that axis) for the next `lpw_encode` call.
+///
+/// # Safety
+/// `ptr` must point to `ndim` readable `u32` words when `ndim > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpw_set_encode_max_sc_shape(ptr: *const u32, ndim: usize) -> u32 {
+    guard_u32(|| {
+        if ndim == 0 {
+            STATE.with(|c| c.borrow_mut().pending_max_sc_shape = None);
+            return set_err(LPW_OK, String::new());
+        }
+        let s = match unsafe { raw_slice(ptr, ndim) } {
+            Ok(s) => s,
+            Err(m) => return set_err(LPW_ERR_GENERAL, m),
+        };
+        let v: Vec<usize> = s.iter().map(|&x| x as usize).collect();
+        STATE.with(|c| c.borrow_mut().pending_max_sc_shape = Some(v));
+        set_err(LPW_OK, String::new())
+    })
+}
+
+/// Configure `InvalidMapEntryPolicy` (`0 = Error`, `1 = Lossless`) for the next `lpw_encode` call.
+#[unsafe(no_mangle)]
+pub extern "C" fn lpw_set_encode_map_policy(policy_id: u32) -> u32 {
+    if policy_id > 1 {
+        return set_err(LPW_ERR_GENERAL, "invalid map policy_id");
+    }
+    STATE.with(|c| c.borrow_mut().pending_map_policy = policy_id);
+    set_err(LPW_OK, String::new())
+}
+
 /// Encode a little-endian C-contiguous ND array into `LAST_OUT`.
 ///
 /// - `tol_mode`: `0=Lossless`, `1=LosslessUnsignedZero`, `2=Absolute`, `3=RelativeKeepbits`,
@@ -1369,6 +1409,18 @@ pub unsafe extern "C" fn lpw_encode(
     map_ndim: usize,
 ) -> u32 {
     guard_u32(|| {
+        let (pending_max_sc, pending_policy_id) = STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            let msc = st.pending_max_sc_shape.take();
+            let pol = st.pending_map_policy;
+            st.pending_map_policy = 0;
+            (msc, pol)
+        });
+        let map_policy = if pending_policy_id == 1 {
+            InvalidMapEntryPolicy::Lossless
+        } else {
+            InvalidMapEntryPolicy::Error
+        };
         if dtype_id > u8::MAX as u32 {
             return set_err(LPW_ERR_GENERAL, "unsupported dtype_id");
         }
@@ -1499,6 +1551,13 @@ pub unsafe extern "C" fn lpw_encode(
             cfg.subchunk_shape = Some(sc_u32.iter().map(|&v| v as usize).collect());
         }
 
+        if let Some(msc) = pending_max_sc {
+            if msc.len() != ndim {
+                return set_err(LPW_ERR_GENERAL, "max_subchunk_shape length mismatch");
+            }
+            cfg.max_subchunk_shape = Some(msc);
+        }
+
         if dim_order_ndim > 0 {
             if dim_order_ndim != ndim {
                 return set_err(LPW_ERR_GENERAL, "dim_order length mismatch");
@@ -1557,7 +1616,9 @@ pub unsafe extern "C" fn lpw_encode(
                     Err(m) => return set_err(LPW_ERR_GENERAL, m),
                 };
                 let map_shape: Vec<usize> = msh_u32.iter().map(|&v| v as usize).collect();
-                encode_array_heteroscedastic(raw_bytes, dt, &shape, &cfg, map_bytes, &map_shape)
+                encode_array_heteroscedastic_with_policy(
+                    raw_bytes, dt, &shape, &cfg, map_bytes, &map_shape, map_policy,
+                )
             }
             2 => {
                 let map_bytes = match unsafe { raw_slice(map_ptr, map_len) } {
@@ -1569,7 +1630,7 @@ pub unsafe extern "C" fn lpw_encode(
                     Err(m) => return set_err(LPW_ERR_GENERAL, m),
                 };
                 let map_shape: Vec<usize> = msh_u32.iter().map(|&v| v as usize).collect();
-                encode_array_noise_sigma_map(
+                encode_array_noise_sigma_map_with_policy(
                     raw_bytes,
                     dt,
                     &shape,
@@ -1577,13 +1638,17 @@ pub unsafe extern "C" fn lpw_encode(
                     map_bytes,
                     &map_shape,
                     tol_param_a,
+                    map_policy,
                 )
             }
             _ => return set_err(LPW_ERR_GENERAL, "invalid map_kind"),
         };
 
         match res {
-            Ok((encoded, _stats)) => set_ok_out(encoded, None),
+            Ok((encoded, stats)) => {
+                STATE.with(|c| c.borrow_mut().last_encode_mode_dithered = stats.mode_dithered);
+                set_ok_out(encoded, None)
+            }
             Err(e) => set_lp_err(e),
         }
     })

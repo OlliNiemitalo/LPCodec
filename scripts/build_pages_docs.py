@@ -1057,7 +1057,7 @@ def build_portal_index(out_dir: Path, version: str) -> None:
        (<code>LPCodec1</code>) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
        scientific computing, browsers, and embedded sensors.</p>
     <div class="pill-row">
-      <span class="badge badge-ok">3,120 Verus Verified Items · 0 Errors</span>
+      <span class="badge badge-ok">3,243 Verus Verified Items · 0 Errors</span>
       <span class="badge">0D–15D Arrays · Int8–Int64, F16, BF16, F32, F64, Complex64/128</span>
       <span class="badge">Lossless · Absolute · Relative · Subtractive Dithering</span>
       <span class="badge">HTTP Range Partial Sub-Chunk Decoding</span>

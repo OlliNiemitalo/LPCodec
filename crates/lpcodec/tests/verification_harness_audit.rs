@@ -1065,6 +1065,7 @@ fn tcb_and_verification_loophole_audit() {
         "audit_e2e_partial_decode",
         "audit_e2e_box_partial_decode",
         "audit_e2e_decode_as_and_tile_decode",
+        "audit_e2e_dither_no_undithered_fallback",
     ] {
         let marker = format!("fn {sentinel}(");
         let idx = audit_src
@@ -1128,6 +1129,7 @@ fn tcb_and_verification_loophole_audit() {
                     | "audit_e2e_cf_physical_and_noise_sigma"
                     | "audit_e2e_heteroscedastic_and_sigma_map"
                     | "audit_e2e_decode_as_and_tile_decode"
+                    | "audit_e2e_dither_no_undithered_fallback"
             ) {
                 4
             } else {

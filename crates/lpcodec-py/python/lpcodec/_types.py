@@ -13,6 +13,8 @@ from ._lpcodec import (
     LPCODEC_V3_NAME,
     LPCODEC_V3_URI,
     MAGIC,
+    py_effective_max_rel_error,
+    py_resolved_keepbits,
     py_validate_dim_order,
 )
 
@@ -36,11 +38,14 @@ FLOAT_DTYPES: frozenset[str] = frozenset({"float16", "bfloat16", "float32", "flo
 VALID_EFFORTS: frozenset[str] = frozenset({"fast", "default", "best"})
 VALID_NODATA_MODES: frozenset[str] = frozenset({"fill_value", "nan_only", "none"})
 VALID_ROUNDING_MODES: frozenset[str] = frozenset({"nearest_even", "truncate", "stochastic"})
+VALID_NAN_SIGMA_POLICIES: frozenset[str] = frozenset({"error", "lossless"})
 VALID_TOLERANCE_MODES: frozenset[str] = frozenset(
     {
         "lossless",
         "absolute",
         "per_axis_absolute",
+        "heteroscedastic_noise_sigma",
+        "heteroscedastic_max_error",
         "relative_keepbits",
         "relative_max_error",
         "relative_db",
@@ -286,12 +291,33 @@ class Tolerance:
     scale: float | None = None
     noise_sigma: float | None = None
     factor: float | None = None
+    ancillary_variable: str | None = None
+    nan_sigma_policy: str | None = None
+    unknown_fields: tuple[tuple[str, Any], ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.unknown_fields is not None:
+            if not isinstance(self.mode, str) or not self.mode:
+                raise ValueError("tolerance mode must be a non-empty string")
+            return
         if self.mode not in VALID_TOLERANCE_MODES:
             raise ValueError(
                 f"Invalid tolerance mode {self.mode!r}; expected one of {sorted(VALID_TOLERANCE_MODES)}"
             )
+        if self.ancillary_variable is not None and not isinstance(self.ancillary_variable, str):
+            raise TypeError(
+                f"ancillary_variable must be a str or None, got {type(self.ancillary_variable).__name__}"
+            )
+        if self.mode not in ("heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+            if self.ancillary_variable is not None:
+                raise ValueError(f"{self.mode} tolerance does not accept 'ancillary_variable'")
+            if self.nan_sigma_policy is not None:
+                raise ValueError(f"{self.mode} tolerance does not accept 'nan_sigma_policy'")
+        else:
+            pol = validate_nan_sigma_policy(
+                self.nan_sigma_policy if self.nan_sigma_policy is not None else "error"
+            )
+            object.__setattr__(self, "nan_sigma_policy", pol)
         if self.mode == "lossless":
             for fld in (
                 "max_error",
@@ -322,6 +348,28 @@ class Tolerance:
                 raise ValueError("per_axis_absolute 'max_errors' must be a non-empty 1D sequence")
             checked = tuple(_check_finite_nonneg(float(v), "max_errors") for v in arr_1d.tolist())
             object.__setattr__(self, "max_errors", checked)
+        elif self.mode == "heteroscedastic_noise_sigma":
+            if self.factor is None:
+                raise ValueError("heteroscedastic_noise_sigma tolerance requires 'step_over_sigma'")
+            object.__setattr__(
+                self, "factor", _check_finite_nonneg(self.factor, "step_over_sigma")
+            )
+        elif self.mode == "heteroscedastic_max_error":
+            for fld in (
+                "max_error",
+                "axis",
+                "max_errors",
+                "keepbits",
+                "max_rel_error",
+                "max_error_db",
+                "phys_max_error",
+                "scale_factor",
+                "scale",
+                "noise_sigma",
+                "factor",
+            ):
+                if getattr(self, fld) is not None:
+                    raise ValueError(f"heteroscedastic_max_error tolerance does not accept {fld!r}")
         elif self.mode == "relative_keepbits":
             if self.keepbits is None or isinstance(self.keepbits, bool) or not isinstance(self.keepbits, int):
                 raise ValueError("relative_keepbits tolerance requires integer 'keepbits'")
@@ -383,6 +431,41 @@ class Tolerance:
             raise ValueError("per_axis_absolute 'max_errors' must be a non-empty 1D sequence")
         vals = tuple(_check_finite_nonneg(float(v), "max_errors") for v in arr_1d.tolist())
         return cls(mode="per_axis_absolute", axis=axis, max_errors=vals)
+
+    @classmethod
+    def heteroscedastic_noise_sigma(
+        cls,
+        step_over_sigma: float = 1.0,
+        *,
+        ancillary_variable: str | None = None,
+        nan_sigma_policy: str = "error",
+    ) -> Tolerance:
+        """Declarative Zarr v3 metadata for spatially varying per-element uncertainty (`Δ_i = step_over_sigma * σ_i`).
+
+        Records truthful bounded-error metadata (including `step_over_sigma` and `nan_sigma_policy`)
+        in `zarr.json` and supplies those settings directly to `lpcodec.write_zarr`. Direct chunk
+        writes without `noise_sigma_map` (or conflicting write-time overrides) raise `ValueError`.
+        """
+        return cls(
+            mode="heteroscedastic_noise_sigma",
+            factor=step_over_sigma,
+            ancillary_variable=ancillary_variable,
+            nan_sigma_policy=nan_sigma_policy,
+        )
+
+    @classmethod
+    def heteroscedastic_max_error(
+        cls,
+        *,
+        ancillary_variable: str | None = None,
+        nan_sigma_policy: str = "error",
+    ) -> Tolerance:
+        """Declarative Zarr v3 metadata for spatially varying per-element `max_error` (`|x_hat_i - x_i| <= max_error_i`)."""
+        return cls(
+            mode="heteroscedastic_max_error",
+            ancillary_variable=ancillary_variable,
+            nan_sigma_policy=nan_sigma_policy,
+        )
 
     @classmethod
     def relative_keepbits(cls, keepbits: int) -> Tolerance:
@@ -451,15 +534,20 @@ class Tolerance:
         return cls(mode="noise_sigma", noise_sigma=noise_sigma, factor=chosen)
 
     @classmethod
-    def from_dict(cls, data: Tolerance | dict[str, Any] | None) -> Tolerance:
+    def from_dict(
+        cls,
+        data: Tolerance | dict[str, Any] | None,
+        *,
+        allow_unknown_mode: bool = False,
+    ) -> Tolerance:
         if data is None:
             return cls.lossless()
         if isinstance(data, Tolerance):
             return data
         if not isinstance(data, dict):
             raise TypeError(f"tolerance must be a Tolerance or dict, got {type(data).__name__}")
-        if "mode" not in data:
-            raise ValueError("tolerance dictionary must include 'mode'")
+        if "mode" not in data or not isinstance(data["mode"], str):
+            raise ValueError("tolerance dictionary must include string 'mode'")
         mode = data["mode"]
         extra_keys = set(data.keys()) - {"mode"}
         if mode == "lossless":
@@ -476,6 +564,35 @@ class Tolerance:
                     f"per_axis_absolute tolerance requires exactly {{'axis', 'max_errors'}}, got {sorted(extra_keys)}"
                 )
             return cls.per_axis_absolute(data["axis"], data["max_errors"])
+        if mode == "heteroscedastic_noise_sigma":
+            allowed = extra_keys - {"ancillary_variable", "nan_sigma_policy"}
+            if allowed == {"step_over_sigma"}:
+                return cls.heteroscedastic_noise_sigma(
+                    data["step_over_sigma"],
+                    ancillary_variable=data.get("ancillary_variable"),
+                    nan_sigma_policy=data.get("nan_sigma_policy", "error"),
+                )
+            if allowed == {"factor"}:
+                return cls.heteroscedastic_noise_sigma(
+                    data["factor"],
+                    ancillary_variable=data.get("ancillary_variable"),
+                    nan_sigma_policy=data.get("nan_sigma_policy", "error"),
+                )
+            raise ValueError(
+                "heteroscedastic_noise_sigma tolerance requires 'step_over_sigma' (or 'factor') "
+                "and optional 'ancillary_variable' / 'nan_sigma_policy', "
+                f"got {sorted(extra_keys)}"
+            )
+        if mode == "heteroscedastic_max_error":
+            if not extra_keys.issubset({"ancillary_variable", "nan_sigma_policy"}):
+                raise ValueError(
+                    "heteroscedastic_max_error tolerance accepts at most "
+                    f"{{'ancillary_variable', 'nan_sigma_policy'}}, got {sorted(extra_keys)}"
+                )
+            return cls.heteroscedastic_max_error(
+                ancillary_variable=data.get("ancillary_variable"),
+                nan_sigma_policy=data.get("nan_sigma_policy", "error"),
+            )
         if mode == "relative_keepbits":
             if extra_keys != {"keepbits"}:
                 raise ValueError(
@@ -515,12 +632,20 @@ class Tolerance:
                 "noise_sigma tolerance requires {'noise_sigma', 'factor'} "
                 f"(or 'step_over_sigma'), got {sorted(extra_keys)}"
             )
+        if allow_unknown_mode:
+            extra_items = tuple((k, data[k]) for k in sorted(extra_keys))
+            return cls(mode=mode, unknown_fields=extra_items)
         raise ValueError(
             f"Invalid tolerance mode {mode!r}; expected one of {sorted(VALID_TOLERANCE_MODES)}"
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON matching `crates/lpcodec-zarrs::LpcodecToleranceConfig`."""
+        if self.unknown_fields is not None:
+            out: dict[str, Any] = {"mode": self.mode}
+            for k, v in self.unknown_fields:
+                out[k] = v
+            return out
         if self.mode == "lossless":
             return {"mode": "lossless"}
         if self.mode == "absolute":
@@ -532,6 +657,23 @@ class Tolerance:
                 "axis": self.axis,
                 "max_errors": list(self.max_errors),
             }
+        if self.mode == "heteroscedastic_noise_sigma":
+            res: dict[str, Any] = {
+                "mode": "heteroscedastic_noise_sigma",
+                "step_over_sigma": self.factor,
+                "nan_sigma_policy": self.nan_sigma_policy or "error",
+            }
+            if self.ancillary_variable is not None:
+                res["ancillary_variable"] = self.ancillary_variable
+            return res
+        if self.mode == "heteroscedastic_max_error":
+            res_m: dict[str, Any] = {
+                "mode": "heteroscedastic_max_error",
+                "nan_sigma_policy": self.nan_sigma_policy or "error",
+            }
+            if self.ancillary_variable is not None:
+                res_m["ancillary_variable"] = self.ancillary_variable
+            return res_m
         if self.mode == "relative_keepbits":
             return {"mode": "relative_keepbits", "keepbits": self.keepbits}
         if self.mode == "relative_max_error":
@@ -558,10 +700,22 @@ class Tolerance:
             }
         raise ValueError(f"Unknown tolerance mode: {self.mode!r}")
 
-    def to_rust_args(self) -> tuple[str, float | None, float | None, int | None]:
+    def to_rust_args(
+        self, *, allow_hetero_placeholder: bool = False
+    ) -> tuple[str, float | None, float | None, int | None]:
         """Convert to `(mode, param_a, param_b, keepbits)` for `_lpcodec.encode_bytes`."""
+        if self.unknown_fields is not None:
+            raise ValueError(
+                f"Unrecognized future LPCodec tolerance mode {self.mode!r} cannot be used for encoding"
+            )
         if self.mode == "lossless":
             return ("lossless", None, None, None)
+        if self.mode in ("heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+            if allow_hetero_placeholder:
+                return ("lossless", None, None, None)
+            raise ValueError(
+                f"{self.mode} tolerance requires supplying noise_sigma_map or max_error_map via lpcodec.write_zarr(...) or lpcodec.encode(...)"
+            )
         if self.mode == "per_axis_absolute":
             # Handled via `encode_array_heteroscedastic` using `per_axis_map_for_shape`; pass lossless placeholder for `cfg.tolerance`.
             return ("lossless", None, None, None)
@@ -580,6 +734,33 @@ class Tolerance:
         if self.mode == "noise_sigma":
             return ("noise_sigma", self.noise_sigma, self.factor, None)
         raise ValueError(f"Unknown tolerance mode: {self.mode!r}")
+
+    def resolved_keepbits(self, dtype: Any) -> int | None:
+        """Return the resolved mantissa `keepbits` (`0..=m`) for `dtype` when this tolerance is `Relative*`, else `None`.
+
+        For example, `Tolerance.relative_max_error(0.01).resolved_keepbits("float32") == 6`.
+        """
+        lp_dt, _ = coerce_out_dtype(dtype)
+        if lp_dt is None:
+            raise ValueError(f"Expected a scalar LPCodec dtype, got {dtype!r}")
+        if self.mode in ("per_axis_absolute", "heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+            return None
+        mode, pa, pb, kb = self.to_rust_args()
+        res = py_resolved_keepbits(lp_dt, mode, pa, pb, kb)
+        return int(res) if res is not None else None
+
+    def effective_max_rel_error(self, dtype: Any) -> float | None:
+        """Return a conservative `float64` ceiling on `1 / (2^(p + 1) + 1)` (`0.0` at full precision `p == m`) for `Relative*` tolerances on `dtype`, else `None`.
+
+        For example, `Tolerance.relative_max_error(0.01).effective_max_rel_error("float32") ≈ 1 / 129 ≈ 0.007751938`.
+        """
+        lp_dt, _ = coerce_out_dtype(dtype)
+        if lp_dt is None:
+            raise ValueError(f"Expected a scalar LPCodec dtype, got {dtype!r}")
+        if self.mode in ("per_axis_absolute", "heteroscedastic_noise_sigma", "heteroscedastic_max_error"):
+            return None
+        mode, pa, pb, kb = self.to_rust_args()
+        return py_effective_max_rel_error(lp_dt, mode, pa, pb, kb)
 
     def per_axis_map_for_shape(
         self,
@@ -640,6 +821,50 @@ def validate_subchunk_shape(value: Any) -> tuple[int, ...] | None:
     return out
 
 
+def validate_max_subchunk_shape(value: Any) -> tuple[int | None, ...] | None:
+    """Validate an optional per-axis upper bound sequence (`None` or `0` leaves that axis uncapped)."""
+    if value is None:
+        return None
+    out: list[int | None] = []
+    for x in value:
+        if x is None:
+            out.append(None)
+        elif isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+            raise ValueError(
+                f"max_subchunk_shape entries must be positive integers or None, got {value!r}"
+            )
+        else:
+            iv = int(x)
+            if iv < 0:
+                raise ValueError(
+                    f"max_subchunk_shape entries must be >= 1 or None (or 0 for uncapped), got {value!r}"
+                )
+            out.append(None if iv == 0 else iv)
+    return tuple(out)
+
+
+def max_subchunk_shape_to_rust(
+    value: tuple[int | None, ...] | None,
+    *,
+    is_complex: bool = False,
+    logical_ndim: int | None = None,
+) -> list[int] | None:
+    if value is None:
+        return None
+    raw = [0 if x is None else int(x) for x in value]
+    if is_complex and logical_ndim is not None and len(raw) == logical_ndim:
+        raw.append(2)
+    return raw
+
+
+def validate_nan_sigma_policy(policy: str) -> str:
+    if not isinstance(policy, str) or policy not in VALID_NAN_SIGMA_POLICIES:
+        raise ValueError(
+            f"Invalid nan_sigma_policy {policy!r}; expected one of {sorted(VALID_NAN_SIGMA_POLICIES)}"
+        )
+    return policy
+
+
 def validate_num_threads(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"num_threads must be a non-negative integer, got {value!r}")
@@ -677,24 +902,46 @@ class Dither:
           uniform/step tolerances (`Tolerance.absolute`, `from_noise_sigma`, `from_cf_physical_error`,
           `from_scale_offset_error`), while keeping `Relative*` tolerances (`relative_keepbits`,
           `relative_max_error`, `relative_db`) undithered so trailing mantissa zeros compress cleanly.
-        - Pass `Dither.auto_with_relative()` (`dither="auto_with_relative"`) or
-          `Dither.seeded_with_relative(seed)` to also dither `Relative*` tolerances (recommended
-          for positive-scale fields such as uncertainty maps when whitening spatial error correlation).
+        - Pass `Dither.auto_with_relative()` (`dither="auto_with_relative"`),
+          `Dither.seeded_with_relative(seed)`, or `Dither.dataset_seeded_with_relative(seed)` to also
+          dither `Relative*` tolerances (recommended for positive-scale fields such as uncertainty maps
+          when whitening spatial error correlation).
+        - Use `Dither.dataset_seeded(seed)` (or `dataset_seeded_with_relative(seed)`) in `LpcodecCodec`
+          Zarr v3 metadata to record coordinate-deterministic `derive_chunk_key(seed, chunk_coords)`
+          seeding in `zarr.json` and automatically supply `dataset_seed` to `lpcodec.write_zarr`.
     """
 
     mode: str = "auto"
     key: tuple[int, int, int, int] | None = None
+    seed: tuple[int, int, int, int] | None = None
+    unknown_fields: tuple[tuple[str, Any], ...] | None = None
 
     def __post_init__(self) -> None:
-        valid = {"none", "auto", "auto_with_relative", "seeded", "seeded_with_relative"}
+        if self.unknown_fields is not None:
+            if not isinstance(self.mode, str) or not self.mode:
+                raise ValueError("dither mode must be a non-empty string")
+            return
+        valid = {
+            "none",
+            "auto",
+            "auto_with_relative",
+            "seeded",
+            "seeded_with_relative",
+            "dataset_seeded",
+            "dataset_seeded_with_relative",
+        }
         if self.mode not in valid:
             raise ValueError(f"Invalid dither mode {self.mode!r}; expected one of {sorted(valid)}")
         if self.mode in ("seeded", "seeded_with_relative"):
-            if self.key is None:
+            if self.key is None or self.seed is not None:
                 raise ValueError(f"{self.mode} dither requires a 4-word u32 'key'")
             object.__setattr__(self, "key", _validate_key4(self.key))
-        elif self.key is not None:
-            raise ValueError(f"{self.mode} dither does not accept 'key'")
+        elif self.mode in ("dataset_seeded", "dataset_seeded_with_relative"):
+            if self.seed is None or self.key is not None:
+                raise ValueError(f"{self.mode} dither requires a 4-word u32 'seed'")
+            object.__setattr__(self, "seed", _validate_key4(self.seed))
+        elif self.key is not None or self.seed is not None:
+            raise ValueError(f"{self.mode} dither does not accept 'key' or 'seed'")
 
     @classmethod
     def none(cls) -> Dither:
@@ -721,7 +968,29 @@ class Dither:
         return cls(mode="seeded_with_relative", key=u128_to_key4(seed_or_key))
 
     @classmethod
-    def coerce(cls, value: Any) -> Dither:
+    def dataset_seeded(cls, seed_or_key: int | list[int] | tuple[int, ...]) -> Dither:
+        """Coordinate-deterministic Zarr v3 dataset seed (`derive_chunk_key(seed, chunk_coords)`)."""
+        if isinstance(seed_or_key, (list, tuple)):
+            return cls(mode="dataset_seeded", seed=_validate_key4(seed_or_key))
+        return cls(mode="dataset_seeded", seed=u128_to_key4(seed_or_key))
+
+    @classmethod
+    def dataset_seeded_with_relative(cls, seed_or_key: int | list[int] | tuple[int, ...]) -> Dither:
+        """Coordinate-deterministic Zarr v3 dataset seed on both `Absolute` and `Relative*` tolerances."""
+        if isinstance(seed_or_key, (list, tuple)):
+            return cls(mode="dataset_seeded_with_relative", seed=_validate_key4(seed_or_key))
+        return cls(mode="dataset_seeded_with_relative", seed=u128_to_key4(seed_or_key))
+
+    @property
+    def dataset_seed_u128(self) -> int | None:
+        """Return the packed 128-bit integer seed when `mode` is `dataset_seeded*`, else `None`."""
+        if self.seed is None:
+            return None
+        s0, s1, s2, s3 = self.seed
+        return int(s0) | (int(s1) << 32) | (int(s2) << 64) | (int(s3) << 96)
+
+    @classmethod
+    def coerce(cls, value: Any, *, allow_unknown_mode: bool = False) -> Dither:
         if value is None or value == "auto" or value is True:
             return cls.auto()
         if value is False or value == "none":
@@ -733,8 +1002,8 @@ class Dither:
         if isinstance(value, str):
             return cls(mode=value)
         if isinstance(value, dict):
-            if "mode" not in value:
-                raise ValueError("dither dict must include 'mode'")
+            if "mode" not in value or not isinstance(value["mode"], str):
+                raise ValueError("dither dict must include string 'mode'")
             m = value["mode"]
             extra = set(value.keys()) - {"mode"}
             if m in ("none", "auto", "auto_with_relative"):
@@ -745,18 +1014,40 @@ class Dither:
                 if extra != {"key"}:
                     raise ValueError(f"dither {m!r} requires exactly {{'key'}}, got {sorted(extra)}")
                 return cls(mode=m, key=_validate_key4(value["key"]))
+            if m in ("dataset_seeded", "dataset_seeded_with_relative"):
+                if extra != {"seed"}:
+                    raise ValueError(f"dither {m!r} requires exactly {{'seed'}}, got {sorted(extra)}")
+                return cls(mode=m, seed=_validate_key4(value["seed"]))
+            if allow_unknown_mode:
+                extra_items = tuple((k, value[k]) for k in sorted(extra))
+                return cls(mode=m, unknown_fields=extra_items)
             raise ValueError(f"Invalid dither mode {m!r}")
         raise TypeError(f"Invalid dither specification: {value!r}")
 
     def is_default(self) -> bool:
-        return self.mode == "auto"
+        return self.mode == "auto" and self.unknown_fields is None
 
     def to_dict(self) -> dict[str, Any]:
+        if self.unknown_fields is not None:
+            out: dict[str, Any] = {"mode": self.mode}
+            for k, v in self.unknown_fields:
+                out[k] = v
+            return out
         if self.key is not None:
             return {"mode": self.mode, "key": list(self.key)}
+        if self.seed is not None:
+            return {"mode": self.mode, "seed": list(self.seed)}
         return {"mode": self.mode}
 
     def to_rust_args(self) -> tuple[str, list[int] | None]:
+        if self.unknown_fields is not None:
+            raise ValueError(
+                f"Unrecognized future LPCodec dither mode {self.mode!r} cannot be used for encoding"
+            )
+        if self.mode in ("dataset_seeded", "dataset_seeded_with_relative"):
+            raise ValueError(
+                f"{self.mode} dither requires chunk coordinates via lpcodec.write_zarr(...)"
+            )
         return (self.mode, list(self.key) if self.key is not None else None)
 
 
@@ -1113,10 +1404,13 @@ __all__ = [
     "le_bytes_to_array",
     "lpcodec_dtype_to_numpy",
     "map_fill_value_to_nodata_args",
+    "max_subchunk_shape_to_rust",
     "numpy_dtype_to_lpcodec",
     "scalar_to_nodata_args",
     "validate_dim_order",
     "validate_effort",
+    "validate_max_subchunk_shape",
+    "validate_nan_sigma_policy",
     "validate_nodata_mode",
     "validate_subchunk_shape",
     "validate_subchunk_target_elems",

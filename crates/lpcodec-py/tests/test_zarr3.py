@@ -129,6 +129,9 @@ def test_zarr_v3_all_native_dtypes_roundtrip_and_reopen(
                 "tolerance": {"mode": "lossless"},
                 "nodata_mode": "fill_value",
                 "subchunk_target_elems": 16384,
+                "dither": {"mode": "auto"},
+                "preserve_signed_zero": True,
+                "preserve_zero_in_lossy": True,
             },
         }
     ]
@@ -565,6 +568,7 @@ def test_zarr_view_and_iter_zarr_subchunks_unsharded_and_sharded() -> None:
 
 def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
     import lpcodec
+    from lpcodec import Dither
     from zarr.codecs.sharding import ShardingCodec
 
     # 1. Declarative `Tolerance.per_axis_absolute` + `nodata_mode="nan"` alias on unsharded Zarr v3:
@@ -575,6 +579,7 @@ def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
         nodata_mode="nan",
         subchunk_shape=(8, 8, 1),
         tolerance=Tolerance.per_axis_absolute(2, ch_errs),
+        dither=Dither.dataset_seeded(123456789),
     )
     assert codec.nodata_mode == "nan_only"
     assert codec.to_dict()["configuration"]["tolerance"] == {
@@ -591,18 +596,24 @@ def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
         serializer=codec,
         compressors=None,
     )
+    assert lpcodec.get_zarr_codec(z) == codec
+    assert lpcodec.zarr_codec_config(z) == codec.configuration
     rng = np.random.default_rng(101)
     data = rng.normal(0.0, 0.3, size=(32, 32, 4)).astype(np.float32)
     data[16:, 16:, :] = np.nan  # chunk (1, 1, 0) is 100% NaN!
 
-    written1 = lpcodec.write_zarr(z, data, dataset_seed=123456789)
+    written1 = lpcodec.write_zarr(z, data)
     assert written1 > 0
     assert "c/1/1/0" not in store._store_dict, "100% NaN chunk must be omitted from store"
     c00_bytes = store._store_dict["c/0/0/0"]
-    # Re-writing with identical `dataset_seed` is byte-for-byte deterministic:
+    # Re-writing with inherited or matching `dataset_seed` is byte-for-byte deterministic:
     written2 = lpcodec.write_zarr(z, data, dataset_seed=123456789)
     assert written2 == written1
     assert store._store_dict["c/0/0/0"] == c00_bytes
+
+    # Conflicting `dataset_seed` must raise ValueError rather than contradicting `zarr.json`:
+    with pytest.raises(ValueError, match="dataset_seed"):
+        lpcodec.write_zarr(z, data, dataset_seed=999999)
 
     reopened = zarr.open_array(store, mode="r")
     got = reopened[:]
@@ -627,7 +638,14 @@ def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
         s_store = CountingStore()
         sh_codec = ShardingCodec(
             chunk_shape=(16, 16, 4),
-            codecs=[LpcodecCodec(effort="fast", subchunk_shape=(8, 8, 4))],
+            codecs=[
+                LpcodecCodec(
+                    effort="fast",
+                    subchunk_shape=(8, 8, 4),
+                    tolerance=Tolerance.heteroscedastic_noise_sigma(1.0),
+                    dither=Dither.dataset_seeded(999),
+                )
+            ],
             index_location=idx_loc,
         )
         sz = zarr.create_array(
@@ -643,8 +661,6 @@ def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
             sz,
             s_data,
             noise_sigma_map=sigma_spatial,
-            step_over_sigma=1.0,
-            dataset_seed=999,
         )
         assert sb > 0
         assert "c/1/0/0" not in s_store._store_dict, "100% NaN shard must be omitted"
@@ -657,4 +673,157 @@ def test_zarr_v3_per_axis_absolute_nodata_nan_alias_and_write_zarr() -> None:
         err = np.abs(s_got - s_data)
         bound_grid = np.broadcast_to(0.5 * sigma_spatial, s_data.shape)
         assert np.all(err[v0] <= bound_grid[v0] + 1e-9)
+
+
+def test_v050_tropomi_feedback_fixes_dither_metadata_sharded_and_nan_sigma() -> None:
+    import json
+    import lpcodec
+    from lpcodec import Dither, Tolerance
+
+    # 1.Exact minimal reproducer from cards-zarr-optim feedback #1 (`2.0005`, `4.0005`, `8.00085`):
+    tol_rel = Tolerance.relative_max_error(0.01)
+    assert tol_rel.resolved_keepbits("float32") == 6
+    eff_rel = tol_rel.effective_max_rel_error("float32")
+    assert eff_rel is not None and (1.0 / 129.0) <= eff_rel <= (1.0 / 129.0) * (1.0 + 1e-15)
+    assert Tolerance.lossless().resolved_keepbits("float32") is None
+    assert Tolerance.lossless().effective_max_rel_error("float32") == 0.0
+    assert Tolerance.absolute(0.5).effective_max_rel_error("float32") is None
+
+    for val in (2.0005, 4.0005, 8.00085, 1.9998, 3.9998):
+        arr_oct = np.full(256, val, dtype=np.float32)
+        b_oct, st_oct = lpcodec.encode_with_stats(
+            arr_oct,
+            tolerance=tol_rel,
+            dither=Dither.seeded_with_relative(1),
+        )
+        keys = lpcodec.parse_chunk_directory(b_oct).subchunk_dither_keys(b_oct)
+        assert keys == [st_oct.dither_chunk_key] or all(k is not None for k in keys)
+        assert st_oct.mode_dithered == st_oct.num_subchunks
+        dec_oct = lpcodec.decode(b_oct)
+        assert np.max(np.abs(dec_oct - arr_oct) / np.abs(arr_oct)) <= 1.0 / 129.0
+        assert float(np.std(dec_oct)) > 0.0, f"val={val} must be dithered, never flat undithered!"
+
+    # 2. Truthful heteroscedastic + dataset_seeded Zarr v3 metadata, `sharded_codec`,
+    #    `max_subchunk_shape`, `nan_sigma_policy="lossless"`, and `"lossless"` warning check:
+    rng = np.random.default_rng(2026)
+    data = (1880.0 + 12.0 * rng.standard_normal((8, 16, 16))).astype(np.float32)
+    data[0, :4, :4] = np.nan
+    sigma = np.full((8, 16, 16), 0.4, dtype=np.float32)
+    sigma[0, 5, 5] = np.nan   # valid data pixel with missing NaN uncertainty!
+    sigma[4, 0, 0] = 0.0      # valid data pixel with 0.0 -> lossless tile!
+
+    # Passing `noise_sigma_map`, `max_error_map`, or `dataset_seed` when `zarr.json` conflicts MUST raise ValueError:
+    lossless_store = CountingStore()
+    lossless_arr = zarr.create_array(
+        lossless_store,
+        shape=(8, 16, 16),
+        chunks=(8, 16, 16),
+        dtype="float32",
+        fill_value=np.nan,
+        serializer=LpcodecCodec(effort="fast"),
+        compressors=None,
+    )
+    with pytest.raises(ValueError, match="heteroscedastic_noise_sigma"):
+        lpcodec.write_zarr(lossless_arr, data, noise_sigma_map=sigma)
+    with pytest.raises(ValueError, match="heteroscedastic_max_error"):
+        lpcodec.write_zarr(lossless_arr, data, max_error_map=sigma)
+    with pytest.raises(ValueError, match="dataset_seed"):
+        lpcodec.write_zarr(lossless_arr, data, dataset_seed=42)
+
+    # Default `nan_sigma_policy="error"` in codec metadata rejects NaN sigma AND rejects conflicting `nan_sigma_policy="lossless"` or `step_over_sigma=2.0`:
+    err_pol_store = CountingStore()
+    err_pol_arr = zarr.create_array(
+        err_pol_store,
+        shape=(8, 16, 16),
+        chunks=(8, 16, 16),
+        dtype="float32",
+        fill_value=np.nan,
+        serializer=lpcodec.sharded_codec(
+            chunk_shape=(4, 8, 8),
+            effort="fast",
+            tolerance=Tolerance.heteroscedastic_noise_sigma(step_over_sigma=1.0),
+            dither=Dither.dataset_seeded(20260401),
+        ),
+        compressors=None,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        lpcodec.write_zarr(err_pol_arr, data, noise_sigma_map=sigma)
+    with pytest.raises(ValueError, match="nan_sigma_policy"):
+        lpcodec.write_zarr(err_pol_arr, data, noise_sigma_map=sigma, nan_sigma_policy="lossless")
+    with pytest.raises(ValueError, match="step_over_sigma"):
+        lpcodec.write_zarr(err_pol_arr, data, noise_sigma_map=sigma, step_over_sigma=2.0)
+
+    # Using `lpcodec.sharded_codec` + `Tolerance.heteroscedastic_noise_sigma(nan_sigma_policy="lossless")` + `Dither.dataset_seeded`:
+    s_store = CountingStore()
+    sh_ser = lpcodec.sharded_codec(
+        chunk_shape=(4, 8, 8),
+        effort="fast",
+        max_subchunk_shape=(2, None, None),
+        tolerance=Tolerance.heteroscedastic_noise_sigma(
+            step_over_sigma=1.0,
+            ancillary_variable="ch4_uncertainty",
+            nan_sigma_policy="lossless",
+        ),
+        dither=Dither.dataset_seeded(20260401),
+    )
+    assert sh_ser.index_location == "start"
+    sz = zarr.create_array(
+        s_store,
+        shape=(8, 16, 16),
+        chunks=(8, 16, 16),  # outer shard shape
+        dtype="float32",
+        fill_value=np.nan,
+        serializer=sh_ser,
+        compressors=None,
+    )
+    from zarr.core.buffer import default_buffer_prototype
+
+    meta_doc = json.loads(s_store._store_dict["zarr.json"].to_bytes().decode("utf-8"))
+    inner_cfg = meta_doc["codecs"][0]["configuration"]["codecs"][0]["configuration"]
+    assert inner_cfg["tolerance"] == {
+        "mode": "heteroscedastic_noise_sigma",
+        "step_over_sigma": 1.0,
+        "ancillary_variable": "ch4_uncertainty",
+        "nan_sigma_policy": "lossless",
+    }
+    assert inner_cfg["dither"]["mode"] == "dataset_seeded"
+    assert inner_cfg["preserve_signed_zero"] is True
+    assert inner_cfg["preserve_zero_in_lossy"] is True
+    assert inner_cfg["max_subchunk_shape"] == [2, None, None]
+    assert lpcodec.zarr_codec_config(sz) == inner_cfg
+
+    # Direct map-less Zarr write must raise ValueError rather than silently writing lossless:
+    with pytest.raises(ValueError, match="heteroscedastic_noise_sigma"):
+        sz[:] = data
+
+    # `write_zarr` inherits `step_over_sigma=1.0`, `nan_sigma_policy="lossless"`, and `dataset_seed=20260401` directly from `zarr.json`!
+    written = lpcodec.write_zarr(sz, data, noise_sigma_map=sigma)
+    assert written > 0
+
+    reopened = zarr.open_array(s_store, mode="r")
+    assert lpcodec.zarr_codec_config(reopened) == inner_cfg
+    assert lpcodec.zarr_view(reopened).codec_config == inner_cfg
+    got = reopened[:]
+    assert np.array_equal(np.isnan(got), np.isnan(data))
+    # Both the NaN-sigma pixel (0, 5, 5) and zero-sigma pixel (4, 0, 0) are 100% bit-exact:
+    assert got[0, 5, 5] == data[0, 5, 5]
+    assert got[4, 0, 0] == data[4, 0, 0]
+    valid_regular = (~np.isnan(data)) & np.isfinite(sigma) & (sigma > 0)
+    assert np.all(np.abs(got[valid_regular] - data[valid_regular]) <= 0.2 + 1e-7)
+
+    # Forward-compatible read-only opening when a future LPCodec writes an unknown encoder-only mode:
+    meta_doc["codecs"][0]["configuration"]["codecs"][0]["configuration"]["tolerance"] = {
+        "mode": "future_v99_adaptive",
+        "beta": 2.5,
+    }
+    meta_doc["codecs"][0]["configuration"]["codecs"][0]["configuration"]["dither"] = {
+        "mode": "future_v99_dither",
+    }
+    s_store._store_dict["zarr.json"] = default_buffer_prototype().buffer.from_bytes(
+        json.dumps(meta_doc).encode("utf-8")
+    )
+    fwd_arr = zarr.open_array(s_store, mode="r")
+    assert np.array_equal(fwd_arr[:], got, equal_nan=True)
+    assert np.array_equal(lpcodec.zarr_view(fwd_arr)[1:3, 2:10, 2:10], got[1:3, 2:10, 2:10], equal_nan=True)
+
 

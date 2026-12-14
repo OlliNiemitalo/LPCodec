@@ -223,7 +223,13 @@ pub(crate) fn resolve_tile_dither(
     dither_key_opt: Option<[u32; 4]>,
     sc_plan: Option<&[SubchunkDither]>,
     tile_idx: usize,
-) -> (res: SubchunkDither) {
+) -> (res: SubchunkDither)
+    ensures
+        sc_plan.is_none() ==> match dither_key_opt {
+            Some(ck) => res == SubchunkDither::Key(derive_subchunk_key_spec(ck, tile_idx as u64)),
+            None => res == SubchunkDither::Undithered,
+        },
+{
     match sc_plan {
         Some(plan) => {
             if tile_idx < plan.len() {
@@ -359,6 +365,228 @@ pub open spec fn threefry4x32_12_spec(key: [u32; 4], ctr: [u32; 4]) -> [u32; 4] 
     threefry4x32_12_words_spec(key[0], key[1], key[2], key[3], ctr[0], ctr[1], ctr[2], ctr[3])
 }
 
+/// Inverse of one `Threefry` ARX mix step `(a' = add(x, y), b' = rotl32(y, r) ^ a')`.
+pub open spec fn unmix_spec(a_out: u32, b_out: u32, r: u32) -> (u32, u32) {
+    let y = rotl32_spec(b_out ^ a_out, sub(32u32, r));
+    let x = sub(a_out, y);
+    (x, y)
+}
+
+proof fn lemma_mix_unmix_inverse(x: u32, y: u32, r: u32)
+    requires
+        1 <= r < 32,
+    ensures
+        ({
+            let a_out = add(x, y);
+            let b_out = rotl32_spec(y, r) ^ a_out;
+            unmix_spec(a_out, b_out, r) == (x, y)
+        }),
+{
+    assert({
+        let a_out = add(x, y);
+        let b_out = rotl32_spec(y, r) ^ a_out;
+        let y_rec = rotl32_spec(b_out ^ a_out, sub(32u32, r));
+        let x_rec = sub(a_out, y_rec);
+        x_rec == x && y_rec == y
+    }) by (bit_vector)
+        requires 1u32 <= r && r < 32u32;
+}
+
+proof fn lemma_sub_add32_cancel(a: u32, b: u32)
+    ensures
+        sub(add(a, b), b) == a,
+{
+    assert(sub(add(a, b), b) == a) by (bit_vector);
+}
+
+/// Exact inverse block cipher of `threefry4x32_12_words_spec` (used to deductively prove
+/// 128-bit permutation bijectivity and 0% intra-chunk key/counter collisions).
+#[verifier::opaque]
+pub open spec fn threefry4x32_12_inv_words_spec(
+    ks0: u32,
+    ks1: u32,
+    ks2: u32,
+    ks3: u32,
+    out0: u32,
+    out1: u32,
+    out2: u32,
+    out3: u32,
+) -> [u32; 4] {
+    let ks4: u32 = ks0 ^ ks1 ^ ks2 ^ ks3 ^ 0x1BD1_1BDAu32;
+
+    // Invert InjectKey(3) + Rounds 11..8: (23,5), (13,27), (11,21), (10,26)
+    let a11 = sub(out0, ks3);
+    let b11 = sub(out1, ks4);
+    let c11 = sub(out2, ks0);
+    let d11 = sub(sub(out3, 3u32), ks1);
+    let (a10, d10) = unmix_spec(a11, d11, 23);
+    let (c10, b10) = unmix_spec(c11, b11, 5);
+    let (a9, b9) = unmix_spec(a10, b10, 13);
+    let (c9, d9) = unmix_spec(c10, d10, 27);
+    let (a8, d8) = unmix_spec(a9, d9, 11);
+    let (c8, b8) = unmix_spec(c9, b9, 21);
+    let (x0_8, x1_8) = unmix_spec(a8, b8, 10);
+    let (x2_8, x3_8) = unmix_spec(c8, d8, 26);
+
+    // Invert InjectKey(2) + Rounds 7..4: (18,20), (25,10), (17,11), (6,20)
+    let a7 = sub(x0_8, ks2);
+    let b7 = sub(x1_8, ks3);
+    let c7 = sub(x2_8, ks4);
+    let d7 = sub(sub(x3_8, 2u32), ks0);
+    let (a6, d6) = unmix_spec(a7, d7, 18);
+    let (c6, b6) = unmix_spec(c7, b7, 20);
+    let (a5, b5) = unmix_spec(a6, b6, 25);
+    let (c5, d5) = unmix_spec(c6, d6, 10);
+    let (a4, d4) = unmix_spec(a5, d5, 17);
+    let (c4, b4) = unmix_spec(c5, b5, 11);
+    let (x0_4, x1_4) = unmix_spec(a4, b4, 6);
+    let (x2_4, x3_4) = unmix_spec(c4, d4, 20);
+
+    // Invert InjectKey(1) + Rounds 3..0: (23,5), (13,27), (11,21), (10,26) + InjectKey(0)
+    let a3 = sub(x0_4, ks1);
+    let b3 = sub(x1_4, ks2);
+    let c3 = sub(x2_4, ks3);
+    let d3 = sub(sub(x3_4, 1u32), ks4);
+    let (a2, d2) = unmix_spec(a3, d3, 23);
+    let (c2, b2) = unmix_spec(c3, b3, 5);
+    let (a1, b1) = unmix_spec(a2, b2, 13);
+    let (c1, d1) = unmix_spec(c2, d2, 27);
+    let (a0, d0) = unmix_spec(a1, d1, 11);
+    let (c0, b0) = unmix_spec(c1, b1, 21);
+    let (x0_0, x1_0) = unmix_spec(a0, b0, 10);
+    let (x2_0, x3_0) = unmix_spec(c0, d0, 26);
+
+    [sub(x0_0, ks0), sub(x1_0, ks1), sub(x2_0, ks2), sub(x3_0, ks3)]
+}
+
+pub open spec fn threefry4x32_12_inv_spec(key: [u32; 4], out: [u32; 4]) -> [u32; 4] {
+    threefry4x32_12_inv_words_spec(key[0], key[1], key[2], key[3], out[0], out[1], out[2], out[3])
+}
+
+/// Proxy 4 (Core Permutation Theorem): `Threefry-4x32-12(key, .)` has an exact left inverse on all
+/// 128-bit counters, proving it is a bijection on `[u32; 4]`.
+pub proof fn lemma_threefry4x32_12_inv_of_fwd(key: [u32; 4], ctr: [u32; 4])
+    ensures
+        threefry4x32_12_inv_spec(key, threefry4x32_12_spec(key, ctr)) == ctr,
+{
+    reveal(threefry4x32_12_words_spec);
+    reveal(threefry4x32_12_inv_words_spec);
+    let (ks0, ks1, ks2, ks3) = (key[0], key[1], key[2], key[3]);
+    let ks4: u32 = ks0 ^ ks1 ^ ks2 ^ ks3 ^ 0x1BD1_1BDAu32;
+
+    let x0_0 = add(ctr[0], ks0);
+    let x1_0 = add(ctr[1], ks1);
+    let x2_0 = add(ctr[2], ks2);
+    let x3_0 = add(ctr[3], ks3);
+
+    let a0 = add(x0_0, x1_0); let b0 = rotl32_spec(x1_0, 10) ^ a0;
+    let c0 = add(x2_0, x3_0); let d0 = rotl32_spec(x3_0, 26) ^ c0;
+    let a1 = add(a0, d0);     let d1 = rotl32_spec(d0, 11) ^ a1;
+    let c1 = add(c0, b0);     let b1 = rotl32_spec(b0, 21) ^ c1;
+    let a2 = add(a1, b1);     let b2 = rotl32_spec(b1, 13) ^ a2;
+    let c2 = add(c1, d1);     let d2 = rotl32_spec(d1, 27) ^ c2;
+    let a3 = add(a2, d2);     let d3 = rotl32_spec(d2, 23) ^ a3;
+    let c3 = add(c2, b2);     let b3 = rotl32_spec(b2, 5) ^ c3;
+    let x0_4 = add(a3, ks1);
+    let x1_4 = add(b3, ks2);
+    let x2_4 = add(c3, ks3);
+    let x3_4 = add(add(d3, ks4), 1u32);
+
+    let a4 = add(x0_4, x1_4); let b4 = rotl32_spec(x1_4, 6) ^ a4;
+    let c4 = add(x2_4, x3_4); let d4 = rotl32_spec(x3_4, 20) ^ c4;
+    let a5 = add(a4, d4);     let d5 = rotl32_spec(d4, 17) ^ a5;
+    let c5 = add(c4, b4);     let b5 = rotl32_spec(b4, 11) ^ c5;
+    let a6 = add(a5, b5);     let b6 = rotl32_spec(b5, 25) ^ a6;
+    let c6 = add(c5, d5);     let d6 = rotl32_spec(d5, 10) ^ c6;
+    let a7 = add(a6, d6);     let d7 = rotl32_spec(d6, 18) ^ a7;
+    let c7 = add(c6, b6);     let b7 = rotl32_spec(b6, 20) ^ c7;
+    let x0_8 = add(a7, ks2);
+    let x1_8 = add(b7, ks3);
+    let x2_8 = add(c7, ks4);
+    let x3_8 = add(add(d7, ks0), 2u32);
+
+    let a8 = add(x0_8, x1_8);  let b8 = rotl32_spec(x1_8, 10) ^ a8;
+    let c8 = add(x2_8, x3_8);  let d8 = rotl32_spec(x3_8, 26) ^ c8;
+    let a9 = add(a8, d8);      let d9 = rotl32_spec(d8, 11) ^ a9;
+    let c9 = add(c8, b8);      let b9 = rotl32_spec(b8, 21) ^ c9;
+    let a10 = add(a9, b9);     let b10 = rotl32_spec(b9, 13) ^ a10;
+    let c10 = add(c9, d9);     let d10 = rotl32_spec(d9, 27) ^ c10;
+
+    lemma_sub_add32_cancel(add(a10, d10), ks3);
+    lemma_sub_add32_cancel(rotl32_spec(b10, 5) ^ add(c10, b10), ks4);
+    lemma_sub_add32_cancel(add(c10, b10), ks0);
+    lemma_sub_add32_cancel(add(rotl32_spec(d10, 23) ^ add(a10, d10), ks1), 3u32);
+    lemma_sub_add32_cancel(rotl32_spec(d10, 23) ^ add(a10, d10), ks1);
+    lemma_mix_unmix_inverse(a10, d10, 23);
+    lemma_mix_unmix_inverse(c10, b10, 5);
+    lemma_mix_unmix_inverse(a9, b9, 13);
+    lemma_mix_unmix_inverse(c9, d9, 27);
+    lemma_mix_unmix_inverse(a8, d8, 11);
+    lemma_mix_unmix_inverse(c8, b8, 21);
+    lemma_mix_unmix_inverse(x0_8, x1_8, 10);
+    lemma_mix_unmix_inverse(x2_8, x3_8, 26);
+
+    lemma_sub_add32_cancel(a7, ks2);
+    lemma_sub_add32_cancel(b7, ks3);
+    lemma_sub_add32_cancel(c7, ks4);
+    lemma_sub_add32_cancel(add(d7, ks0), 2u32);
+    lemma_sub_add32_cancel(d7, ks0);
+    lemma_mix_unmix_inverse(a6, d6, 18);
+    lemma_mix_unmix_inverse(c6, b6, 20);
+    lemma_mix_unmix_inverse(a5, b5, 25);
+    lemma_mix_unmix_inverse(c5, d5, 10);
+    lemma_mix_unmix_inverse(a4, d4, 17);
+    lemma_mix_unmix_inverse(c4, b4, 11);
+    lemma_mix_unmix_inverse(x0_4, x1_4, 6);
+    lemma_mix_unmix_inverse(x2_4, x3_4, 20);
+
+    lemma_sub_add32_cancel(a3, ks1);
+    lemma_sub_add32_cancel(b3, ks2);
+    lemma_sub_add32_cancel(c3, ks3);
+    lemma_sub_add32_cancel(add(d3, ks4), 1u32);
+    lemma_sub_add32_cancel(d3, ks4);
+    lemma_mix_unmix_inverse(a2, d2, 23);
+    lemma_mix_unmix_inverse(c2, b2, 5);
+    lemma_mix_unmix_inverse(a1, b1, 13);
+    lemma_mix_unmix_inverse(c1, d1, 27);
+    lemma_mix_unmix_inverse(a0, d0, 11);
+    lemma_mix_unmix_inverse(c0, b0, 21);
+    lemma_mix_unmix_inverse(x0_0, x1_0, 10);
+    lemma_mix_unmix_inverse(x2_0, x3_0, 26);
+
+    lemma_sub_add32_cancel(ctr[0], ks0);
+    lemma_sub_add32_cancel(ctr[1], ks1);
+    lemma_sub_add32_cancel(ctr[2], ks2);
+    lemma_sub_add32_cancel(ctr[3], ks3);
+}
+
+pub proof fn lemma_threefry4x32_12_injective(key: [u32; 4], c1: [u32; 4], c2: [u32; 4])
+    requires
+        c1 != c2,
+    ensures
+        threefry4x32_12_spec(key, c1) != threefry4x32_12_spec(key, c2),
+{
+    if threefry4x32_12_spec(key, c1) == threefry4x32_12_spec(key, c2) {
+        lemma_threefry4x32_12_inv_of_fwd(key, c1);
+        lemma_threefry4x32_12_inv_of_fwd(key, c2);
+    }
+}
+
+/// Proxy 4 (Intra-Chunk Subchunk Key Injectivity): distinct `tile_id`s in a chunk NEVER share an `sc_key`.
+pub proof fn lemma_derive_subchunk_key_injective(chunk_key: [u32; 4], t1: u64, t2: u64)
+    requires
+        t1 != t2,
+    ensures
+        derive_subchunk_key_spec(chunk_key, t1) != derive_subchunk_key_spec(chunk_key, t2),
+{
+    assert(t1 != t2 ==> ((t1 as u32) != (t2 as u32) || ((t1 >> 32u64) as u32) != ((t2 >> 32u64) as u32)))
+        by (bit_vector);
+    let c1 = [t1 as u32, (t1 >> 32u64) as u32, DOMAIN_SUBCHUNK_SPLIT, 0u32];
+    let c2 = [t2 as u32, (t2 >> 32u64) as u32, DOMAIN_SUBCHUNK_SPLIT, 0u32];
+    assert(c1 != c2);
+    lemma_threefry4x32_12_injective(chunk_key, c1, c2);
+}
+
 /// Verified FPU-free `Threefry-4x32-12` block function (zero `requires`, safe for all `[u32; 4]`).
 #[inline]
 pub fn threefry4x32_12(key: [u32; 4], ctr: [u32; 4]) -> (out: [u32; 4])
@@ -460,12 +688,21 @@ pub fn derive_chunk_key(dataset_seed: u128, chunk_coords: &[u64]) -> (chunk_key:
         | ((state[3] as u128) << 96u128)
 }
 
+/// Pure spec for `derive_subchunk_key(chunk_key, tile_id)`.
+pub open spec fn derive_subchunk_key_spec(chunk_key: [u32; 4], tile_id: u64) -> [u32; 4] {
+    threefry4x32_12_spec(
+        chunk_key,
+        [tile_id as u32, (tile_id >> 32u64) as u32, DOMAIN_SUBCHUNK_SPLIT, 0u32],
+    )
+}
+
 /// Derive a unique 128-bit sub-chunk key from `(chunk_key, tile_id)` via `Threefry-4x32-12`.
 /// Because `Threefry-4x32-12(chunk_key, .)` is a bijection on 128-bit counters, distinct `tile_id`s
 /// within a chunk are mathematically guaranteed to have distinct 128-bit sub-chunk keys!
 #[inline]
 pub fn derive_subchunk_key(chunk_key: [u32; 4], tile_id: u64) -> (sc_key: [u32; 4])
     ensures
+        sc_key == derive_subchunk_key_spec(chunk_key, tile_id),
         sc_key == threefry4x32_12_spec(
             chunk_key,
             [tile_id as u32, (tile_id >> 32u64) as u32, DOMAIN_SUBCHUNK_SPLIT, 0u32],
@@ -2762,6 +2999,488 @@ fn round_div_signed_i128_exec(num: i128, den: i128) -> (q: i128)
     res
 }
 
+/// Coset-dither integrity predicate for integer `Tolerance::Absolute`:
+/// element `local_idx` is either zero-error exact passthrough (`recon == raw`) or reconstructed
+/// by the `LPCodec1` `Threefry-4x32-12` subtractive-dither operator (`int_dither_recon_spec`) on
+/// an odd step `>= 3` at `(sc_key, local_idx)` (never undithered lossy quantization).
+pub open spec fn int_elem_dither_or_exact_spec(
+    dtype: Dtype,
+    raw: u64,
+    recon: u64,
+    sc_key: [u32; 4],
+    local_idx: nat,
+) -> bool {
+    recon == raw
+    || exists|step: u64, q: i64|
+        #![trigger int_dither_recon_spec(dtype, q, step, dither_int_mulhi64_spec(dither_u64_at_spec(sc_key, local_idx), step))]
+        3u64 <= step && step <= dtype.width_mask_spec() && (step & 1u64) == 1u64
+        && recon == int_dither_recon_spec(
+            dtype,
+            q,
+            step,
+            dither_int_mulhi64_spec(dither_u64_at_spec(sc_key, local_idx), step),
+        )
+}
+
+/// Coset-dither integrity predicate for float `Tolerance::Absolute`:
+/// element `local_idx` is either zero-error exact passthrough (`recon == raw`, or `-0.0 -> +0.0`
+/// when `!keep_signed_zero`) or reconstructed by `float_abs_dither_recon_spec` (`soft_ieee_mul_i64`
+/// on `(q << (B + 1)) - u_odd` with strictly odd `u_odd`, never undithered `DecimalScale`).
+pub open spec fn float_abs_elem_dither_or_exact_spec(
+    dtype: Dtype,
+    raw: u64,
+    recon: u64,
+    keep_signed_zero: bool,
+    sc_key: [u32; 4],
+    local_idx: nat,
+) -> bool {
+    recon == raw
+    || (!keep_signed_zero && crate::quant::float_is_zero_spec(dtype, raw) && recon == 0u64)
+    || exists|scale_sub_bits: u64, b_bits: u32, q: i64|
+        #![trigger float_abs_dither_recon_spec(dtype, q, scale_sub_bits, b_bits, dither_u64_at_spec(sc_key, local_idx))]
+        valid_float_scale_sub_bits_spec(dtype, scale_sub_bits)
+        && 1u32 <= b_bits && b_bits <= 12u32
+        && recon == float_abs_dither_recon_spec(
+            dtype,
+            q,
+            scale_sub_bits,
+            b_bits,
+            dither_u64_at_spec(sc_key, local_idx),
+        )
+}
+
+/// Active `drop_dith` for `FloatRel` (`keepbits + 2 <= M`):
+/// `(M - keepbits) - 1` for `keepbits >= 1` (`p_wire = keepbits + 1`), and `M - 2` at `keepbits == 0`
+/// (`p_wire = 2`), guaranteeing `p_wire >= 2` (`2^drop_dith <= 2^(M - 2)`) so even the top normal
+/// ditherable octave `exp == exp_mask - 2` stays strictly inside `w_exp <= exp_mask - 2` without
+/// ever carrying into the decoder's `exp_mask - 1` passthrough rail!
+pub open spec fn float_rel_drop_dith_spec(m: u32, keepbits: u32) -> u32 {
+    if keepbits == 0u32 {
+        sub(m, 2u32)
+    } else {
+        sub(sub(m, keepbits), 1u32)
+    }
+}
+
+/// Active coset-dither predicate for float `Tolerance::Relative { keepbits }`:
+/// `keepbits + 2 <= M`, `drop_dith = float_rel_drop_dith_spec(M, keepbits)`, and `recon` is
+/// reconstructed by `float_rel_dither_recon_spec` at `(sc_key, local_idx)` from a quantized `wire_r`
+/// whose low `drop_dith` mantissa bits are strictly `0` AND whose exponent lies strictly inside
+/// `2 <= w_exp <= exp_mask - 2` (forbidding `w_exp == exp_mask - 1` rail-pinning!).
+pub open spec fn float_rel_elem_dither_active_spec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    recon: u64,
+    keepbits: u32,
+    sc_key: [u32; 4],
+    local_idx: nat,
+) -> bool {
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    keepbits <= 50u32 && add(keepbits, 2u32) <= m
+    && ({
+        let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+        let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+        exists|wire_r: u64|
+            #![trigger float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, dither_u64_at_spec(sc_key, local_idx))]
+            (wire_r & dtype.width_mask_spec()) == wire_r
+            && (wire_r & d_mask) == 0u64
+            && !nodata.is_nodata_raw_spec(dtype, wire_r)
+            && 2u64 <= crate::quant::float_exp_spec(dtype, wire_r)
+            && add(crate::quant::float_exp_spec(dtype, wire_r), 1u64) < exp_mask
+            && recon == float_rel_dither_recon_spec(
+                dtype,
+                nodata,
+                wire_r,
+                drop_dith,
+                dither_u64_at_spec(sc_key, local_idx),
+            )
+    })
+}
+
+/// Whether `r` is in the active `FloatRel` dither exponent domain:
+/// ALL normal octaves `2 <= exp <= exp_mask - 2` across ALL `0 <= keepbits <= M - 2`!
+pub open spec fn float_rel_in_active_octave_spec(dtype: Dtype, r: u64, keepbits: u32) -> bool {
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    let exp = crate::quant::float_exp_spec(dtype, r);
+    keepbits <= 50u32
+    && add(keepbits, 2u32) <= m
+    && 2u64 <= exp
+    && add(exp, 1u64) < exp_mask
+}
+
+/// Proxy 2 (Context-Independent Single-Element Purity):
+/// Pure single-sample mathematical function mapping `(raw, r64)` -> `recon` for `FloatRel`
+/// (`nodata in {None, FloatNaN}`, `exact_special_bits == None`), taking ZERO neighbor/tile arguments!
+#[verifier::opaque]
+pub open spec fn float_rel_dither_pure_elem_spec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    keepbits: u32,
+    keep_signed_zero: bool,
+    r64: u64,
+) -> u64 {
+    let w = dtype.bit_width_spec();
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+    let r_in: u64 = if !nodata.is_nodata_raw_spec(dtype, raw) && !keep_signed_zero {
+        crate::quant::canonicalize_float_zero_raw_spec(dtype, raw)
+    } else {
+        raw
+    };
+    if keepbits > 50u32 || add(keepbits, 2u32) > m || nodata.is_nodata_raw_spec(dtype, r_in) {
+        r_in
+    } else {
+        let exp0: u64 = (r_in >> m) & exp_mask;
+        if exp0 < 2u64 || add(exp0, 1u64) >= exp_mask {
+            r_in
+        } else {
+            let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+            let p_wire: u32 = sub(m, drop_dith);
+            let d: u64 = r64 & sub(1u64 << drop_dith, 1u64);
+            let sign: u64 = r_in & (1u64 << sub(w, 1u32));
+            let mant0: u64 = r_in & mant_mask;
+            let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+            let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                if add(exp0, 2u64) < exp_mask {
+                    sign | (add(exp0, 1u64) << m)
+                } else {
+                    sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                }
+            } else {
+                sign | (exp0 << m) | (q_raw_loc << drop_dith)
+            };
+            float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, r64)
+        }
+    }
+}
+
+/// Count how many of the 4 Klein-orbit realizations `{r, r ^ h, !r, (!r) ^ h}` equal `target`.
+pub open spec fn klein4_orbit_count_eq_spec(
+    f0: u64,
+    f_h: u64,
+    f_not: u64,
+    f_not_h: u64,
+    target: u64,
+) -> nat {
+    (if f0 == target { 1nat } else { 0nat })
+        + (if f_h == target { 1nat } else { 0nat })
+        + (if f_not == target { 1nat } else { 0nat })
+        + (if f_not_h == target { 1nat } else { 0nat })
+}
+
+/// Proxy 1 (Klein 4-Group Orbit Min-Entropy Theorem):
+/// If every point in a 4-element Klein orbit `{r, r ^ h, !r, (!r) ^ h}` differs from at least one
+/// of its two generators (`^ h` or `!`), then NO output value `target` can appear more than
+/// 2 times out of 4 (`Pr[Q_x(R) == target] <= 1/2`, Rényi min-entropy `H_inf >= 1 bit`).
+pub proof fn lemma_klein4_orbit_multiplicity_le_2(
+    f0: u64,
+    f_h: u64,
+    f_not: u64,
+    f_not_h: u64,
+    target: u64,
+)
+    requires
+        f0 != f_h || f0 != f_not,
+        f_h != f0 || f_h != f_not_h,
+        f_not != f_not_h || f_not != f0,
+        f_not_h != f_not || f_not_h != f_h,
+    ensures
+        klein4_orbit_count_eq_spec(f0, f_h, f_not, f_not_h, target) <= 2nat,
+{
+}
+
+/// Second Klein 4-group generator for `FloatRel`:
+/// - When `drop_dith >= 2` (`keepbits + 3 <= M`): quarter-step MSB-1 `1 << (drop_dith - 2)` (`Δ / 4` macro phase flip!),
+/// - When `drop_dith == 1` (`keepbits + 2 == M`): tie bit `1 << 56`.
+pub open spec fn float_rel_klein_g2_spec(drop_dith: u32) -> u64 {
+    if drop_dith >= 2u32 {
+        1u64 << sub(drop_dith, 2u32)
+    } else {
+        1u64 << 56u32
+    }
+}
+
+pub proof fn lemma_klein4_commuting_distinct_and_closed(r: u64, g1: u64, g2: u64)
+    requires
+        g1 != 0u64,
+        g2 != 0u64,
+        g1 != g2,
+    ensures
+        ({
+            let r1 = r ^ g1;
+            let r2 = r ^ g2;
+            let r12 = r ^ g1 ^ g2;
+            r != r1 && r != r2 && r != r12 && r1 != r2 && r1 != r12 && r2 != r12
+            && (r1 ^ g1) == r && (r1 ^ g2) == r12
+            && (r2 ^ g1) == r12 && (r2 ^ g2) == r
+            && (r12 ^ g1) == r2 && (r12 ^ g2) == r1
+        }),
+{
+    assert({
+        let r1 = r ^ g1;
+        let r2 = r ^ g2;
+        let r12 = r ^ g1 ^ g2;
+        r != r1 && r != r2 && r != r12 && r1 != r2 && r1 != r12 && r2 != r12
+        && (r1 ^ g1) == r && (r1 ^ g2) == r12
+        && (r2 ^ g1) == r12 && (r2 ^ g2) == r
+        && (r12 ^ g1) == r2 && (r12 ^ g2) == r1
+    }) by (bit_vector)
+        requires g1 != 0u64, g2 != 0u64, g1 != g2;
+}
+
+/// Proxy 3 (Antithetic Involution Symmetry `r64 <-> !r64`):
+/// Proves exact zero-sum perturbation symmetry for `FloatAbs` (`u_odd(r) + u_odd(!r) == 0`)
+/// and `FloatRel` (`(d(r) + tie(r) - half) + (d(!r) + tie(!r) - half) == 0`).
+pub proof fn lemma_dither_antithetic_involution(r64: u64, b_bits: u32, drop_dith: u32)
+    ensures
+        (1u32 <= b_bits && b_bits <= 12u32) ==> (
+            (dither_dyadic_odd_spec(r64, b_bits) as int)
+                + (dither_dyadic_odd_spec(!r64, b_bits) as int) == 0
+        ),
+        (1u32 <= drop_dith && drop_dith <= 51u32) ==> ({
+            let dm: u64 = sub(1u64 << drop_dith, 1u64);
+            let t0: int = ((r64 & dm) as int) + (((r64 >> 56u32) & 1u64) as int);
+            let t1: int = (((!r64) & dm) as int) + ((((!r64) >> 56u32) & 1u64) as int);
+            t0 + t1 == ((1u64 << drop_dith) as int)
+        }),
+{
+    if 1u32 <= b_bits && b_bits <= 12u32 {
+        assert({
+            let u0 = dither_dyadic_odd_spec(r64, b_bits);
+            let u1 = dither_dyadic_odd_spec(!r64, b_bits);
+            add(u0, u1) == 0i64 && -4095i64 <= u0 && u0 <= 4095i64 && -4095i64 <= u1 && u1 <= 4095i64
+        }) by (bit_vector)
+            requires 1u32 <= b_bits && b_bits <= 12u32;
+        assert({
+            let u0 = dither_dyadic_odd_spec(r64, b_bits);
+            let u1 = dither_dyadic_odd_spec(!r64, b_bits);
+            -4095i64 <= u0 && u0 <= 4095i64 && -4095i64 <= u1 && u1 <= 4095i64
+            ==> (add(u0, u1) as int) == (u0 as int) + (u1 as int)
+        }) by (bit_vector);
+    }
+    if 1u32 <= drop_dith && drop_dith <= 51u32 {
+        assert({
+            let dm: u64 = sub(1u64 << drop_dith, 1u64);
+            let a0: u64 = r64 & dm;
+            let b0: u64 = (r64 >> 56u32) & 1u64;
+            let a1: u64 = (!r64) & dm;
+            let b1: u64 = ((!r64) >> 56u32) & 1u64;
+            a0 <= dm && a1 <= dm && b0 <= 1u64 && b1 <= 1u64
+            && dm < 0x0010_0000_0000_0000u64
+            && add(add(a0, b0), add(a1, b1)) == (1u64 << drop_dith)
+            && (add(a0, b0) as nat) == (a0 as nat) + (b0 as nat)
+            && (add(a1, b1) as nat) == (a1 as nat) + (b1 as nat)
+            && (add(add(a0, b0), add(a1, b1)) as nat) == (add(a0, b0) as nat) + (add(a1, b1) as nat)
+        }) by (bit_vector)
+            requires 1u32 <= drop_dith && drop_dith <= 51u32;
+    }
+}
+
+/// Coset-dither integrity predicate for float `Tolerance::Relative` / `RelativeUnsignedZero`:
+/// element `local_idx` is either zero-error exact passthrough (`recon == raw`, or `-0.0 -> +0.0`
+/// under `RelativeUnsignedZero`) or actively coset-dithered via `float_rel_elem_dither_active_spec`
+/// (never undithered `bitround_raw`).
+pub open spec fn float_rel_elem_dither_or_exact_spec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    keepbits: u32,
+    keep_signed_zero: bool,
+    sc_key: [u32; 4],
+    local_idx: nat,
+) -> bool {
+    recon == raw
+    || (!keep_signed_zero && crate::quant::float_is_zero_spec(dtype, raw) && recon == 0u64)
+    || float_rel_elem_dither_active_spec(dtype, nodata, recon, keepbits, sc_key, local_idx)
+}
+
+pub open spec fn tile_int_abs_dither_integrity_spec(
+    dtype: Dtype,
+    orig_tile: Seq<u64>,
+    dec_tile: Seq<u64>,
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan_is_none: bool,
+    tile_idx: nat,
+) -> bool {
+    !(sc_plan_is_none && dither_key_opt.is_some())
+    || ({
+        let sc_key = derive_subchunk_key_spec(dither_key_opt.unwrap(), tile_idx as u64);
+        forall|j: int| #![trigger dec_tile[j]] 0 <= j < dec_tile.len() ==>
+            int_elem_dither_or_exact_spec(dtype, orig_tile[j], dec_tile[j], sc_key, j as nat)
+    })
+}
+
+pub open spec fn tile_float_abs_dither_integrity_spec(
+    dtype: Dtype,
+    orig_tile: Seq<u64>,
+    dec_tile: Seq<u64>,
+    keep_signed_zero: bool,
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan_is_none: bool,
+    tile_idx: nat,
+) -> bool {
+    !(sc_plan_is_none && dither_key_opt.is_some())
+    || ({
+        let sc_key = derive_subchunk_key_spec(dither_key_opt.unwrap(), tile_idx as u64);
+        forall|j: int| #![trigger dec_tile[j]] 0 <= j < dec_tile.len() ==>
+            float_abs_elem_dither_or_exact_spec(
+                dtype, orig_tile[j], dec_tile[j], keep_signed_zero, sc_key, j as nat,
+            )
+    })
+}
+
+pub open spec fn tile_float_rel_dither_integrity_spec(
+    dtype: Dtype,
+    nodata: NodataValue,
+    orig_tile: Seq<u64>,
+    dec_tile: Seq<u64>,
+    keepbits: u32,
+    exact_special_bits: Option<u64>,
+    dither_key_opt: Option<[u32; 4]>,
+    sc_plan_is_none: bool,
+    tile_idx: nat,
+) -> bool {
+    !(sc_plan_is_none && dither_key_opt.is_some())
+    || ({
+        let sc_key = derive_subchunk_key_spec(dither_key_opt.unwrap(), tile_idx as u64);
+        forall|j: int| #![trigger dec_tile[j]] 0 <= j < dec_tile.len() ==> (
+            float_rel_elem_dither_or_exact_spec(
+                dtype, nodata, orig_tile[j], dec_tile[j], keepbits, true, sc_key, j as nat,
+            )
+            && ((keepbits <= 50u32
+                && add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype)
+                && matches!(nodata, NodataValue::None | NodataValue::FloatNaN)
+                && exact_special_bits.is_none())
+                ==> (
+                    dec_tile[j] == float_rel_dither_pure_elem_spec(
+                        dtype, nodata, orig_tile[j], keepbits, true, dither_u64_at_spec(sc_key, j as nat),
+                    )
+                    && ((!nodata.is_nodata_raw_spec(dtype, orig_tile[j])
+                        && float_rel_in_active_octave_spec(dtype, orig_tile[j], keepbits))
+                        ==> float_rel_elem_dither_active_spec(
+                            dtype, nodata, dec_tile[j], keepbits, sc_key, j as nat,
+                        ))
+                ))
+        )
+    })
+}
+
+/// Chunk-level coset-dither integrity predicate across all `num_elems` elements for `Absolute` /
+/// heteroscedastic maps when `dither != DitherMode::None`.
+pub open spec fn chunk_abs_dither_integrity_spec(
+    data: Seq<u8>,
+    dec_bytes: Seq<u8>,
+    dtype: Dtype,
+    shape: Seq<usize>,
+    sc_shape: Seq<usize>,
+    dither: DitherMode,
+    preserve_signed_zero: Option<bool>,
+    dither_chunk_key: Option<[u32; 4]>,
+) -> bool {
+    let num_elems = shape_prod_spec(shape, shape.len() as int);
+    if num_elems == 0 || matches!(dither, DitherMode::None) {
+        true
+    } else {
+        dither_chunk_key.is_some()
+        && (match dither {
+            DitherMode::Seeded(k) | DitherMode::SeededWithRelative(k) => dither_chunk_key == Some(k),
+            _ => true,
+        })
+        && ({
+            let ck = dither_chunk_key.unwrap();
+            let bw = dtype.byte_width_spec() as int;
+            let grid_seq = crate::tile_proof::grid_dims_spec(shape, sc_shape);
+            let csc_seq = crate::tile_proof::clamped_sc_spec(shape, sc_shape);
+            let keep_sz: bool = match preserve_signed_zero {
+                Some(b) => b,
+                None => true,
+            };
+            forall|i: int| #![trigger le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                0 <= i < num_elems as int ==> ({
+                    let r0 = le_bytes_to_u64_spec(data, dtype, i * bw);
+                    let r1 = le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                    let tid = crate::tile_proof::elem_tile_id_spec(shape, grid_seq, csc_seq, i as nat);
+                    let orig = crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, tid);
+                    let clip = crate::tile_proof::grid_tile_clipped_spec(shape, grid_seq, csc_seq, tid);
+                    let loc = crate::tile_proof::tile_local_idx_spec(shape, orig, clip, i as nat);
+                    let sc_key = derive_subchunk_key_spec(ck, tid as u64);
+                    if dtype.is_float_spec() {
+                        float_abs_elem_dither_or_exact_spec(dtype, r0, r1, keep_sz, sc_key, loc)
+                    } else {
+                        int_elem_dither_or_exact_spec(dtype, r0, r1, sc_key, loc)
+                    }
+                })
+        })
+    }
+}
+
+/// Chunk-level coset-dither + active-octave non-degeneracy predicate for `Relative` / `RelativeUnsignedZero`
+/// when `dither` is `AutoWithRelative` or `SeededWithRelative`.
+pub open spec fn chunk_rel_dither_integrity_spec(
+    data: Seq<u8>,
+    dec_bytes: Seq<u8>,
+    dtype: Dtype,
+    nodata: NodataValue,
+    shape: Seq<usize>,
+    sc_shape: Seq<usize>,
+    keepbits: u32,
+    keep_signed_zero: bool,
+    exact_special_bits: Option<u64>,
+    dither: DitherMode,
+    dither_chunk_key: Option<[u32; 4]>,
+) -> bool {
+    let num_elems = shape_prod_spec(shape, shape.len() as int);
+    if num_elems == 0
+        || !matches!(dither, DitherMode::AutoWithRelative | DitherMode::SeededWithRelative(_))
+    {
+        true
+    } else {
+        dither_chunk_key.is_some()
+        && (match dither {
+            DitherMode::SeededWithRelative(k) => dither_chunk_key == Some(k),
+            _ => true,
+        })
+        && ({
+            let ck = dither_chunk_key.unwrap();
+            let bw = dtype.byte_width_spec() as int;
+            let grid_seq = crate::tile_proof::grid_dims_spec(shape, sc_shape);
+            let csc_seq = crate::tile_proof::clamped_sc_spec(shape, sc_shape);
+            forall|i: int| #![trigger le_bytes_to_u64_spec(dec_bytes, dtype, i * bw)]
+                0 <= i < num_elems as int ==> ({
+                    let r0 = le_bytes_to_u64_spec(data, dtype, i * bw);
+                    let r1 = le_bytes_to_u64_spec(dec_bytes, dtype, i * bw);
+                    let tid = crate::tile_proof::elem_tile_id_spec(shape, grid_seq, csc_seq, i as nat);
+                    let orig = crate::tile_proof::grid_tile_origin_spec(grid_seq, csc_seq, tid);
+                    let clip = crate::tile_proof::grid_tile_clipped_spec(shape, grid_seq, csc_seq, tid);
+                    let loc = crate::tile_proof::tile_local_idx_spec(shape, orig, clip, i as nat);
+                    let sc_key = derive_subchunk_key_spec(ck, tid as u64);
+                    float_rel_elem_dither_or_exact_spec(
+                        dtype, nodata, r0, r1, keepbits, keep_signed_zero, sc_key, loc,
+                    )
+                    && ((keepbits <= 50u32
+                        && add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype)
+                        && matches!(nodata, NodataValue::None | NodataValue::FloatNaN)
+                        && exact_special_bits.is_none())
+                        ==> (
+                            r1 == float_rel_dither_pure_elem_spec(
+                                dtype, nodata, r0, keepbits, keep_signed_zero, dither_u64_at_spec(sc_key, loc),
+                            )
+                            && ((!nodata.is_nodata_raw_spec(dtype, r0)
+                                && float_rel_in_active_octave_spec(dtype, r0, keepbits))
+                                ==> float_rel_elem_dither_active_spec(
+                                    dtype, nodata, r1, keepbits, sc_key, loc,
+                                ))
+                        ))
+                })
+        })
+    }
+}
+
 /// Verified integer `Tolerance::Absolute` dithered sub-chunk encoder:
 /// preserves `nodata`, exact `0 -> 0` (`SUBTRACTIVE_DITHER_2`), unsigned `[0, U_max]` rails within `step / 2`,
 /// and optional `exact_special_bits`, checking every active element via `int_abs_elem_check_exec`!
@@ -2804,8 +3523,10 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
             nodata,
             crate::lp_encode::default_nodata_bits_spec(dtype, nodata),
         ) == Some(res.2@),
-        forall|i: int| #![trigger raw_orig@[i]] #![trigger res.2@[i]] 0 <= i < raw_orig@.len() ==>
-            crate::quant::int_abs_elem_ok(dtype, nodata, raw_orig@[i], res.2@[i], int_step),
+        forall|i: int| #![trigger raw_orig@[i]] #![trigger res.2@[i]] 0 <= i < raw_orig@.len() ==> (
+            crate::quant::int_abs_elem_ok(dtype, nodata, raw_orig@[i], res.2@[i], int_step)
+            && int_elem_dither_or_exact_spec(dtype, raw_orig@[i], res.2@[i], sc_key, i as nat)
+        ),
 {
     let n = raw_orig.len();
     let bw = dtype.byte_width();
@@ -2881,6 +3602,7 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
                         - (count_eq_from_spec(q_raw_orig@, sent_raw, k) as int);
                     0 <= off_p < pt_words@.len()
                         && eff_raw_orig@[k] == pt_words@[off_p]
+                        && eff_raw_orig@[k] == raw_orig@[k]
                         && (all_pt_same ==> eff_raw_orig@[k] == pt_default)
                 }))
                 && (q_raw_orig@[k] != sent_raw ==> eff_raw_orig@[k] == int_dither_recon_spec(
@@ -2995,6 +3717,21 @@ pub(crate) fn encode_one_subchunk_int_dither_verified(
         }
         idx += 1;
     }
+    proof {
+        assert forall|k: int| #![trigger raw_orig@[k]] #![trigger eff_raw_orig@[k]] 0 <= k < n
+        implies int_elem_dither_or_exact_spec(dtype, raw_orig@[k], eff_raw_orig@[k], sc_key, k as nat)
+        by {
+            if q_raw_orig@[k] != sent_raw {
+                let qk = int_raw_to_signed_spec(q_dtype, q_raw_orig@[k]);
+                assert(eff_raw_orig@[k] == int_dither_recon_spec(
+                    dtype,
+                    qk,
+                    int_step,
+                    dither_int_mulhi64_spec(dither_u64_at_spec(sc_key, k as nat), int_step),
+                ));
+            }
+        };
+    }
 
     if let Some(bytes) = try_assemble_q_dither_subchunk(
         DITHER_KIND_INT_ABS,
@@ -3100,8 +3837,12 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
                     nodata,
                     crate::lp_encode::default_nodata_bits_spec(dtype, nodata),
                 ) == Some(dec_g@)
-                && forall|i: int| #![trigger raw_orig@[i]] #![trigger dec_g@[i]] 0 <= i < raw_orig@.len() ==>
+                && forall|i: int| #![trigger raw_orig@[i]] #![trigger dec_g@[i]] 0 <= i < raw_orig@.len() ==> (
                     crate::quant::float_abs_elem_ok(dtype, nodata, raw_orig@[i], dec_g@[i], max_err_f64_bits)
+                    && float_abs_elem_dither_or_exact_spec(
+                        dtype, raw_orig@[i], dec_g@[i], preserve_signed_zero, sc_key, i as nat,
+                    )
+                )
             }
             None => true,
         },
@@ -3203,6 +3944,10 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
                         - (count_eq_from_spec(q_raw_orig@, sent_raw, k) as int);
                     0 <= off_p < pt_words@.len()
                         && eff_raw_orig@[k] == pt_words@[off_p]
+                        && (eff_raw_orig@[k] == raw_orig@[k]
+                            || (!preserve_signed_zero
+                                && crate::quant::float_is_zero_spec(dtype, raw_orig@[k])
+                                && eff_raw_orig@[k] == 0u64))
                         && (all_pt_same ==> eff_raw_orig@[k] == pt_default)
                 }))
                 && (q_raw_orig@[k] != sent_raw ==> eff_raw_orig@[k] == float_abs_dither_recon_spec(
@@ -3308,6 +4053,23 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
         }
         idx += 1;
     }
+    proof {
+        assert forall|k: int| #![trigger raw_orig@[k]] #![trigger eff_raw_orig@[k]] 0 <= k < n
+        implies float_abs_elem_dither_or_exact_spec(
+            dtype, raw_orig@[k], eff_raw_orig@[k], preserve_signed_zero, sc_key, k as nat,
+        ) by {
+            if q_raw_orig@[k] != sent_raw {
+                let qk = int_raw_to_signed_spec(q_dtype, q_raw_orig@[k]);
+                assert(eff_raw_orig@[k] == float_abs_dither_recon_spec(
+                    dtype,
+                    qk,
+                    scale_sub_bits,
+                    b_bits_try,
+                    dither_u64_at_spec(sc_key, k as nat),
+                ));
+            }
+        };
+    }
 
     if let Some(bytes) = try_assemble_q_dither_subchunk(
         DITHER_KIND_FLOAT_ABS,
@@ -3365,8 +4127,763 @@ pub(crate) fn encode_one_subchunk_float_abs_dither_verified(
     Some((fb_mode, fb_bytes, Ghost(eff_raw_orig@)))
 }
 
-/// Verified float `Tolerance::Relative` dithered sub-chunk encoder (`drop_dith = (m - keepbits) - 2`
-/// when `m - keepbits >= 3`, verified element-by-element via `float_rel_bound_check_exec`!).
+/// Pure bit-vector core for `FloatRel` subtractive dithering at `drop_dith = (m - keepbits) - 1`
+/// across downward octave borrow (`e0 == e1 + 1`), in-octave (`e1 == e0`), top-of-octave carry
+/// (`e1 == e0 + 1` or borrow back to `e1 == e0`), `exp == exp_mask - 2` in-octave clamp for
+/// `keepbits >= 1` (`w_exp < exp_mask - 1`), AND Klein 4-group orbit non-degeneracy (`H_inf >= 1 bit`)!
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(100))]
+#[allow(clippy::too_many_arguments)]
+proof fn lemma_float_rel_dither_bv(
+    w: u32,
+    m: u32,
+    wm: u64,
+    exp_mask: u64,
+    mant_mask: u64,
+    r: u64,
+    keepbits: u32,
+    r64: u64,
+)
+    requires
+        (w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
+            || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
+            || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
+            || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64),
+        (r & wm) == r,
+        keepbits <= 50u32,
+        add(keepbits, 2u32) <= m,
+        2u64 <= ((r >> m) & exp_mask),
+        add((r >> m) & exp_mask, 1u64) < exp_mask,
+    ensures
+        ({
+            let drop_dith: u32 = if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) };
+            let p_wire: u32 = sub(m, drop_dith);
+            let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+            let half: u64 = 1u64 << sub(drop_dith, 1u32);
+            let d: u64 = r64 & d_mask;
+            let sign: u64 = r & (1u64 << sub(w, 1u32));
+            let exp0: u64 = (r >> m) & exp_mask;
+            let mant0: u64 = r & mant_mask;
+            let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+            let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                if add(exp0, 2u64) < exp_mask {
+                    sign | (add(exp0, 1u64) << m)
+                } else {
+                    sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                }
+            } else {
+                sign | (exp0 << m) | (q_raw_loc << drop_dith)
+            };
+            let w_exp: u64 = (wire_r >> m) & exp_mask;
+            let w_mant: u64 = wire_r & mant_mask;
+            let recon: u64 = if w_exp < 2u64 || add(w_exp, 1u64) >= exp_mask {
+                wire_r
+            } else {
+                let w_sign: u64 = wire_r & (1u64 << sub(w, 1u32));
+                let tie_b: u64 = (r64 >> 56u32) & 1u64;
+                let s_wire: u64 = add(1u64 << m, w_mant);
+                let s_hat: u64 = sub(add(s_wire, half), add(d, tie_b));
+                if s_hat < (1u64 << m) {
+                    w_sign | (sub(w_exp, 1u64) << m) | ((s_hat << 1u32) & mant_mask)
+                } else if s_hat >= (1u64 << add(m, 1u32)) {
+                    w_sign | (add(w_exp, 1u64) << m) | ((s_hat >> 1u32) & mant_mask)
+                } else {
+                    w_sign | (w_exp << m) | (s_hat & mant_mask)
+                }
+            };
+            let exp1: u64 = (recon >> m) & exp_mask;
+            let mant1: u64 = recon & mant_mask;
+            let s0: u64 = add(1u64 << m, mant0);
+            let s1: u64 = add(1u64 << m, mant1);
+            let e0: u64 = sub(exp0, 1u64);
+            let e1: u64 = sub(exp1, 1u64);
+            let v0: u64 = if e0 == add(e1, 1u64) { mul(2u64, s0) } else { s0 };
+            let v1: u64 = if e1 == add(e0, 1u64) { mul(2u64, s1) } else { s1 };
+            let diff: u64 = if v1 >= v0 { sub(v1, v0) } else { sub(v0, v1) };
+            let p_dd: u64 = 1u64 << drop_dith;
+            let pm: u64 = 1u64 << m;
+            (wire_r & wm) == wire_r
+            && (wire_r & d_mask) == 0u64
+            && 2u64 <= w_exp && w_exp < exp_mask && add(w_exp, 1u64) < exp_mask
+            && (recon & wm) == recon
+            && 1u64 <= exp1 && exp1 < exp_mask
+            && (recon & (1u64 << sub(w, 1u32))) == sign
+            && (e1 == e0 || e1 == add(e0, 1u64) || e0 == add(e1, 1u64))
+            && p_dd <= (pm >> 2u32)
+            && diff <= pm
+            && (
+                (diff <= p_dd && v0 >= mul(2u64, pm))
+                || (mul(2u64, diff) <= p_dd && v0 >= pm)
+                || (v0 < mul(2u64, pm)
+                    && sub(mul(2u64, pm), v0) >= 1u64
+                    && add(diff, sub(mul(2u64, pm), v0)) <= p_dd)
+                || (v0 < mul(2u64, pm)
+                    && add(v0, diff) == mul(2u64, pm)
+                    && diff < p_dd)
+                || (v0 < mul(2u64, pm)
+                    && add(mul(2u64, diff), mul(4u64, pm)) <= add(mul(2u64, v0), mul(3u64, p_dd)))
+            )
+        }),
+{
+    assert({
+        let drop_dith: u32 = if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) };
+        let p_wire: u32 = sub(m, drop_dith);
+        let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+        let half: u64 = 1u64 << sub(drop_dith, 1u32);
+        let d: u64 = r64 & d_mask;
+        let sign: u64 = r & (1u64 << sub(w, 1u32));
+        let exp0: u64 = (r >> m) & exp_mask;
+        let mant0: u64 = r & mant_mask;
+        let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+        let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+            if add(exp0, 2u64) < exp_mask {
+                sign | (add(exp0, 1u64) << m)
+            } else {
+                sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+            }
+        } else {
+            sign | (exp0 << m) | (q_raw_loc << drop_dith)
+        };
+        let w_exp: u64 = (wire_r >> m) & exp_mask;
+        let w_mant: u64 = wire_r & mant_mask;
+        let recon: u64 = if w_exp < 2u64 || add(w_exp, 1u64) >= exp_mask {
+            wire_r
+        } else {
+            let w_sign: u64 = wire_r & (1u64 << sub(w, 1u32));
+            let tie_b: u64 = (r64 >> 56u32) & 1u64;
+            let s_wire: u64 = add(1u64 << m, w_mant);
+            let s_hat: u64 = sub(add(s_wire, half), add(d, tie_b));
+            if s_hat < (1u64 << m) {
+                w_sign | (sub(w_exp, 1u64) << m) | ((s_hat << 1u32) & mant_mask)
+            } else if s_hat >= (1u64 << add(m, 1u32)) {
+                w_sign | (add(w_exp, 1u64) << m) | ((s_hat >> 1u32) & mant_mask)
+            } else {
+                w_sign | (w_exp << m) | (s_hat & mant_mask)
+            }
+        };
+        let exp1: u64 = (recon >> m) & exp_mask;
+        let mant1: u64 = recon & mant_mask;
+        let s0: u64 = add(1u64 << m, mant0);
+        let s1: u64 = add(1u64 << m, mant1);
+        let e0: u64 = sub(exp0, 1u64);
+        let e1: u64 = sub(exp1, 1u64);
+        let v0: u64 = if e0 == add(e1, 1u64) { mul(2u64, s0) } else { s0 };
+        let v1: u64 = if e1 == add(e0, 1u64) { mul(2u64, s1) } else { s1 };
+        let diff: u64 = if v1 >= v0 { sub(v1, v0) } else { sub(v0, v1) };
+        let p_dd: u64 = 1u64 << drop_dith;
+        let pm: u64 = 1u64 << m;
+        (wire_r & wm) == wire_r
+        && (wire_r & d_mask) == 0u64
+        && 2u64 <= w_exp && w_exp < exp_mask && add(w_exp, 1u64) < exp_mask
+        && (recon & wm) == recon
+        && 1u64 <= exp1 && exp1 < exp_mask
+        && (recon & (1u64 << sub(w, 1u32))) == sign
+        && (e1 == e0 || e1 == add(e0, 1u64) || e0 == add(e1, 1u64))
+        && p_dd <= (pm >> 2u32)
+        && diff <= pm
+        && (
+            (diff <= p_dd && v0 >= mul(2u64, pm))
+            || (mul(2u64, diff) <= p_dd && v0 >= pm)
+            || (v0 < mul(2u64, pm)
+                && sub(mul(2u64, pm), v0) >= 1u64
+                && add(diff, sub(mul(2u64, pm), v0)) <= p_dd)
+            || (v0 < mul(2u64, pm)
+                && add(v0, diff) == mul(2u64, pm)
+                && diff < p_dd)
+            || (v0 < mul(2u64, pm)
+                && add(mul(2u64, diff), mul(4u64, pm)) <= add(mul(2u64, v0), mul(3u64, p_dd)))
+        )
+    }) by (bit_vector)
+        requires
+            (w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
+                || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
+                || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
+                || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64),
+            (r & wm) == r,
+            keepbits <= 50u32,
+            add(keepbits, 2u32) <= m,
+            2u64 <= ((r >> m) & exp_mask),
+            add((r >> m) & exp_mask, 1u64) < exp_mask;
+}
+
+spec fn float_rel_active_eval_spec(
+    w: u32,
+    m: u32,
+    exp_mask: u64,
+    mant_mask: u64,
+    r: u64,
+    keepbits: u32,
+    rk: u64,
+) -> u64 {
+    let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+    let p_wire: u32 = sub(m, drop_dith);
+    let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+    let half: u64 = 1u64 << sub(drop_dith, 1u32);
+    let sign: u64 = r & (1u64 << sub(w, 1u32));
+    let exp0: u64 = (r >> m) & exp_mask;
+    let mant0: u64 = r & mant_mask;
+    let dk: u64 = rk & d_mask;
+    let qk: u64 = add(mant0, dk) >> drop_dith;
+    let wk: u64 = if qk >= (1u64 << p_wire) {
+        if add(exp0, 2u64) < exp_mask {
+            sign | (add(exp0, 1u64) << m)
+        } else {
+            sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+        }
+    } else {
+        sign | (exp0 << m) | (qk << drop_dith)
+    };
+    let we: u64 = (wk >> m) & exp_mask;
+    let wm0: u64 = wk & mant_mask;
+    let sh: u64 = sub(add(add(1u64 << m, wm0), half), add(dk, (rk >> 56u32) & 1u64));
+    if sh < (1u64 << m) {
+        sign | (sub(we, 1u64) << m) | ((sh << 1u32) & mant_mask)
+    } else if sh >= (1u64 << add(m, 1u32)) {
+        sign | (add(we, 1u64) << m) | ((sh >> 1u32) & mant_mask)
+    } else {
+        sign | (we << m) | (sh & mant_mask)
+    }
+}
+
+/// Separate BV lemma proving `(eval(r64) != eval(r64 ^ g1) || eval(r64) != eval(r64 ^ g2))`!
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(80))]
+proof fn lemma_float_rel_dither_klein_pair_bv(
+    dtype: Dtype,
+    r: u64,
+    keepbits: u32,
+    r64: u64,
+)
+    requires
+        dtype.is_float_spec(),
+        (r & dtype.width_mask_spec()) == r,
+        keepbits <= 50u32,
+        add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype),
+        2u64 <= crate::quant::float_exp_spec(dtype, r),
+        add(crate::quant::float_exp_spec(dtype, r), 1u64) < crate::quant::float_exp_mask_spec(dtype),
+    ensures
+        ({
+            let w = dtype.bit_width_spec();
+            let m = crate::quant::float_mant_bits_spec(dtype);
+            let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+            let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+            let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+            let half: u64 = 1u64 << sub(drop_dith, 1u32);
+            let g2: u64 = float_rel_klein_g2_spec(drop_dith);
+            float_rel_active_eval_spec(w, m, exp_mask, mant_mask, r, keepbits, r64)
+                != float_rel_active_eval_spec(w, m, exp_mask, mant_mask, r, keepbits, r64 ^ half)
+            || float_rel_active_eval_spec(w, m, exp_mask, mant_mask, r, keepbits, r64)
+                != float_rel_active_eval_spec(w, m, exp_mask, mant_mask, r, keepbits, r64 ^ g2)
+        }),
+{
+    let w = dtype.bit_width_spec();
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let wm = dtype.width_mask_spec();
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+    assert({
+        let drop_dith: u32 = if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) };
+        let p_wire: u32 = sub(m, drop_dith);
+        let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+        let half: u64 = 1u64 << sub(drop_dith, 1u32);
+        let g2: u64 = if drop_dith >= 2u32 { 1u64 << sub(drop_dith, 2u32) } else { 1u64 << 56u32 };
+        let sign: u64 = r & (1u64 << sub(w, 1u32));
+        let exp0: u64 = (r >> m) & exp_mask;
+        let mant0: u64 = r & mant_mask;
+
+        let d0: u64 = r64 & d_mask;
+        let q0: u64 = add(mant0, d0) >> drop_dith;
+        let w0: u64 = if q0 >= (1u64 << p_wire) { if add(exp0, 2u64) < exp_mask { sign | (add(exp0, 1u64) << m) } else { sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith) } } else { sign | (exp0 << m) | (q0 << drop_dith) };
+        let sh0: u64 = sub(add(add(1u64 << m, w0 & mant_mask), half), add(d0, (r64 >> 56u32) & 1u64));
+        let y0: u64 = if sh0 < (1u64 << m) { sign | (sub((w0 >> m) & exp_mask, 1u64) << m) | ((sh0 << 1u32) & mant_mask) } else if sh0 >= (1u64 << add(m, 1u32)) { sign | (add((w0 >> m) & exp_mask, 1u64) << m) | ((sh0 >> 1u32) & mant_mask) } else { sign | (((w0 >> m) & exp_mask) << m) | (sh0 & mant_mask) };
+
+        let r1: u64 = r64 ^ half;
+        let d1: u64 = r1 & d_mask;
+        let q1: u64 = add(mant0, d1) >> drop_dith;
+        let w1: u64 = if q1 >= (1u64 << p_wire) { if add(exp0, 2u64) < exp_mask { sign | (add(exp0, 1u64) << m) } else { sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith) } } else { sign | (exp0 << m) | (q1 << drop_dith) };
+        let sh1: u64 = sub(add(add(1u64 << m, w1 & mant_mask), half), add(d1, (r1 >> 56u32) & 1u64));
+        let y1: u64 = if sh1 < (1u64 << m) { sign | (sub((w1 >> m) & exp_mask, 1u64) << m) | ((sh1 << 1u32) & mant_mask) } else if sh1 >= (1u64 << add(m, 1u32)) { sign | (add((w1 >> m) & exp_mask, 1u64) << m) | ((sh1 >> 1u32) & mant_mask) } else { sign | (((w1 >> m) & exp_mask) << m) | (sh1 & mant_mask) };
+
+        let r2: u64 = r64 ^ g2;
+        let d2: u64 = r2 & d_mask;
+        let q2: u64 = add(mant0, d2) >> drop_dith;
+        let w2: u64 = if q2 >= (1u64 << p_wire) { if add(exp0, 2u64) < exp_mask { sign | (add(exp0, 1u64) << m) } else { sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith) } } else { sign | (exp0 << m) | (q2 << drop_dith) };
+        let sh2: u64 = sub(add(add(1u64 << m, w2 & mant_mask), half), add(d2, (r2 >> 56u32) & 1u64));
+        let y2: u64 = if sh2 < (1u64 << m) { sign | (sub((w2 >> m) & exp_mask, 1u64) << m) | ((sh2 << 1u32) & mant_mask) } else if sh2 >= (1u64 << add(m, 1u32)) { sign | (add((w2 >> m) & exp_mask, 1u64) << m) | ((sh2 >> 1u32) & mant_mask) } else { sign | (((w2 >> m) & exp_mask) << m) | (sh2 & mant_mask) };
+
+        y0 != y1 || y0 != y2
+    }) by (bit_vector)
+        requires
+            (w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
+                || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
+                || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
+                || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64),
+            (r & wm) == r,
+            keepbits <= 50u32,
+            add(keepbits, 2u32) <= m,
+            2u64 <= ((r >> m) & exp_mask),
+            add((r >> m) & exp_mask, 1u64) < exp_mask;
+}
+
+proof fn lemma_pure_elem_eq_active_eval(
+    dtype: Dtype,
+    nodata: NodataValue,
+    r: u64,
+    keepbits: u32,
+    keep_signed_zero: bool,
+    rk: u64,
+)
+    requires
+        dtype.is_float_spec(),
+        matches!(nodata, NodataValue::None | NodataValue::FloatNaN),
+        (r & dtype.width_mask_spec()) == r,
+        !nodata.is_nodata_raw_spec(dtype, r),
+        float_rel_in_active_octave_spec(dtype, r, keepbits),
+    ensures
+        float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, rk)
+            == float_rel_active_eval_spec(
+                dtype.bit_width_spec(),
+                crate::quant::float_mant_bits_spec(dtype),
+                crate::quant::float_exp_mask_spec(dtype),
+                crate::quant::float_mant_mask_spec(dtype),
+                r,
+                keepbits,
+                rk,
+            ),
+{
+    reveal(float_rel_dither_pure_elem_spec);
+    let w = dtype.bit_width_spec();
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let wm = dtype.width_mask_spec();
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+    assert(2u64 <= ((r >> m) & exp_mask)
+        && ((w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
+            || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
+            || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
+            || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64))
+        ==> (r & sub(1u64 << sub(w, 1u32), 1u64)) != 0u64)
+        by (bit_vector);
+    assert(crate::quant::canonicalize_float_zero_raw_spec(dtype, r) == r);
+    lemma_float_rel_dither_bv(w, m, wm, exp_mask, mant_mask, r, keepbits, rk);
+    let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+    let p_wire: u32 = sub(m, drop_dith);
+    let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+    let sign: u64 = r & (1u64 << sub(w, 1u32));
+    let exp0: u64 = (r >> m) & exp_mask;
+    let mant0: u64 = r & mant_mask;
+    let dk: u64 = rk & d_mask;
+    let qk: u64 = add(mant0, dk) >> drop_dith;
+    let wk: u64 = if qk >= (1u64 << p_wire) {
+        if add(exp0, 2u64) < exp_mask {
+            sign | (add(exp0, 1u64) << m)
+        } else {
+            sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+        }
+    } else {
+        sign | (exp0 << m) | (qk << drop_dith)
+    };
+    let we: u64 = (wk >> m) & exp_mask;
+    assert(we <= 0x7FFu64 && (add(we, 1u64) < exp_mask ==> we + 1u64 < exp_mask)
+        && ((wk & sign) == sign))
+        by (bit_vector)
+        requires we == ((wk >> m) & exp_mask), exp_mask <= 0x7FFu64,
+                 sign == (r & (1u64 << sub(w, 1u32))),
+                 (w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64)
+                     || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64)
+                     || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64)
+                     || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64),
+                 wk == (if qk >= (1u64 << p_wire) {
+                     if add(exp0, 2u64) < exp_mask {
+                         sign | (add(exp0, 1u64) << m)
+                     } else {
+                         sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                     }
+                 } else {
+                     sign | (exp0 << m) | (qk << drop_dith)
+                 });
+    assert((wk & (1u64 << sub(w, 1u32))) == sign) by (bit_vector)
+        requires sign == (r & (1u64 << sub(w, 1u32))),
+                 exp0 == ((r >> m) & exp_mask),
+                 mant0 == (r & mant_mask),
+                 dk == (rk & sub(1u64 << drop_dith, 1u64)),
+                 qk == (add(mant0, dk) >> drop_dith),
+                 (w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64)
+                     || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64)
+                     || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64)
+                     || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64),
+                 add(keepbits, 2u32) <= m, keepbits <= 50u32,
+                 drop_dith == (if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) }),
+                 p_wire == sub(m, drop_dith),
+                 2u64 <= exp0, add(exp0, 1u64) < exp_mask,
+                 wk == (if qk >= (1u64 << p_wire) {
+                     if add(exp0, 2u64) < exp_mask {
+                         sign | (add(exp0, 1u64) << m)
+                     } else {
+                         sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                     }
+                 } else {
+                     sign | (exp0 << m) | (qk << drop_dith)
+                 });
+    match dtype {
+        Dtype::F16 => { assert((((wk >> 10u32) & 0x1Fu64) < 0x1Fu64) ==> (wk & 0x7C00u64) != 0x7C00u64) by (bit_vector); }
+        Dtype::BF16 => { assert((((wk >> 7u32) & 0xFFu64) < 0xFFu64) ==> (wk & 0x7F80u64) != 0x7F80u64) by (bit_vector); }
+        Dtype::F32 => { assert((((wk >> 23u32) & 0xFFu64) < 0xFFu64) ==> (wk & 0x7F80_0000u64) != 0x7F80_0000u64) by (bit_vector); }
+        _ => { assert((((wk >> 52u32) & 0x7FFu64) < 0x7FFu64) ==> (wk & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64) by (bit_vector); }
+    }
+    assert(!nodata.is_nodata_raw_spec(dtype, wk));
+}
+
+/// Deductive soundness & non-degeneracy proof for one active `FloatRel` dither sample (`2 <= exp <= exp_mask - 2`):
+/// proves `float_rel_elem_ok(dtype, nodata, r, recon, keepbits)` for ALL 64-bit `Threefry` words `r64`!
+#[cfg_attr(verus_only, verifier::spinoff_prover)]
+#[cfg_attr(verus_only, verifier::rlimit(50))]
+proof fn lemma_float_rel_dither_step_ok(
+    dtype: Dtype,
+    nodata: NodataValue,
+    r: u64,
+    keepbits: u32,
+    r64: u64,
+)
+    requires
+        dtype.is_float_spec(),
+        (r & dtype.width_mask_spec()) == r,
+        !nodata.is_nodata_raw_spec(dtype, r),
+        keepbits <= 50u32,
+        add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype),
+        2u64 <= crate::quant::float_exp_spec(dtype, r),
+        add(crate::quant::float_exp_spec(dtype, r), 1u64) < crate::quant::float_exp_mask_spec(dtype),
+        ({
+            let w = dtype.bit_width_spec();
+            let m = crate::quant::float_mant_bits_spec(dtype);
+            let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+            let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+            let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+            let p_wire: u32 = sub(m, drop_dith);
+            let d: u64 = r64 & sub(1u64 << drop_dith, 1u64);
+            let sign: u64 = r & (1u64 << sub(w, 1u32));
+            let exp0: u64 = (r >> m) & exp_mask;
+            let mant0: u64 = r & mant_mask;
+            let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+            let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                if add(exp0, 2u64) < exp_mask {
+                    sign | (add(exp0, 1u64) << m)
+                } else {
+                    sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                }
+            } else {
+                sign | (exp0 << m) | (q_raw_loc << drop_dith)
+            };
+            !nodata.is_nodata_raw_spec(dtype, wire_r)
+        }),
+    ensures
+        ({
+            let w = dtype.bit_width_spec();
+            let m = crate::quant::float_mant_bits_spec(dtype);
+            let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+            let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+            let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+            let p_wire: u32 = sub(m, drop_dith);
+            let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+            let d: u64 = r64 & d_mask;
+            let sign: u64 = r & (1u64 << sub(w, 1u32));
+            let exp0: u64 = (r >> m) & exp_mask;
+            let mant0: u64 = r & mant_mask;
+            let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+            let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                if add(exp0, 2u64) < exp_mask {
+                    sign | (add(exp0, 1u64) << m)
+                } else {
+                    sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                }
+            } else {
+                sign | (exp0 << m) | (q_raw_loc << drop_dith)
+            };
+            let recon = float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, r64);
+            (wire_r & dtype.width_mask_spec()) == wire_r
+            && (wire_r & d_mask) == 0u64
+            && 2u64 <= crate::quant::float_exp_spec(dtype, wire_r)
+            && add(crate::quant::float_exp_spec(dtype, wire_r), 1u64) < exp_mask
+            && (recon & dtype.width_mask_spec()) == recon
+            && crate::quant::float_rel_elem_ok(dtype, nodata, r, recon, keepbits)
+        }),
+{
+    let w = dtype.bit_width_spec();
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let wm = dtype.width_mask_spec();
+    let exp_mask = crate::quant::float_exp_mask_spec(dtype);
+    let mant_mask = crate::quant::float_mant_mask_spec(dtype);
+    lemma_float_rel_dither_bv(w, m, wm, exp_mask, mant_mask, r, keepbits, r64);
+
+    let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+    let p_wire: u32 = sub(m, drop_dith);
+    let kp1: u32 = add(keepbits, 1u32);
+    assert(drop_dith <= 51u32 && kp1 <= 51u32 && p_wire <= 52u32
+        && (drop_dith as nat) + (p_wire as nat) == (m as nat)
+        && (keepbits >= 1u32 ==> p_wire == kp1)
+        && (keepbits == 0u32 ==> p_wire == 2u32 && kp1 == 1u32))
+        by (bit_vector)
+        requires keepbits <= 50u32, add(keepbits, 2u32) <= m,
+                 (m == 7u32 || m == 10u32 || m == 23u32 || m == 52u32),
+                 drop_dith == (if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) }),
+                 p_wire == sub(m, drop_dith),
+                 kp1 == add(keepbits, 1u32);
+    crate::bitstream::lemma_pow2_eq_u64_shift(m);
+    crate::bitstream::lemma_pow2_eq_u64_shift(drop_dith);
+    crate::bitstream::lemma_pow2_eq_u64_shift(kp1);
+    crate::bitstream::lemma_pow2_eq_u64_shift(p_wire);
+    vstd::arithmetic::power2::lemma_pow2_adds(drop_dith as nat, p_wire as nat);
+    vstd::arithmetic::power2::lemma_pow2_pos(kp1 as nat);
+
+    let d_mask: u64 = sub(1u64 << drop_dith, 1u64);
+    let d: u64 = r64 & d_mask;
+    let sign: u64 = r & (1u64 << sub(w, 1u32));
+    let exp0: u64 = (r >> m) & exp_mask;
+    let mant0: u64 = r & mant_mask;
+    let q_raw_loc: u64 = add(mant0, d) >> drop_dith;
+    let wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+        if add(exp0, 2u64) < exp_mask {
+            sign | (add(exp0, 1u64) << m)
+        } else {
+            sign | (exp0 << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+        }
+    } else {
+        sign | (exp0 << m) | (q_raw_loc << drop_dith)
+    };
+    let w_exp: u64 = (wire_r >> m) & exp_mask;
+    assert(w_exp <= 0x7FFu64 && (add(w_exp, 1u64) < exp_mask ==> w_exp + 1u64 < exp_mask))
+        by (bit_vector)
+        requires w_exp == ((wire_r >> m) & exp_mask), exp_mask <= 0x7FFu64;
+    let recon = float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, r64);
+    assert(((w - 1) as u32) == sub(w, 1u32)) by (bit_vector)
+        requires w == 16u32 || w == 32u32 || w == 64u32;
+    assert((r & (1u64 << ((w - 1) as u32))) == sign && (recon & (1u64 << ((w - 1) as u32))) == sign);
+
+    let exp1: u64 = (recon >> m) & exp_mask;
+    let mant1: u64 = recon & mant_mask;
+    let pm_u64: u64 = 1u64 << m;
+    let p_dd_u64: u64 = 1u64 << drop_dith;
+    let p_kp1_u64: u64 = 1u64 << kp1;
+    let p_pw_u64: u64 = 1u64 << p_wire;
+    assert((mant0 < pm_u64 && mant1 < pm_u64 && pm_u64 == 0x10_0000_0000_0000u64)
+        || (mant0 < pm_u64 && mant1 < pm_u64 && pm_u64 <= 0x80_0000u64))
+        by (bit_vector)
+        requires mant0 == (r & mant_mask), mant1 == (recon & mant_mask), pm_u64 == (1u64 << m),
+                 (m == 7u32 && mant_mask == 0x7Fu64)
+                     || (m == 10u32 && mant_mask == 0x3FFu64)
+                     || (m == 23u32 && mant_mask == 0x7F_FFFFu64)
+                     || (m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64);
+    assert(add(pm_u64, mant0) == pm_u64 + mant0
+        && add(pm_u64, mant1) == pm_u64 + mant1)
+        by (bit_vector)
+        requires pm_u64 <= 0x10_0000_0000_0000u64, mant0 < pm_u64, mant1 < pm_u64;
+
+    let s0_u: u64 = add(pm_u64, mant0);
+    let s1_u: u64 = add(pm_u64, mant1);
+    let e0_u: u64 = sub(exp0, 1u64);
+    let e1_u: u64 = sub(exp1, 1u64);
+    assert(sub(exp0, 1u64) == exp0 - 1 && sub(exp1, 1u64) == exp1 - 1)
+        by (bit_vector)
+        requires 2u64 <= exp0, exp0 <= 0x7FFu64, 1u64 <= exp1, exp1 <= 0x7FFu64;
+    assert((e0_u == add(e1_u, 1u64)) == ((e0_u as nat) == (e1_u as nat) + 1nat)
+        && (e1_u == add(e0_u, 1u64)) == ((e1_u as nat) == (e0_u as nat) + 1nat))
+        by (bit_vector)
+        requires e0_u <= 0x7FFu64, e1_u <= 0x7FFu64;
+    assert(mul(2u64, s0_u) as nat == 2nat * (s0_u as nat)
+        && mul(2u64, s1_u) as nat == 2nat * (s1_u as nat)
+        && mul(2u64, pm_u64) as nat == 2nat * (pm_u64 as nat)
+        && (pm_u64 >> 2u32) as nat == (pm_u64 as nat) / 4nat)
+        by (bit_vector)
+        requires pm_u64 == (1u64 << m), (m == 7u32 || m == 10u32 || m == 23u32 || m == 52u32),
+                 s0_u == add(pm_u64, mant0), s1_u == add(pm_u64, mant1),
+                 mant0 < pm_u64, mant1 < pm_u64;
+
+    let v0_u: u64 = if e0_u == add(e1_u, 1u64) { mul(2u64, s0_u) } else { s0_u };
+    let v1_u: u64 = if e1_u == add(e0_u, 1u64) { mul(2u64, s1_u) } else { s1_u };
+    let diff_u: u64 = if v1_u >= v0_u { sub(v1_u, v0_u) } else { sub(v0_u, v1_u) };
+    assert((v1_u >= v0_u ==> sub(v1_u, v0_u) == v1_u - v0_u)
+        && (v1_u < v0_u ==> sub(v0_u, v1_u) == v0_u - v1_u))
+        by (bit_vector);
+
+    let pm: nat = pm_u64 as nat;
+    let p_dd: nat = p_dd_u64 as nat;
+    let p_kp1: nat = p_kp1_u64 as nat;
+    let p_pw: nat = p_pw_u64 as nat;
+    let v0: nat = v0_u as nat;
+    let diff: nat = diff_u as nat;
+    assert(p_dd * p_pw == pm);
+    assert(p_kp1 <= p_pw) by {
+        if keepbits == 0u32 {
+            assert((1u64 << 1u32) == 2u64 && (1u64 << 2u32) == 4u64) by (bit_vector);
+        }
+    };
+    assert(p_dd * p_kp1 <= pm && 4 * p_dd <= pm) by (nonlinear_arith)
+        requires p_dd * p_pw == pm, p_kp1 <= p_pw, p_dd <= pm / 4;
+    assert(mul(2u64, diff_u) == 2 * diff_u) by (bit_vector)
+        requires diff_u <= 0x40_0000_0000_0000u64;
+
+    if diff <= p_dd && v0 >= 2 * pm {
+        assert(diff * (p_kp1 + 1) <= v0) by (nonlinear_arith)
+            requires diff <= p_dd, p_dd * p_kp1 <= pm, 4 * p_dd <= pm, v0 >= 2 * pm, p_kp1 >= 1;
+    } else if 2 * diff <= p_dd && v0 >= pm {
+        assert(diff * (p_kp1 + 1) <= v0) by (nonlinear_arith)
+            requires 2 * diff <= p_dd, p_dd * p_kp1 <= pm, 4 * p_dd <= pm, v0 >= pm, p_kp1 >= 1;
+    } else if v0_u < mul(2u64, pm_u64) && add(v0_u, diff_u) == mul(2u64, pm_u64) && diff_u < p_dd_u64 {
+        assert(add(v0_u, diff_u) == v0_u + diff_u) by (bit_vector)
+            requires v0_u <= 0x20_0000_0000_0000u64, diff_u <= 0x10_0000_0000_0000u64;
+        assert(v0 + diff == 2 * pm && diff < p_dd);
+        assert(diff * (p_kp1 + 1) <= v0) by (nonlinear_arith)
+            requires v0 + diff == 2 * pm, diff < p_dd, p_dd * p_kp1 <= pm, 4 * p_dd <= pm, p_kp1 >= 1;
+    } else if v0_u < mul(2u64, pm_u64)
+        && add(mul(2u64, diff_u), mul(4u64, pm_u64)) <= add(mul(2u64, v0_u), mul(3u64, p_dd_u64))
+    {
+        assert(mul(4u64, pm_u64) as nat == 4nat * (pm_u64 as nat)
+            && mul(3u64, p_dd_u64) as nat == 3nat * (p_dd_u64 as nat)
+            && add(mul(2u64, diff_u), mul(4u64, pm_u64)) as nat == 2nat * (diff_u as nat) + 4nat * (pm_u64 as nat)
+            && add(mul(2u64, v0_u), mul(3u64, p_dd_u64)) as nat == 2nat * (v0_u as nat) + 3nat * (p_dd_u64 as nat))
+            by (bit_vector)
+            requires pm_u64 == (1u64 << m), (m == 7u32 || m == 10u32 || m == 23u32 || m == 52u32),
+                     p_dd_u64 <= (pm_u64 >> 2u32),
+                     v0_u < mul(2u64, pm_u64),
+                     diff_u <= pm_u64,
+                     add(mul(2u64, diff_u), mul(4u64, pm_u64)) <= add(mul(2u64, v0_u), mul(3u64, p_dd_u64));
+        assert(pm_u64 >= 128u64) by (bit_vector)
+            requires pm_u64 == (1u64 << m), (m == 7u32 || m == 10u32 || m == 23u32 || m == 52u32);
+        assert(p_pw >= 4nat && p_dd >= 1nat) by (nonlinear_arith)
+            requires p_dd * p_pw == pm, 4 * p_dd <= pm, pm >= 128;
+        assert(diff * (p_pw + 1) <= v0) by (nonlinear_arith)
+            requires 2 * diff + 4 * pm <= 2 * v0 + 3 * p_dd,
+                     v0 + 1 <= 2 * pm,
+                     pm == p_dd * p_pw,
+                     p_pw >= 4,
+                     p_dd >= 1;
+        assert(diff * (p_kp1 + 1) <= diff * (p_pw + 1)) by (nonlinear_arith)
+            requires p_kp1 <= p_pw, diff >= 0;
+    } else {
+        let c_u: u64 = sub(mul(2u64, pm_u64), v0_u);
+        assert(c_u == mul(2u64, pm_u64) - v0_u && add(diff_u, c_u) == diff_u + c_u)
+            by (bit_vector)
+            requires v0_u < mul(2u64, pm_u64), pm_u64 <= 0x10_0000_0000_0000u64,
+                     c_u == sub(mul(2u64, pm_u64), v0_u), diff_u <= 0x10_0000_0000_0000u64;
+        let c: nat = c_u as nat;
+        assert(c >= 1 && diff + c <= p_dd && v0 + c == 2 * pm);
+        assert(diff * (p_kp1 + 1) <= v0) by (nonlinear_arith)
+            requires c >= 1, diff + c <= p_dd, v0 + c == 2 * pm,
+                     p_dd * p_kp1 <= pm, 4 * p_dd <= pm, p_kp1 >= 1;
+    }
+}
+
+/// Proxy 1 (Klein 4-Group Macro-Phase Orbit Min-Entropy `H_inf >= 1 bit` on `FloatRel`):
+/// For EVERY float `r` in `float_rel_in_active_octave_spec(dtype, r, keepbits)` (`2 <= exp <= exp_mask - 2`, `!is_nd`),
+/// EVERY `r64: u64`, and EVERY `target: u64`, the 4 distinct Klein-orbit realizations
+/// `{r64, r64 ^ g1, r64 ^ g2, r64 ^ g1 ^ g2}` (with half-step `g1 = 1 << (drop_dith - 1)` and
+/// quarter-step `g2 = 1 << (drop_dith - 2)` when `drop_dith >= 2`, else `1 << 56`) match `target`
+/// at most 2 times out of 4 (`<= 50%`)!
+#[cfg_attr(verus_only, verifier::rlimit(60))]
+pub proof fn lemma_float_rel_pure_elem_klein4_min_entropy(
+    dtype: Dtype,
+    nodata: NodataValue,
+    r: u64,
+    keepbits: u32,
+    keep_signed_zero: bool,
+    r64: u64,
+    target: u64,
+)
+    requires
+        dtype.is_float_spec(),
+        matches!(nodata, NodataValue::None | NodataValue::FloatNaN),
+        (r & dtype.width_mask_spec()) == r,
+        !nodata.is_nodata_raw_spec(dtype, r),
+        float_rel_in_active_octave_spec(dtype, r, keepbits),
+    ensures
+        ({
+            let m = crate::quant::float_mant_bits_spec(dtype);
+            let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+            let g1: u64 = 1u64 << sub(drop_dith, 1u32);
+            let g2: u64 = float_rel_klein_g2_spec(drop_dith);
+            let r1 = r64 ^ g1;
+            let r2 = r64 ^ g2;
+            let r12 = r64 ^ g1 ^ g2;
+            let y0 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r64);
+            let y1 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r1);
+            let y2 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r2);
+            let y12 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r12);
+            r64 != r1 && r64 != r2 && r64 != r12 && r1 != r2 && r1 != r12 && r2 != r12
+            && klein4_orbit_count_eq_spec(y0, y1, y2, y12, target) <= 2nat
+        }),
+{
+    let m = crate::quant::float_mant_bits_spec(dtype);
+    let drop_dith: u32 = float_rel_drop_dith_spec(m, keepbits);
+    let g1: u64 = 1u64 << sub(drop_dith, 1u32);
+    let g2: u64 = float_rel_klein_g2_spec(drop_dith);
+    assert(keepbits <= 50u32 && add(keepbits, 2u32) <= m
+        && (m == 7u32 || m == 10u32 || m == 23u32 || m == 52u32)
+        && drop_dith == (if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) })
+        && g1 == (1u64 << sub(drop_dith, 1u32))
+        && g2 == (if drop_dith >= 2u32 { 1u64 << sub(drop_dith, 2u32) } else { 1u64 << 56u32 })
+        ==> 1u32 <= drop_dith && drop_dith <= 51u32
+            && g1 != 0u64 && g2 != 0u64 && g1 != g2)
+        by (bit_vector);
+    lemma_klein4_commuting_distinct_and_closed(r64, g1, g2);
+
+    let r1 = r64 ^ g1;
+    let r2 = r64 ^ g2;
+    let r12 = r64 ^ g1 ^ g2;
+
+    lemma_pure_elem_eq_active_eval(dtype, nodata, r, keepbits, keep_signed_zero, r64);
+    lemma_pure_elem_eq_active_eval(dtype, nodata, r, keepbits, keep_signed_zero, r1);
+    lemma_pure_elem_eq_active_eval(dtype, nodata, r, keepbits, keep_signed_zero, r2);
+    lemma_pure_elem_eq_active_eval(dtype, nodata, r, keepbits, keep_signed_zero, r12);
+    lemma_float_rel_dither_klein_pair_bv(dtype, r, keepbits, r64);
+    lemma_float_rel_dither_klein_pair_bv(dtype, r, keepbits, r1);
+    lemma_float_rel_dither_klein_pair_bv(dtype, r, keepbits, r2);
+    lemma_float_rel_dither_klein_pair_bv(dtype, r, keepbits, r12);
+
+    let y0 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r64);
+    let y1 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r1);
+    let y2 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r2);
+    let y12 = float_rel_dither_pure_elem_spec(dtype, nodata, r, keepbits, keep_signed_zero, r12);
+
+    lemma_klein4_orbit_multiplicity_le_2(y0, y1, y2, y12, target);
+}
+
+pub(crate) proof fn lemma_float_rel_pure_elem_unsigned_zero_eq(
+    dtype: Dtype,
+    nodata: NodataValue,
+    r0: u64,
+    rc: u64,
+    keepbits: u32,
+    r64: u64,
+)
+    requires
+        dtype.is_float_spec(),
+        matches!(nodata, NodataValue::None | NodataValue::FloatNaN),
+        rc == (if nodata.is_nodata_raw_spec(dtype, r0) {
+            r0
+        } else {
+            crate::quant::canonicalize_float_zero_raw_spec(dtype, r0)
+        }),
+    ensures
+        float_rel_dither_pure_elem_spec(dtype, nodata, rc, keepbits, true, r64)
+            == float_rel_dither_pure_elem_spec(dtype, nodata, r0, keepbits, false, r64),
+{
+    reveal(float_rel_dither_pure_elem_spec);
+    if !nodata.is_nodata_raw_spec(dtype, r0) && crate::quant::float_is_zero_spec(dtype, r0) {
+        assert(rc == 0u64);
+        match dtype {
+            Dtype::F16 => { assert((0u64 & 0x7C00u64) != 0x7C00u64) by (bit_vector); }
+            Dtype::BF16 => { assert((0u64 & 0x7F80u64) != 0x7F80u64) by (bit_vector); }
+            Dtype::F32 => { assert((0u64 & 0x7F80_0000u64) != 0x7F80_0000u64) by (bit_vector); }
+            _ => { assert((0u64 & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64) by (bit_vector); }
+        }
+        assert(!nodata.is_nodata_raw_spec(dtype, rc));
+    }
+}
+
+/// Verified float `Tolerance::Relative` dithered sub-chunk encoder (`drop_dith = (m - keepbits) - 1`
+/// when `keepbits + 2 <= m`, saving `1 bit/sample` over `m - keepbits - 2` while proving 100%
+/// active coset dithering across all normal octaves `2 <= exp <= exp_mask - 2` with zero octave-borrow
+/// fallbacks!).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
     raw_orig: &[u64],
@@ -3395,6 +4912,10 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
         forall|i: int| #![trigger raw_orig@[i]] 0 <= i < raw_orig@.len() ==>
             (raw_orig@[i] & dtype.width_mask_spec()) == raw_orig@[i],
     ensures
+        (keepbits <= 50u32
+            && add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype)
+            && matches!(nodata, NodataValue::None | NodataValue::FloatNaN)
+            && exact_special_bits.is_none()) ==> res.is_some(),
         match res {
             Some((_mode, bytes, dec_g)) => {
                 1 <= bytes@.len() <= 1 + raw_orig@.len() * dtype.byte_width_spec()
@@ -3407,8 +4928,26 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
                     nodata,
                     crate::lp_encode::default_nodata_bits_spec(dtype, nodata),
                 ) == Some(dec_g@)
-                && forall|i: int| #![trigger raw_orig@[i]] #![trigger dec_g@[i]] 0 <= i < raw_orig@.len() ==>
+                && forall|i: int| #![trigger raw_orig@[i]] #![trigger dec_g@[i]] 0 <= i < raw_orig@.len() ==> (
                     crate::quant::float_rel_elem_ok(dtype, nodata, raw_orig@[i], dec_g@[i], keepbits)
+                    && float_rel_elem_dither_or_exact_spec(
+                        dtype, nodata, raw_orig@[i], dec_g@[i], keepbits, true, sc_key, i as nat,
+                    )
+                && ((keepbits <= 50u32
+                    && add(keepbits, 2u32) <= crate::quant::float_mant_bits_spec(dtype)
+                    && matches!(nodata, NodataValue::None | NodataValue::FloatNaN)
+                    && exact_special_bits.is_none())
+                    ==> (
+                        dec_g@[i] == float_rel_dither_pure_elem_spec(
+                            dtype, nodata, raw_orig@[i], keepbits, true, dither_u64_at_spec(sc_key, i as nat),
+                        )
+                        && ((!nodata.is_nodata_raw_spec(dtype, raw_orig@[i])
+                            && float_rel_in_active_octave_spec(dtype, raw_orig@[i], keepbits))
+                            ==> float_rel_elem_dither_active_spec(
+                                dtype, nodata, dec_g@[i], keepbits, sc_key, i as nat,
+                            ))
+                    ))
+                )
             }
             None => true,
         },
@@ -3419,10 +4958,14 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
         Dtype::F32 => 23u32,
         _ => 52u32,
     };
-    if keepbits >= m || (m - keepbits) < 3 {
+    if keepbits > 50 || keepbits + 2 > m {
         return None;
     }
-    let drop_dith: u32 = (m - keepbits) - 2;
+    let drop_dith: u32 = if keepbits == 0 {
+        m - 2
+    } else {
+        (m - keepbits) - 1
+    };
     let p_wire: u32 = m - drop_dith;
     let w = dtype.bit_width();
     let wm = dtype.width_mask();
@@ -3439,6 +4982,22 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
         Dtype::F32 => 0x7F_FFFFu64,
         _ => 0x000F_FFFF_FFFF_FFFFu64,
     };
+    proof {
+        assert(add(keepbits, 2u32) == keepbits + 2) by (bit_vector) requires keepbits <= 50u32;
+        assert(keepbits == 0u32 ==> sub(m, 2u32) == m - 2)
+            by (bit_vector)
+            requires add(keepbits, 2u32) <= m, m <= 52u32;
+        assert(keepbits != 0u32 ==> sub(sub(m, keepbits), 1u32) == (m - keepbits) - 1)
+            by (bit_vector)
+            requires keepbits <= 50u32, add(keepbits, 2u32) <= m, m <= 52u32;
+        assert(sub(m, drop_dith) == m - drop_dith)
+            by (bit_vector)
+            requires 1u32 <= drop_dith, drop_dith < m, m <= 52u32;
+        assert((1u64 << drop_dith) >= 2u64)
+            by (bit_vector)
+            requires 1u32 <= drop_dith, drop_dith <= 51u32;
+    }
+    let d_mask: u64 = (1u64 << drop_dith) - 1;
 
     let n = raw_orig.len();
     let mut wire_orig: Vec<u64> = Vec::with_capacity(n);
@@ -3452,9 +5011,13 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
             dstream.sc_key == sc_key,
             dstream.wf(sc_key),
             dtype.is_float_spec(),
+            keepbits <= 50u32,
+            add(keepbits, 2u32) <= m,
+            drop_dith == float_rel_drop_dith_spec(m, keepbits),
             1 <= drop_dith < crate::quant::float_mant_bits_spec(dtype),
-            p_wire == m - drop_dith,
-            1 <= p_wire < m,
+            p_wire == sub(m, drop_dith),
+            1 <= p_wire <= m,
+            d_mask == sub(1u64 << drop_dith, 1u64),
             w == dtype.bit_width_spec(),
             wm == dtype.width_mask_spec(),
             m == crate::quant::float_mant_bits_spec(dtype),
@@ -3469,6 +5032,21 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
                     dtype, nodata, wire_orig@[k], drop_dith, dither_u64_at_spec(sc_key, k as nat),
                 )
                 && crate::quant::float_rel_elem_ok(dtype, nodata, raw_orig@[k], eff_raw_orig@[k], keepbits)
+                && float_rel_elem_dither_or_exact_spec(
+                    dtype, nodata, raw_orig@[k], eff_raw_orig@[k], keepbits, true, sc_key, k as nat,
+                )
+                && ((matches!(nodata, NodataValue::None | NodataValue::FloatNaN)
+                    && exact_special_bits.is_none())
+                    ==> (
+                        eff_raw_orig@[k] == float_rel_dither_pure_elem_spec(
+                            dtype, nodata, raw_orig@[k], keepbits, true, dither_u64_at_spec(sc_key, k as nat),
+                        )
+                        && ((!nodata.is_nodata_raw_spec(dtype, raw_orig@[k])
+                            && float_rel_in_active_octave_spec(dtype, raw_orig@[k], keepbits))
+                            ==> float_rel_elem_dither_active_spec(
+                                dtype, nodata, eff_raw_orig@[k], keepbits, sc_key, k as nat,
+                            ))
+                    ))
             ),
         decreases n - idx,
     {
@@ -3485,65 +5063,180 @@ pub(crate) fn encode_one_subchunk_float_rel_dither_verified(
                          exp_mask == 0x1Fu64 || exp_mask == 0xFFu64 || exp_mask == 0x7FFu64;
         }
         let r64 = dstream.get(idx);
-        let wire_r: u64 = if is_nd || exp < 2 || exp + 1 >= exp_mask {
-            if is_nd || is_special {
-                r
-            } else {
-                let br = crate::quant::bitround_raw(dtype, r, keepbits);
-                let brm = br & wm;
+        if is_nd || is_special || exp < 2 || exp + 1 >= exp_mask {
+            let wire_r: u64 = r;
+            let recon = float_rel_dither_recon(dtype, nodata, wire_r, drop_dith, r64);
+            if recon != r {
                 proof {
-                    assert(((br & wm) & wm) == (br & wm)) by (bit_vector);
+                    // `recon != r` can only happen when `is_special && !is_nd && 2 <= exp && exp + 1 < exp_mask`,
+                    // which requires `exact_special_bits.is_some()`!
+                    assert(exact_special_bits.is_some());
                 }
-                brm
+                return None;
             }
+            proof {
+                if matches!(nodata, NodataValue::None | NodataValue::FloatNaN) && exact_special_bits.is_none() {
+                    reveal(float_rel_dither_pure_elem_spec);
+                    assert((exp + 1 >= exp_mask) == (add(exp, 1u64) >= exp_mask)) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                }
+                if !is_nd && exp < exp_mask && !(exp == 0 && (r & mant_mask) == 0) {
+                    let s0_n = crate::quant::float_sig_spec(dtype, r);
+                    assert(0nat * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1nat) == 0nat)
+                        by (nonlinear_arith);
+                    assert(0nat <= s0_n);
+                }
+            }
+            wire_orig.push(wire_r);
+            eff_raw_orig.push(recon);
         } else {
             let sign = r & (1u64 << (w - 1));
             let mant = r & mant_mask;
-            proof {
-                assert(1u32 <= drop_dith && drop_dith < 53u32 && 1u32 <= p_wire && p_wire < 53u32
-                    ==> (1u64 << drop_dith) >= 2u64 && (1u64 << p_wire) >= 2u64)
-                    by (bit_vector);
-            }
-            let d_mask: u64 = (1u64 << drop_dith) - 1;
             let d = r64 & d_mask;
-            let max_qloc: u64 = (1u64 << p_wire) - 1;
             proof {
                 assert(1u32 <= drop_dith && drop_dith < m && p_wire == sub(m, drop_dith)
+                    && 1u32 <= p_wire && p_wire <= m
                     && mant == (r & mant_mask) && d == (r64 & sub(1u64 << drop_dith, 1u64))
-                    && max_qloc == sub(1u64 << p_wire, 1u64)
                     && sign == (r & (1u64 << sub(w, 1u32)))
-                    && exp < exp_mask
+                    && 2u64 <= exp && exp + 1u64 < exp_mask
                     && ((w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
                         || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
                         || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
                         || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64))
                     ==> mant + d == add(mant, d)
-                        && (max_qloc << drop_dith) <= mant_mask
-                        && (((sign | (exp << m) | ((if (add(mant, d) >> drop_dith) > max_qloc { max_qloc } else { add(mant, d) >> drop_dith }) << drop_dith)) & wm)
-                            == (sign | (exp << m) | ((if (add(mant, d) >> drop_dith) > max_qloc { max_qloc } else { add(mant, d) >> drop_dith }) << drop_dith))))
+                        && exp + 1u64 == add(exp, 1u64)
+                        && exp + 2u64 == add(exp, 2u64)
+                        && (1u64 << p_wire) >= 2u64
+                        && (1u64 << p_wire) - 1u64 == sub(1u64 << p_wire, 1u64)
+                        && (((if (add(mant, d) >> drop_dith) >= (1u64 << p_wire) {
+                                if add(exp, 2u64) < exp_mask {
+                                    sign | (add(exp, 1u64) << m)
+                                } else {
+                                    sign | (exp << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                                }
+                            } else {
+                                sign | (exp << m) | ((add(mant, d) >> drop_dith) << drop_dith)
+                            }) & wm)
+                            == (if (add(mant, d) >> drop_dith) >= (1u64 << p_wire) {
+                                if add(exp, 2u64) < exp_mask {
+                                    sign | (add(exp, 1u64) << m)
+                                } else {
+                                    sign | (exp << m) | (sub(1u64 << p_wire, 1u64) << drop_dith)
+                                }
+                            } else {
+                                sign | (exp << m) | ((add(mant, d) >> drop_dith) << drop_dith)
+                            })))
                     by (bit_vector);
             }
             let q_raw_loc = (mant + d) >> drop_dith;
-            let q_loc = if q_raw_loc > max_qloc { max_qloc } else { q_raw_loc };
-            sign | (exp << m) | (q_loc << drop_dith)
-        };
-        let recon = float_rel_dither_recon(dtype, nodata, wire_r, drop_dith, r64);
-        if is_nd {
-            if recon != r {
-                return None;
+            let mut wire_r: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                if exp + 2 < exp_mask {
+                    sign | ((exp + 1) << m)
+                } else {
+                    sign | (exp << m) | (((1u64 << p_wire) - 1) << drop_dith)
+                }
+            } else {
+                sign | (exp << m) | (q_raw_loc << drop_dith)
+            };
+            if nodata.is_nodata_raw(dtype, wire_r) {
+                proof {
+                    assert(exp + 1 < exp_mask ==> add(exp, 1u64) < exp_mask) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    assert((exp + 2 < exp_mask) == (add(exp, 2u64) < exp_mask)) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    lemma_float_rel_dither_bv(w, m, wm, exp_mask, mant_mask, r, keepbits, r64);
+                    match dtype {
+                        Dtype::F16 => {
+                            assert((((wire_r >> 10u32) & 0x1Fu64) < 0x1Fu64) ==> (wire_r & 0x7C00u64) != 0x7C00u64)
+                                by (bit_vector);
+                        }
+                        Dtype::BF16 => {
+                            assert((((wire_r >> 7u32) & 0xFFu64) < 0xFFu64) ==> (wire_r & 0x7F80u64) != 0x7F80u64)
+                                by (bit_vector);
+                        }
+                        Dtype::F32 => {
+                            assert((((wire_r >> 23u32) & 0xFFu64) < 0xFFu64) ==> (wire_r & 0x7F80_0000u64) != 0x7F80_0000u64)
+                                by (bit_vector);
+                        }
+                        _ => {
+                            assert((((wire_r >> 52u32) & 0x7FFu64) < 0x7FFu64)
+                                ==> (wire_r & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64)
+                                by (bit_vector);
+                        }
+                    }
+                    assert(!matches!(nodata, NodataValue::None | NodataValue::FloatNaN));
+                }
+                let q_alt: u64 = if q_raw_loc >= (1u64 << p_wire) {
+                    (1u64 << p_wire) - 1
+                } else {
+                    q_raw_loc ^ 1u64
+                };
+                let wire_alt = sign | (exp << m) | (q_alt << drop_dith);
+                proof {
+                    assert(q_alt < (1u64 << p_wire)
+                        && (wire_alt & wm) == wire_alt
+                        && (wire_alt & d_mask) == 0u64
+                        && ((wire_alt >> m) & exp_mask) == exp)
+                        by (bit_vector)
+                        requires 1u32 <= p_wire && p_wire <= m,
+                                 drop_dith == (if keepbits == 0u32 { sub(m, 2u32) } else { sub(sub(m, keepbits), 1u32) }),
+                                 p_wire == sub(m, drop_dith),
+                                 sign == (r & (1u64 << sub(w, 1u32))),
+                                 2u64 <= exp && exp < exp_mask,
+                                 d_mask == sub(1u64 << drop_dith, 1u64),
+                                 q_alt == (if q_raw_loc >= (1u64 << p_wire) {
+                                     sub(1u64 << p_wire, 1u64)
+                                 } else {
+                                     q_raw_loc ^ 1u64
+                                 }),
+                                 wire_alt == (sign | (exp << m) | (q_alt << drop_dith)),
+                                 ((w == 16u32 && m == 10u32 && mant_mask == 0x3FFu64 && exp_mask == 0x1Fu64 && wm == 0xFFFFu64)
+                                     || (w == 16u32 && m == 7u32 && mant_mask == 0x7Fu64 && exp_mask == 0xFFu64 && wm == 0xFFFFu64)
+                                     || (w == 32u32 && m == 23u32 && mant_mask == 0x7F_FFFFu64 && exp_mask == 0xFFu64 && wm == 0xFFFF_FFFFu64)
+                                     || (w == 64u32 && m == 52u32 && mant_mask == 0x000F_FFFF_FFFF_FFFFu64 && exp_mask == 0x7FFu64 && wm == 0xFFFF_FFFF_FFFF_FFFFu64));
+                }
+                if nodata.is_nodata_raw(dtype, wire_alt) {
+                    return None;
+                }
+                let recon_alt = float_rel_dither_recon(dtype, nodata, wire_alt, drop_dith, r64);
+                if !crate::quant::float_rel_bound_check_exec(dtype, r, recon_alt, keepbits) {
+                    return None;
+                }
+                wire_r = wire_alt;
+                let recon = recon_alt;
+                proof {
+                    assert(crate::quant::float_exp_spec(dtype, wire_r) == exp);
+                    assert(2u64 <= crate::quant::float_exp_spec(dtype, wire_r));
+                    assert(exp + 1 < exp_mask ==> add(exp, 1u64) < exp_mask) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    assert(add(crate::quant::float_exp_spec(dtype, wire_r), 1u64) < exp_mask);
+                    assert(!nodata.is_nodata_raw_spec(dtype, wire_r));
+                    assert((wire_r & wm) == wire_r && (wire_r & d_mask) == 0u64);
+                    assert(recon == float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, dither_u64_at_spec(sc_key, idx as nat)));
+                    assert(float_rel_elem_dither_active_spec(dtype, nodata, recon, keepbits, sc_key, idx as nat));
+                }
+                wire_orig.push(wire_r);
+                eff_raw_orig.push(recon);
+            } else {
+                let recon = float_rel_dither_recon(dtype, nodata, wire_r, drop_dith, r64);
+                proof {
+                    assert(exp + 1 < exp_mask ==> add(exp, 1u64) < exp_mask) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    assert((exp + 2 < exp_mask) == (add(exp, 2u64) < exp_mask)) by (bit_vector)
+                        requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    lemma_float_rel_dither_step_ok(dtype, nodata, r, keepbits, r64);
+                    assert(recon == float_rel_dither_recon_spec(dtype, nodata, wire_r, drop_dith, dither_u64_at_spec(sc_key, idx as nat)));
+                    assert(float_rel_elem_dither_active_spec(dtype, nodata, recon, keepbits, sc_key, idx as nat));
+                    if matches!(nodata, NodataValue::None | NodataValue::FloatNaN) && exact_special_bits.is_none() {
+                        reveal(float_rel_dither_pure_elem_spec);
+                        assert((exp + 1u64 < exp_mask) ==> !(add(exp, 1u64) >= exp_mask)) by (bit_vector)
+                            requires exp <= 0x7FFu64, exp_mask <= 0x7FFu64;
+                    }
+                }
+                wire_orig.push(wire_r);
+                eff_raw_orig.push(recon);
             }
-        } else if is_special {
-            if recon != r {
-                return None;
-            }
-            if !crate::quant::float_rel_bound_check_exec(dtype, r, recon, keepbits) {
-                return None;
-            }
-        } else if !crate::quant::float_rel_bound_check_exec(dtype, r, recon, keepbits) {
-            return None;
         }
-        wire_orig.push(wire_r);
-        eff_raw_orig.push(recon);
         idx += 1;
     }
 

@@ -6,7 +6,7 @@
 >
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** **`LPCodec1` [`v0.4.1`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.4.1) is released.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`3,120 verified, 0 errors`), with `crates.io` / PyPI / WebAssembly (`zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
+> **Status:** **`LPCodec1` [`v0.5.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0) is ready.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`3,243 verified, 0 errors`), with `crates.io` / PyPI / npm (`lpcodec-wasm`, `zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
 
 ---
 
@@ -166,11 +166,12 @@ for sc in lpcodec.iter_zarr_subchunks(zarr.open_array(store=store, mode="r"), (s
 
 ```ts
 import * as zarr from "zarrita";
-import { registerLpcodec, getSubchunkBox } from "lpcodec-wasm/zarrita";
+import { registerLpcodec, get, getSubchunkBox, slice } from "lpcodec-wasm/zarrita";
 
 registerLpcodec(zarr.registry);
 const arr = await zarr.open(new zarr.FetchStore("https://example.org/data.zarr"), { kind: "array" });
-const box = await getSubchunkBox(arr, [0, 0, 0], [4, 16, 16], [4, 16, 16]); // HTTP range sub-chunk read
+const patch = await get(arr, [4, slice(16, 32), slice(16, 32)]); // array-level HTTP Range sub-chunk read
+const box = await getSubchunkBox(arr, [0, 0, 0], [4, 16, 16], [4, 16, 16]); // single-chunk/shard box read
 ```
 
 ### Rust (`lpcodec`)
@@ -289,11 +290,11 @@ ND Chunk ──▶ Sub-chunk Tiling + Byte-Length Directory
 
 ## Formal Verification & Trust Model
 
-`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`3,120 verified, 0 errors`):
+`crates/lpcodec` is deductively verified with [Verus](https://github.com/verus-lang/verus) (`3,243 verified, 0 errors`):
 
 - **Decoder safety, soundness, completeness & reader-side `out_dtype` casting:** All public decoder, partial-decode, single-tile streaming, and reader-side `out_dtype` entry points (`decode_array*`, `decode_array_as*`, `gather_partial_decode*`, `gather_box_partial_decode*`, `ChunkDirectory::decode_tile_as_le`, `decode_box_slot_overlap_as_le`, and `cast_raw_element`) verify with empty `requires` against the pure FPU-free `spec_decode_array` / `spec_decode_array_as` specifications (enforcing canonical framing, caller `max_elements`, Rust `isize::MAX` layout guards, exact partial-vs-full equivalence even under per-subchunk `Threefry-4x32-12` stochastic rounding, and cross-thread byte identity).
-- **Encoder totality, accuracy & zero-drift re-encoding:** `encode_array`, `encode_array_heteroscedastic`, `encode_array_noise_sigma_map`, and `encode_array_with_subchunk_dither` are proved across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints; `reencode_preserving_dither` is deductively proved total (`valid_reencode_input`) and guaranteed to introduce **exact zero additional error** (`spec_decode_array(reencoded@, num_elems) == Some((dtype, shape, orig_bytes))`).
-- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 15 independent `theorem_audit` sentinels, and all 46 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
+- **Encoder totality, accuracy, coset-dither integrity & zero-drift re-encoding:** `encode_array`, `encode_array_heteroscedastic*`, `encode_array_noise_sigma_map*`, and `encode_array_with_subchunk_dither` are proved across all tolerance variants (`data.len() < u32::MAX`), satisfy the worst-case byte bound, compose unconditionally with `decode_array` in lossless mode, guarantee that active subtractive dithering never silently falls back to undithered lossy quantization (`audit_e2e_dither_no_undithered_fallback`), produce 100% byte-identical output across thread counts, and isolate all floating-point OLS/heuristic hints; `reencode_preserving_dither` is deductively proved total (`valid_reencode_input`) and guaranteed to introduce **exact zero additional error** (`spec_decode_array(reencoded@, num_elems) == Some((dtype, shape, orig_bytes))`).
+- **Automated CI audits:** CI verifies the Verus SMT report (exact item count, 16 independent `theorem_audit` sentinels, and all 52 public entry points), runs a static TCB/loophole scanner (`verification_harness_audit.rs`), checks a pure-integer `U256`/`U512` rational certificate for `relative_db`, and decodes pinned `LPCodec1` golden wire fixtures.
 - **Verified core vs. unverified adapters & MCU encoders:** Only **`crates/lpcodec` is deductively verified in Verus**. Ecosystem bindings (`lpcodec-zarrs`, `lpcodec-py`, `lpcodec-wasm`, `lpcodec-cli`, and `lpcodec-capi`) delegate all bitstream encoding, decoding, and partial-decode gathering to `crates/lpcodec` while keeping Zarr JSON metadata, endianness/striding, `.npy` framing, `complex64`/`128` `(..., 2)` reshaping, and C FFI pointer checks outside Verus. Likewise, `lpcodec-micro` (`#![no_std]` Rust) and `lpcodec_micro.h` (C99) are independent unverified 32-bit MCU encoders whose outputs are decoded by verified `lpcodec` and tested in CI via a 648-case `gcc -fsanitize=undefined` matrix alongside 3-way `zarrs` $\leftrightarrow$ `zarr-python` $\leftrightarrow$ `zarrita` and CLI interop suites.
 
 See [docs/verification.md](docs/verification.md) for the complete proof inventory and component-by-component trust boundary.

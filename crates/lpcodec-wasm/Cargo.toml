@@ -14,4 +14,4 @@ description = "Zero-dependency WebAssembly bindings and zarrita Zarr v3 codec fo
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lpcodec = { version = "0.4.1", path = "../lpcodec" }
+lpcodec = { version = "0.5.0", path = "../lpcodec" }

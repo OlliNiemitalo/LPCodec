@@ -20,15 +20,17 @@ use std::sync::Arc;
 
 pub use lpcodec::{
     BoxPartialDecodePlan, BoxTileOverlap, ChunkDirectory, DecodeOutputSpec, DimPlan, DitherMode,
-    Dtype, Effort, EncodeConfig, MAX_PARTIAL_DECODE_REQS, NodataValue, OrderStrategy,
-    PartialDecodePlan, RoundingMode, SubchunkTileMeta, Tolerance, cast_raw_element, decode_array,
-    decode_array_as, decode_array_as_with_threads, decode_array_with_threads, derive_chunk_key,
-    derive_subchunk_key, encode_array, encode_array_heteroscedastic, encode_array_noise_sigma_map,
-    gather_box_partial_decode, gather_box_partial_decode_as,
-    gather_box_partial_decode_as_with_threads, gather_box_partial_decode_with_threads,
-    gather_partial_decode, gather_partial_decode_as, gather_partial_decode_as_with_threads,
-    gather_partial_decode_with_threads, parse_chunk_directory, parse_chunk_directory_prefix,
-    plan_box_partial_decode, plan_partial_decode, threefry4x32_12,
+    Dtype, Effort, EncodeConfig, InvalidMapEntryPolicy, MAX_PARTIAL_DECODE_REQS, NodataValue,
+    OrderStrategy, PartialDecodePlan, RoundingMode, SubchunkTileMeta, Tolerance, cast_raw_element,
+    decode_array, decode_array_as, decode_array_as_with_threads, decode_array_with_threads,
+    derive_chunk_key, derive_subchunk_key, encode_array, encode_array_heteroscedastic,
+    encode_array_heteroscedastic_with_policy, encode_array_noise_sigma_map,
+    encode_array_noise_sigma_map_with_policy, gather_box_partial_decode,
+    gather_box_partial_decode_as, gather_box_partial_decode_as_with_threads,
+    gather_box_partial_decode_with_threads, gather_partial_decode, gather_partial_decode_as,
+    gather_partial_decode_as_with_threads, gather_partial_decode_with_threads, pack_key_u128,
+    parse_chunk_directory, parse_chunk_directory_prefix, plan_box_partial_decode,
+    plan_partial_decode, threefry4x32_12,
 };
 use serde::{Deserialize, Serialize};
 use zarrs::array::codec::array_to_bytes::sharding::ShardingIndexLocation;
@@ -94,9 +96,42 @@ pub enum LpcodecNodataMode {
     None,
 }
 
+/// How non-finite (`NaN`, `±Inf`) or negative entries in a heteroscedastic `noise_sigma_map` /
+/// `max_error_map` at valid finite data pixels are handled in Zarr v3 `zarr.json` metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LpcodecNanSigmaPolicy {
+    /// Reject the chunk with an error (default).
+    #[default]
+    Error,
+    /// Promote any sub-chunk containing an invalid map entry at a valid finite pixel to 100% lossless passthrough.
+    Lossless,
+}
+
+impl From<LpcodecNanSigmaPolicy> for InvalidMapEntryPolicy {
+    fn from(p: LpcodecNanSigmaPolicy) -> Self {
+        match p {
+            LpcodecNanSigmaPolicy::Error => InvalidMapEntryPolicy::Error,
+            LpcodecNanSigmaPolicy::Lossless => InvalidMapEntryPolicy::Lossless,
+        }
+    }
+}
+
+impl From<InvalidMapEntryPolicy> for LpcodecNanSigmaPolicy {
+    fn from(p: InvalidMapEntryPolicy) -> Self {
+        match p {
+            InvalidMapEntryPolicy::Error => LpcodecNanSigmaPolicy::Error,
+            InvalidMapEntryPolicy::Lossless => LpcodecNanSigmaPolicy::Lossless,
+        }
+    }
+}
+
 /// Accuracy / bounded-error tolerance in Zarr v3 JSON metadata.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+///
+/// Unknown future encoder-only `tolerance` modes deserialize cleanly into `UnknownEncoderMode`
+/// so read-only `Array::open` and full/partial decoding of future `LPCodec1` stores always succeed
+/// (failing only if encoding is attempted with an unrecognized mode).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum LpcodecToleranceConfig {
     /// 100% bit-exact lossless (`decode(encode(x)) == x`).
     #[default]
@@ -109,6 +144,19 @@ pub enum LpcodecToleranceConfig {
     PerAxisAbsolute {
         axis: usize,
         max_errors: Vec<f64>,
+    },
+    /// Declarative heteroscedastic per-element uncertainty metadata (`Δ_i = step_over_sigma * σ_i`).
+    /// Requires encoding via `store_subset_heteroscedastic` or `lpcodec.write_zarr`.
+    HeteroscedasticNoiseSigma {
+        step_over_sigma: f64,
+        ancillary_variable: Option<String>,
+        nan_sigma_policy: LpcodecNanSigmaPolicy,
+    },
+    /// Declarative heteroscedastic per-element `max_error` metadata (`|x_hat_i - x_i| <= max_error_i`).
+    /// Requires encoding via `store_subset_heteroscedastic` or `lpcodec.write_zarr`.
+    HeteroscedasticMaxError {
+        ancillary_variable: Option<String>,
+        nan_sigma_policy: LpcodecNanSigmaPolicy,
     },
     /// Multiplicative relative bound keeping `keepbits` IEEE mantissa bits (float dtypes only).
     RelativeKeepbits { keepbits: u32 },
@@ -128,9 +176,211 @@ pub enum LpcodecToleranceConfig {
     /// Noise-floor calibrated absolute tolerance `max_error = 0.5 * factor * noise_sigma` (`Δ = factor * noise_sigma`).
     NoiseSigma {
         noise_sigma: f64,
+        factor: f64,
+    },
+    /// Forward-compatible placeholder for future encoder-only tolerance metadata (read-only decode safe).
+    UnknownEncoderMode(serde_json::Map<String, serde_json::Value>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum KnownToleranceWire {
+    Lossless,
+    Absolute {
+        max_error: f64,
+    },
+    PerAxisAbsolute {
+        axis: usize,
+        max_errors: Vec<f64>,
+    },
+    HeteroscedasticNoiseSigma {
+        #[serde(alias = "factor")]
+        step_over_sigma: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ancillary_variable: Option<String>,
+        #[serde(default)]
+        nan_sigma_policy: LpcodecNanSigmaPolicy,
+    },
+    HeteroscedasticMaxError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ancillary_variable: Option<String>,
+        #[serde(default)]
+        nan_sigma_policy: LpcodecNanSigmaPolicy,
+    },
+    RelativeKeepbits {
+        keepbits: u32,
+    },
+    RelativeMaxError {
+        max_rel_error: f64,
+    },
+    RelativeDb {
+        max_error_db: f64,
+    },
+    CfPhysicalError {
+        phys_max_error: f64,
+        scale_factor: f64,
+    },
+    ScaleOffsetError {
+        phys_max_error: f64,
+        scale: f64,
+    },
+    NoiseSigma {
+        noise_sigma: f64,
         #[serde(alias = "step_over_sigma")]
         factor: f64,
     },
+}
+
+const KNOWN_TOLERANCE_MODES: &[&str] = &[
+    "lossless",
+    "absolute",
+    "per_axis_absolute",
+    "heteroscedastic_noise_sigma",
+    "heteroscedastic_max_error",
+    "relative_keepbits",
+    "relative_max_error",
+    "relative_db",
+    "cf_physical_error",
+    "scale_offset_error",
+    "noise_sigma",
+];
+
+impl Serialize for LpcodecToleranceConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Lossless => KnownToleranceWire::Lossless.serialize(serializer),
+            Self::Absolute { max_error } => {
+                KnownToleranceWire::Absolute { max_error: *max_error }.serialize(serializer)
+            }
+            Self::PerAxisAbsolute { axis, max_errors } => KnownToleranceWire::PerAxisAbsolute {
+                axis: *axis,
+                max_errors: max_errors.clone(),
+            }
+            .serialize(serializer),
+            Self::HeteroscedasticNoiseSigma {
+                step_over_sigma,
+                ancillary_variable,
+                nan_sigma_policy,
+            } => KnownToleranceWire::HeteroscedasticNoiseSigma {
+                step_over_sigma: *step_over_sigma,
+                ancillary_variable: ancillary_variable.clone(),
+                nan_sigma_policy: *nan_sigma_policy,
+            }
+            .serialize(serializer),
+            Self::HeteroscedasticMaxError {
+                ancillary_variable,
+                nan_sigma_policy,
+            } => KnownToleranceWire::HeteroscedasticMaxError {
+                ancillary_variable: ancillary_variable.clone(),
+                nan_sigma_policy: *nan_sigma_policy,
+            }
+            .serialize(serializer),
+            Self::RelativeKeepbits { keepbits } => {
+                KnownToleranceWire::RelativeKeepbits { keepbits: *keepbits }.serialize(serializer)
+            }
+            Self::RelativeMaxError { max_rel_error } => KnownToleranceWire::RelativeMaxError {
+                max_rel_error: *max_rel_error,
+            }
+            .serialize(serializer),
+            Self::RelativeDb { max_error_db } => KnownToleranceWire::RelativeDb {
+                max_error_db: *max_error_db,
+            }
+            .serialize(serializer),
+            Self::CfPhysicalError {
+                phys_max_error,
+                scale_factor,
+            } => KnownToleranceWire::CfPhysicalError {
+                phys_max_error: *phys_max_error,
+                scale_factor: *scale_factor,
+            }
+            .serialize(serializer),
+            Self::ScaleOffsetError {
+                phys_max_error,
+                scale,
+            } => KnownToleranceWire::ScaleOffsetError {
+                phys_max_error: *phys_max_error,
+                scale: *scale,
+            }
+            .serialize(serializer),
+            Self::NoiseSigma {
+                noise_sigma,
+                factor,
+            } => KnownToleranceWire::NoiseSigma {
+                noise_sigma: *noise_sigma,
+                factor: *factor,
+            }
+            .serialize(serializer),
+            Self::UnknownEncoderMode(map) => map.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LpcodecToleranceConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let serde_json::Value::Object(map) = val else {
+            return Err(serde::de::Error::custom("tolerance must be a JSON object"));
+        };
+        let Some(serde_json::Value::String(mode)) = map.get("mode") else {
+            return Err(serde::de::Error::custom(
+                "tolerance object must include string field 'mode'",
+            ));
+        };
+        if !KNOWN_TOLERANCE_MODES.contains(&mode.as_str()) {
+            return Ok(Self::UnknownEncoderMode(map));
+        }
+        let wire: KnownToleranceWire = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            KnownToleranceWire::Lossless => Self::Lossless,
+            KnownToleranceWire::Absolute { max_error } => Self::Absolute { max_error },
+            KnownToleranceWire::PerAxisAbsolute { axis, max_errors } => {
+                Self::PerAxisAbsolute { axis, max_errors }
+            }
+            KnownToleranceWire::HeteroscedasticNoiseSigma {
+                step_over_sigma,
+                ancillary_variable,
+                nan_sigma_policy,
+            } => Self::HeteroscedasticNoiseSigma {
+                step_over_sigma,
+                ancillary_variable,
+                nan_sigma_policy,
+            },
+            KnownToleranceWire::HeteroscedasticMaxError {
+                ancillary_variable,
+                nan_sigma_policy,
+            } => Self::HeteroscedasticMaxError {
+                ancillary_variable,
+                nan_sigma_policy,
+            },
+            KnownToleranceWire::RelativeKeepbits { keepbits } => Self::RelativeKeepbits { keepbits },
+            KnownToleranceWire::RelativeMaxError { max_rel_error } => {
+                Self::RelativeMaxError { max_rel_error }
+            }
+            KnownToleranceWire::RelativeDb { max_error_db } => Self::RelativeDb { max_error_db },
+            KnownToleranceWire::CfPhysicalError {
+                phys_max_error,
+                scale_factor,
+            } => Self::CfPhysicalError {
+                phys_max_error,
+                scale_factor,
+            },
+            KnownToleranceWire::ScaleOffsetError {
+                phys_max_error,
+                scale,
+            } => Self::ScaleOffsetError {
+                phys_max_error,
+                scale,
+            },
+            KnownToleranceWire::NoiseSigma {
+                noise_sigma,
+                factor,
+            } => Self::NoiseSigma {
+                noise_sigma,
+                factor,
+            },
+        })
+    }
 }
 
 impl LpcodecToleranceConfig {
@@ -160,6 +410,25 @@ impl LpcodecToleranceConfig {
                         .into(),
                 )
             }
+            LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+                step_over_sigma, ..
+            } => {
+                if !step_over_sigma.is_finite() || step_over_sigma < 0.0 {
+                    return Err("heteroscedastic_noise_sigma step_over_sigma must be finite and >= 0".into());
+                }
+                Err(
+                    "heteroscedastic_noise_sigma varies spatially and cannot be reduced to a scalar Tolerance; encode chunks via store_subset_heteroscedastic or lpcodec.write_zarr"
+                        .into(),
+                )
+            }
+            LpcodecToleranceConfig::HeteroscedasticMaxError { .. } => Err(
+                "heteroscedastic_max_error varies spatially and cannot be reduced to a scalar Tolerance; encode chunks via store_subset_heteroscedastic or lpcodec.write_zarr"
+                    .into(),
+            ),
+            LpcodecToleranceConfig::UnknownEncoderMode(ref m) => Err(format!(
+                "unrecognized future LPCodec tolerance mode {:?} cannot be used for encoding",
+                m.get("mode")
+            )),
             LpcodecToleranceConfig::RelativeKeepbits { keepbits } => {
                 Ok(Tolerance::Relative { keepbits })
             }
@@ -232,14 +501,9 @@ fn default_true() -> bool {
     true
 }
 
-fn is_true(b: &bool) -> bool {
-    *b
-}
-
 /// Pseudorandom `Threefry-4x32-12` subtractive dithering configuration in Zarr v3 JSON metadata.
 /// Uses `[u32; 4]` for seeded 128-bit keys so every element is `< 2^32 < 2^53` (100% IEEE-754 JSON-safe).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LpcodecDitherConfig {
     /// Disable subtractive dithering (`DitherMode::None`).
     None,
@@ -252,6 +516,85 @@ pub enum LpcodecDitherConfig {
     Seeded { key: [u32; 4] },
     /// Deterministic 128-bit key `[u32; 4]` on both `Absolute` and `Relative*` tolerances.
     SeededWithRelative { key: [u32; 4] },
+    /// Coordinate-deterministic 128-bit dataset seed `[u32; 4]` (`derive_chunk_key(seed, chunk_coords)`).
+    DatasetSeeded { seed: [u32; 4] },
+    /// Coordinate-deterministic 128-bit dataset seed `[u32; 4]` on both `Absolute` and `Relative*`.
+    DatasetSeededWithRelative { seed: [u32; 4] },
+    /// Forward-compatible placeholder for future encoder-only dither metadata (read-only decode safe).
+    UnknownEncoderMode(serde_json::Map<String, serde_json::Value>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum KnownDitherWire {
+    None,
+    Auto,
+    AutoWithRelative,
+    Seeded { key: [u32; 4] },
+    SeededWithRelative { key: [u32; 4] },
+    DatasetSeeded { seed: [u32; 4] },
+    DatasetSeededWithRelative { seed: [u32; 4] },
+}
+
+const KNOWN_DITHER_MODES: &[&str] = &[
+    "none",
+    "auto",
+    "auto_with_relative",
+    "seeded",
+    "seeded_with_relative",
+    "dataset_seeded",
+    "dataset_seeded_with_relative",
+];
+
+impl Serialize for LpcodecDitherConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => KnownDitherWire::None.serialize(serializer),
+            Self::Auto => KnownDitherWire::Auto.serialize(serializer),
+            Self::AutoWithRelative => KnownDitherWire::AutoWithRelative.serialize(serializer),
+            Self::Seeded { key } => KnownDitherWire::Seeded { key: *key }.serialize(serializer),
+            Self::SeededWithRelative { key } => {
+                KnownDitherWire::SeededWithRelative { key: *key }.serialize(serializer)
+            }
+            Self::DatasetSeeded { seed } => {
+                KnownDitherWire::DatasetSeeded { seed: *seed }.serialize(serializer)
+            }
+            Self::DatasetSeededWithRelative { seed } => {
+                KnownDitherWire::DatasetSeededWithRelative { seed: *seed }.serialize(serializer)
+            }
+            Self::UnknownEncoderMode(map) => map.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LpcodecDitherConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let serde_json::Value::Object(map) = val else {
+            return Err(serde::de::Error::custom("dither must be a JSON object"));
+        };
+        let Some(serde_json::Value::String(mode)) = map.get("mode") else {
+            return Err(serde::de::Error::custom(
+                "dither object must include string field 'mode'",
+            ));
+        };
+        if !KNOWN_DITHER_MODES.contains(&mode.as_str()) {
+            return Ok(Self::UnknownEncoderMode(map));
+        }
+        let wire: KnownDitherWire = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            KnownDitherWire::None => Self::None,
+            KnownDitherWire::Auto => Self::Auto,
+            KnownDitherWire::AutoWithRelative => Self::AutoWithRelative,
+            KnownDitherWire::Seeded { key } => Self::Seeded { key },
+            KnownDitherWire::SeededWithRelative { key } => Self::SeededWithRelative { key },
+            KnownDitherWire::DatasetSeeded { seed } => Self::DatasetSeeded { seed },
+            KnownDitherWire::DatasetSeededWithRelative { seed } => {
+                Self::DatasetSeededWithRelative { seed }
+            }
+        })
+    }
 }
 
 impl LpcodecDitherConfig {
@@ -259,13 +602,54 @@ impl LpcodecDitherConfig {
         matches!(self, Self::Auto)
     }
 
-    pub fn to_dither_mode(self) -> DitherMode {
-        match self {
-            Self::None => DitherMode::None,
-            Self::Auto => DitherMode::Auto,
-            Self::AutoWithRelative => DitherMode::AutoWithRelative,
-            Self::Seeded { key } => DitherMode::Seeded(key),
-            Self::SeededWithRelative { key } => DitherMode::SeededWithRelative(key),
+    /// Construct [`Self::DatasetSeeded`] from a 128-bit integer seed.
+    pub fn dataset_seeded_u128(seed: u128) -> Self {
+        Self::DatasetSeeded {
+            seed: [
+                seed as u32,
+                (seed >> 32) as u32,
+                (seed >> 64) as u32,
+                (seed >> 96) as u32,
+            ],
+        }
+    }
+
+    /// Construct [`Self::DatasetSeededWithRelative`] from a 128-bit integer seed.
+    pub fn dataset_seeded_with_relative_u128(seed: u128) -> Self {
+        Self::DatasetSeededWithRelative {
+            seed: [
+                seed as u32,
+                (seed >> 32) as u32,
+                (seed >> 64) as u32,
+                (seed >> 96) as u32,
+            ],
+        }
+    }
+
+    pub fn dataset_seed_u128(&self) -> Option<u128> {
+        match *self {
+            Self::DatasetSeeded { seed } | Self::DatasetSeededWithRelative { seed } => {
+                Some(pack_key_u128(seed))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_dither_mode(&self) -> Result<DitherMode, String> {
+        match *self {
+            Self::None => Ok(DitherMode::None),
+            Self::Auto => Ok(DitherMode::Auto),
+            Self::AutoWithRelative => Ok(DitherMode::AutoWithRelative),
+            Self::Seeded { key } => Ok(DitherMode::Seeded(key)),
+            Self::SeededWithRelative { key } => Ok(DitherMode::SeededWithRelative(key)),
+            Self::DatasetSeeded { .. } | Self::DatasetSeededWithRelative { .. } => Err(
+                "dataset_seeded dither requires chunk coordinates via store_subset_heteroscedastic or lpcodec.write_zarr"
+                    .into(),
+            ),
+            Self::UnknownEncoderMode(ref m) => Err(format!(
+                "unrecognized future LPCodec dither mode {:?} cannot be used for encoding",
+                m.get("mode")
+            )),
         }
     }
 }
@@ -289,17 +673,20 @@ pub struct LpcodecCodecConfiguration {
     /// Optional explicit sub-chunk shape overriding correlation-aware auto-sizing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subchunk_shape: Option<Vec<usize>>,
+    /// Optional per-axis upper bound on auto-sized sub-chunks (`None` or `0` leaves an axis uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_subchunk_shape: Option<Vec<Option<usize>>>,
     /// Optional fixed axis cascade permutation overriding automatic ordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim_order: Option<Vec<usize>>,
     /// Pseudorandom `Threefry-4x32-12` subtractive dithering configuration (defaults to `"auto"`).
-    #[serde(default, skip_serializing_if = "LpcodecDitherConfig::is_default")]
+    #[serde(default)]
     pub dither: LpcodecDitherConfig,
     /// Whether floating-point `-0.0` vs `+0.0` sign bits are preserved (default: `true`).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    #[serde(default = "default_true")]
     pub preserve_signed_zero: bool,
     /// Whether exact `0` / `±0.0` values are kept un-dithered in float `Absolute` dither (default: `true`).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    #[serde(default = "default_true")]
     pub preserve_zero_in_lossy: bool,
     /// Optional non-`nodata` special scalar raw bit pattern kept 100% bit-exact in lossy modes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +701,7 @@ impl Default for LpcodecCodecConfiguration {
             nodata_mode: LpcodecNodataMode::FillValue,
             subchunk_target_elems: default_subchunk_target_elems(),
             subchunk_shape: None,
+            max_subchunk_shape: None,
             dim_order: None,
             dither: LpcodecDitherConfig::Auto,
             preserve_signed_zero: true,
@@ -322,6 +710,8 @@ impl Default for LpcodecCodecConfiguration {
         }
     }
 }
+
+type HeteroChunkOverride<'a> = (&'a [u8], &'a [usize], bool, f64, InvalidMapEntryPolicy);
 
 /// Zarr v3 `ArrayToBytes` codec wrapping the formally verified `LPCodec1` engine.
 #[derive(Debug, Clone)]
@@ -355,6 +745,13 @@ impl LpcodecCodec {
                 "subchunk_shape entries must be >= 1".to_string(),
             ));
         }
+        if let Some(ref msc) = config.max_subchunk_shape
+            && msc.contains(&Some(0))
+        {
+            return Err(PluginCreateError::Other(
+                "max_subchunk_shape non-null entries must be >= 1".to_string(),
+            ));
+        }
         if let Some(ref perm) = config.dim_order {
             DimPlan::from_perm(perm.clone())
                 .map_err(|e| PluginCreateError::Other(format!("invalid dim_order: {e}")))?;
@@ -383,6 +780,18 @@ impl LpcodecCodec {
                     Some((axis, Arc::from(le_bytes), max_errors.len())),
                 )
             }
+            LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+                step_over_sigma, ..
+            } => {
+                if !step_over_sigma.is_finite() || step_over_sigma < 0.0 {
+                    return Err(PluginCreateError::Other(
+                        "heteroscedastic_noise_sigma step_over_sigma must be finite and >= 0".into(),
+                    ));
+                }
+                (Tolerance::Lossless, None)
+            }
+            LpcodecToleranceConfig::HeteroscedasticMaxError { .. }
+            | LpcodecToleranceConfig::UnknownEncoderMode(_) => (Tolerance::Lossless, None),
             ref other => {
                 let tol = other.to_tolerance().map_err(PluginCreateError::Other)?;
                 (tol, None)
@@ -422,7 +831,7 @@ impl LpcodecCodec {
         } else {
             self.tolerance
         };
-        cfg.dither = self.config.dither.to_dither_mode();
+        cfg.dither = DitherMode::Auto;
         cfg.preserve_signed_zero = Some(self.config.preserve_signed_zero);
         cfg.preserve_zero_in_lossy = self.config.preserve_zero_in_lossy;
         cfg.exact_special_bits = self.config.exact_special_bits;
@@ -438,6 +847,23 @@ impl LpcodecCodec {
                 Some(v)
             }
             ref other => other.clone(),
+        };
+        cfg.max_subchunk_shape = match self.config.max_subchunk_shape {
+            Some(ref msc) => {
+                let mut v: Vec<usize> = msc.iter().map(|opt| opt.unwrap_or(0)).collect();
+                if is_complex && v.len() == logical_ndim {
+                    v.push(2);
+                }
+                if v.len() != comp_ndim {
+                    return Err(CodecError::Other(format!(
+                        "max_subchunk_shape length {} does not match chunk dimensionality {}",
+                        v.len(),
+                        comp_ndim
+                    )));
+                }
+                Some(v)
+            }
+            None => None,
         };
         cfg.nodata =
             map_fill_value_to_nodata_ext(dtype, is_complex, fill_value, self.config.nodata_mode)?;
@@ -472,7 +898,7 @@ impl LpcodecCodec {
         logical_shape: &[usize],
         fill_value: &FillValue,
         dither_override: Option<DitherMode>,
-        hetero_override: Option<(&[u8], &[usize], bool, f64)>,
+        hetero_override: Option<HeteroChunkOverride<'_>>,
         concurrent_target: usize,
     ) -> Result<Vec<u8>, CodecError> {
         let logical_ndim = logical_shape.len();
@@ -481,6 +907,12 @@ impl LpcodecCodec {
                 "complex LPCodec arrays support at most 14 logical dimensions".into(),
             ));
         }
+        if let LpcodecToleranceConfig::UnknownEncoderMode(ref m) = self.config.tolerance {
+            return Err(CodecError::Other(format!(
+                "unrecognized future LPCodec tolerance mode {:?} cannot be used for encoding",
+                m.get("mode")
+            )));
+        }
         let mut usize_shape = logical_shape.to_vec();
         if is_complex {
             usize_shape.push(2);
@@ -488,12 +920,17 @@ impl LpcodecCodec {
         let mut enc_cfg =
             self.build_encode_config(dtype, is_complex, logical_ndim, fill_value)?;
         enc_cfg.num_threads = concurrent_target.max(1);
-        if let Some(dm) = dither_override {
-            enc_cfg.dither = dm;
-        }
-        if let Some((map_le, map_shape, is_sigma, step_over_sigma)) = hetero_override {
+        enc_cfg.dither = match dither_override {
+            Some(dm) => dm,
+            None => self
+                .config
+                .dither
+                .to_dither_mode()
+                .map_err(CodecError::Other)?,
+        };
+        if let Some((map_le, map_shape, is_sigma, step_over_sigma, policy)) = hetero_override {
             let (encoded, _) = if is_sigma {
-                encode_array_noise_sigma_map(
+                encode_array_noise_sigma_map_with_policy(
                     le_bytes,
                     dtype,
                     &usize_shape,
@@ -501,19 +938,30 @@ impl LpcodecCodec {
                     map_le,
                     map_shape,
                     step_over_sigma,
+                    policy,
                 )
             } else {
-                encode_array_heteroscedastic(
+                encode_array_heteroscedastic_with_policy(
                     le_bytes,
                     dtype,
                     &usize_shape,
                     &enc_cfg,
                     map_le,
                     map_shape,
+                    policy,
                 )
             }
             .map_err(|e| CodecError::Other(format!("lpcodec heteroscedastic encode error: {e}")))?;
             Ok(encoded)
+        } else if matches!(
+            self.config.tolerance,
+            LpcodecToleranceConfig::HeteroscedasticNoiseSigma { .. }
+                | LpcodecToleranceConfig::HeteroscedasticMaxError { .. }
+        ) {
+            Err(CodecError::Other(
+                "heteroscedastic_* tolerance requires supplying noise_sigma_map or max_error_map via store_subset_heteroscedastic (or lpcodec.write_zarr)"
+                    .into(),
+            ))
         } else if let Some((axis, ref err_le, err_len)) = self.per_axis_errors {
             if axis >= logical_ndim {
                 return Err(CodecError::Other(format!(
@@ -1566,6 +2014,27 @@ fn extract_exclusive_sharded_lpcodec<TStorage: ?Sized>(
     Some((Arc::new(lp_ref.clone()), sharding_cfg.chunk_shape))
 }
 
+/// Extract the configured [`LpcodecCodecConfiguration`] from a Zarr v3 `Array` (supporting both
+/// direct unsharded `LpcodecCodec` arrays and `sharding_indexed` arrays wrapping `LpcodecCodec`).
+pub fn extract_array_lpcodec_config<TStorage: ?Sized>(
+    array: &Array<TStorage>,
+) -> Option<LpcodecCodecConfiguration> {
+    if let Some((inner_lp, _)) = extract_exclusive_sharded_lpcodec(array) {
+        return Some(inner_lp.config.clone());
+    }
+    if array.codecs().array_to_array_codecs().is_empty()
+        && array.codecs().bytes_to_bytes_codecs().is_empty()
+    {
+        return array
+            .codecs()
+            .array_to_bytes_codec()
+            .as_any()
+            .downcast_ref::<LpcodecCodec>()
+            .map(|c| c.config.clone());
+    }
+    None
+}
+
 /// Read an axis-aligned `subset` from a Zarr v3 `Array` (unsharded or `sharding_indexed`) directly
 /// into `out_spec.out_dtype` native-endian bytes (`Vec<u8>`), fetching ONLY intersecting shards,
 /// chunks, and `LPCodec1` ND sub-chunks via byte-range requests and converting inside L1 scratch
@@ -1986,10 +2455,11 @@ pub enum HeteroMapRef<'a> {
     },
     /// Broadcastable uncertainty `sigma` map (`Δ_i = step_over_sigma * sigma_i`, so
     /// `|err_i| <= 0.5 * step_over_sigma * sigma_i`, with zero global `8 * N` expansion).
+    /// When `step_over_sigma` is `None`, inherits `step_over_sigma` from `LpcodecToleranceConfig::HeteroscedasticNoiseSigma`.
     NoiseSigma {
         f64_le: &'a [u8],
         shape: &'a [usize],
-        step_over_sigma: f64,
+        step_over_sigma: Option<f64>,
     },
 }
 
@@ -1998,9 +2468,12 @@ pub enum HeteroMapRef<'a> {
 pub struct HeteroWriteOptions<'a> {
     /// Heteroscedastic map (`CodecDefault`, `MaxError`, or `NoiseSigma`).
     pub map: HeteroMapRef<'a>,
-    /// Optional 128-bit dataset seed; derives per-chunk deterministic dither keys via
-    /// `derive_chunk_key(seed, &chunk_coords)` (or global inner-chunk coordinates on sharded arrays).
+    /// Optional 128-bit dataset seed; if `Some(seed)`, must match `DatasetSeeded*` in codec metadata
+    /// (if `None`, inherits `DatasetSeeded*` from codec metadata automatically).
     pub dataset_seed: Option<u128>,
+    /// Optional policy override when a valid finite element has `NaN`, `±Inf`, or `< 0` in `map`
+    /// (`None` inherits `nan_sigma_policy` from codec metadata; `Some(p)` must match codec metadata).
+    pub invalid_map_entry_policy: Option<InvalidMapEntryPolicy>,
     /// When `true` (default), chunks or inner shard slots whose elements all equal `fill_value`
     /// (including `NaN` when `fill_value` is `NaN` and `nodata` masks `NaN`) are omitted/erased (`0 B`).
     pub elide_fill_chunks: bool,
@@ -2011,6 +2484,7 @@ impl<'a> Default for HeteroWriteOptions<'a> {
         Self {
             map: HeteroMapRef::CodecDefault,
             dataset_seed: None,
+            invalid_map_entry_policy: None,
             elide_fill_chunks: true,
         }
     }
@@ -2023,12 +2497,14 @@ impl<'a> HeteroWriteOptions<'a> {
     }
 
     /// Attach a broadcastable `max_error` map (`f64` little-endian bytes + `shape`).
+    /// Requires the array's `LpcodecCodec` metadata to declare `HeteroscedasticMaxError`.
     pub fn with_max_error_map(mut self, f64_le: &'a [u8], shape: &'a [usize]) -> Self {
         self.map = HeteroMapRef::MaxError { f64_le, shape };
         self
     }
 
     /// Attach a broadcastable `noise_sigma` map (`f64` little-endian bytes + `shape` + `step_over_sigma`).
+    /// Requires the array's `LpcodecCodec` metadata to declare `HeteroscedasticNoiseSigma` with matching `step_over_sigma`.
     pub fn with_noise_sigma_map(
         mut self,
         f64_le: &'a [u8],
@@ -2038,14 +2514,32 @@ impl<'a> HeteroWriteOptions<'a> {
         self.map = HeteroMapRef::NoiseSigma {
             f64_le,
             shape,
-            step_over_sigma,
+            step_over_sigma: Some(step_over_sigma),
         };
         self
     }
 
-    /// Derive deterministic per-chunk `Threefry-4x32-12` dither keys from `dataset_seed` and chunk coordinates.
+    /// Attach a broadcastable `noise_sigma` map inheriting `step_over_sigma` directly from the array's
+    /// `LpcodecToleranceConfig::HeteroscedasticNoiseSigma` metadata.
+    pub fn with_noise_sigma_map_from_codec(mut self, f64_le: &'a [u8], shape: &'a [usize]) -> Self {
+        self.map = HeteroMapRef::NoiseSigma {
+            f64_le,
+            shape,
+            step_over_sigma: None,
+        };
+        self
+    }
+
+    /// Supply a 128-bit `dataset_seed` (must match `DatasetSeeded*` in the array's `LpcodecCodec` metadata).
     pub fn with_dataset_seed(mut self, seed: u128) -> Self {
         self.dataset_seed = Some(seed);
+        self
+    }
+
+    /// Supply how `NaN` / `±Inf` / `< 0` entries at valid finite pixels in `map` are handled
+    /// (must match `nan_sigma_policy` in the array's `LpcodecCodec` metadata).
+    pub fn with_invalid_map_entry_policy(mut self, policy: InvalidMapEntryPolicy) -> Self {
+        self.invalid_map_entry_policy = Some(policy);
         self
     }
 
@@ -2064,24 +2558,121 @@ struct ValidatedBroadcastMap<'a> {
     step_over_sigma: f64,
 }
 
+fn validate_write_opts_against_codec_config(
+    cfg: &LpcodecCodecConfiguration,
+    write_opts: &HeteroWriteOptions<'_>,
+) -> Result<(f64, InvalidMapEntryPolicy), CodecError> {
+    // 1. Validate `dataset_seed` against `cfg.dither` so `zarr.json` never omits or misstates the seed.
+    let cfg_seed = cfg.dither.dataset_seed_u128();
+    if let Some(arg_seed) = write_opts.dataset_seed {
+        match cfg_seed {
+            None => {
+                return Err(CodecError::Other(format!(
+                    "write options passed dataset_seed={arg_seed:#x}, but array LpcodecCodec metadata declares dither={:?}; configure LpcodecDitherConfig::DatasetSeeded so zarr.json truthfully records the seed",
+                    cfg.dither
+                )));
+            }
+            Some(cs) if cs != arg_seed => {
+                return Err(CodecError::Other(format!(
+                    "write options dataset_seed={arg_seed:#x} conflicts with codec metadata dataset_seed={cs:#x}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 2. Validate heteroscedastic map, `step_over_sigma`, and `nan_sigma_policy` against `cfg.tolerance`.
+    match (&write_opts.map, &cfg.tolerance) {
+        (
+            HeteroMapRef::NoiseSigma {
+                step_over_sigma: arg_step_opt,
+                ..
+            },
+            LpcodecToleranceConfig::HeteroscedasticNoiseSigma {
+                step_over_sigma: cfg_step,
+                nan_sigma_policy: cfg_pol,
+                ..
+            },
+        ) => {
+            if let Some(arg_step) = *arg_step_opt {
+                if !arg_step.is_finite() || arg_step < 0.0 {
+                    return Err(CodecError::Other(
+                        "step_over_sigma must be finite and >= 0".into(),
+                    ));
+                }
+                if arg_step != *cfg_step {
+                    return Err(CodecError::Other(format!(
+                        "write options step_over_sigma={arg_step} conflicts with codec metadata step_over_sigma={cfg_step}"
+                    )));
+                }
+            }
+            let expected_pol: InvalidMapEntryPolicy = (*cfg_pol).into();
+            if let Some(arg_pol) = write_opts.invalid_map_entry_policy
+                && arg_pol != expected_pol
+            {
+                return Err(CodecError::Other(format!(
+                    "write options invalid_map_entry_policy={arg_pol:?} conflicts with codec metadata nan_sigma_policy={cfg_pol:?}"
+                )));
+            }
+            Ok((*cfg_step, expected_pol))
+        }
+        (HeteroMapRef::NoiseSigma { .. }, other_tol) => Err(CodecError::Other(format!(
+            "noise_sigma_map passed to array whose LpcodecCodec metadata declares tolerance={other_tol:?}; configure LpcodecToleranceConfig::HeteroscedasticNoiseSigma so zarr.json truthfully records bounded-error compression"
+        ))),
+        (
+            HeteroMapRef::MaxError { .. },
+            LpcodecToleranceConfig::HeteroscedasticMaxError {
+                nan_sigma_policy: cfg_pol,
+                ..
+            },
+        ) => {
+            let expected_pol: InvalidMapEntryPolicy = (*cfg_pol).into();
+            if let Some(arg_pol) = write_opts.invalid_map_entry_policy
+                && arg_pol != expected_pol
+            {
+                return Err(CodecError::Other(format!(
+                    "write options invalid_map_entry_policy={arg_pol:?} conflicts with codec metadata nan_sigma_policy={cfg_pol:?}"
+                )));
+            }
+            Ok((1.0, expected_pol))
+        }
+        (HeteroMapRef::MaxError { .. }, other_tol) => Err(CodecError::Other(format!(
+            "max_error_map passed to array whose LpcodecCodec metadata declares tolerance={other_tol:?}; configure LpcodecToleranceConfig::HeteroscedasticMaxError so zarr.json truthfully records bounded-error compression"
+        ))),
+        (
+            HeteroMapRef::CodecDefault,
+            LpcodecToleranceConfig::HeteroscedasticNoiseSigma { .. }
+            | LpcodecToleranceConfig::HeteroscedasticMaxError { .. },
+        ) => Err(CodecError::Other(format!(
+            "array LpcodecCodec metadata declares {:?}, which requires passing the matching noise_sigma_map or max_error_map",
+            cfg.tolerance
+        ))),
+        (HeteroMapRef::CodecDefault, _) => {
+            if write_opts.invalid_map_entry_policy.is_some() {
+                return Err(CodecError::Other(
+                    "invalid_map_entry_policy requires a heteroscedastic noise_sigma_map or max_error_map".into(),
+                ));
+            }
+            Ok((1.0, InvalidMapEntryPolicy::Error))
+        }
+    }
+}
+
 fn validate_subset_broadcast_map<'a>(
     map: HeteroMapRef<'a>,
+    eff_step_over_sigma: f64,
     sub_shape: &[usize],
 ) -> Result<Option<ValidatedBroadcastMap<'a>>, CodecError> {
     let (f64_le, raw_shape, is_sigma, step_over_sigma) = match map {
         HeteroMapRef::CodecDefault => return Ok(None),
         HeteroMapRef::MaxError { f64_le, shape } => (f64_le, shape, false, 1.0),
-        HeteroMapRef::NoiseSigma {
-            f64_le,
-            shape,
-            step_over_sigma,
-        } => {
-            if !step_over_sigma.is_finite() || step_over_sigma < 0.0 {
+        HeteroMapRef::NoiseSigma { f64_le, shape, .. } => {
+            if !eff_step_over_sigma.is_finite() || eff_step_over_sigma < 0.0 {
                 return Err(CodecError::Other(
                     "step_over_sigma must be finite and >= 0".into(),
                 ));
             }
-            (f64_le, shape, true, step_over_sigma)
+            (f64_le, shape, true, eff_step_over_sigma)
         }
     };
     let ndim = sub_shape.len();
@@ -2311,11 +2902,19 @@ fn is_all_fill_value_le(
 }
 
 fn dither_override_for_seed(
-    dither_cfg: LpcodecDitherConfig,
+    dither_cfg: &LpcodecDitherConfig,
     seed: Option<u128>,
     chunk_coords: &[u64],
-) -> Option<DitherMode> {
-    let seed_val = seed?;
+) -> Result<Option<DitherMode>, CodecError> {
+    if let LpcodecDitherConfig::UnknownEncoderMode(ref m) = *dither_cfg {
+        return Err(CodecError::Other(format!(
+            "unrecognized future LPCodec dither mode {:?} cannot be used for encoding",
+            m.get("mode")
+        )));
+    }
+    let Some(seed_val) = seed.or_else(|| dither_cfg.dataset_seed_u128()) else {
+        return Ok(None);
+    };
     let k = derive_chunk_key(seed_val, chunk_coords);
     let key = [
         k as u32,
@@ -2323,13 +2922,18 @@ fn dither_override_for_seed(
         (k >> 64) as u32,
         (k >> 96) as u32,
     ];
-    Some(match dither_cfg {
+    Ok(Some(match *dither_cfg {
         LpcodecDitherConfig::None => DitherMode::None,
-        LpcodecDitherConfig::Auto | LpcodecDitherConfig::Seeded { .. } => DitherMode::Seeded(key),
-        LpcodecDitherConfig::AutoWithRelative | LpcodecDitherConfig::SeededWithRelative { .. } => {
+        LpcodecDitherConfig::Auto
+        | LpcodecDitherConfig::Seeded { .. }
+        | LpcodecDitherConfig::DatasetSeeded { .. } => DitherMode::Seeded(key),
+        LpcodecDitherConfig::AutoWithRelative
+        | LpcodecDitherConfig::SeededWithRelative { .. }
+        | LpcodecDitherConfig::DatasetSeededWithRelative { .. } => {
             DitherMode::SeededWithRelative(key)
         }
-    })
+        LpcodecDitherConfig::UnknownEncoderMode(_) => unreachable!(),
+    }))
 }
 
 /// Write a chunk-aligned (or shard-aligned on `sharding_indexed` arrays) native-endian `subset_bytes`
@@ -2391,8 +2995,18 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
             expected_sub_bytes as u64,
         ));
     }
+
+    let target_codec_cfg = extract_array_lpcodec_config(array).ok_or_else(|| {
+        ArrayError::CodecError(CodecError::Other(
+            "store_subset_heteroscedastic requires an Array backed exclusively by LpcodecCodec or sharding_indexed(LpcodecCodec)".into(),
+        ))
+    })?;
+    let (eff_step_over_sigma, eff_map_policy) =
+        validate_write_opts_against_codec_config(&target_codec_cfg, &write_opts)
+            .map_err(ArrayError::CodecError)?;
     let validated_map =
-        validate_subset_broadcast_map(write_opts.map, &sub_shape).map_err(ArrayError::CodecError)?;
+        validate_subset_broadcast_map(write_opts.map, eff_step_over_sigma, &sub_shape)
+            .map_err(ArrayError::CodecError)?;
     if sub_elems == 0 {
         return Ok(());
     }
@@ -2570,10 +3184,11 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
 
                     if !elide {
                         let dither_ov = dither_override_for_seed(
-                            inner_lp.config.dither,
+                            &inner_lp.config.dither,
                             write_opts.dataset_seed,
                             &ic_global_coords,
-                        );
+                        )
+                        .map_err(ArrayError::CodecError)?;
                         let sliced_map = match validated_map {
                             Some(ref vm) => Some(
                                 slice_broadcast_map_for_chunk(
@@ -2593,6 +3208,7 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
                                 m_shape.as_slice(),
                                 vm.is_sigma,
                                 vm.step_over_sigma,
+                                eff_map_policy,
                             )),
                             _ => None,
                         };
@@ -2741,10 +3357,11 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
         }
 
         let dither_ov = dither_override_for_seed(
-            lp_codec.config.dither,
+            &lp_codec.config.dither,
             write_opts.dataset_seed,
             &chunk_indices,
-        );
+        )
+        .map_err(ArrayError::CodecError)?;
         let sliced_map = match validated_map {
             Some(ref vm) => Some(
                 slice_broadcast_map_for_chunk(
@@ -2764,6 +3381,7 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
                 m_shape.as_slice(),
                 vm.is_sigma,
                 vm.step_over_sigma,
+                eff_map_policy,
             )),
             _ => None,
         };

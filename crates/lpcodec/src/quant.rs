@@ -41,6 +41,27 @@ verus! {
 #[allow(dead_code)]
 pub struct ExTolerance(Tolerance);
 
+/// Policy when a valid finite data element has a non-finite (`NaN`/`±Inf`) or negative (`< 0.0`)
+/// entry in `max_error_map` or `noise_sigma_map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidMapEntryPolicy {
+    /// Default: return `Err(LpcodecError::InvalidConfig(...))` so accidental unit/sign bugs fail fast.
+    Error,
+    /// Treat missing (`NaN`/`±Inf`) or negative (`< 0.0`) uncertainty/tolerance at valid data pixels
+    /// as `0.0` (forcing that sub-chunk to encode losslessly with `0` error without allocating a copy).
+    Lossless,
+}
+
+impl Default for InvalidMapEntryPolicy {
+    #[inline]
+    fn default() -> (res: Self)
+        ensures
+            res == InvalidMapEntryPolicy::Error,
+    {
+        Self::Error
+    }
+}
+
 /// Minimal 1-instruction bit-reinterpretation (`f64::to_bits`, zero FPU arithmetic) matching
 /// `vstd::float::FloatBitsProperties::to_bits_spec`.
 #[cfg_attr(verus_only, verifier::external_body)]
@@ -1555,10 +1576,11 @@ pub open spec fn bitround_raw_spec(dtype: Dtype, raw: u64, keepbits: u32) -> u64
     }
 }
 
-/// Exact, FPU-free scaled-integer relative error predicate for `bitround_raw`:
+/// Exact, FPU-free scaled-integer relative error predicate for `bitround_raw` and `FloatRel` dithering:
 /// - Non-floats, `NaN`, `±Inf`, and `±0.0` are preserved bit-exact (`r_hat == raw`).
-/// - Finite non-zero floats remain finite, non-zero, same sign, and satisfy the exact tight bound
-///   `|x_hat - x| * (2^(keepbits + 1) + 1) <= |x|` on BOTH normals and subnormals up to `MAX_FINITE`.
+/// - Finite non-zero floats remain finite, non-zero, same sign, within at most 1 octave shift
+///   (`e1 == e0`, `e1 == e0 + 1` carry, or `e0 == e1 + 1` downward dither borrow), and satisfy
+///   the exact tight bound `|x_hat - x| * (2^(keepbits + 1) + 1) <= |x|` up to `MAX_FINITE`.
 pub open spec fn bitround_rel_bound_ok(dtype: Dtype, raw: u64, r_hat: u64, keepbits: u32) -> bool {
     if !dtype.is_float_spec() || !float_is_finite_spec(dtype, raw) || float_is_zero_spec(dtype, raw) {
         r_hat == raw
@@ -1571,11 +1593,12 @@ pub open spec fn bitround_rel_bound_ok(dtype: Dtype, raw: u64, r_hat: u64, keepb
         && float_is_finite_spec(dtype, r_hat)
         && !float_is_zero_spec(dtype, r_hat)
         && float_sign_bit_spec(dtype, r_hat) == float_sign_bit_spec(dtype, raw)
-        && (e1 == e0 || e1 == e0 + 1)
+        && (e1 == e0 || e1 == e0 + 1 || e0 == e1 + 1)
         && ({
-            let v1: nat = if e1 == e0 { s1 } else { 2 * s1 };
-            let diff: nat = if v1 >= s0 { (v1 - s0) as nat } else { (s0 - v1) as nat };
-            diff * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1) <= s0
+            let v0: nat = if e0 == e1 + 1 { 2 * s0 } else { s0 };
+            let v1: nat = if e1 == e0 + 1 { 2 * s1 } else { s1 };
+            let diff: nat = if v1 >= v0 { (v1 - v0) as nat } else { (v0 - v1) as nat };
+            diff * (vstd::arithmetic::power2::pow2((keepbits + 1) as nat) + 1) <= v0
         })
     }
 }
@@ -3053,25 +3076,29 @@ pub(crate) fn float_rel_bound_check_exec(
     }
     let e0: u64 = if exp0 == 0 { 0 } else { exp0 - 1 };
     let e1: u64 = if exp1 == 0 { 0 } else { exp1 - 1 };
-    if e0 >= 0x7FF || !(e1 == e0 || e1 == e0 + 1) {
+    if e0 >= 0x7FF || !(e1 == e0 || e1 == e0 + 1 || e0 == e1 + 1) {
         return false;
     }
     let s0: u64 = if exp0 == 0 { mant0 } else { (1u64 << m) + mant0 };
     let s1: u64 = if exp1 == 0 { mant1 } else { (1u64 << m) + mant1 };
-    let v1: u64 = if e1 == e0 { s1 } else { 2 * s1 };
-    let diff: u128 = if v1 >= s0 { (v1 - s0) as u128 } else { (s0 - v1) as u128 };
+    proof {
+        assert(s0 < 0x20_0000_0000_0000u64 && s1 < 0x20_0000_0000_0000u64);
+    }
+    let v0: u64 = if e0 == e1 + 1 { 2 * s0 } else { s0 };
+    let v1: u64 = if e1 == e0 + 1 { 2 * s1 } else { s1 };
+    let diff: u128 = if v1 >= v0 { (v1 - v0) as u128 } else { (v0 - v1) as u128 };
     let kp1: u32 = keepbits + 1;
     proof {
         assert(kp1 <= 53u32 ==> (1u128 << kp1) <= 0x20_0000_0000_0000u128) by (bit_vector);
     }
     let denom: u128 = (1u128 << kp1) + 1;
     proof {
-        assert(s0 < 0x20_0000_0000_0000u64 && s1 < 0x20_0000_0000_0000u64);
+        assert(v0 < 0x40_0000_0000_0000u64 && v1 < 0x40_0000_0000_0000u64);
         assert(diff <= 0x40_0000_0000_0000u128 && denom <= 0x20_0000_0000_0001u128);
         assert(diff * denom <= 0x8_0000_0000_0000_4000_0000_0000_0000u128) by (nonlinear_arith)
             requires diff <= 0x40_0000_0000_0000u128, denom <= 0x20_0000_0000_0001u128;
     }
-    let ok = diff * denom <= (s0 as u128);
+    let ok = diff * denom <= (v0 as u128);
     proof {
         if ok {
             let p_kp1 = vstd::arithmetic::power2::pow2(kp1 as nat);
@@ -4505,6 +4532,165 @@ impl Tolerance {
         }
         Self::Lossless
     }
+
+    /// Return the active mantissa `keepbits` (`Some(0..M)` when `< M` mantissa bits of `dtype`
+    /// are retained, or `None` when lossless / non-float / `Absolute` or `keepbits >= M`).
+    #[inline]
+    pub const fn resolved_keepbits(&self, dtype: Dtype) -> (res: Option<u32>)
+        ensures
+            !dtype.is_float_spec() ==> res.is_none(),
+            match (*self, res) {
+                (Tolerance::Relative { keepbits }, Some(kb))
+                | (Tolerance::RelativeUnsignedZero { keepbits }, Some(kb)) => {
+                    dtype.is_float_spec()
+                    && kb == keepbits
+                    && kb < float_mant_bits_spec(dtype)
+                }
+                (Tolerance::Relative { keepbits }, None)
+                | (Tolerance::RelativeUnsignedZero { keepbits }, None) => {
+                    !dtype.is_float_spec() || keepbits >= float_mant_bits_spec(dtype)
+                }
+                (_, Some(_)) => false,
+                (_, None) => true,
+            },
+    {
+        if !dtype.is_float() {
+            return None;
+        }
+        let m = mantissa_bits(dtype);
+        match *self {
+            Self::Relative { keepbits } | Self::RelativeUnsignedZero { keepbits } => {
+                if keepbits < m {
+                    Some(keepbits)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the tight worst-case relative error ceiling `ceil_f64(1 / (2^(keepbits + 1) + 1))`
+    /// on `dtype` (`Some(0.0)` when lossless or `keepbits >= M`; `None` for non-floats or `Absolute`),
+    /// computed in 100% FPU-free integer constant lookup.
+    #[inline]
+    pub fn effective_max_rel_error(&self, dtype: Dtype) -> (res: Option<f64>)
+        ensures
+            !dtype.is_float_spec() ==> res.is_none(),
+            (dtype.is_float_spec()
+                && matches!(*self, Tolerance::Lossless | Tolerance::LosslessUnsignedZero))
+                ==> (res.is_some() && vstd::float::FloatBitsProperties::to_bits_spec(&res.unwrap()) == 0u64),
+            matches!(*self, Tolerance::Absolute { .. }) ==> res.is_none(),
+            match (*self, res) {
+                (Tolerance::Relative { keepbits }, Some(eps))
+                | (Tolerance::RelativeUnsignedZero { keepbits }, Some(eps)) => {
+                    dtype.is_float_spec()
+                    && (if keepbits >= float_mant_bits_spec(dtype) {
+                        vstd::float::FloatBitsProperties::to_bits_spec(&eps) == 0u64
+                    } else {
+                        pos_finite_f64_spec(eps)
+                    })
+                }
+                (Tolerance::Relative { .. }, None)
+                | (Tolerance::RelativeUnsignedZero { .. }, None) => !dtype.is_float_spec(),
+                _ => true,
+            },
+    {
+        if !dtype.is_float() {
+            return None;
+        }
+        let m = mantissa_bits(dtype);
+        match *self {
+            Self::Lossless | Self::LosslessUnsignedZero => {
+                proof {
+                    assert((0u64 & 0x7FFF_FFFF_FFFF_FFFFu64) <= 0x7FF0_0000_0000_0000u64)
+                        by (bit_vector);
+                }
+                Some(f64_from_bits_exec(0u64))
+            }
+            Self::Relative { keepbits } | Self::RelativeUnsignedZero { keepbits } => {
+                if keepbits >= m {
+                    proof {
+                        assert((0u64 & 0x7FFF_FFFF_FFFF_FFFFu64) <= 0x7FF0_0000_0000_0000u64)
+                            by (bit_vector);
+                    }
+                    Some(f64_from_bits_exec(0u64))
+                } else {
+                    let bits: u64 = match keepbits {
+                        0 => 0x3FD5555555555556u64,
+                        1 => 0x3FC999999999999Au64,
+                        2 => 0x3FBC71C71C71C71Du64,
+                        3 => 0x3FAE1E1E1E1E1E1Fu64,
+                        4 => 0x3F9F07C1F07C1F08u64,
+                        5 => 0x3F8F81F81F81F820u64,
+                        6 => 0x3F7FC07F01FC07F1u64,
+                        7 => 0x3F6FE01FE01FE020u64,
+                        8 => 0x3F5FF007FC01FF01u64,
+                        9 => 0x3F4FF801FF801FF9u64,
+                        10 => 0x3F3FFC007FF00200u64,
+                        11 => 0x3F2FFE001FFE0020u64,
+                        12 => 0x3F1FFF0007FFC002u64,
+                        13 => 0x3F0FFF8001FFF801u64,
+                        14 => 0x3EFFFFC0007FFF01u64,
+                        15 => 0x3EEFFFE0001FFFE1u64,
+                        16 => 0x3EDFFFF00007FFFDu64,
+                        17 => 0x3ECFFFF800020000u64,
+                        18 => 0x3EBFFFFC00008000u64,
+                        19 => 0x3EAFFFFE00002000u64,
+                        20 => 0x3E9FFFFF00000800u64,
+                        21 => 0x3E8FFFFF80000200u64,
+                        22 => 0x3E7FFFFFC0000080u64,
+                        23 => 0x3E6FFFFFE0000020u64,
+                        24 => 0x3E5FFFFFF0000008u64,
+                        25 => 0x3E4FFFFFF8000002u64,
+                        26 => 0x3E3FFFFFFC000001u64,
+                        27 => 0x3E2FFFFFFE000001u64,
+                        28 => 0x3E1FFFFFFF000001u64,
+                        29 => 0x3E0FFFFFFF800001u64,
+                        30 => 0x3DFFFFFFFFC00001u64,
+                        31 => 0x3DEFFFFFFFE00001u64,
+                        32 => 0x3DDFFFFFFFF00001u64,
+                        33 => 0x3DCFFFFFFFF80001u64,
+                        34 => 0x3DBFFFFFFFFC0001u64,
+                        35 => 0x3DAFFFFFFFFE0001u64,
+                        36 => 0x3D9FFFFFFFFF0001u64,
+                        37 => 0x3D8FFFFFFFFF8001u64,
+                        38 => 0x3D7FFFFFFFFFC001u64,
+                        39 => 0x3D6FFFFFFFFFE001u64,
+                        40 => 0x3D5FFFFFFFFFF001u64,
+                        41 => 0x3D4FFFFFFFFFF801u64,
+                        42 => 0x3D3FFFFFFFFFFC01u64,
+                        43 => 0x3D2FFFFFFFFFFE01u64,
+                        44 => 0x3D1FFFFFFFFFFF01u64,
+                        45 => 0x3D0FFFFFFFFFFF81u64,
+                        46 => 0x3CFFFFFFFFFFFFC1u64,
+                        47 => 0x3CEFFFFFFFFFFFE1u64,
+                        48 => 0x3CDFFFFFFFFFFFF1u64,
+                        49 => 0x3CCFFFFFFFFFFFF9u64,
+                        50 => 0x3CBFFFFFFFFFFFFDu64,
+                        _ => 0x3CAFFFFFFFFFFFFFu64,
+                    };
+                    proof {
+                        assert(0u64 < bits && bits < 0x7FF0_0000_0000_0000u64
+                            && (bits & 0x7FFF_FFFF_FFFF_FFFFu64) == bits
+                            && ((bits >> 63u32) & 1u64) == 0u64)
+                            by (bit_vector)
+                            requires 0x3CAF_FFFF_FFFF_FFFFu64 <= bits && bits <= 0x3FD5_5555_5555_5556u64;
+                    }
+                    let eps = f64_from_bits_exec(bits);
+                    proof {
+                        let b = vstd::float::FloatBitsProperties::to_bits_spec(&eps);
+                        assert(b == bits);
+                        assert((b & 0x7FFF_FFFF_FFFF_FFFFu64) == bits && b < 0x8000_0000_0000_0000u64)
+                            by (bit_vector)
+                            requires b == bits, bits <= 0x3FD5_5555_5555_5556u64;
+                    }
+                    Some(eps)
+                }
+            }
+            Self::Absolute { .. } => None,
+        }
+    }
 }
 
 /// **THEOREM (Exact Real-Number Soundness of `int_step_from_f64_bits_spec`)**:
@@ -4757,6 +4943,24 @@ pub open spec fn int_hetero_elem_ok(
     }))
 }
 
+/// Map a heteroscedastic `f64` error bit pattern under `policy` (`Lossless` maps non-finite or
+/// negative entries to exact `+0.0` (`0u64`), forcing `0` error).
+pub open spec fn effective_hetero_err_bits_spec(
+    err_f64_bits: u64,
+    policy: InvalidMapEntryPolicy,
+) -> u64 {
+    match policy {
+        InvalidMapEntryPolicy::Error => err_f64_bits,
+        InvalidMapEntryPolicy::Lossless => {
+            if f64_bits_nonneg_finite_spec(err_f64_bits) {
+                err_f64_bits
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
 /// Unified per-element heteroscedastic accuracy predicate across all 12 integer and float dtypes.
 pub open spec fn hetero_abs_elem_ok(
     dtype: Dtype,
@@ -4770,6 +4974,24 @@ pub open spec fn hetero_abs_elem_ok(
     } else {
         int_hetero_elem_ok(dtype, nodata, raw, recon, err_f64_bits)
     }
+}
+
+/// Per-element heteroscedastic accuracy predicate parameterized by `InvalidMapEntryPolicy`.
+pub open spec fn hetero_abs_elem_with_policy_ok(
+    dtype: Dtype,
+    nodata: NodataValue,
+    raw: u64,
+    recon: u64,
+    err_f64_bits: u64,
+    policy: InvalidMapEntryPolicy,
+) -> bool {
+    hetero_abs_elem_ok(
+        dtype,
+        nodata,
+        raw,
+        recon,
+        effective_hetero_err_bits_spec(err_f64_bits, policy),
+    )
 }
 
 pub(crate) proof fn lemma_float_abs_elem_ok_monotone(

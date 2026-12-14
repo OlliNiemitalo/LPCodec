@@ -117,29 +117,70 @@ When additive per-pixel retrieval uncertainty $\sigma_i$ or per-channel toleranc
 chunk_bytes = lpcodec.encode(
     ch4,
     nodata=np.nan,
-    noise_sigma_map=ch4_sigma,  # any shape broadcastable to ch4.shape!
+    noise_sigma_map=ch4_sigma,  # any shape broadcastable to ch4.shape; 0.0 -> lossless sub-chunk!
     step_over_sigma=1.0,        # keep dither="auto" (default) and step_over_sigma <= 1.0!
+    nan_sigma_policy="lossless",  # valid pixels with NaN/<=0 sigma -> lossless sub-chunk (zero copy!)
 )
 
-# For Zarr v3 arrays (unsharded OR ShardingCodec), use `lpcodec.write_zarr` for broadcast
-# maps, coordinate-deterministic `dataset_seed` dithering, and automatic 0 B fill/NaN elision:
-lpcodec.write_zarr(zarr_arr, ch4, noise_sigma_map=ch4_sigma, step_over_sigma=1.0, dataset_seed=42)
+# For cloud Zarr v3 stores, declare heteroscedastic + dataset-seeded metadata directly on the codec
+# (via `lpcodec.sharded_codec`, which defaults to `index_location="start"` for S3/GCS/Azure):
+sharded_z = zarr.create_array(
+    store,
+    shape=(3035, 600, 900),
+    chunks=(16, 600, 900),  # outer shard shape (pass shards=None, compressors=None!)
+    dtype="float32",
+    fill_value=np.nan,
+    serializer=lpcodec.sharded_codec(
+        chunk_shape=(16, 200, 225),  # inner LPCodec chunk shape
+        max_subchunk_shape=(4, None, None),  # optional: cap time extent for fast 1-day range reads
+        tolerance=Tolerance.heteroscedastic_noise_sigma(
+            step_over_sigma=1.0,
+            ancillary_variable="ch4_uncertainty",
+            nan_sigma_policy="lossless",
+        ),
+        dither=Dither.dataset_seeded(42),
+    ),
+    compressors=None,
+)
+# Write one 16-day shard at a time. The final batch spans days [3024, 3035).
+t0 = 0  # First day of this batch; advance by 16 for each subsequent shard.
+lpcodec.write_zarr(
+    sharded_z,
+    ch4_batch,
+    selection=np.s_[t0 : t0 + len(ch4_batch), :, :],
+    noise_sigma_map=ch4_sigma_batch,  # Step, missing-value policy, and seed come from zarr.json.
+)
+
+# Any reader can inspect the complete compression options stored in `zarr.json` (sharded or unsharded):
+cfg = lpcodec.zarr_codec_config(sharded_z)
 ```
 
-**Seam guidance:** Without subtractive dithering (`dither="none"`), adjacent sub-chunks with different steps $\Delta_A \neq \Delta_B$ snap to incommensurate lattices and create coherent rectangular step edges up to $\frac{1}{2}(\Delta_A + \Delta_B)$. Keeping **`dither="auto"`** eliminates all first-order value and gradient-bias seams; keeping **`step_over_sigma <= 0.5..1.0`** ensures the remaining second-order tile quantization-variance step ($\le +1\%\text{–}4\%$ RMS) stays submerged beneath the physical instrument noise $\sigma_i$. (When $\sigma_i \propto |x_i|$, prefer `Tolerance.relative_max_error(...)` + `dither="auto_with_relative"` instead of a spatial map so precision varies continuously per pixel.)
+- **Complete, truthful `zarr.json` metadata & read-back (`lpcodec.zarr_codec_config` / `lpcodec.get_zarr_codec`):** `LpcodecCodec` always writes its full active configuration (`effort`, `tolerance` including `nan_sigma_policy`, `dither`, `nodata_mode`, `subchunk_target_elems`, `preserve_signed_zero`, `preserve_zero_in_lossy`, plus any `subchunk_shape` / `max_subchunk_shape` / `dim_order` / `exact_special_bits`) into `zarr.json`. `lpcodec.write_zarr` enforces that write-time maps, `step_over_sigma`, `nan_sigma_policy`, and `dataset_seed` match `zarr.json` (raising `ValueError` on any conflict), and `lpcodec.zarr_codec_config(arr)` reads those options back from both unsharded and `ShardingCodec` arrays.
+- **Missing or zero uncertainty (`sigma = 0.0` & `nan_sigma_policy`):** Setting `sigma = 0.0` (or `max_error = 0.0`) cleanly forces 100% lossless passthrough on that sub-chunk. Passing `nan_sigma_policy="lossless"` promotes any sub-chunk containing a valid finite data pixel with `NaN`, `±Inf`, or `< 0` in `noise_sigma_map` to lossless in Rust without allocating a sanitized copy in Python.
+
+**Seam guidance:** Without subtractive dithering (`dither="none"`), adjacent sub-chunks with different steps $\Delta_A \neq \Delta_B$ snap to incommensurate lattices and create coherent rectangular step edges up to $\frac{1}{2}(\Delta_A + \Delta_B)$. Keeping **`dither="auto"`** eliminates all first-order value and gradient-bias seams; keeping **`step_over_sigma <= 0.5..1.0`** ensures the remaining second-order tile quantization-variance step ($\le +1\%\text{–}4\%$ RMS) stays submerged beneath the physical instrument noise $\sigma_i$. (When $\sigma_i \propto |x_i|$, prefer `Tolerance.relative_max_error(...)` + `dither="auto_with_relative"` instead of a spatial map so precision varies continuously per pixel; inspect resolved mantissa precision upfront via `tol.resolved_keepbits("float32")` and `tol.effective_max_rel_error("float32")`.)
 
 For fixed per-channel or per-level tolerances (e.g., Matryoshka-graded embedding dimensions), configure **`Tolerance.per_axis_absolute(axis, max_errors)`** directly on `LpcodecCodec` (`nodata_mode="nan"` is also accepted as a shorthand alias for `"nan_only"`).
 
-### 4. `dither="auto"` vs. `dither="auto_with_relative"`
+### 4. Cloud Sharding (`lpcodec.sharded_codec`), `max_subchunk_shape`, and Partial-Read I/O Paths
+
+- **Avoiding Zarr-Python's `index_location="end"` cloud footgun:** Calling `zarr.create_array(..., chunks=inner, shards=outer, serializer=LpcodecCodec())` creates a `ShardingCodec` with `index_location="end"`, which issues HTTP suffix range requests (`Range: bytes=-N`) that Azure Blob Storage and several HTTP proxies ignore or turn into full-shard downloads. Use `serializer=lpcodec.sharded_codec(chunk_shape=inner, ...)` with `chunks=outer, shards=None, compressors=None` to default to `index_location="start"`.
+- **Balancing temporal prediction vs. single-timestep range reads (`max_subchunk_shape`):** Correlation-aware sub-chunking keeps strongly correlated axes (such as a 16-day time axis on `(16, 200, 225)` chunks) intact inside each sub-chunk for higher compression. When low-latency `[1, y0:y1, x0:x1]` single-timestep reads are prioritized, set `max_subchunk_shape=(1, None, None)` or `(4, None, None)` on `LpcodecCodec` / `lpcodec.sharded_codec` so axis 0 splits into smaller sub-chunk tiles while spatial axes still auto-size.
+- **Standard `zarr` / `xr.open_zarr` (with and without Dask) vs. `lpcodec.zarr_view`:**
+  - **Direct `zarr_arr[t, y0:y1, x0:x1]` and unchunked `xr.open_zarr(store, chunks=None)` on unsharded `LpcodecCodec` arrays:** Forward sub-chunk slice selections directly to `LpcodecCodec._decode_partial_single`, performing **both sub-chunk HTTP `Range` I/O and sub-chunk CPU decode**.
+  - **Dask-backed `xr.open_zarr(store)`:** Dask can push a simple slice into the underlying Zarr read, even when Dask blocks span whole Zarr chunks. Whether the codec receives that slice or a larger block depends on chunking, graph optimization, and intervening operations. Use `chunks=None` to bypass Dask for direct indexing.
+  - **`ShardingCodec(codecs=[LpcodecCodec()])` arrays:** Zarr-Python's `ShardingCodec` fetches whole inner chunks (typically `10–60 KB`) even when LPCodec decodes only the selected sub-chunks in memory. For **sub-chunk HTTP `Range` I/O** inside shards, use `lpcodec.zarr_view(zarr_arr)` or `lpcodec.iter_zarr_subchunks` to read byte ranges directly.
+
+### 5. `dither="auto"` vs. `dither="auto_with_relative"`
 
 - **`dither="auto"` (default):** Enables `Threefry-4x32-12` subtractive RPDF dithering on step-based tolerances (`Tolerance.absolute`, `from_noise_sigma`, `from_cf_physical_error`, `from_scale_offset_error`, and `max_error_map`/`noise_sigma_map`), while keeping `Relative*` tolerances (`relative_keepbits`, `relative_max_error`, `relative_db`) undithered so trailing mantissa zeros strip cleanly.
 - **`dither="auto_with_relative"` (`Dither.auto_with_relative()`):** Also enables subtractive dithering on `Relative*` tolerances — recommended when compressing positive-scale variables (such as uncertainty fields with `Tolerance.relative_max_error(...)`) where whitening spatial error autocorrelation matters.
 
-### 5. Cross-Chunk Dither Seeding in Zarr v3 (`LpcodecCodec`)
+### 6. Cross-Chunk Dither Seeding in Zarr v3 (`LpcodecCodec`)
 
-Even though Zarr-Python v3's `ArrayBytesCodec._encode_sync(chunk_array, chunk_spec)` interface does not pass chunk grid coordinates into codecs, **`Dither.auto()` never reuses a fixed seed or pure content hash**: the Rust encoder mixes a per-process 128-bit OS CSPRNG key, a strictly monotonic atomic `CHUNK_NONCE`, and an input digest through `Threefry-4x32-12` (storing each sub-chunk's derived 128-bit `sc_key` in the `0xA6` `SC_TAG_DITHERED` header). Every encoded Zarr chunk — even two identical constant chunks — receives an independent keystream, so spatial/temporal averages across chunks remain unbiased and uncorrelated. For bit-reproducible coordinate-indexed chunk pipelines, compute `key = lpcodec.derive_chunk_key(dataset_seed, chunk_coords)` and pass `dither=Dither.seeded(key)` to `lpcodec.encode`.
+Even though Zarr-Python v3's `ArrayBytesCodec._encode_sync(chunk_array, chunk_spec)` interface does not pass chunk grid coordinates into codecs, **`Dither.auto()` never reuses a fixed seed or pure content hash**: the Rust encoder mixes a per-process 128-bit OS CSPRNG key, a strictly monotonic atomic `CHUNK_NONCE`, and an input digest through `Threefry-4x32-12` (storing each sub-chunk's derived 128-bit `sc_key` in the `0xA6` `SC_TAG_DITHERED` header). Every encoded Zarr chunk — even two identical constant chunks — receives an independent keystream, so spatial/temporal averages across chunks remain unbiased and uncorrelated. For bit-reproducible coordinate-indexed chunk pipelines, configure `dither=Dither.dataset_seeded(dataset_seed)` with `lpcodec.write_zarr` (or compute `key = lpcodec.derive_chunk_key(dataset_seed, chunk_coords)` and pass `dither=Dither.seeded(key)` to `lpcodec.encode`).
 
-### 6. Reader-Side `out_dtype` Rounding vs. Sub-Chunk Streaming (`zarr_view` & `iter_subchunks`)
+### 7. Reader-Side `out_dtype` Rounding vs. Sub-Chunk Streaming (`zarr_view` & `iter_subchunks`)
 
 Whereas **encode-time `Tolerance`** shrinks on-disk/network size while keeping one canonical archive `dtype` (e.g. `float32` or CF `int16`) in `zarr.json`, **reader-side `out_dtype` and streaming** let each consumer choose its own in-memory representation at read time without allocating full-chunk source-dtype intermediates:
 
