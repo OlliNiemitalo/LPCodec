@@ -424,11 +424,13 @@ def render_plots(data: dict) -> None:
     e_sc = sc_drift["bound"]
     max_sc_drift = [pt["max_err"] / e_sc for pt in sc_drift["seeded_auto_sc_naive"]]
 
+    sc_g1 = sc_drift["seeded_auto_sc_naive"][0]["sc_shape"]
+    sc_g2 = sc_drift["seeded_auto_sc_naive"][1]["sc_shape"]
     ax1.axhline(1.0, color="#333333", linestyle=":", linewidth=1.3, label=r"Requested ceiling $e_{\max}$ ($1.0\times$)")
     ax1.plot(gens, max_fresh, "o--", color="#d62728", linewidth=1.8, markersize=4.8,
              label=r"Naive $\mathrm{Dither=Auto}$: $\mathrm{MaxErr}/e_{\max}$ (violates $e_{\max}$ at $G\geq 2$)")
     ax1.plot(gens, max_sc_drift, "s-.", color="#ff7f0e", linewidth=1.7, markersize=4.6,
-             label=r"JWST 3D same seed, $\mathrm{sc\_shape=None}$: $\mathrm{MaxErr}/e_{\max}$ ($[1,128,128]\to[2,128,64]$)")
+             label=rf"JWST 3D same seed, $\mathrm{{sc\_shape=None}}$: $\mathrm{{MaxErr}}/e_{{\max}}$ (${sc_g1}\to{sc_g2}$)")
     ax1.plot(gens, rmse_fresh, "^--", color="#e377c2", linewidth=1.5, markersize=4.5,
              label=r"Naive $\mathrm{Dither=Auto}$: $\mathrm{RMSE}/e_{\max} \approx \sqrt{G}/\sqrt{3}$")
     ax1.plot(gens, max_reenc, "D-", color="#1f77b4", linewidth=2.1, markersize=4.8,

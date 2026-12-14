@@ -46,10 +46,13 @@ def style_axes(ax: plt.Axes) -> None:
 
 
 def plot_vs_baselines(pts: dict[str, dict[str, Any]]) -> Path:
-    """Plot 1: LPCodec1 (1T & MT) vs External Baselines on the 33 shared Pcodec-supported datasets."""
+    """Plot 1: LPCodec1 (1T & MT) vs External Baselines on the shared Pcodec-supported datasets."""
+    pco_ds = [d for d in pts["pco8"]["datasets"] if d.get("enc_bytes", 0) > 0]
+    n_pco = len(pco_ds)
+    pco_mb = sum(d["raw_bytes"] for d in pco_ds) / 1e6
     fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.6), dpi=180)
     fig.suptitle(
-        "LPCodec1 vs. Baselines — Compression Ratio vs. Throughput (33 Shared Datasets, 188.9 MB, Bit-Exact Verified)",
+        f"LPCodec1 vs. Baselines — Compression Ratio vs. Throughput ({n_pco} Shared Datasets, {pco_mb:.1f} MB, Bit-Exact Verified)",
         fontsize=13.5,
         fontweight="bold",
         y=0.98,

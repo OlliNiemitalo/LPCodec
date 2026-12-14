@@ -142,15 +142,33 @@ def plot_error_bounded_vs_competitors() -> pathlib.Path:
     ax.axvline(5.5, color="#cbd5e1", linestyle="-", lw=1.1)
     ax.text(2.5, 27.6, "Matched Pointwise Absolute Bound", ha="center", va="top", fontsize=7.8, fontweight="bold", color="#334155")
     ax.text(7.15, 27.6, "Pointwise Relative", ha="center", va="top", fontsize=7.8, fontweight="bold", color="#1e40af")
+    viol_fracs = []
+    for item_key, kind, _ in items:
+        if kind != "abs":
+            r_rel = rel_by_key[item_key]
+            for rk in ("sz3_vr_rel", "mgard_vr_rel"):
+                if r_rel.get(rk) and r_rel[rk]["viol_pw_rel_frac"] > 0.5:
+                    viol_fracs.append(r_rel[rk]["viol_pw_rel_frac"])
+    min_viol_pct = int(100.0 * min(viol_fracs)) if viol_fracs else 90
+    n_abs_tot = sum(1 for _, kind, _ in items if kind == "abs")
+    n_abs_wins = sum(
+        1 for item_key, kind, _ in items if kind == "abs"
+        and abs_by_name[item_key]["lpcodec1_abs"]["ratio"] >= max(
+            abs_by_name[item_key]["sz3_abs"]["ratio"],
+            abs_by_name[item_key]["sz2_abs"]["ratio"],
+            abs_by_name[item_key]["mgard_abs"]["ratio"],
+            abs_by_name[item_key]["zfp_abs"]["ratio"],
+        )
+    )
     ax.set_xticks(x)
     ax.set_xticklabels([lbl for _, _, lbl in items], fontsize=7.2)
     ax.set_ylim(0, 28.8)
     ax.set_ylabel("Compression Ratio (higher is better)")
-    ax.set_title("(a) Real Scientific Datasets: LPCodec1 Leads on 9/9 Absolute & All Relative", fontweight="bold")
+    ax.set_title(f"(a) Real Scientific Datasets: LPCodec1 Leads on {n_abs_wins}/{n_abs_tot} Absolute & All Relative", fontweight="bold")
     ax.legend(loc="upper left", ncol=2, frameon=True, framealpha=0.93, fontsize=6.8, bbox_to_anchor=(0.0, 0.91))
     ax.text(
         0.58, 0.62,
-        "✕ = SZ3/MGARD value-range REL\nviolates >91% of multi-decade pixels*\n(ZFP/MGARD also lose raw NaN masks)",
+        f"✕ = SZ3/MGARD value-range REL\nviolates >{min_viol_pct}% of multi-decade pixels*\n(ZFP/MGARD also lose raw NaN masks)",
         transform=ax.transAxes, ha="right", va="top", fontsize=6.5, color="#991b1b",
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#fef2f2", edgecolor="#fca5a5"),
     )
@@ -239,7 +257,7 @@ def plot_error_bounded_vs_competitors() -> pathlib.Path:
     ax.axhline(1.0, color="#1e293b", linestyle="--", lw=1.1, label="Unit-Mean White Reference  (≡ 1.0)")
 
     sz2_pk_idx = 90 + int(np.argmax(p_sz2[90:115]))
-    ax.annotate("ZFP 4×4 seam\nspike (21× mean,\nk = 128)", xy=(128, p_zfp[127]),
+    ax.annotate(f"ZFP 4×4 seam\nspike ({p_zfp[127]:.0f}× mean,\nk = 128)", xy=(128, p_zfp[127]),
                 xytext=(168, 3.6), fontsize=6.5, color="#334155", ha="center",
                 bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#cbd5e1", alpha=0.92),
                 arrowprops=dict(arrowstyle="->", color="#475569", lw=0.85))
@@ -319,13 +337,16 @@ def plot_heteroscedastic_seams_and_v2() -> pathlib.Path:
     ax.set_yscale("log")
     for seam_x in (128, 256, 384):
         ax.axvline(seam_x, color="#cbd5e1", linestyle=":", lw=1.1)
+    c_und_terr = 100.0 * syn_clean["lp1_subchunk_undith"]["terrace_frac"]
+    c_sub_step = syn_clean["lp1_subchunk_subdith"]["quant_rms_ratio_across_seam"]
+    c_lp2_step = syn_clean["lp2_perelem_subdith"]["quant_rms_ratio_across_seam"]
     ax.plot(xs, ideal_q_rms, "--", color="#475569", lw=1.15, label="Target Pixel Quant. RMS  σ(x)/√12")
     ax.plot(xs, syn_clean["lp1_subchunk_undith"]["col_quant_rms"], "-", color="#dc2626", lw=1.1, alpha=0.75,
-            label="LP1 Per-Subchunk Undith (67% terr + step edges)")
+            label=f"LP1 Per-Subchunk Undith ({c_und_terr:.0f}% terr + step edges)")
     ax.plot(xs, syn_clean["lp1_subchunk_subdith"]["col_quant_rms"], "-", color="#d97706", lw=1.7,
-            label="LP1 Per-Subchunk SubDith (0 bias, 2.0× tile RMS step)")
+            label=f"LP1 Per-Subchunk SubDith (0 bias, {c_sub_step:.1f}× tile RMS step)")
     ax.plot(xs, syn_clean["lp2_perelem_subdith"]["col_quant_rms"], "-", color="#0b6e4f", lw=1.9,
-            label="LP2 Smooth-Knot SubDith (C⁰ seamless, 1.03×)")
+            label=f"LP2 Smooth-Knot SubDith (C⁰ seamless, {c_lp2_step:.2f}×)")
     ax.set_xlim(0, 511)
     ax.set_xlabel("Column Index  x  (sub-chunk borders at x = 128, 256, 384)")
     ax.set_ylabel("Quantization Error RMS  √E[(x̂ − x)²]  (log)")
@@ -338,11 +359,14 @@ def plot_heteroscedastic_seams_and_v2() -> pathlib.Path:
     ax.set_yscale("log")
     for seam_x in (128, 256, 384):
         ax.axvline(seam_x, color="#cbd5e1", linestyle=":", lw=1.1)
+    n_sub_step_pct = (syn_noisy["lp1_subchunk_subdith"]["total_phys_rms_ratio_across_seam"] - 1.0) * 100.0
+    n_lp2_rat = syn_noisy["lp2_perelem_subdith"]["ratio"]
+    n_flat_rat = syn_noisy["flat_min_subdith"]["ratio"]
     ax.plot(xs, sig_x, "--", color="#1e293b", lw=1.3, label="True Sensor Noise  σ(x)  (uncompressed)")
     ax.plot(xs, syn_noisy["lp1_subchunk_subdith"]["col_total_phys_rms"], "-", color="#d97706", lw=1.5, alpha=0.9,
-            label="LP1 Per-Subchunk SubDith (≤+4% RMS, step masked!)")
+            label=f"LP1 Per-Subchunk SubDith ({n_sub_step_pct:+.1f}% seam RMS, step masked!)")
     ax.plot(xs, syn_noisy["lp2_perelem_subdith"]["col_total_phys_rms"], "-", color="#0b6e4f", lw=1.5, alpha=0.9,
-            label="LP2 Smooth-Knot SubDith (10.99x vs 7.10x flat)")
+            label=f"LP2 Smooth-Knot SubDith ({n_lp2_rat:.2f}x vs {n_flat_rat:.2f}x flat)")
     ax.text(
         0.03, 0.16,
         "At step_over_sigma ≤ 1.0, physical noise σ(x)\nmasks LP1's tile variance step (σ² + Δ²/12 ≤ 1.08σ²)",

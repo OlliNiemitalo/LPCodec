@@ -6,8 +6,20 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ---
 
-## Unreleased (`v1.6` Draft — In-Repository Only)
+## Unreleased (`v1.7` Draft — In-Repository Only)
 
+*(No unreleased changes yet.)*
+
+---
+
+## `v1.6` — Published on aiXiv (`submission_id: 2306`, 2026-12-14)
+
+- **Responses to `v1.5` aiXiv Official Review `2311` (Author Reply `297`, Abstract, Sections 2, 3, 3.6, 7 & 8):**
+  - Added closed-form worst-case framing + directory + raw-tile-tag bounds on small `1 MiB` (`1,048,576 B`) 1D–4D Zarr chunks of incompressible random noise across all 12 scalar types in Section 2 (`211–238 B` / `+0.020%–0.023%` on `i8`/`u8`, `115–142 B` / `+0.011%–0.014%` on `i16`/`u16`/`f16`/`bf16`, `67–94 B` / `+0.006%–0.009%` on `i32`/`u32`/`f32`, and `43–70 B` / `+0.004%–0.007%` on `i64`/`u64`/`f64`); added a concise summary separating adapted building blocks from `LPCodec1`'s new contributions in Section 3; added inline derivations for $r = -1 \implies b(-1) = 1$ ($0$ suffix bits at $k = 0$) and $B_{\mathrm{sub}}(W - 1) = W M$ directly alongside Eq. (1) in Section 3.6; explicitly delineated Verus-proved SMT guarantees (including deterministic pointwise bounds $|\hat{x}_i - x_i| \le e_{\max,i}$ and $2|\hat{x}_i - x_i| \le \sigma_i\cdot\text{step\_over\_sigma}$ under *both* undithered and `Threefry-4x32-12` subtractive-dithered modes) versus analytical/empirical distributional and throughput properties in Section 7; and clarified in the Abstract and Section 8 that `CCSDS 123.0-B-2` is evaluated exclusively on the restricted 5-array 16-bit integer 2D/3D imaging subset (`114.9 MB`, zero floats or `NaN`s, with `silesia_mr_3d` having `0`-valued `uint16` air voxels) alongside exact byte sums (`232,541,244 B` $\to$ `97,362,251 B` = `2.3884×`) and held-out worst-case ratios (`1.32×` / `1.37×`).
+- **Pure-land (`0%` water) continental-interior TESSERA v2 evaluation & JSON-driven plotting audit (Section 5.3, Figure 8, Table 5, `scripts/*_tessera_*`, `scripts/plot_*.py`, `scripts/generate_paper_figures.py`):**
+  - Added a dedicated **`100.0%`-land (`0` open-water pixels across all `786,432` pixel-years) continental-interior 4D cube** (`wi_driftless`, Viroqua, WI Driftless Area, `2019–2021`, `3 × 512 × 512 × 128` native `float32` = `402.65 MB`, `9` USDA CDL forest/pasture/town/crop classes, `162,507` crop-rotation transitions, split-half $\sigma_{\text{obs}} = 0.0972$) alongside coastal `ca_delta` (`31.9%` water) and cloudy maritime `cambridge_uk` (`0%` water, $256^2 \times 128$), and clarified that dClimate's `ADR-031` `v2` layout is actively backfilling `s3://tessera-embeddings/v2/dclimate.icechunk`.
+  - Confirmed that because `Zstd` already compresses zero-filled water blocks to near-zero overhead (`101.5 B/px` WI & `98.7 B/px` UK vs. `103.2 B/land px` CA on `ADR-031 v2`; `111.3` & `109.2` vs. `110.3 B/land px` on `dClimate v1.1`), `LPCodec1` achieves slightly *higher* compression on `100%` continental land than on shoreline-heavy mosaics (`66.5 B/px` matched-RMSE, `43.7 B/px` at `0.5 σ_obs` = `2.54×` smaller than `v1.1` / `2.32×` smaller than `ADR-031 v2`, and `40.4 B/px` = `2.75×` smaller with `+6.1%` `K=16` `Recall@10` under Matryoshka-graded tolerances, with `17.7×` less `K=16` I/O and `11.1×–42.5×` less `64×64` parcel I/O).
+  - Replaced all hardcoded numerical summary strings across `scripts/plot_tessera_case_study.py`, `scripts/plot_pareto.py`, `scripts/plot_heldout.py`, `scripts/plot_error_bounded_and_seams.py`, `scripts/generate_paper_figures.py`, and `scripts/exp_multigen_recompression.py` with values computed directly from the checked-in JSON artifacts, and auto-generated `docs/experiments/tessera_v2_case_study.md` from `tessera_v2_case_study.json`.
 - **Table 5 label clarification (Section 5.3):** Renamed the misleading truncated label `Holistic LP1 Exact-int8 (0.015, SubDith)` to `Holistic LP1 Matched-RMSE (0.015, SubDith)` (reflecting that this row compresses the single native `float32` array with `Tolerance::Absolute(0.015)` + `Threefry` subtractive dithering so $\mathrm{RMSE} = \Delta / \sqrt{12} \approx 0.0086$ matches `int8 + scale`'s `0.0086` RMSE, whereas lossless `int8 + scale` is the `Int8 + Scale + Lossless LPCodec1` row directly above).
 
 ---

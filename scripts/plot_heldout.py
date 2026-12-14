@@ -37,21 +37,30 @@ def agg(subset: list[dict], key: str) -> tuple[float, float, float] | None:
     return orig / comp, (orig / 1e6) / enc_s, (orig / 1e6) / dec_s
 
 
+def sub_mb_str(subset: list[dict], decimals: int = 0) -> str:
+    mb = sum(x["nbytes"] for x in subset) / 1e6
+    return f"{mb:.{decimals}f}M" if decimals == 0 else f"{mb:.{decimals}f} MB"
+
+
 def plot_domain_bars(ds: list[dict]) -> None:
     by_name = {x["name"]: x for x in ds}
     primary = [x for x in ds if x.get("is_primary", True)]
+    hsi_sub = [x for x in primary if x["origin_codec"] == "CCSDS123"]
+    med_sub = [x for x in primary if x["origin_codec"] == "Zstd"]
+    era_sub = [x for x in primary if x["origin_codec"] == "Blosc2"]
+    air_raw = [x for x in primary if x["origin_codec"] == "PCodec"]
+    air_cf = [by_name[n] for n in ("pco_airq_timestamp_cf_1d", "pco_airq_kafkats_cf_1d", "pco_airq_pm25_1d", "pco_airq_p03_cf_1d")]
+    aud_sub = [x for x in primary if x["origin_codec"] == "FLAC"]
+    lc_sub = [x for x in primary if x["origin_codec"] == "Categorical"]
     groups = [
-        ("HSI 3D Cubes\n(from CCSDS suite, 96M)", [x for x in primary if x["origin_codec"] == "CCSDS123"]),
-        ("Medical 2D/3D\n(from Silesia suite, 18M)", [x for x in primary if x["origin_codec"] == "Zstd"]),
-        ("ERA5 3D Float32\n(from Blosc2 suite, 67M)", [x for x in primary if x["origin_codec"] == "Blosc2"]),
-        ("Air Quality 1D\n(raw Parquet, 16M)", [x for x in primary if x["origin_codec"] == "PCodec"]),
-        (
-            "Air Quality 1D\n(CF unit-scaled, 16M)",
-            [by_name[n] for n in ("pco_airq_timestamp_cf_1d", "pco_airq_kafkats_cf_1d", "pco_airq_pm25_1d", "pco_airq_p03_cf_1d")],
-        ),
-        ("Audio 1D/2D PCM\n(from Xiph/FLAC, 17M)", [x for x in primary if x["origin_codec"] == "FLAC"]),
-        ("Land Cover 2D\n(ESA WorldCover, 17M)", [x for x in primary if x["origin_codec"] == "Categorical"]),
-        ("All 16 Held-Out\n(primary corpus, 233M)", primary),
+        (f"HSI 3D Cubes\n(from CCSDS suite, {sub_mb_str(hsi_sub)})", hsi_sub),
+        (f"Medical 2D/3D\n(from Silesia suite, {sub_mb_str(med_sub)})", med_sub),
+        (f"ERA5 3D Float32\n(from Blosc2 suite, {sub_mb_str(era_sub)})", era_sub),
+        (f"Air Quality 1D\n(raw Parquet, {sub_mb_str(air_raw)})", air_raw),
+        (f"Air Quality 1D\n(CF unit-scaled, {sub_mb_str(air_cf)})", air_cf),
+        (f"Audio 1D/2D PCM\n(from Xiph/FLAC, {sub_mb_str(aud_sub)})", aud_sub),
+        (f"Land Cover 2D\n(ESA WorldCover, {sub_mb_str(lc_sub)})", lc_sub),
+        (f"All {len(primary)} Held-Out\n(primary corpus, {sub_mb_str(primary)})", primary),
     ]
 
     series = [
@@ -149,11 +158,15 @@ def plot_domain_bars(ds: list[dict]) -> None:
     kwargs_bot = dict(transform=ax_bot.transAxes, color="#333333", clip_on=False, linewidth=1.1)
     ax_bot.plot((-d, +d), (1 - d, 1 + d), **kwargs_bot)
 
+    airq_i64 = [x for x in air_raw if x["dtype"] == "int64"]
+    zfp_airq_r = agg(airq_i64, "zfp_rev_1t")[0]
+    xray_ds = by_name["silesia_xray_2d"]
+    png_xray_r = xray_ds["nbytes"] / xray_ds["codecs"]["png_6_1t"]["bytes"]
     ax_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=8.0)
     ax_top.text(
         0.77,
         0.88,
-        "ZFP-Rev, FLAC, CCSDS 123 & PNG shown where\nformat-applicable (ZFP 1.46x AirQ i64; PNG 1.68x X-ray)",
+        f"ZFP-Rev, FLAC, CCSDS 123 & PNG shown where\nformat-applicable (ZFP {zfp_airq_r:.2f}x AirQ i64; PNG {png_xray_r:.2f}x X-ray)",
         transform=ax_top.transAxes,
         ha="right",
         va="top",
@@ -206,12 +219,12 @@ def plot_pareto(ds: list[dict]) -> None:
     ax.set_ylim(1.52, 2.62)
     ax.set_xlabel("Decode Throughput (MB/s, log scale)", fontsize=9.5)
     ax.set_ylabel("Weighted Compression Ratio", fontsize=9.5)
-    ax.set_title("A. All 16 Held-Out Arrays (232.5 MB, 1D–3D)", fontsize=10.5, fontweight="bold")
+    ax.set_title(f"A. All {len(ds)} Held-Out Arrays ({sub_mb_str(ds, 1)}, 1D–3D)", fontsize=10.5, fontweight="bold")
     ax.grid(True, which="both", linestyle="--", alpha=0.3)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
-    # Panel B: 5 2D/3D 16-bit Imaging Arrays (HSI + Silesia Medical, 114.9 MB) including CCSDS 123.0-B-2 & FLAC
+    # Panel B: 2D/3D 16-bit Imaging Arrays (HSI + Silesia Medical) including CCSDS 123.0-B-2 & FLAC
     ax = axes[1]
     pts_img = [
         ("CCSDS 123.0-B-2 (1T)", "ccsds123_1t", COLORS["ccsds123"], "*", (8, -28)),
@@ -244,7 +257,7 @@ def plot_pareto(ds: list[dict]) -> None:
     ax.set_ylim(1.45, 3.04)
     ax.set_xlabel("Decode Throughput (MB/s, log scale)", fontsize=9.5)
     ax.set_ylabel("Weighted Compression Ratio", fontsize=9.5)
-    ax.set_title("B. 5 2D/3D 16-bit Imaging Arrays (114.9 MB, incl. CCSDS 123 & FLAC)", fontsize=10.5, fontweight="bold")
+    ax.set_title(f"B. {len(imaging)} 2D/3D 16-bit Imaging Arrays ({sub_mb_str(imaging, 1)}, incl. CCSDS 123 & FLAC)", fontsize=10.5, fontweight="bold")
     ax.grid(True, which="both", linestyle="--", alpha=0.3)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
