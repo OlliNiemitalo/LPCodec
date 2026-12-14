@@ -84,10 +84,10 @@ def main() -> None:
     else:
         wi_ds, wi_aliases, m_wi, extra_wi = ca_ds, ca_aliases, m_ca, extra_ca
 
-    fig, axes = plt.subplots(2, 2, figsize=(14.2, 9.0), dpi=180)
+    fig, axes = plt.subplots(2, 2, figsize=(12.4, 10.2), dpi=180)
     fig.subplots_adjust(left=0.055, right=0.985, top=0.92, bottom=0.08, wspace=0.23, hspace=0.32)
     fig.suptitle(
-        "TESSERA v2 Earth-Embedding Case Study — Inland (100% Land) vs. Coastal Cubes, Rate–Utility, Dithering & Cloud I/O",
+        "TESSERA v2: Wisconsin (WI) and California (CA)",
         fontsize=11.5,
         fontweight="bold",
         y=0.975,
@@ -116,7 +116,8 @@ def main() -> None:
         wi_land_pct = 100.0 * (1.0 - float(wi_ds.get("water_fraction", 0.0)))
         sub_left.set_title(f"WI Driftless ({wi_land_pct:.0f}% Land, 0% Water)", fontsize=8.2, fontweight="bold")
         sub_left.set_xticks([0, 256, 511])
-        sub_left.set_xticklabels(["0", "2.56", "5.12 km"], fontsize=7.0)
+        sub_left.set_xticklabels(["0", "2.56", "5.12"], fontsize=7.0)
+        sub_left.set_xlabel("Distance (km)")
         sub_left.set_yticks([0, 256, 511])
         sub_left.set_yticklabels(["0", "2.56", "5.12 km"], fontsize=7.0)
 
@@ -165,10 +166,11 @@ def main() -> None:
         ca_water_pct = 100.0 * float(ca_ds.get("ca_delta_water_fraction", ca_ds.get("water_fraction", 0.0)))
         sub_right.set_title(f"CA Delta ({ca_water_pct:.1f}% Estuarine Water)", fontsize=8.2, fontweight="bold")
         sub_right.set_xticks([0, 256, 511])
-        sub_right.set_xticklabels(["0", "2.56", "5.12 km"], fontsize=7.0)
+        sub_right.set_xticklabels(["0", "2.56", "5.12"], fontsize=7.0)
+        sub_right.set_xlabel("Distance (km)")
         sub_right.set_yticks([])
 
-    ax_a.set_title("(a) TESSERA v2 RGB [0:3]: Inland Pure-Land vs. Coastal Sparsity", fontweight="bold", pad=8)
+    ax_a.set_title("(a) First three embedding components (2020)", fontweight="bold", pad=8)
 
     # ------------------------------------------------------------------
     # Panel (b): Storage Bytes / Valid Land Pixel vs. K=128 Recall@10
@@ -197,7 +199,7 @@ def main() -> None:
         )
 
     baseline_specs = [
-        ("Raw NPY", "TESSERA-NPY-Int8+Scale", "#475569", "D", (2, -52)),
+        ("Raw NPY", "TESSERA-NPY-Int8+Scale", "#475569", "D", (10, -48)),
         ("PreCast F16+B2", "PreCast-F16+B2Shf", "#9333ea", "^", (-54, 10)),
         ("PreCast BF16+B2", "PreCast-BF16+B2Shf", "#7c3aed", "v", (-18, -34)),
         ("dClimate v1.1", "dClimate-v1.1-Int8+Scale", "#dc2626", "P", (-36, -34)),
@@ -215,50 +217,41 @@ def main() -> None:
             by_c = e_ca["prefixes"]["K128"]["recall_at_10"]
             ax_b.scatter([bx_c], [by_c], edgecolors=col, facecolors="white", marker=mk, s=52, linewidths=1.3, zorder=4)
             ax_b.plot([bx_w, bx_c], [by_w, by_c], ":", color=col, lw=0.85, alpha=0.6)
-            lbl_txt = f"{short_lbl}\n({fmt_bpx(bx_w)} land / {fmt_bpx(bx_c)} coast)"
-        else:
-            lbl_txt = f"{short_lbl}\n({fmt_bpx(bx_w)}/px)"
         ax_b.annotate(
-            lbl_txt, (bx_w, by_w), xytext=(dx, dy), textcoords="offset points",
-            fontsize=6.6, color=col, fontweight="bold",
+            short_lbl, (bx_w, by_w), xytext=(dx, dy), textcoords="offset points",
+            fontsize=8, color=col, fontweight="bold",
             arrowprops=dict(arrowstyle="-", color=col, lw=0.65, alpha=0.65),
         )
 
     mg_wi = m_wi["LP1/LP2-Matryoshka-Graded"]
     lp05_wi = resolve_method(m_wi, wi_aliases, "LP1-0.5sig-SubDith")
     lp10_wi = resolve_method(m_wi, wi_aliases, "LP1-1.0sig-SubDith")
-    mg_gain_k16 = 100.0 * (mg_wi["prefixes"]["K16"]["recall_at_10"] - lp05_wi["prefixes"]["K16"]["recall_at_10"])
-    ax_b.scatter(
-        [mg_wi["land_bytes_per_px"]], [mg_wi["prefixes"]["K16"]["recall_at_10"]],
-        color="#d97706", marker="*", s=145, zorder=6,
-        label=f"Matryoshka-Graded K=16 ({mg_gain_k16:+.1f}% vs flat 0.5σ)",
-    )
+    graded = (mg_wi["land_bytes_per_px"], mg_wi["prefixes"]["K128"]["recall_at_10"])
+    ax_b.scatter(*graded, color="#d97706", marker="*", s=145, zorder=6)
     ax_b.annotate(
-        f"Matryoshka-Graded K=16\n({fmt_bpx(mg_wi['land_bytes_per_px'])}/px, R@10={mg_wi['prefixes']['K16']['recall_at_10']:.3f})",
-        (mg_wi["land_bytes_per_px"], mg_wi["prefixes"]["K16"]["recall_at_10"]),
-        xytext=(16, -42), textcoords="offset points",
-        fontsize=6.7, fontweight="bold", color="#b45309",
-        arrowprops=dict(arrowstyle="->", color="#d97706", lw=0.95),
+        f"Graded WI (K=128)\n{graded[0]:.1f} B, R@10={graded[1]:.3f}",
+        graded, xytext=(24, -22), textcoords="offset points",
+        fontsize=8, color="#92400e", arrowprops=dict(arrowstyle="-", color="#d97706"),
     )
 
     ax_b.annotate(
         r"$0.5\sigma_{\mathrm{obs}}$" + f"\n({fmt_bpx(lp05_wi['land_bytes_per_px'])})",
         (lp05_wi["land_bytes_per_px"], lp05_wi["prefixes"]["K128"]["recall_at_10"]),
-        xytext=(-32, 16), textcoords="offset points", fontsize=6.7, color="#065f46", fontweight="bold",
+        xytext=(-32, 16), textcoords="offset points", fontsize=7.5, color="#065f46", fontweight="bold",
         arrowprops=dict(arrowstyle="-", color="#059669", lw=0.65, alpha=0.65),
     )
     ax_b.annotate(
         r"$1.0\sigma_{\mathrm{obs}}$" + f"\n({fmt_bpx(lp10_wi['land_bytes_per_px'])})",
         (lp10_wi["land_bytes_per_px"], lp10_wi["prefixes"]["K128"]["recall_at_10"]),
-        xytext=(12, -16), textcoords="offset points", fontsize=6.7, color="#065f46", fontweight="bold",
+        xytext=(12, -16), textcoords="offset points", fontsize=7.5, color="#065f46", fontweight="bold",
         arrowprops=dict(arrowstyle="-", color="#059669", lw=0.65, alpha=0.65),
     )
 
     ax_b.set_xlim(18, 242)
     ax_b.set_ylim(0.57, 1.055)
-    ax_b.set_xlabel("Compressed Archive Cost per Valid Land Pixel (B / pixel; raw float32 = 512 B)")
+    ax_b.set_xlabel("Bytes per land pixel-year")
     ax_b.set_ylabel("Cosine k-NN Retrieval Recall@10 vs. Exact FP32")
-    ax_b.set_title("(b) Rate–Retrieval Frontier: 100%-Land Inland (Solid) vs. Coastal (Hollow)", fontweight="bold")
+    ax_b.set_title("(b) Retrieval at K=128: WI (filled), CA (open)", fontweight="bold")
     ax_b.legend(loc="lower right", fontsize=6.8, framealpha=0.92)
 
     # ------------------------------------------------------------------
@@ -291,10 +284,9 @@ def main() -> None:
     bw = 0.34
     bars_wi = ax_c.bar(xpos - bw / 2, terr_wi, width=bw, color="#059669", edgecolor="#064e3b", linewidth=0.6, label="Terracing % — WI 100% Land")
     bars_ca = ax_c.bar(xpos + bw / 2, terr_ca, width=bw, color="#94a3b8", edgecolor="#334155", linewidth=0.6, label="Terracing % — CA Coastal")
-    for idx_b in range(len(cats)):
-        vmax = max(terr_wi[idx_b], terr_ca[idx_b])
-        lbl = f"{terr_wi[idx_b]:.1f}%" if terr_wi[idx_b] >= 1.0 else f"{terr_wi[idx_b]:.2f}%"
-        ax_c.text(xpos[idx_b], vmax + 0.9, lbl, ha="center", va="bottom", fontsize=6.7, fontweight="bold", color="#0f172a")
+    for x, value in zip(xpos, terr_wi):
+        lbl = f"{value:.1f}%" if value >= 1.0 else f"{value:.3f}%"
+        ax_c.text(x - bw / 2, value + 0.9, lbl, ha="center", va="bottom", fontsize=7.5, fontweight="bold", color="#0f172a")
 
     ax_c2 = ax_c.twinx()
     cv_wi = [extra_wi[k]["K128"]["cross_view_class_prec10"] * 100.0 for k in keys_c]
@@ -312,12 +304,11 @@ def main() -> None:
     ax_c2.spines["top"].set_visible(False)
 
     peak_undith = max(max(terr_wi), max(terr_ca))
-    sub_10_max = max(extra_wi["LP1-1.0sig-SubDith"]["terracing_pct"], extra_ca["LP1-1.0sig-SubDith"]["terracing_pct"])
     ax_c.set_xticks(xpos)
     ax_c.set_xticklabels(cats)
-    ax_c.set_ylim(0, peak_undith * 1.24)
+    ax_c.set_ylim(0, peak_undith * 1.40)
     ax_c.set_ylabel("Spatial Zero-Gradient Terracing (%) ↓")
-    ax_c.set_title(f"(c) Plateau Terracing ({peak_undith:.1f}% → {sub_10_max:.2f}%) & Cross-Revisit Stability", fontweight="bold")
+    ax_c.set_title("(c) Terracing (bars, left) and class precision (lines, right)", fontweight="bold")
     h1, l1 = ax_c.get_legend_handles_labels()
     h2, l2 = ax_c2.get_legend_handles_labels()
     ax_c2.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=6.5, framealpha=0.92)
@@ -332,7 +323,7 @@ def main() -> None:
         ("dClimate ADR-031\n(sharded v2 + scale)", "dClimate-ADR031-v2-Zstd1", "#ea580c"),
         ("PreCast BF16\n(Blosc2-Shf)", "PreCast-BF16+B2Shf", "#7c3aed"),
         ("Holistic LPCodec1\n(0.5σ SubDith, 1 arr)", "LP1-0.5sig-SubDith", "#059669"),
-        ("LP1/LP2 Graded\n(Matryoshka, 1 arr)", "LP1/LP2-Matryoshka-Graded", "#d97706"),
+        ("LP1 Graded\n(Matryoshka, 1 arr)", "LP1/LP2-Matryoshka-Graded", "#0369a1"),
     ]
     q_labels = ["Full 3-Yr 4D Cube\n(100% Land, 3×512²×128)", "1-Yr K=16 Prefix\n(Scene Map)", "64×64 Parcel Box\n(1-Yr, K=32)"]
     gx = np.arange(len(q_labels))
@@ -349,26 +340,16 @@ def main() -> None:
         offs = gx + (idx - 2) * width
         rects = ax_d.bar(offs, vals_kb, width=width, color=col, label=m_lbl, edgecolor="#1e293b", linewidth=0.5)
         for r, v in zip(rects, vals_kb):
-            txt = f"{v/1000:.1f}M" if v >= 1000 else f"{v:.0f}K"
-            ax_d.text(r.get_x() + r.get_width() / 2.0, v * 1.08, txt, ha="center", va="bottom", fontsize=6.2, rotation=90, fontweight="bold")
-
-    e_v1_wi = resolve_method(m_wi, wi_aliases, "dClimate-v1.1-Int8+Scale")
-    e_adr_wi = resolve_method(m_wi, wi_aliases, "dClimate-ADR031-v2-Zstd1")
-    e_lp05_wi = resolve_method(m_wi, wi_aliases, "LP1-0.5sig-SubDith")
-    k16_ratio_v1 = e_v1_wi["k16_1yr_bytes"] / e_lp05_wi["k16_1yr_bytes"]
-    roi_ratio_adr = e_adr_wi["roi64_k32_bytes"] / e_lp05_wi["roi64_k32_bytes"]
-    roi_ratio_v1 = e_v1_wi["roi64_k32_bytes"] / e_lp05_wi["roi64_k32_bytes"]
+            txt = f"{v/1000:.1f} MB" if v >= 1000 else f"{v:.0f} kB"
+            ax_d.text(r.get_x() + r.get_width() / 2.0, v * 1.08, txt, ha="center", va="bottom", fontsize=7.2, rotation=90, fontweight="bold")
 
     ax_d.set_yscale("log")
-    ax_d.set_ylim(20, max_kb * 3.8)
+    ax_d.set_ylim(20, max_kb * 6)
     ax_d.set_xticks(gx)
     ax_d.set_xticklabels(q_labels)
-    ax_d.set_ylabel("Transferred Store Bytes (KB, log scale) ↓")
-    ax_d.set_title(
-        f"(d) 100%-Land Zarr v3 I/O ({k16_ratio_v1:.0f}× Less K=16 I/O vs v1.1; {roi_ratio_adr:.1f}×–{roi_ratio_v1:.0f}× Less Parcel I/O)",
-        fontweight="bold",
-    )
-    ax_d.legend(loc="upper right", fontsize=6.7, ncol=1, framealpha=0.92)
+    ax_d.set_ylabel("Transferred data (decimal kB, log scale)")
+    ax_d.set_title("(d) WI transfer volume by query", fontweight="bold")
+    ax_d.legend(loc="upper right", fontsize=7.5, ncol=1, framealpha=0.92)
 
     OUT_PDF.parent.mkdir(parents=True, exist_ok=True)
     OUT_PNG.parent.mkdir(parents=True, exist_ok=True)

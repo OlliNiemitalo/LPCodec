@@ -9,6 +9,15 @@
 \usepackage[dvipsnames]{xcolor}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,calc}
+\definecolor{lpink}{HTML}{193651}
+\definecolor{lpteal}{HTML}{007568}
+\definecolor{lpblue}{HTML}{245DA0}
+\definecolor{lpamber}{HTML}{AA520E}
+\tikzset{
+  lpdiagram/.style={font=\footnotesize\sffamily, text=lpink, inner sep=1.5pt},
+  lpheading/.style={font=\small\sffamily\bfseries, anchor=west},
+  lparrow/.style={-{Stealth[length=5pt]}, line width=0.8pt, draw=lpink}
+}
 \usepackage[colorlinks=true,linkcolor=MidnightBlue,citecolor=MidnightBlue,urlcolor=MidnightBlue]{hyperref}
 \usepackage{enumitem}
 
@@ -36,8 +45,8 @@
 %   rebuild via scripts/build-paper, and submit via scripts/submit-aixiv.
 \newif\ifpaperdraft
 \paperdrafttrue
-\newcommand{\paperversion}{1.7}
-\newcommand{\publishedversion}{1.6}
+\newcommand{\paperversion}{1.8}
+\newcommand{\publishedversion}{1.7}
 \newcommand{\paperdate}{December 14, 2026}
 \newcommand{\aixivid}{aixiv.261209.000004}
 
@@ -79,9 +88,9 @@
 \begin{abstract}
 Cloud-native scientific array stores such as Zarr~v3 require chunk codecs that simultaneously exploit multi-dimensional correlation across 1D--5D grids, handle irregular \texttt{NaN}/\texttt{nodata} masks and sparse backgrounds, guarantee deterministic cross-platform integer and IEEE~754 floating-point reconstruction, support fast partial chunk reads, and resist silent data corruption or memory-safety bugs on untrusted inputs. Existing byte-stream LZ compressors (Zstd, Blosc2) and 1D columnar codecs (PCodec) leave substantial multi-dimensional redundancy unexploited, whereas specialized standards (CCSDS~123.0-B-2, FLAC) lack floating-point/\texttt{NaN} support or random access.
 
-We present \texttt{LPCodec1}, a frozen, self-describing N-D array codec with a 100\% floating-point-unit-free (FPU-free) wire format, predictor, and decoder, deductively verified in Verus with zero \texttt{unsafe}, \texttt{assume}, or \texttt{admit} escapes. \texttt{LPCodec1} partitions chunks into byte-aligned L1-sized sub-chunks indexed by a compact length directory; separates \texttt{NaN}/\texttt{nodata} and majority-background masks via adaptive run-length coding; maps integers and floats (\texttt{f16}, \texttt{bf16}, \texttt{f32}, \texttt{f64}, plus \texttt{complex64/128}) into deterministic signed integers via trailing-zero stripping, integer-emulated decimal scaling, or sign-split median-centered log-magnitudes; applies a differentiate-at-most-once cascade of stabilized Q4 AR(2) passes; encodes residuals with a division-free, table-free 1-bit Howard--Vitter subexponential / escape-bounded Golomb--Rice hybrid solved in one pass; and supports Verus-verified FPU-free reader-side \texttt{out\_dtype} rounding (including reproducible \texttt{Threefry} stochastic rounding) and bounded-memory sub-chunk streaming. For noise-calibrated bounded-error compression, an optional \texttt{Threefry-4x32-12} subtractive rectangular-dither (RPDF) envelope preserves strict deterministic pointwise error bounds while empirically whitening error spectra, flattening conditional variance near $\Delta^2/12$ and kurtosis near $1.80$, reducing observed zero-gradient terracing to $0.01\%\text{--}0.03\%$, and restoring $1/\sqrt{M}$ regional-mean convergence.
+We present \texttt{LPCodec1}, a frozen, self-describing N-D array codec with a 100\% floating-point-unit-free (FPU-free) wire format, predictor, and decoder, deductively verified in Verus with zero \texttt{unsafe}, \texttt{assume}, or \texttt{admit} escapes. \texttt{LPCodec1} partitions chunks into byte-aligned L1-sized sub-chunks indexed by a compact length directory; separates \texttt{NaN}/\texttt{nodata} and majority-background masks via adaptive run-length coding; maps integers and floats (\texttt{f16}, \texttt{bf16}, \texttt{f32}, \texttt{f64}, plus \texttt{complex64/128}) into deterministic signed integers via trailing-zero stripping, integer-emulated decimal scaling, or sign-split median-centered log-magnitudes; applies a differentiate-at-most-once cascade of stabilized Q4 AR(2) passes; encodes residuals with a division-free, table-free 1-bit Howard--Vitter subexponential / escape-bounded Golomb--Rice hybrid solved in one pass; and supports Verus-verified FPU-free reader-side \texttt{out\_dtype} rounding (including reproducible \texttt{Threefry} stochastic rounding) and bounded-memory sub-chunk streaming. For noise-calibrated bounded-error compression, an optional \texttt{Threefry-4x32-12} subtractive rectangular-dither (RPDF) envelope preserves strict deterministic pointwise error bounds while empirically whitening error spectra, giving error kurtosis near $1.80$ and less than $0.04\%$ zero-gradient terracing on five test slices, with regional-mean error approximately following $1/\sqrt{M}$ on a synthetic field.
 
-On 16 strictly unseen held-out datasets ($232.5\,\text{MB}$ across six domains), frozen \texttt{LPCodec1} achieves a $2.39\times$ overall lossless compression ratio (vs.\ $2.15\times$ PCodec-8, $1.95\times$ Blosc2-Zstd, and $1.66\times$ Zstd-3) at $171\,\text{MB/s}$ single-thread and $876\,\text{MB/s}$ multithreaded decode, decoding $9.1\times$ (1T) to $38\times$ (MT) faster than the CCSDS~123.0-B-2 Hybrid Entropy Coder on hyperspectral cubes while outperforming it by $42\%$ on air-background 16-bit 3D MRI. We further compare native error-bounded, heteroscedastic, and subtractive-dithered modes against user pre-casting to \texttt{f16}/\texttt{bf16} (with and without additive dither) and against ZFP, SZ3, SZ2, and MGARD; distill Climate and Forecast (CF) metadata, Zarr \texttt{scale\_offset} guidelines, and a full-pipeline TESSERA~v2 Earth foundation-model embedding case study (lifting raw Parquet air-quality streams from $2.44\times$ to $5.55\times$--$8.21\times$, bit-exact negative-\texttt{NaN} ocean grids from $2.78\times$ to $18.45\times$, and native \texttt{float32} Matryoshka embeddings to a single Zarr~v3 array $2.30\times$--$2.75\times$ smaller than two-array \texttt{int8+scales} stores across both $100\%$-land and coastal cubes with $8.7\times$--$43\times$ less partial-read I/O); and demonstrate \texttt{LPCodec-Micro}---a $3.8$--$9.9\,\text{KiB}$ zero-FPU, zero-heap encoder for 32-bit RISC-V sensor nodes (ESP32-C6, \texttt{RV32IMAC}) enabling zero-transcode Zarr~v3 cloud ingestion and Verus-verified zero-additional-error multi-generation gateway transcoding. Code, proofs, and benchmarks are public domain (CC0~1.0) at \url{https://github.com/OlliNiemitalo/LPCodec}.
+On 16 strictly unseen held-out datasets ($232.5\,\text{MB}$ across six domains), frozen \texttt{LPCodec1} achieves a $2.39\times$ overall lossless compression ratio (vs.\ $2.15\times$ PCodec-8, $1.95\times$ Blosc2-Zstd, and $1.66\times$ Zstd-3) in the archived run at $171\,\text{MB/s}$ single-thread and $876\,\text{MB/s}$ multithreaded decode, decoding $9.1\times$ (1T) to $38\times$ (MT) faster than the CCSDS~123.0-B-2 Hybrid Entropy Coder on hyperspectral cubes with a $42\%$ higher compression ratio on air-background 16-bit 3D MRI. We further compare native error-bounded, heteroscedastic, and subtractive-dithered modes against user pre-casting to \texttt{f16}/\texttt{bf16} (with and without additive dither) and against ZFP, SZ3, SZ2, and MGARD; distill Climate and Forecast (CF) metadata, Zarr \texttt{scale\_offset} guidelines, and a full-pipeline TESSERA~v2 Earth foundation-model embedding case study (lifting four air-quality columns from $2.44\times$ to $5.55\times$ and reaching $8.21\times$ on a separate 12-channel array, bit-exact negative-\texttt{NaN} ocean grids from $2.78\times$ to $18.45\times$, and native \texttt{float32} Matryoshka embeddings to a single Zarr~v3 array $2.30\times$--$2.75\times$ smaller than two-array \texttt{int8+scales} stores across both $100\%$-land and coastal cubes with $8.7\times$--$43\times$ lower transfer volumes for selected parcel reads); and demonstrate \texttt{LPCodec-Micro}---a $3.8$--$9.9\,\text{KiB}$ zero-FPU, zero-heap encoder for 32-bit RISC-V sensor nodes (ESP32-C6, \texttt{RV32IMAC}) enabling zero-transcode Zarr~v3 cloud ingestion and Verus-verified zero-additional-error multi-generation gateway transcoding. Code, proofs, and benchmarks are public domain (CC0~1.0) at \url{https://github.com/OlliNiemitalo/LPCodec}.
 \end{abstract}
 
 \section{Introduction}\label{sec:intro}
@@ -103,28 +112,31 @@ Figure~\ref{fig:gallery} illustrates six representative array modalities from ou
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_corpus_gallery.pdf}
-\caption{Representative scientific array modalities across the held-out and development corpora: (a)~ROSIS-03 Pavia University 3D hyperspectral cube (courtesy Prof.\ P.~Gamba); (b)~Silesia 3D cranial MRI slice (S.~Deorowicz); (c)~Copernicus C3S ERA5 global sea-surface temperature with $30.5\%$ land \texttt{-NaN}s; (d)~NASA/ESA/CSA/STScI JWST SMACS~0723 NIRCam deep field; (e)~\copyright\ ESA WorldCover 2021 10\,m land-cover classes (CC~BY~4.0, modified Copernicus Sentinel data); and (f)~Plantower PMS5003 12-channel air-quality stream (D.~R.~Smith / PCodec).}\label{fig:gallery}
+\caption{Representative scientific array modalities across the held-out and development corpora: (a)~ROSIS-03 Pavia University 3D hyperspectral cube (courtesy Prof.\ P.~Gamba); (b)~Silesia 3D cranial MRI slice (S.~Deorowicz); (c)~Copernicus C3S ERA5 global sea-surface temperature with $30.5\%$ land \texttt{-NaN}s; (d)~NASA/ESA/CSA/STScI JWST SMACS~0723 NIRCam deep field; (e)~\copyright\ ESA WorldCover 2021 10\,m land-cover classes (CC~BY~4.0, modified Copernicus Sentinel data); and (f)~Plantower PMS5003 12-channel air-quality stream (D.~R.~Smith / PCodec). Images and traces illustrate subsets; ratios refer to the source arrays or packet stream, not the rendered pixels. Panels (a--c,e) use held-out arrays, (f) a CF-prepared variant (three channels shown), and (d) a development array. Ratios are lossless except for (d), bounded at half the local noise scale. LP1 denotes \texttt{LPCodec1}; (c) uses an explicit negative-NaN sentinel.}\label{fig:gallery}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{Comparison of codec capabilities and reading guide across target audiences.}\label{tab:capabilities}
+\caption{Selected capabilities of the formats and implementations compared here. The last two rows concern specific implementations, not requirements of the bitstreams.}\label{tab:capabilities}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lccccccc@{}}
+\scriptsize\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lccccccc@{}}
 \toprule
-Capability & Zstd & Blosc2 & PCodec & FLAC & CCSDS-123* & PNG & \textbf{\texttt{LPCodec1}} \\
+Feature & Zstd & Blosc2 & PCodec & FLAC & CCSDS-123* & PNG & LPCodec1 \\
 \midrule
-N-D prediction ($0\text{D}\text{--}15\text{D}$) & -- & -- & 1D & 1D+M/S & 3D LMS & 2D byte & \textbf{Yes ($0\text{D}\text{--}15\text{D}$)} \\
-Ints (\texttt{i8..u64}) + floats (\texttt{f16..f64}) & Raw & Shuf. & No \texttt{bf16} & $\le 32$b int & $\le 32$b int & \texttt{u8/u16} & \textbf{All 12 + \texttt{c64/128}} \\
-Native \texttt{NaN} / \texttt{nodata} mask & -- & -- & -- & -- & -- & -- & \textbf{Yes (RLC/XorRLC)} \\
-Sub-chunk partial decode & -- & Block & Page & Frame & \textbf{No} (rev.\ V2V) & -- & \textbf{Yes (verified)} \\
-Error-bounded + subtractive dither & -- & \texttt{itrunc} & -- & -- & Near-lossless & -- & \textbf{Abs + Rel + Dither} \\
-FPU-free MCU ($<10\,\text{KiB}$ Flash) & -- & -- & -- & Subset & Hardware/C & -- & \textbf{\texttt{LPCodec-Micro}} \\
-Machine-checked verification & -- & -- & -- & -- & -- & -- & \textbf{Verus (0 \texttt{unsafe})} \\
+Prediction & --- & --- & 1D & 1D + stereo & 3D LMS & 2D byte & 0D--15D \\
+Input & Bytes & Bytes & Numeric & Int $\le32$ bits & Int $\le32$ bits & u8/u16 & 12 scalar types \\
+Missing-value mask & --- & --- & --- & --- & --- & --- & Yes \\
+Partial decode unit & --- & Block & Page & Frame & --- & --- & Sub-chunk \\
+Lossy control & --- & Truncate & --- & --- & Near-lossless & --- & Abs./rel. \\
+Subtractive dither & --- & --- & --- & --- & --- & --- & Optional \\
+MCU profile tested here & --- & --- & --- & --- & --- & --- & LPCodec-Micro \\
+Verified core studied here & --- & --- & --- & --- & --- & --- & Verus \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *Evaluated in its highest-ratio Hybrid Entropy Coder configuration~\cite{ccsds123b2,hernandez2021ccsds} (legacy sample/block coders stream forward without sub-1-bit V2V tables).\par}
+\end{tabular*}
+\par\smallskip\raggedright
+A dash means no corresponding feature or profile in this comparison, not an impossibility result. A decode unit is not necessarily independently addressable over HTTP. Blosc2 can shuffle typed bytes; PCodec lacks native \texttt{bf16}. LPCodec1 supports eight integer and four floating types, with complex values represented by pairs of components.
+*CCSDS~123.0-B-2 uses least-mean-squares (LMS) adaptation. We tested its reverse-decoded Hybrid Entropy Coder on 16-bit imagery; other entropy modes can stream forward~\cite{ccsds123b2,hernandez2021ccsds}.
 \end{table}
 
 \begin{figure}[t]
@@ -163,7 +175,7 @@ Machine-checked verification & -- & -- & -- & -- & -- & -- & \textbf{Verus (0 \t
 \draw[arr] (e3) -- (e4);
 \draw[arr, dashed, draw=Emerald!65!black] (c4.south) -- ++(0,-0.32) -| (e4.north);
 \end{tikzpicture}}
-\caption{Unified architecture of \texttt{LPCodec1}: (a)~full N-D cloud/workstation pipeline with byte-aligned sub-chunk directory for multithreading and HTTP range partial reads; (b)~wire-compatible \texttt{LPCodec-Micro} microcontroller profile, whose radio packets concatenate directly into canonical Zarr~v3 chunks without transcoding.}\label{fig:arch}
+\caption{Unified architecture of \texttt{LPCodec1}: (a)~full N-D cloud/workstation pipeline with byte-aligned sub-chunk directory for multithreading and HTTP range partial reads; (b)~wire-compatible \texttt{LPCodec-Micro} microcontroller profile, whose radio packets concatenate directly into canonical Zarr~v3 chunks without decoding their payloads. Bg denotes background masking; \texttt{tz}, Dec and SignMag denote trailing-zero removal, decimal scaling and sign separation. The raw limit is in bytes for $N$ samples of $B$ bytes each; $T,C$ are time steps and channels.}\label{fig:arch}
 \end{figure}
 
 \subsection{Contributions and reading map by audience}
@@ -188,9 +200,54 @@ In Zarr~v3~\cite{zarrv3}, an array's codec pipeline transforms each N-D chunk th
   \item \textbf{Compact byte-length directory and $0$D--$15$D header scaling:} The chunk header precedes sub-chunk payloads with an $8\,\text{B}$ magic (\texttt{b"LPCodec1"}) plus $\lceil(10 + w_{\text{nodata}} + 68 n + 4(g + 1) + \mathbb{I}[K > 1]) / 8\rceil\,\text{B}$ of bit-packed metadata ($w_{\text{nodata}} \in \{0, W\}$ bits, $g \le n$ axis groups), scaling linearly with dimensionality $0 \le n \le 15$: $19\,\text{B}$ in 1D, $37\,\text{B}$ in 3D, $46\,\text{B}$ in 4D (without explicit \texttt{nodata} bits), and at most \textbf{$153\,\text{B}$ in worst-case 15D} (with 64-bit explicit \texttt{nodata} and $g = 15$). Immediately after header byte-alignment, \textbf{single-subchunk chunks ($K = 1$) incur $0$ directory bytes} (omitting both the \texttt{sc\_len\_u32} flag bit and directory entries, since the sole sub-chunk extends to the chunk end), whereas multi-subchunk chunks ($K > 1$) store $K$ little-endian \texttt{u16} lengths ($2K\,\text{B}$ when $\max_i \ell_i \le 65{,}535$, or $4K\,\text{B}$ \texttt{u32} otherwise; $2\,\text{B}$ per $16{,}384$-element tile is $0.003\%\text{--}0.012\%$ of uncompressed size for $32\text{--}8$-bit types, and all chunk + sub-chunk headers combined total $0.14\%$ of compressed bytes across the development audit). Concretely, on a small $1\,\text{MiB}$ ($1{,}048{,}576\,\text{B}$) 1D--4D Zarr chunk of incompressible random noise (where every tile falls back to $1\,\text{B}$ \codeid{SC\_MODE\_RAW} tag + raw bytes at default $16{,}384$-element tiling, so $K = 64, 32, 16, 8$ for $8, 16, 32, 64$-bit types), total framing + directory + tile-tag overhead $(h_{\text{chunk}} + 3K)\,\text{B}$ is strictly bounded by \textbf{$211\text{--}238\,\text{B}$ ($+0.020\%\text{--}0.023\%$) on \texttt{i8}/\texttt{u8}, $115\text{--}142\,\text{B}$ ($+0.011\%\text{--}0.014\%$) on \texttt{i16}/\texttt{u16}/\texttt{f16}/\texttt{bf16}, $67\text{--}94\,\text{B}$ ($+0.006\%\text{--}0.009\%$) on \texttt{i32}/\texttt{u32}/\texttt{f32}, and $43\text{--}70\,\text{B}$ ($+0.004\%\text{--}0.007\%$) on \texttt{i64}/\texttt{u64}/\texttt{f64}} (worst-case ratio $\ge 0.99977\times$). Because sub-chunks are completely independent byte-aligned slices:
     \begin{itemize}[leftmargin=1.5em,itemsep=1pt]
       \item Multithreaded encode and decode map embarrassingly across sub-chunks via a safe-Rust scoped dispatcher (\codeid{par::run}), producing \textbf{100\% byte-identical compressed streams} regardless of thread count.
-      \item Partial Zarr~v3 reads (\codeid{parse\_chunk\_directory\_prefix} + \codeid{plan\_box\_partial\_decode} + \codeid{gather\_box\_partial\_decode}) inspect only the small chunk header prefix, issue coalesced HTTP byte-range requests solely for intersecting sub-chunks, and decode only those tiles.
+      \item Partial Zarr~v3 reads (\codeid{parse\_chunk\_directory\_prefix} + \codeid{plan\_box\_partial\_decode} + \codeid{gather\_box\_partial\_decode}) use the header and directory to locate the intersecting sub-chunks (Figure~\ref{fig:tile_ranges}) and decode only those tiles.
     \end{itemize}
 \end{enumerate}
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[lpdiagram]
+  \node[lpheading] at (0,3.55) {(a) Spatial selection};
+  \node[lpheading] at (5.1,3.55) {(b) Tile lengths in raster order};
+  \begin{scope}[x=0.34cm,y=-0.34cm,shift={(0,-9)}]
+    \foreach \x/\y/\id/\shade in {0/0/0/white,4/0/1/lpteal!14,8/0/2/white,
+                                    0/4/3/white,4/4/4/lpblue!14,8/4/5/white}{
+      \fill[\shade] (\x,\y) rectangle ++(4,4);
+      \node[font=\scriptsize\sffamily\bfseries,inner sep=0pt] at (\x+0.5,\y+0.5) {T\id};
+    }
+    \foreach \x in {0,...,12} \draw[lpink!22,thin] (\x,0) -- (\x,8);
+    \foreach \y in {0,...,8} \draw[lpink!22,thin] (0,\y) -- (12,\y);
+    \foreach \x in {0,4,8,12} \draw[lpink,semithick] (\x,0) -- (\x,8);
+    \foreach \y in {0,4,8} \draw[lpink,semithick] (0,\y) -- (12,\y);
+    \draw[lpamber,very thick] (5,2) rectangle (7,6);
+    \foreach \x/\y/\v in {5/2/7,6/2/7,5/3/7,6/3/7,5/4/1,6/4/4,5/5/25,6/5/36}
+      \node[font=\scriptsize\sffamily\bfseries] at (\x+0.5,\y+0.5) {\v};
+  \end{scope}
+  \node[text=lpamber,font=\footnotesize\ttfamily] at (2.04,0) {x[2:6, 5:7]};
+  \draw[lparrow] (4.35,2.62) -- (4.97,2.62);
+  \foreach \i/\len/\col in {0/12/lpink,1/3/lpteal,2/12/lpink,3/12/lpink,4/17/lpblue,5/12/lpink}{
+    \fill[\col!10] (5.22+1.77*\i,2.18) rectangle ++(1.72,0.88);
+    \node[text=\col] at (6.08+1.77*\i,2.82) {T\i};
+    \node[text=\col,font=\footnotesize\bfseries\sffamily] at (6.08+1.77*\i,2.42) {\len\,B};
+  }
+  \node[lpheading] at (5.1,1.74) {(c) Payload at absolute byte offsets};
+  \begin{scope}[x=0.155cm,shift={(34,0)}]
+    \foreach \a/\b/\id/\col in {0/12/0/lpink!10,12/15/1/lpteal,15/27/2/lpink!10,
+                                   27/39/3/lpink!10,39/56/4/lpblue,56/68/5/lpink!10}{
+      \draw[fill=\col,draw=white] (\a,0.68) rectangle (\b,1.31);
+      \node[font=\scriptsize\sffamily\bfseries] at ({(\a+\b)/2},0.995)
+        {\ifnum\id=1\color{white}\fi\ifnum\id=4\color{white}\fi T\id};
+    }
+    \foreach \x/\off in {0/40,12/52,15/55,27/67,39/79,56/96,68/108}{
+      \draw[lpink] (\x,0.68) -- (\x,0.56);
+      \node[font=\scriptsize\sffamily] at (\x,0.35) {\off};
+    }
+  \end{scope}
+  \node at (10.54,-0.13) {Decode \textcolor{lpteal}{\textbf{T1} $[52,55)$} and
+    \textcolor{lpblue}{\textbf{T4} $[79,96)$}: $3+17=20$ of $68$ payload bytes.};
+\end{tikzpicture}
+\caption{From a slice to byte ranges in an encoded $8\times12$ \texttt{int16} chunk. Indices start at zero and the upper slice and byte endpoints are excluded. The outlined eight samples span two $4\times4$ tiles. The $28$-byte header and six $2$-byte lengths put the payload at byte $40$; tile $i$ starts at $40+\sum_{j<i}\ell_j$. The constant tile T1 costs just three bytes. The ranges show the required payload, not any additional bytes fetched by read-ahead.}\label{fig:tile_ranges}
+\end{figure}
 
 \subsection{Holistic Zarr Lifecycle: Bounded-Error Dithering, Sparsity, and Reader Views}\label{sec:holistic_zarr}
 
@@ -208,7 +265,66 @@ Without codec-level support, planetary-scale Zarr~v3 archives---such as global 1
 
 \section{The \texttt{LPCodec1} Algorithm and Design Reasoning}\label{sec:design}
 
-Every algorithmic component of \texttt{LPCodec1} was retained only if it improved the ratio--throughput Pareto frontier across our 40-array (1D--5D, $228\,\text{MiB}$) development corpus while keeping the decoder table-free, division-free, and FPU-free (Figure~\ref{fig:pareto_dev}b); all wire constants (Q4 divisor $D = 16$, $k_{\min} = 0$, \texttt{Rice16} cap $16$) and heuristic defaults ($16{,}384$-element sub-chunks, $|\hat{\rho}_d|$ thresholds) were frozen in git \emph{prior} to fetching or evaluating any of the 16 unseen external held-out arrays in §\ref{sec:eval} (Table~\ref{tab:heldout_full}). To separate adaptations from new contributions: \texttt{LPCodec1} adapts classical 2-tap Levinson/pole-reciprocated AR(2) filtering, Howard--Vitter subexponential coding~\cite{howard1994fast}, and \texttt{Threefry-4x32-12} RPDF subtractive dithering~\cite{schuchman1964dither,salmon2011parallel}, and introduces (i)~the differentiate-at-most-once N-D residual cascade with recursive anchor-subspace compression (\S\ref{sec:cascade}), (ii)~FPU-free \codeid{DecimalScale} and sign-split median-centered log-magnitude (\codeid{SignSplitCenteredMag}) float transforms (\S\ref{sec:floats}), (iii)~the single-pass $(b, m_3)$ \texttt{Subexp}/\texttt{Rice16} dual-coder solver (\S\ref{sec:entropy}), (iv)~Verus-proved deterministic error bounds, zero-drift \texttt{0xA6} re-encoding, and FPU-free L1-scratch \codeid{decode\_array\_as} rounding (\S\ref{sec:holistic_zarr}, \S\ref{sec:verification}), and (v)~the zero-transcode \texttt{RV32IMAC} \texttt{LPCodec-Micro} profile (\S\ref{sec:micro}). Historical parameterized modes remain reproducible in \texttt{lpcodec-lab}.
+We evaluated design choices on the 40-array development corpus (1D--5D, $228\,\text{MiB}$), balancing ratio and throughput against the cost of a table-free, division-free, FPU-free decoder. Figure~\ref{fig:pareto_dev}b shows the cumulative experiment on the 36 scalar arrays, not independent effects of individual features. All wire constants (Q4 divisor $D = 16$, $k_{\min} = 0$, \texttt{Rice16} cap $16$) and heuristic defaults ($16{,}384$-element sub-chunks, $|\hat{\rho}_d|$ thresholds) were frozen in git \emph{prior} to fetching or evaluating any of the 16 unseen external held-out arrays in §\ref{sec:eval} (Table~\ref{tab:heldout_full}). To separate adaptations from new contributions: \texttt{LPCodec1} adapts classical 2-tap Levinson/pole-reciprocated AR(2) filtering, Howard--Vitter subexponential coding~\cite{howard1994fast}, and \texttt{Threefry-4x32-12} RPDF subtractive dithering~\cite{schuchman1964dither,salmon2011parallel}, and introduces (i)~the differentiate-at-most-once N-D residual cascade with recursive anchor-subspace compression (\S\ref{sec:cascade}), (ii)~FPU-free \codeid{DecimalScale} and sign-split median-centered log-magnitude (\codeid{SignSplitCenteredMag}) float transforms (\S\ref{sec:floats}), (iii)~the single-pass $(b, m_3)$ \texttt{Subexp}/\texttt{Rice16} dual-coder solver (\S\ref{sec:entropy}), (iv)~Verus-proved deterministic error bounds, zero-drift \texttt{0xA6} re-encoding, and FPU-free L1-scratch \codeid{decode\_array\_as} rounding (\S\ref{sec:holistic_zarr}, \S\ref{sec:verification}), and (v)~the zero-transcode \texttt{RV32IMAC} \texttt{LPCodec-Micro} profile (\S\ref{sec:micro}). Historical parameterized modes remain reproducible in \texttt{lpcodec-lab}.
+
+Figure~\ref{fig:tile_pipeline} follows a single sub-chunk after the encoder has chosen its shape and axis order. Only the encoder fits predictors and compares bit costs. The decoder reads those choices from the stream and reconstructs the same prediction $\hat u$ from previously recovered values. Thus for each valid sample the inverse of $r=u-\hat u$ is $u=r+\hat u$, with both operations taken modulo $2^{W_{\mathrm{eff}}}$.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[lpdiagram,
+  stage/.style={draw=lpblue!65,fill=lpblue!5,rounded corners=2pt,
+    minimum width=3.59cm,minimum height=1.28cm,align=center},
+  inverse/.style={stage,draw=lpteal!70,fill=lpteal!6},
+  exit/.style={stage,draw=lpamber!75,fill=lpamber!7},
+  branch/.style={font=\scriptsize\sffamily,fill=white,inner sep=1pt}]
+  \node[lpheading,text=lpblue] at (0,7.41) {Encode one tile};
+  \node[stage] (input) at (1.85,6.38)
+    {\textbf{Classify samples}\\Permute axes and\\mark valid positions};
+  \node[exit] (empty) at (8.15,6.38)
+    {\textbf{All missing}\\Store the mode and\\any NaN payloads};
+  \node[exit] (flat) at (14.35,6.38)
+    {\textbf{Constant}\\Store one valid value\\and missing-data info};
+  \draw[lparrow] (input) -- node[branch] {none valid} (empty);
+  \draw[lparrow] ([xshift=1.25cm]input.north) -- ++(0,0.36) -| (flat.north);
+  \node[branch] at (9.7,7.38) {one distinct valid value};
+  \node[stage] (map) at (1.85,4.33)
+    {\textbf{Map valid values}\\Try background mask;\\map to signed words};
+  \draw[lparrow] (input) -- node[right,branch] {otherwise} (map);
+  \node[stage] (fit) at (6.02,4.33)
+    {\textbf{For each axis}\\Fit Q4 taps; peel anchors\\if using deltas};
+  \node[stage] (code) at (10.18,4.33)
+    {\textbf{For each layer}\\Compare sparse coding,\\Subexp and Rice16};
+  \node[stage] (size) at (14.35,4.33)
+    {\textbf{Check byte count}\\Does a padded LP tile\\fit in $1+NW/8$ bytes?};
+  \draw[lparrow] (map) -- (fit);
+  \draw[lparrow] (fit) -- (code);
+  \draw[lparrow] (code) -- (size);
+  \node[exit] (raw) at (14.35,2.26)
+    {\textbf{Raw}\\One tag byte, then\\original sample bytes};
+  \draw[lparrow] (size) -- node[right,branch] {no} (raw);
+  \node[lpheading] at (0,3.10) {LP tile on the wire \enspace$\longrightarrow$};
+  \draw[lparrow] ([xshift=0.38cm]size.south west) -- ++(0,-0.57) -| (11.35,2.75);
+  \node[branch] at (12.08,3.12) {yes};
+  \foreach \x/\w/\field in {0.05/1.26/{Mode\\$11_2$},1.35/2.93/{Masks, map\\and side data},4.32/2.38/{Pass flags\\and taps},6.74/1.79/{Corner\\if present},8.57/3.40/{Layer headers\\and residual bits}}{
+    \fill[lpink] (\x,1.79) rectangle ++(\w,0.94)
+      node[midway,align=center,text=white] {\field};
+  }
+  \draw[lparrow] (1.85,1.79) -- (1.85,1.03);
+  \node[lpheading,text=lpteal] at (2.26,1.38) {Decode the LP tile};
+  \node[inverse] (parse) at (1.85,0.38)
+    {\textbf{Parse and unpack}\\Read masks and taps;\\decode residual layers};
+  \node[inverse] (undo) at (6.02,0.38)
+    {\textbf{Reverse axis order}\\Add predictions back;\\reintegrate deltas};
+  \node[inverse] (restore) at (10.18,0.38)
+    {\textbf{Invert the map}\\Restore side bits and\\masked values};
+  \node[inverse] (out) at (14.35,0.38)
+    {\textbf{Scatter samples}\\Undo the permutation\\to recover the tile};
+  \draw[lparrow] (parse) -- (undo);
+  \draw[lparrow] (undo) -- (restore);
+  \draw[lparrow] (restore) -- (out);
+\end{tikzpicture}
+\caption{Algorithmic pipeline of the lossless core for $N$ samples of $W$ bits. Amber boxes are terminal modes that bypass predictive decoding. The encoder also checks the size of the two short modes before accepting them. The dark strip shows field order, not field widths. In a subtractive-dither tile (\S\ref{sec:dither}), this same core codes the quantized words inside the \texttt{0xA6} envelope; the decoder removes the dither after recovering them.}\label{fig:tile_pipeline}
+\end{figure}
 
 \subsection{Robust correlation-aware sub-chunking and axis ordering}\label{sec:ordering}
 
@@ -232,6 +348,47 @@ Symbol-by-symbol prefix codes have a hard lower bound of $1\,\text{bit/sample}$.
   \item \textbf{Complete-tuple PSD OLS and Q4 stability triangle:} Autocorrelation shortcuts across missing data can violate Cauchy--Schwarz and lose positive semi-definiteness (PSD). The workstation encoder's heuristic stage accumulates $2\times 2$ outer-product ordinary least squares (OLS) Gram matrices strictly over complete contiguous valid triples (with Cauchy/unit-sphere outlier down-weighting), quantizes to Q4 ($\codeid{COEF\_DIVISOR} = D = 16$: around the continuous Wiener optimum $\mathbf{c}^*$, grid rounding $|\delta c_j| \le \frac{1}{2D} = \frac{1}{32}$ inflates residual rate by at most $\Delta R \approx \frac{\mathrm{tr}(\mathbf{R})/(12 D^2)}{2\ln 2\,\sigma_w^2} < 0.004\,\text{bits/sample}$ whenever $1 - R^2 \ge 0.05$, while keeping narrow integer products and beating Q5/Q6/Q8 once header bits are counted), and clamps $(c_1, c_2)$ via \codeid{sanitize\_ar2} inside the strictly asymptotically BIBO-stable discrete interior triangle $|c_2| \le 15, |c_1| \le 15 - c_2$ (bounding pole radii by $r_{\max} \le \sqrt{15/16} \approx 0.968$)---plus the single marginal boundary exception $(c_1, c_2) = (16, 0)$, which implements exact 2nd-order differencing $(1 - z^{-1})$ on deltas for constant-velocity trajectories and timestamps. On finite sub-chunks, saturated Q4 predictions combined with wrapping $W_{\text{eff}}$-bit residual arithmetic (\codeid{wrap\_sub}/\codeid{wrap\_add}) and \texttt{ZeroReset} across gaps guarantee exact finite-width invertibility for all permitted $(c_1, c_2)$.
 \end{enumerate}
 
+Figure~\ref{fig:cascade_example} follows one tile through two passes. The distinction between the anchor and the body matters on the second pass: the encoder differences the anchor row, but predicts the other rows directly from their earlier entries.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[lpdiagram]
+  \foreach \x/\title/\note in {
+    0/{(a) Input levels}/{Read down each column},
+    5.82/{(b) Vertical pass}/{Keep the first row as anchors},
+    11.64/{(c) Horizontal pass}/{Predict along each row}}{
+    \node[lpheading] at (\x,3.38) {\title};
+    \node[anchor=west] at (\x,2.94) {\note};
+  }
+  \foreach \x/\values in {
+    0/{{40,42,44,46,48},{44,44,46,48,50},{48,46,48,49,51},{52,49,50,51,52}},
+    5.82/{{40,42,44,46,48},{4,2,2,2,2},{4,2,2,1,1},{4,3,2,2,1}},
+    11.64/{{40,2,0,0,0},{4,0,0,0,0},{4,0,0,-1,0},{4,1,-1,0,-1}}}{
+    \foreach \row [count=\i from 0] in \values {
+      \foreach \v [count=\j from 0] in \row {
+        \def\shade{lpteal!13}
+        \ifnum\i>0 \def\shade{lpblue!12}\fi
+        \ifdim\x pt=0pt \def\shade{lpink!7}\fi
+        \ifdim\x pt>10pt
+          \ifnum\v=0 \def\shade{white}\fi
+          \ifnum\v=40 \def\shade{lpamber!24}\fi
+        \fi
+        \draw[draw=lpink!30,fill=\shade] (\x+0.88*\j,2.52-0.59*\i) rectangle ++(0.88,-0.59)
+          node[midway,font=\small] {$\v$};
+      }
+    }
+  }
+  \draw[lparrow] (4.65,1.34) -- (5.57,1.34);
+  \draw[lparrow] (10.47,1.34) -- (11.39,1.34);
+  \draw[lpblue,thick] (5.82,1.93) rectangle ++(4.4,-0.59);
+  \draw[lpblue,thick] (11.64,1.93) rectangle ++(4.4,-0.59);
+  \node[anchor=west,text=lpteal] at (0,-0.29) {\textbf{Anchors:} $42-40=2$};
+  \node[anchor=west,text=lpblue] at (5.82,-0.29) {\textbf{Body:} $44-40=4$};
+  \node[anchor=west,text=lpamber] at (11.64,-0.29) {\textbf{Corner:} $U_2=40$};
+\end{tikzpicture}
+\caption{Differentiate at most once. For this example the vertical delta predictor has zero coefficients. Q4 stores coefficients in units of $1/16$. Across the anchors, coefficients $(16,0)$ predict each delta from the previous delta, leaving only the first $2$. In the outlined body row, $(8,4)$ predict the third entry as $\lfloor(8\cdot2+4\cdot4+8)/16\rfloor=2$, leaving $2-2=0$. Histories start at zero. The decoder reverses the horizontal pass before integrating the columns.}\label{fig:cascade_example}
+\end{figure}
+
 \subsection{Negative results: why Kalman gap-smoothing and ARMA feedback were excluded}\label{sec:negative}
 
 Two theoretically appealing state-space extensions were implemented in \texttt{lpcodec-lab}, verified bit-exact across 30 datasets ($162.5\,\text{MB}$), and deliberately excluded from frozen \texttt{LPCodec1} (Figure~\ref{fig:pareto_dev}b):
@@ -242,7 +399,7 @@ Two theoretically appealing state-space extensions were implemented in \texttt{l
 
 \subsection{FPU-free integer and IEEE 754 floating-point mappings}\label{sec:floats}
 
-Executing hardware floating-point instructions inside the wire predictor or decoder risks FMA contraction, subnormal-flushing, or rounding-mode mismatches across CPUs/WASM, breaking \texttt{decode(encode(x))} determinism. (While the workstation encoder invokes 12 allowlisted floating-point OLS/scale hint functions to propose candidate header parameters, Table~\ref{tab:tcb} in §\ref{sec:verification} isolates all 12 as postcondition-free \texttt{external\_body} hints whose returns are clamped and checked by Verus-verified integer sanitizers---\codeid{sanitize\_ar2}, $\mathrm{tz} \le M$, \codeid{int\_step\_valid\_for\_dtype\_spec}, and dyadic error-bound guards---before emission, so even \texttt{NaN} or degenerate hint outputs can never violate decoder preconditions or accuracy bounds; all wire transforms, predictors, quantizers, decoders, and the entire \texttt{LPCodec-Micro} MCU encoder execute in 100\% deterministic integer arithmetic.) \texttt{LPCodec1} maps all 12 scalar types into signed $W_{\text{eff}}$-bit integers using pure integer bit operations:
+Hardware floating-point arithmetic in the predictor or decoder could make reconstruction depend on FMA contraction, subnormal handling or rounding mode. The workstation encoder can use floating point to propose parameters, but verified integer code checks them before emission using \codeid{sanitize\_ar2}, $\mathrm{tz}\le M$, \codeid{int\_step\_valid\_for\_dtype\_spec} and dyadic error-bound guards. The 11 allowlisted \texttt{external\_body} hints have no assumed postconditions: ten guide encoding and one, \codeid{effective\_threads}, selects a thread count for encoding or decoding (Table~\ref{tab:tcb}). The wire transforms, predictors, quantizers, decoders and \texttt{LPCodec-Micro} encoder use integer arithmetic. \texttt{LPCodec1} maps all 12 scalar types into signed $W_{\text{eff}}$-bit integers as follows:
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
   \item \textbf{Unsigned integers and \texttt{int\_step}:} Unsigned \texttt{u8..u64} XOR the sign bit $2^{W-1}$. Under \texttt{Tolerance::\allowbreak Absolute}, integer chunks optionally record an odd step $s = 2k + 1 \ge 3$ (\texttt{has\_int\_step = 1}), shrinking $W_{\text{eff}}$ deterministically via \codeid{int\_quant\_eff\_width} (with Mersenne-avoidance when $q_{\max} = 2^b - 1$) and preserving $0 \mapsto 0$ exact.
   \item \textbf{\texttt{TotalOrderTzSqueeze} (prefix \texttt{0}):} Strips the minimum trailing mantissa zero count $\mathrm{tz}$ across finite valid samples \emph{before} sign-magnitude-to-two's-complement \texttt{totalOrder} mapping ($W_{\text{eff}} = W - \mathrm{tz}$), and subtracts the minimum non-zero biased exponent $E_{\min}$ to collapse unused subnormal/low exponents around zero. Crucially, stripping $\mathrm{tz}$ prevents Q4 shifts $(\dots + 8) \gg 4$ from injecting rounding dust into \texttt{BitRound}-zeroed mantissa bits.
@@ -278,10 +435,56 @@ Hence $B_{\mathrm{sub}}(k)$ is discretely convex on $\{0, \dots, W - 1\}$, and s
 
 \texttt{Subexp($k$)} excels on heavy-tailed or spiky residuals ($O(\log|r|)$ outlier growth), whereas \texttt{Rice($k$)+Esc16} saves $1.5\text{--}2.9\%$ on Gaussian/Laplacian thermal noise. Across 58.1M development residuals, their 1-bit per-layer hybrid beats both standalone coders on 30/30 datasets, sitting within $0.07\text{--}0.25\,\text{bits/sample}$ of empirical zero-order residual Shannon entropy $H_0$ on well-sampled integer volumes while decoding $8\text{--}12\%$ faster than \texttt{Subexp} alone. Layers may also delta-code per-slice $k[c]$ along their leading or trailing axis ($\le 256$ slices) or switch to table-free \texttt{SparseZero} mask coding. Finally, any sub-chunk whose encoded length exceeds $1 + N(W/8)$ bytes emits \codeid{SC\_MODE\_RAW} (\texttt{0x02} + raw bytes), guaranteeing total chunk size $\le 153 + 5K + \text{data.len()}$ (on $16\,\text{MiB}$ cryptographic-random CSPRNG arrays, \codeid{SC\_MODE\_RAW} triggers on $100\%$ of sub-chunks and caps worst-case expansion at $+0.004\%$ on \texttt{f64}, $+0.008\%$ on \texttt{u32}, and $+0.018\%$ on \texttt{u8}, whereas smooth scientific arrays trigger it only on tiny edge remainder tiles or white-noise blocks).
 
+Figure~\ref{fig:dual_cost} shows why the optimizer compares whole layers rather than choosing a code from the largest residual alone.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[lpdiagram]
+  \node[lpheading] at (0,4.29) {(a) One residual: $r=22$, $k=3$};
+  \node[anchor=west] at (0,3.63) {\textbf{Subexp}: depth $b=6$, so $b-k=3$};
+  \node[anchor=west] at (0,2.14) {\textbf{Rice16}: $z=44$, so $q=5$};
+  \foreach \y/\prefix/\bits in {2.72/4/{1,1,1,0,0,1,1,0,1},1.23/6/{1,1,1,1,1,0,0,0,1}}{
+    \foreach \bit [count=\i from 0] in \bits {
+      \ifnum\i<\prefix \def\shade{lpblue}\else\def\shade{lpteal}\fi
+      \draw[fill=\shade!13,draw=white] (0.06+0.62*\i,\y) rectangle ++(0.62,0.59)
+        node[midway,text=\shade,font=\small\bfseries\ttfamily] {\bit};
+    }
+    \draw[lpink,thick] (0.06+0.62*\prefix,\y) -- ++(0,0.59);
+    \node[anchor=west] at (5.8,\y+0.295) {9 bits};
+  }
+  \node[anchor=west] at (0,0.69) {\textcolor{lpblue}{\textbf{Unary prefix}} \quad
+    \textcolor{lpteal}{\textbf{Suffix, low bit first}}};
+  \draw[lparrow] (0.1,0.19) -- (5.6,0.19) node[midway,fill=white] {Read order};
+  \node[lpheading] at (7.45,4.29) {(b) Payload bits for $[0,-1,5,22]$};
+  \begin{scope}[shift={(8.35,0.56)},x=0.99cm,y=0.159cm]
+    \foreach \y in {0,2,5,10,15,20}{
+      \draw[lpink!16] (0,\y) -- (7.12,\y);
+      \node[anchor=east,font=\scriptsize\sffamily] at (-0.09,\y) {\the\numexpr20+\y\relax};
+    }
+    \draw[lpink] (0,20) -- (0,0) -- (7.12,0);
+    \foreach \k in {0,...,7} \node[below] at (\k,-0.25) {$\k$};
+    \node at (7.58,-1.45) {$k$};
+    \draw[lpamber,thick,dashed] plot coordinates {(0,18)(1,15)(2,5)(3,2)(4,2)(5,5)(6,8)(7,12)};
+    \draw[lpblue,thick] plot coordinates {(0,3)(1,2)(2,2)(3,2)(4,3)(5,5)(6,8)(7,12)};
+    \foreach \k/\y in {0/18,1/15,2/5,3/2,4/2,5/5,6/8,7/12}
+      \draw[lpamber,thick,fill=white] (\k,\y) circle[radius=3.4pt];
+    \foreach \k/\y in {0/3,1/2,2/2,3/2,4/3,5/5,6/8,7/12}
+      \fill[lpblue] (\k,\y) circle[radius=1.7pt];
+    \draw[lpamber,thick,dashed] (3,18) -- (3.75,18);
+    \draw[lpamber,thick,fill=white] (3.375,18) circle[radius=3.4pt];
+    \node[anchor=west] at (3.92,18) {Rice16};
+    \draw[lpblue,thick] (3,15) -- (3.75,15);
+    \fill[lpblue] (3.375,15) circle[radius=1.7pt];
+    \node[anchor=west] at (3.92,15) {Subexp};
+  \end{scope}
+\end{tikzpicture}
+\caption{Two codes, one histogram ($W=8$). Rice16 maps $r=22$ to the zigzag integer $z=44$, with quotient $q=\lfloor z/2^k\rfloor$. At $k=3$ the codes spend the same nine bits on $22$ but split them differently between prefix and suffix. Over all four samples, the minimum is $22$ bits for \texttt{Subexp} at $k=1,2,3$ and for \texttt{Rice16} at $k=3,4$. A filled dot inside a ring denotes a tie. Costs exclude layer headers.}\label{fig:dual_cost}
+\end{figure}
+
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_pareto_dev.pdf}
-\caption{Development-corpus ratio--throughput trade-offs (Intel Core Ultra 5 125H, 18 logical CPUs): (a)~1T and multithreaded (\texttt{MT}) decode frontiers across the 33 PCodec-supported scalar arrays ($188.9\,\text{MB}$); (b)~cumulative feature build-up ladder (\texttt{0..7}) and rejected \texttt{LPCodec0} designs across all 36 scalar arrays ($200.6\,\text{MB}$).}\label{fig:pareto_dev}
+\caption{Lossless development results on an Intel Core Ultra 5 125H (18 logical CPUs). Higher and farther right are better. (a)~Decode rate (log scale) and ratio on the 33 scalar arrays supported by PCodec ($188.5\,\text{MB}$). Rings mark Fast, stars Default; their rates nearly coincide. Dashed: one thread (1T); dotted: frontier including multithreading (MT). (b)~On all 36 scalar arrays ($200.6\,\text{MB}$), each numbered point adds one feature to the preceding configuration. Adaptive tiling uses axis correlations; per-slice $k$ varies the entropy parameter; SignMag separates signs and magnitudes. Red crosses are alternative research designs.}\label{fig:pareto_dev}
 \end{figure}
 
 \section{Noise, Lower-Bit-Depth Pre-Casting, and Subtractive Dithering}\label{sec:lossy}
@@ -290,16 +493,16 @@ Hence $B_{\mathrm{sub}}(k)$ is discretely convex on $\{0, \dots, W - 1\}$, and s
 
 \subsection{Why not simply pre-convert \texttt{float32} $\to$ \texttt{float16} / \texttt{bfloat16} before lossless compression?}\label{sec:lossy_bitdepth}
 
-A natural practitioner question is whether built-in lossy modes offer any advantage over casting \texttt{float32} arrays to \texttt{float16} (1 sign + 5 exponent + 10 mantissa bits) or \texttt{bfloat16} (1 + 8 + 7 bits) prior to lossless compression. Figure~\ref{fig:lossy_bitdepth} and Table~\ref{tab:lossy_bitdepth} evaluate both approaches across ten real scientific datasets, revealing four decisive advantages of native \texttt{LPCodec1} modes and clarifying the narrow remaining niche for pre-casting:
+A natural practitioner question is whether built-in lossy modes offer any advantage over casting \texttt{float32} arrays to \texttt{float16} (1 sign + 5 exponent + 10 mantissa bits) or \texttt{bfloat16} (1 + 8 + 7 bits) prior to lossless compression. Figure~\ref{fig:lossy_bitdepth} and Table~\ref{tab:lossy_bitdepth} evaluate both approaches across ten real scientific datasets, illustrating the effects of dynamic range, quantization and dither:
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
   \item \textbf{Catastrophic 5-bit exponent overflow, underflow, and subnormal precision loss in \texttt{float16}:} Under IEEE~754 round-to-nearest-even, \texttt{float16} overflows to $\pm\mathrm{Inf}$ at $|x| \ge 65{,}520$ ($\max\text{ finite} = 65{,}504$), loses mantissa precision in subnormals below $2^{-14} \approx 6.10\times 10^{-5}$, and rounds to $0.0$ at $|x| \le 2^{-25} \approx 2.98\times 10^{-8}$ ($\min\text{ positive subnormal} = 5.96\times 10^{-8}$). Without manual per-variable rescaling, casting \codeid{era5\_mslp\_3d} ($\sim 101{,}325\,\text{Pa}$) to \texttt{float16} turns \textbf{$100\%$ of the dataset into \texttt{+Inf}}; casting \codeid{ligo\_gw150914\_strain\_1d} ($\sim 10^{-21}$) turns \textbf{$100\%$ into \texttt{0.0}}; and casting \codeid{cloudnet\_lidar\_beta\_2d} ($10^{-11}\dots 10^{-3}\,\text{m}^{-1}\text{sr}^{-1}$) pushes backscatter returns into \texttt{float16} subnormals, inflating 99th-percentile relative error by \textbf{$697\times$} ($30.2\%$ vs.\ $0.043\%$ in \texttt{LPCodec1 Relative(keepbits=10)}).
-  \item \textbf{Exact compressed-size parity on valid in-range fields:} Across all six non-\texttt{NaN} datasets whose values lie safely inside \texttt{float16}'s normal range (Figure~\ref{fig:lossy_bitdepth}a), keeping \texttt{float32} and applying \texttt{LPCodec1 Relative(keepbits=10)} ($\text{tz} = 13 \implies W_{\text{eff}} = 19$ bits) achieves \textbf{within $0.1\%$ of the exact compressed byte count of pre-casting to \texttt{float16} + \texttt{LPCodec1}} (e.g., $13.30\times$ vs.\ $13.31\times$ on CMIP6 \texttt{thetao}; $5.99\times$ vs.\ $5.99\times$ on CrIS LWIR; $4.64\times$ vs.\ $4.65\times$ on JWST NIRCam), beating \texttt{float16 + Blosc2-Zstd} by \textbf{$1.11\times\text{--}2.67\times$} on five of the six datasets and matching within $1.5\%$ on noise-dominated \codeid{sdo\_hmi\_bvec\_4d} ($2.64\times$ vs.\ $2.68\times$). Because \texttt{LPCodec1}'s delta predictor cancels the smoothly varying 8-bit vs.\ 5-bit exponent offset, retaining \texttt{float32}'s full $10^{\pm 38}$ range and Zarr schema costs virtually zero storage bits. (The same parity holds between \texttt{bfloat16 + LPCodec1} and \texttt{float32 + Relative(keepbits=7)}: $23.43\times$ vs.\ $23.43\times$ on \texttt{thetao}; on \codeid{era5\_sst\_3d}, \texttt{f32} vs.\ \texttt{f16} ratio reflects 32-bit vs.\ 16-bit storage of non-canonical \texttt{-NaN} land payloads; see §\ref{sec:nan_hygiene}.)
-  \item \textbf{$1.5\times\text{--}2.9\times$ rate--distortion gain of \texttt{Tolerance::Absolute} on additive-noise fields:} Casting to \texttt{float16} or \texttt{bfloat16} forces \emph{multiplicative} (constant-SNR) spacing, which wastes bits encoding tiny noise exponents ($2^{-14}\dots 2^{-6}$) whenever zero-crossing fields pass near $0.0$, while suffering coarse ULPs at peak amplitude. As Figure~\ref{fig:lossy_bitdepth}c--d shows, on ERA5 10m wind (\texttt{f16} $\max|e| = 0.0078\,\text{m/s}$, $3.09\times$) and CrIS SWIR radiance (\texttt{f16} $\max|e| = 4.45\times 10^{-4}$, $3.08\times$), \texttt{LPCodec1 Absolute} achieves \textbf{$4.78\times\text{--}5.66\times$ at tighter or equal worst-case error} and \textbf{$6.57\times\text{--}8.81\times$} at physically calibrated noise tolerances.
-  \item \textbf{Why user-applied additive dither before \texttt{float16} fails vs.\ \texttt{LPCodec1} subtractive dither:} Suppose a user attempts to prevent \texttt{float16}'s staircase banding on smooth fields---such as ERA5 sea-surface temperature ($271\text{--}305\,\text{K}$, where $\mathrm{ULP}_{\mathrm{f16}} = 2^8\cdot 2^{-10} = \mathbf{0.25\,\text{K}}$ and undithered \texttt{f16} flattens $29.5\%$ of adjacent ocean pixels onto zero-gradient plateaus; Figure~\ref{fig:lossy_bitdepth}b)---by adding RPDF or TPDF dither $u\cdot\mathrm{ULP}_{\mathrm{f16}}(x)$ \emph{before} casting to \texttt{float16}. Because stored plain \texttt{float16} files carry no keystream to subtract on read, user dither is necessarily \emph{non-subtractive}:
+  \item \textbf{Similar size at matched mantissa precision.} On the six arrays in Figure~\ref{fig:lossy_bitdepth}a, the size of the native \texttt{float32} representation with \texttt{Relative(keepbits=10)} differs by less than 0.1\% from that of losslessly compressed \texttt{float16}. Examples are $13.299\times$ vs.\ $13.309\times$ for CMIP6, $5.985\times$ vs.\ $5.987\times$ for CrIS LWIR and $4.644\times$ vs.\ $4.647\times$ for JWST. Stripping the 13 cleared fraction bits reduces the effective width to at most 19 bits, and differencing cancels a common exponent bias. This is an empirical size comparison, not a guarantee: on ERA5 SST, noncanonical NaNs require different payload widths (\S\ref{sec:nan_hygiene}). Compared with casting followed by Blosc2-Zstd, the native mode gives a higher ratio on five of the six arrays; on SDO the cast gives $2.68\times$ vs.\ $2.64\times$.
+  \item \textbf{Absolute error on zero-crossing fields.} Floating-point spacing shrinks near zero, which can be costly when the noise floor is approximately constant. Figure~\ref{fig:lossy_bitdepth}c--d compares measured errors. With lossless LPCodec1 after \texttt{f16} casting, ERA5 wind reaches $3.09\times$ at $0.00781\,\text{m/s}$ maximum error; native absolute quantization reaches $4.78\times$ at a smaller $0.00498\,\text{m/s}$. For CrIS SWIR the closest sampled absolute point compresses more ($5.66\times$ vs.\ $3.08\times$) but also has \emph{larger} maximum error ($4.98$ vs.\ $4.45$, both in units of $10^{-4}$ times the radiance unit in Table~\ref{tab:lossy_bitdepth}). This is not a matched-error comparison. At the separate application tolerances in that table the ratios are $6.57\times$ and $8.81\times$, respectively.
+  \item \textbf{Additive dither before casting versus subtractive dither:} Suppose a user attempts to prevent \texttt{float16}'s staircase banding on smooth fields---such as ERA5 sea-surface temperature ($271\text{--}305\,\text{K}$, where $\mathrm{ULP}_{\mathrm{f16}} = 2^8\cdot 2^{-10} = \mathbf{0.25\,\text{K}}$ and undithered \texttt{f16} flattens $29.5\%$ of initially unequal neighboring ocean pairs onto zero-gradient plateaus; Figure~\ref{fig:lossy_bitdepth}b)---by adding RPDF or TPDF dither $u\cdot\mathrm{ULP}_{\mathrm{f16}}(x)$ \emph{before} casting to \texttt{float16}. Because stored plain \texttt{float16} files carry no keystream to subtract on read, user dither is necessarily \emph{non-subtractive}:
     \begin{itemize}[leftmargin=1.5em,itemsep=1pt]
       \item \emph{Error blowup with no way to shrink step size:} Additive RPDF doubles worst-case error ($\max|e| = 0.250\,\text{K}$, $\text{RMSE} = 0.100\,\text{K}$); additive TPDF \textbf{triples worst-case error} ($\max|e| = 0.374\,\text{K}$, $\text{RMSE} = 0.125\,\text{K}$, $+5.4\,\text{dB}$ MSE over undithered $0.067\,\text{K}$), and because IEEE \texttt{float16} hardcodes 10 mantissa bits, the user cannot narrow $\Delta$ without reverting to \texttt{float32}.
-      \item \emph{Lattice terracing persists ($25.0\%\text{--}26.8\%$):} Even after adding TPDF noise, every decoded number is \emph{still} restricted to \texttt{float16}'s discrete $0.25\,\text{K}$ lattice, so $\mathbf{25.0\%}$ of adjacent ocean pixels still share identical quantized values ($\nabla\hat{T} = 0$) interspersed with $\pm 0.25\,\text{K}$ chatter, while \texttt{Blosc2-Shf} compression drops from $10.39\times$ to $8.43\times$.
-      \item \emph{\texttt{LPCodec1} subtractive RPDF wins simultaneously on bound, moments, gradients, and size:} Keeping logical \texttt{float32} with \texttt{LPCodec1 Absolute($0.125\,\text{K}$) + Subtractive RPDF} holds the strict $\max|e| \le 0.125\,\text{K}$ bound ($0.1245\,\text{K}$, $3\times$ tighter than \texttt{f16+TPDF}), reconstructs continuous \texttt{float32} subgrid values that cut terracing from $29.5\%$ to \textbf{$0.007\%$}, halves 64-sample regional-mean error ($0.0090\,\text{K}$ vs.\ $0.0156\,\text{K}$), and reaches \textbf{$31.83\times$} ($3.8\times$ smaller than \texttt{f16+TPDF + Blosc2}). Similarly, \texttt{Relative(10) + SeededWithRelative} uses one internal mantissa guard bit ($\text{drop\_dith} = M - p - 1$ for $p \ge 1$ in \texttt{v0.5.0}, saving $1\,\text{bit/sample}$ over \texttt{v0.4}'s two-bit guard at $26.81\times$ in Figure~\ref{fig:lossy_bitdepth}b) so $|\hat{x}-x|\cdot 2049 \le |x|$ holds deterministically across every dither word and downward/upward octave crossing ($\max|e| = 0.031\,\text{K}$, $0.005\%$ terracing). The same advantage holds on \codeid{cmip6\_ocean\_thetao\_4d} (\texttt{f16+TPDF}: $\max|e| = 0.023\,^\circ\text{C}$, $6.9\%$ terracing, $4.92\times$ B2 vs.\ \texttt{LP1 Abs($0.0156\,^\circ\text{C}$)+Sub}: $\max|e| = 0.0156\,^\circ\text{C}$, $0.01\%$ terracing, $17.97\times$).
+      \item \emph{Lattice terracing persists ($25.0\%\text{--}26.8\%$):} Even after adding TPDF noise, every decoded number is \emph{still} restricted to \texttt{float16}'s discrete $0.25\,\text{K}$ lattice, so $\mathbf{25.0\%}$ of initially unequal neighboring ocean pairs still share identical quantized values ($\nabla\hat{T} = 0$) interspersed with $\pm 0.25\,\text{K}$ chatter, while \texttt{Blosc2-Shf} compression drops from $10.39\times$ to $8.43\times$.
+      \item \emph{Subtractive RPDF on the original grid:} Keeping logical \texttt{float32} with \texttt{LPCodec1 Absolute($0.125\,\text{K}$) + Subtractive RPDF} holds the strict $\max|e| \le 0.125\,\text{K}$ bound ($0.1245\,\text{K}$, $3\times$ tighter than \texttt{f16+TPDF}), reconstructs discrete \texttt{float32} subgrid values that cut terracing from $29.5\%$ to \textbf{$0.007\%$}, reduces 64-sample regional-mean error ($0.0090\,\text{K}$ vs.\ $0.0156\,\text{K}$), and reaches \textbf{$31.83\times$} ($3.8\times$ smaller than \texttt{f16+TPDF + Blosc2}). The relative-dither point in Figure~\ref{fig:lossy_bitdepth}b ($26.81\times$, maximum error $0.03125\,\text{K}$, $0.005\%$ terracing) used the earlier two-guard-bit implementation. Version 0.5.0 uses one guard bit for $p\ge1$ ($\text{drop\_dith}=M-p-1$); at $p=10$ the verified bound is $2049|\hat{x}-x|\le |x|$, including both directions of octave crossing. The historical ratio is not a measurement of this revision.
     \end{itemize}
   \item \textbf{When pre-casting \emph{is} preferable (given reader-side \texttt{out\_dtype} \& tile streaming):} Because \texttt{LPCodec1}'s strip-mined reader-side \texttt{out\_dtype} decoders (\S\ref{sec:holistic_zarr}: \codeid{decode\_array\_as}, \texttt{zarr\_view}, \codeid{retrieve\_subset\_as}, \texttt{getSubchunkBox}) convert directly into $2\,\text{B/element}$ \texttt{bfloat16}/\texttt{float16} destination buffers inside L1/L3 sub-chunk scratch---with zero full-chunk \texttt{float32} intermediate allocation, optional \codeid{saturate\_overflow} clamping, and unbiased \texttt{Stochastic} rounding (while \texttt{iter\_subchunks} and \texttt{decodeSubchunks} stream single L1 tiles directly into custom \texttt{FP8}/\texttt{int4} or pooling kernels)---halving decoded RAM or GPU buffer footprint \emph{no longer} requires baking \texttt{float16}/\texttt{bfloat16} into the archive and sacrificing \texttt{float32} dynamic range or subgrid dither for scientific readers. Storing native \texttt{float16} or \texttt{bfloat16} in \texttt{zarr.json} therefore remains preferable only when: (a)~the upstream producer already emits native \texttt{bfloat16}/\texttt{float16} tensors (e.g.\ mixed-precision model activations) that never existed in \texttt{float32}; (b)~downstream consumers rely exclusively on generic schema-\texttt{dtype} Zarr pipelines (plain \texttt{zarr.open} / \texttt{xarray.open\_zarr} without \texttt{zarr\_view} or \codeid{retrieve\_subset\_as}) that expect $2\,\text{B/element}$ arrays on pre-normalized $\mathcal{O}(1)$ fields; or (c)~data is uncompressible white noise where capping worst-case \codeid{SC\_MODE\_RAW} wire fallback at $2\,\text{B/element}$ (vs.\ $4\,\text{B/element}$) matters.
 \end{enumerate}
@@ -307,122 +510,149 @@ A natural practitioner question is whether built-in lossy modes offer any advant
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_lossy_vs_bitdepth.pdf}
-\caption{Native \texttt{LPCodec1} \texttt{Tolerance} vs.\ user pre-casting to \texttt{float16}/\texttt{bfloat16} and HPC error-bounded baselines (\texttt{SZ3}, \texttt{SZ2}, \texttt{MGARD}, \texttt{ZFP}): (a)~undithered 10-bit mantissa parity on in-range \texttt{f32} datasets (\texttt{f32 + LPCodec1 Rel(10)} matches \texttt{f16 + LPCodec1} within $0.1\%$ while avoiding \texttt{f16} overflow/underflow); (b)~on canonicalized ERA5 SST ($\mathrm{ULP}_{\mathrm{f16}} = 0.25\,\text{K}$), user additive RPDF/TPDF before \texttt{f16} multiplies worst-case error by $2\times\text{--}3\times$ and still leaves $25\%\text{--}27\%$ lattice terracing, whereas \texttt{LPCodec1} subtractive dither holds strict bounds with $<0.01\%$ terracing at $26.8\times\text{--}31.8\times$; (c, d)~rate--distortion curves on zero-crossing fields.}\label{fig:lossy_bitdepth}
+\caption{Casting versus native quantization. Ratios use original \texttt{f32} bytes, including for casts. (a)~Six fields, ten retained fraction bits, no dither. (b)~ERA5 sea-surface temperature (SST), canonical NaNs. RPDF and TPDF add rectangular and triangular noise before casting. SubDith subtracts dither on decode (relative: ten bits, historical two-bit guard; absolute: $0.125\,\text{K}$). Labels give measured maximum error and terracing (initially unequal valid neighbors made equal). (c,d)~Each marker uses the \emph{measured} maximum absolute error, not the requested bound. Upper left is better; lines connect sampled settings. Cast markers use byte-shuffled Blosc2-Zstd, whereas Table~\ref{tab:lossy_bitdepth} also reports lossless LPCodec1 after casting.}\label{fig:lossy_bitdepth}
 \end{figure}
 
-\begin{table}[!t]
+\begin{table}[!htbp]
 \centering
-\caption{Comparison across all ten evaluated \texttt{float32}/\texttt{float64} datasets of pre-casting to \texttt{float16} vs.\ keeping native \texttt{dtype} with \texttt{LPCodec1} \texttt{Relative(10)} and physically calibrated \texttt{Absolute} tolerances.}\label{tab:lossy_bitdepth}
+\caption{Ten arrays: original bytes divided by stored bytes ($\times$). Left: cast to \texttt{f16}, then lossless Blosc2 with byte shuffle and Zstd-3 (B2) or LPCodec1 (LP1). Right: native LP1 without dither, retaining ten fraction bits (Rel) or using the absolute bound $e_{\max}$. Larger ratios need not imply comparable fidelity.}\label{tab:lossy_bitdepth}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llrrrrrr@{}}
+\footnotesize\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
 \toprule
-Dataset & Physical Regime & \texttt{f16} Hazard / $p_{99}$ Rel.\ Err & \texttt{f16}+B2 & \texttt{f16}+LP1 & \textbf{LP1 Rel(10)} & \textbf{LP1 Abs} & Abs $e_{\max}$ \\
+Array & Range or units & Cast $p_{99}$ & B2 & LP1 & Rel & Abs & $e_{\max}$ \\
 \midrule
-\codeid{era5\_mslp\_3d} & $94\text{--}105\,\text{kPa}$ (\texttt{f32}) & \textbf{100\% \texttt{+Inf} overflow} & \emph{invalid} & \emph{invalid} & \textbf{21.28$\times$} & \textbf{7.63$\times$} & $1.0\,\text{Pa}$ \\
-\codeid{ligo\_gw150914\_strain\_1d} & $\sim 10^{-21}$ (\texttt{f64}) & \textbf{100\% \texttt{0.0} underflow} & \emph{invalid} & \emph{invalid} & \textbf{6.00$\times$} & \textbf{6.35$\times$} & $3.5\text{e-}23$ \\
-\codeid{cloudnet\_lidar\_beta\_2d} & $10^{-11}\text{--}10^{-3}$ (\texttt{f32}) & \textbf{30.2\%} subnormal err & 19.95$\times$* & 30.25$\times$* & \textbf{12.59$\times$} & --- & ($0.043\%$ rel) \\
-\codeid{cmip6\_ocean\_thetao\_4d} & $-2\text{--}35\,^\circ\text{C}$ (\texttt{f32}) & $0.043\%$ (in-range) & 4.98$\times$ & 13.31$\times$ & \textbf{13.30$\times$} & \textbf{12.73$\times$} & $0.002\,^\circ\text{C}$ \\
-\codeid{cris\_fs\_lwir\_4d} & $3\text{--}160$ (\texttt{f32}) & $0.043\%$ (in-range) & 3.74$\times$ & 5.99$\times$ & \textbf{5.99$\times$} & \textbf{6.83$\times$} & $0.018$ \\
-\codeid{jwst\_smacs0723\_nircam\_3d} & Sky + stars (\texttt{f32}) & $0.043\%$ (in-range) & 3.65$\times$ & 4.65$\times$ & \textbf{4.64$\times$} & \textbf{8.08$\times$} & $0.0005$ \\
-\codeid{era5\_u10\_wind\_3d} & $-28\text{--}+28\,\text{m/s}$ (\texttt{f32}) & $0.043\%$ (zero-cross) & 2.63$\times$ & 3.09$\times$ & \textbf{3.09$\times$} & \textbf{6.57$\times$} & $0.02\,\text{m/s}$ \\
-\codeid{cris\_fs\_swir\_4d} & $-0.1\text{--}+10$ (\texttt{f32}) & $0.043\%$ (zero-cross) & 2.78$\times$ & 3.08$\times$ & \textbf{3.08$\times$} & \textbf{8.81$\times$} & $0.0021$ \\
-\codeid{sdo\_hmi\_bvec\_4d} & $\pm 3500\,\text{G}$ (\texttt{f32}) & $0.043\%$ (zero-cross) & \textbf{2.68$\times$} & 2.64$\times$ & 2.64$\times$ & \textbf{7.46$\times$} & $2.5\,\text{G}$ \\
-\codeid{era5\_sst\_3d}$^\dagger$ & $271\text{--}305\,\text{K}$ (\texttt{-NaN}) & $0.043\%$ ($30.5\%$ \texttt{-NaN}) & 10.38$\times$ & 6.27$\times$ & 3.20$\times^\dagger$ & 3.13$\times^\dagger$ & $0.01\,\text{K}$ \\
+ERA5 pressure & 94--105 kPa & overflow & --- & --- & 21.28 & 7.63 & 1 Pa \\
+LIGO strain (f64) & $\sim 10^{-21}$ & underflow & --- & --- & 6.00 & 6.35 & $3.5\cdot10^{-23}$ \\
+Cloudnet lidar & $10^{-11}$--$10^{-3}\,\mathrm{m^{-1}sr^{-1}}$ & 30.2\% & 19.95 & 30.25 & 12.59 & --- & --- \\
+CMIP6 ocean & $-2$ to $35\,^\circ$C & 0.0429\% & 4.98 & 13.31 & 13.30 & 12.73 & $0.002\,^\circ$C \\
+CrIS LWIR & 3--160 R & 0.0423\% & 3.74 & 5.99 & 5.99 & 6.83 & 0.018 R \\
+JWST NIRCam & MJy/sr & 0.0444\% & 3.65 & 4.65 & 4.64 & 8.08 & 0.0005 MJy/sr \\
+ERA5 wind & $\pm 28$ m/s & 0.0433\% & 2.63 & 3.09 & 3.09 & 6.57 & 0.02 m/s \\
+CrIS SWIR & $-0.1$ to 10 R & 0.0432\% & 2.78 & 3.08 & 3.08 & 8.81 & 0.0021 R \\
+SDO HMI & $\pm3500$ G & 0.0433\% & 2.68 & 2.64 & 2.64 & 7.46 & 2.5 G \\
+ERA5 SST & 271--305 K & 0.0434\% & 10.38 & 6.27 & 3.20 & 3.13 & 0.01 K \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *Subnormal precision loss ($30.2\%$ $p_{99}$ rel.\ err). $^\dagger$Raw \codeid{era5\_sst\_3d} stores 32-bit \texttt{0xFFC00000} \texttt{-NaN} payloads; canonical \texttt{+qNaN} reaches $148.35\times$ Rel(10) and $72.90\times$ Abs (\S\ref{sec:nan_hygiene}).\par}
+\end{tabular*}
+\par\smallskip\raggedright
+Inputs are \texttt{f32} except strain. R denotes $\mathrm{mW}/(\mathrm{m^2\,sr\,cm^{-1}})$. Cast $p_{99}$ is the 99th percentile of absolute relative error, not a bound. All pressure values overflow and all nonzero strains round to zero; their cast ratios are omitted. No absolute setting was tested for lidar. SST retains the original negative NaNs here; canonicalizing them gives $148.35\times$ Rel and $72.90\times$ Abs (\S\ref{sec:nan_hygiene}).
 \end{table}
 
 \subsection{Quantization error moments, autocorrelation, and subtractive dithering}\label{sec:dither}
 
-Even when pointwise error satisfies $|e_i| = |\hat{x}_i - x_i| \le \Delta / 2$, deterministic uniform rounding $Q_\Delta(x) = \Delta\,\mathrm{round}(x/\Delta)$ (and likewise deterministic \texttt{float16} rounding) is statistically benign \emph{only} when the input already contains additive white noise of standard deviation $\sigma_n \ge \Delta$, which self-dithers the quantizer~\cite{widrow1961statistical,gray1990quantization}. On PDE reanalysis/climate models, PSF-smoothed sky images, and coarser steps $\Delta > \sigma_n$, deterministic rounding introduces four severe scientific artifacts (Figure~\ref{fig:moments} and Table~\ref{tab:moments}):
+A pointwise bound $|e_i|=|\hat{x}_i-x_i|\le\Delta/2$ does not specify how errors vary with signal level or how they combine under averaging. Input noise can itself randomize the phase of the quantizer~\cite{widrow1961statistical,gray1990quantization}. When rounding smooth signals with $Q_\Delta(x)=\Delta\,\mathrm{round}(x/\Delta)$, three effects are particularly relevant (Figure~\ref{fig:moments} and Table~\ref{tab:moments}):
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{Signal-dependent conditional moments (heteroskedasticity):} Writing $x = (k + f)\Delta$ with fractional grid phase $f \in [0, 1)$, deterministic rounding has conditional MSE $e^2(f) = \Delta^2\min(f, 1-f)^2$, swinging from $0$ to $3\times(\Delta^2/12)$ (Figure~\ref{fig:moments}a). In one-way channels (such as audio mastering~\cite{lipshitz1992quantization,wannamaker2000theory}), the decoder cannot subtract dither: adding non-subtractive rectangular probability density function (RPDF) dither $U_1 \sim \mathrm{Uniform}[-\Delta/2, \Delta/2)$ yields $e \mid f \in \{-(1-f)\Delta \text{ w.p.\ } f,\; f\Delta \text{ w.p.\ } 1-f\}$, which unbiases $\E[e \mid f] = -f(1-f)\Delta + (1-f)f\Delta = 0$ \emph{but leaves conditional variance $100\%$ signal-dependent}, $\E[e^2 \mid f] = [f(1-f)^2 + (1-f)f^2]\Delta^2 = \Delta^2 f(1-f) \in [0, 3(\Delta^2/12)]$; adding triangular probability density function (TPDF, $U_1 + U_2$) dither flattens $\E[e^2 \mid f] \equiv 3(\Delta^2/12)$ at the cost of \textbf{tripling MSE ($+4.77\,\text{dB}$)}, \textbf{tripling worst-case error ($1.5\Delta$, costing $+\log_2 3 \approx 1.585\,\text{bits/sample}$ to restore $|e| \le \Delta/2$)}, and \emph{still} modulating the 4th moment $\E[e^4 \mid f] / (\Delta^4/80) \in [5.0, 20.2]$ by $4\times$ (Figure~\ref{fig:moments}b). Furthermore, audio-style noise shaping ($H(z) = 1 - G(z)$) is barred by Bode's sensitivity integral ($\int_{-\pi}^{\pi}\ln|H(e^{i\omega})|\,d\omega = 0$) from suppressing low-wavenumber error without amplifying high-wavenumber error, corrupting finite-difference derivatives $\nabla\hat{x}$.
-  \item \textbf{Autocorrelated error spectra and zero-gradient terracing:} On smooth fields, deterministic rounding locks onto flat plateaus ($\nabla\hat{x} = 0$ across $51.5\%$ of CMIP6 abyssal ocean steps at $1.0\sigma$, $84.1\%$ of TROPOMI QA, and $93.5\%$ of the 2D geophysical PDE testbed in Figure~\ref{fig:moments}c), concentrating error power into low-wavenumber trends ($\mathrm{AC}_1 = +0.152$ to $+0.645$) and non-uniform kurtosis ($1.18$ on TROPOMI QA vs.\ ideal uniform $9/5 = 1.80$).
-  \item \textbf{Non-vanishing $O(\Delta)$ regional and temporal averaging bias:} Averaging $M$ samples over an ocean basin or multi-exposure stack sitting at $(k + f)\Delta$ leaves a non-vanishing error $|f|\Delta$ rather than decaying as $\Delta / \sqrt{12 M}$~\cite{pence2009lossless} ($4.4\times$ excess error at $64\times 64$ averaging in Figure~\ref{fig:moments}d).
+  \item \textbf{Signal-dependent moments.} For $x=(k+f)\Delta$, $0\le f<1$, rounding gives $e^2=\Delta^2\min(f,1-f)^2$. In one-way applications such as audio mastering~\cite{lipshitz1992quantization,wannamaker2000theory}, adding rectangular dither $U_1\sim\mathrm{Uniform}[-\Delta/2,\Delta/2)$ without subtracting it gives $e=(1-f)\Delta$ with probability $f$ and $e=-f\Delta$ otherwise. Thus $\E[e\mid f]=0$ but $\E[e^2\mid f]=\Delta^2 f(1-f)$. Adding two independent such draws (triangular dither) fixes the conditional second moment at $\Delta^2/4$, three times the ideal subtractive value ($+4.77\,\text{dB}$). The worst-case error rises from $\Delta/2$ to $3\Delta/2$ and the normalized fourth moment still varies with phase (Figure~\ref{fig:moments}a--b).
+  \item \textbf{Autocorrelated error spectra and zero-gradient terracing:} On smooth fields, deterministic rounding locks onto flat plateaus ($\nabla\hat{x} = 0$ across $51.5\%$ of CMIP6 abyssal ocean steps at $e_{\max}=0.002\,^\circ$C, $84.1\%$ of TROPOMI QA, and $93.5\%$ of the synthetic two-dimensional field in Figure~\ref{fig:moments}c), concentrating error power into low-wavenumber trends ($\mathrm{AC}_1 = +0.152$ to $+0.645$) and non-uniform kurtosis ($1.18$ on TROPOMI QA vs.\ ideal uniform $9/5 = 1.80$).
+  \item \textbf{Non-vanishing $O(\Delta)$ regional and temporal averaging bias:} Averaging $M$ samples over an ocean basin or multi-exposure stack sitting at $(k + f)\Delta$ leaves a non-vanishing error $\min(f,1-f)\Delta$ rather than decaying as $\Delta / \sqrt{12 M}$~\cite{pence2009lossless} ($4.4\times$ excess error at $64\times 64$ averaging in Figure~\ref{fig:moments}d).
 \end{enumerate}
 
-In data compression, encoder and decoder can share a deterministic counter-based pseudorandom generator. Under ideal continuous arithmetic with independent $U_i \sim \mathrm{Uniform}[-\Delta/2, \Delta/2)$, Schuchman's theorem~\cite{schuchman1964dither} shows that $q_i = \mathrm{round}((x_i + U_i)/\Delta)$ and $\hat{x}_i = q_i\Delta - U_i$ yield conditionally i.i.d.\ $\mathrm{Uniform}[-\Delta/2, \Delta/2)$ errors independent of $x_i$, with exact moments $\E[e^2 \mid f] \equiv \int_{-\Delta/2}^{\Delta/2} u^2\,\frac{du}{\Delta} = \Delta^2/12$, $\E[e^4 \mid f] \equiv \int_{-\Delta/2}^{\Delta/2} u^4\,\frac{du}{\Delta} = \Delta^4/80$, flat platykurtic kurtosis $\kappa = (\Delta^4/80)/(\Delta^2/12)^2 = 9/5 = 1.80$, and $0.00\,\text{dB}$ MSE penalty. \texttt{LPCodec1}'s outer \codeid{SC\_TAG\_DITHERED} (\texttt{0xA6}) envelope realizes this in deterministic integer arithmetic via 12-round \texttt{Threefry-4x32-12}~\cite{salmon2011parallel} (keyed per sub-chunk as \codeid{derive\_subchunk\_key}(\texttt{chunk\_key}, \texttt{tile\_id}) over unpermuted counter $i \gg 1$), reconstructing odd-step integer lattices via \codeid{dither\_int\_mulhi64}, $2^{-B}$-subgrid dyadic floats via single-round \codeid{soft\_ieee\_mul\_i64}, and log-uniform mantissa steps in \texttt{FloatRel}. Crucially, the strict pointwise bound $|\hat{x}_i - x_i| \le e_{\max}$ holds \emph{deterministically for every keystream word} (proved in Verus independently of PRNG randomness), while empirically \texttt{Threefry-4x32-12} whitens error spectra (Figure~\ref{fig:moments}c), restores $\Delta/\sqrt{12 M}$ regional-mean convergence (Figure~\ref{fig:moments}d), and reduces observed zero-gradient terracing---defined over all valid finite adjacent sample pairs along the evaluated lag axis with $x_{i+1} \ne x_i$ as the empirical collision rate $\Pr[\hat{x}_{i+1} = \hat{x}_i \mid x_{i+1} \ne x_i]$ ($2.6\times 10^5$ to $4.2\times 10^6$ pairs per slice across all five observational/reanalysis slices in Table~\ref{tab:moments})---from $1.3\%\text{--}84.1\%$ down to $0.01\%\text{--}0.03\%$ across every slice in Table~\ref{tab:moments} (and $0.005\%\text{--}0.012\%$ across the 5-step ERA5 SST ladder in Figure~\ref{fig:dither_practical}; residual exact ties arise from finite subgrid resolution and opt-in \codeid{preserve\_zero\_in\_lossy}, which follows \texttt{fpack}'s \texttt{SUBTRACTIVE\_DITHER\_2}~\cite{pence2010optimal} in bypassing exact zeros to avoid positive zero-rail clamping bias). Corpus-wide bitrate overhead across all 36 development arrays is $+0.49\%$ at $0.5\sigma$ and $+1.52\%$ at $1.0\sigma$~\cite{zamir1992universal}.
+With subtractive dither, the decoder reproduces the encoder's offsets and subtracts them. In the ideal model the offsets $U_i$ are independent, independent of the signal, and uniform on $[-\Delta/2,\Delta/2)$. With no clipping and exact arithmetic, Schuchman's theorem~\cite{schuchman1964dither} gives
+\[
+q_i=\mathrm{round}((x_i+U_i)/\Delta),\qquad \hat{x}_i=q_i\Delta-U_i,\qquad
+\E[e_i^2\mid f]=\Delta^2/12,\qquad \E[e_i^4\mid f]=\Delta^4/80.
+\]
+The errors are independent and uniform over one step, regardless of the input. Their kurtosis is $9/5=1.8$. The mean squared error equals that of undithered rounding \emph{averaged over uniform input phase}, not necessarily that of rounding a particular signal~\cite{zamir1992universal}.
+
+\texttt{LPCodec1} approximates this model using integer arithmetic. The \codeid{SC\_TAG\_DITHERED} (\texttt{0xA6}) envelope stores a key derived by \codeid{derive\_subchunk\_key} from the chunk key and tile ID. \texttt{Threefry-4x32-12}~\cite{salmon2011parallel} supplies two words per counter $\lfloor i/2\rfloor$ in unpermuted tile order. Integers use odd steps and \codeid{dither\_int\_mulhi64}; absolute float quantization uses a dyadic subgrid and a single rounding in \codeid{soft\_ieee\_mul\_i64}. Relative float steps vary by octave. The pointwise bound holds for \emph{every} random word; this does not prove that the errors are independent or uniformly distributed (\S\ref{sec:verification}).
+
+On the synthetic field, the dithered error spectrum is nearly flat and regional means follow the white-noise reference closely (Figure~\ref{fig:moments}c--d). On the five real slices in Table~\ref{tab:moments}, terracing fell from $1.3\%\text{--}84.1\%$ to $0.005\%\text{--}0.031\%$. Here terracing is the fraction of initially unequal, finite adjacent pairs along the stated axis that become equal. Finite subgrid resolution can still produce ties. The optional \codeid{preserve\_zero\_in\_lossy} bypasses exact zeros, as in \texttt{fpack}'s \texttt{SUBTRACTIVE\_DITHER\_2}~\cite{pence2010optimal}. Across the 36 scalar development arrays, adding subtractive dither increased total encoded bytes by $0.49\%$ at $0.5\sigma$ and $1.52\%$ at $1.0\sigma$.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{fig_noise_moments_psd.pdf}
-\caption{Statistical moments and spectral properties of compression error $e = \hat{x} - x$: (a, b)~empirical conditional 2nd and 4th moments vs.\ grid phase $f = (x/\Delta)\bmod 1$, matching the ideal subtractive-dither flat line ($\approx 1.00\times$ vs.\ continuous theory $\equiv 1$) on both measured moments; (c)~unit-mean normalized 1D wavenumber error PSD $S_{ee}(k)/\overline{S_{ee}}$ (reporting each codec's achieved RMSE at nominal $e_{\max} = 0.005\,\text{K}$) and (d)~normalized regional box-mean error $\text{RMSE}(M)/\text{RMSE}(1)$ vs.\ window size $M = b^2$ on a $512\times 512$ geophysical field ($\Delta = 0.01\,\text{K}$), contrasting \texttt{LPCodec1} subtractive RPDF against \texttt{SZ3}, \texttt{MGARD}, and \texttt{ZFP}.}\label{fig:moments}
+\caption{Theory and measurements for $e=\hat{x}-x$. (a,b)~Monte Carlo simulation of ideal uniform quantization, not codec output: 40,000 draws per phase $f=(x/\Delta)\bmod 1$; the denominators $\Delta^2/12$ and $\Delta^4/80$ are the continuous subtractive model's moments. (c,d)~Measured codec errors on the same $512^2$ synthetic temperature field as Table~\ref{tab:eb_codecs}, with $e_{\max}=5\,\text{mK}$. Row spectra omit DC, average groups of four frequencies and divide by each spectrum's mean. Box-mean RMSE for nonoverlapping $b\times b$ boxes is relative to each codec's pixel RMSE. The dashed $1/\sqrt{M}$ reference ($M=b^2$) is an expectation for white noise, not a guarantee for a finite field.}\label{fig:moments}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{Real-dataset error moments, lag-1 autocorrelation ($\mathrm{AC}_1$), and zero-gradient terracing under undithered vs.\ \texttt{LPCodec1} subtractive RPDF dithered \texttt{Tolerance::Absolute} compression.}\label{tab:moments}
+\caption{LPCodec1 absolute quantization on five slices. Ratios are compression factors; Terr. is the percentage of initially unequal finite neighbors made equal along the indicated axis. AC$_1$ is mean adjacent error product after centering, divided by error variance. $\kappa$ is the fourth central moment divided by variance squared (not excess kurtosis).}\label{tab:moments}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llrrrrrrrr@{}}
+\scriptsize\setlength{\tabcolsep}{1.6pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrrrr@{}}
 \toprule
- & & \multicolumn{4}{c}{Undithered \texttt{Absolute}} & \multicolumn{4}{c}{\textbf{\texttt{LPCodec1} Subtractive RPDF}} \\
+ & & \multicolumn{4}{c}{Undithered} & \multicolumn{4}{c}{Subtractive rectangular dither} \\
 \cmidrule(lr){3-6}\cmidrule(lr){7-10}
-Dataset Slice & $e_{\max}$ & Ratio & $\mathrm{AC}_1$ & Terrace & Kurt. & Ratio & $\mathrm{AC}_1$ & Terrace & Kurt. \\
+Slice (lag axis) & $e_{\max}$ & Ratio & AC$_1$ & Terr. & $\kappa$ & Ratio & AC$_1$ & Terr. & $\kappa$ \\
 \midrule
-CMIP6 abyssal \texttt{thetao} ($t$-lag) & $0.002\,^\circ\text{C}$ & 36.29$\times$ & $+0.1523$ & 51.5\% & 1.80 & 30.03$\times$ & $\mathbf{-0.0002}$ & \textbf{0.01\%} & \textbf{1.80} \\
-CMIP6 abyssal \texttt{thetao} ($x$-lag) & $0.005\,^\circ\text{C}$ & 49.83$\times$ & $+0.1024$ & 63.0\% & 1.81 & 35.71$\times$ & $\mathbf{+0.0014}$ & \textbf{0.01\%} & \textbf{1.80} \\
-ERA5 MSLP (\texttt{era5\_mslp\_3d}) & $1.0\,\text{Pa}$ & 7.63$\times$ & $+0.0007$ & 1.3\% & 1.80 & 7.41$\times$ & $\mathbf{+0.0003}$ & \textbf{0.01\%} & \textbf{1.80} \\
-JWST NIRCam SMACS 0723 & $0.001\,\text{MJy/sr}$ & 10.40$\times$ & $-0.0016$ & 30.1\% & 1.80 & 10.07$\times$ & $\mathbf{+0.0003}$ & \textbf{0.01\%} & \textbf{1.80} \\
-TROPOMI CO QA (\texttt{tropomi\_co\_qa\_2d}) & $0.01$ & 28.87$\times$ & $+0.5780$ & 84.1\% & 1.18 & 24.18$\times$ & $\mathbf{+0.0078}$ & \textbf{0.03\%} & \textbf{1.80} \\
+CMIP6 (time) & $0.002\,^\circ\text{C}$ & 36.29 & $+0.15232$ & 51.527 & 1.8023 & 30.04 & $-0.00019$ & 0.011 & 1.8045 \\
+CMIP6 (longitude) & $0.005\,^\circ\text{C}$ & 49.84 & $+0.10236$ & 63.045 & 1.8117 & 35.71 & $+0.00140$ & 0.012 & 1.7995 \\
+ERA5 MSLP (axis 2) & $1.0\,\text{Pa}$ & 7.63 & $+0.00071$ & 1.324 & 1.7997 & 7.41 & $+0.00028$ & 0.005 & 1.8000 \\
+JWST (image $x$) & $0.001\,\text{MJy/sr}$ & 10.40 & $-0.00159$ & 30.065 & 1.7989 & 10.07 & $+0.00026$ & 0.008 & 1.7995 \\
+TROPOMI QA (scan) & $0.01$ & 28.87 & $+0.57796$ & 84.123 & 1.1835 & 24.18 & $+0.00779$ & 0.031 & 1.8007 \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize Valid finite sample counts $N$: $369{,}936$ (CMIP6 abyssal), $4{,}194{,}304$ (\texttt{era5\_mslp\_3d}), $786{,}405$ (JWST NIRCam), and $39{,}264$ (\texttt{tropomi\_co\_qa\_2d}). Under i.i.d.\ $\mathrm{Uniform}[-\Delta/2, \Delta/2)$ white noise, asymptotic 95\% bands are $|\mathrm{AC}_1| \le 1.96/\sqrt{N}$ ($\pm 0.0032, \pm 0.0010, \pm 0.0022, \pm 0.0099$) and $\hat{\kappa} \in 1.800 \pm 2.25/\sqrt{N}$ ($\mathrm{SE}(\hat{\kappa}) = 1.147/\sqrt{N}$, i.e.\ $\pm 0.0037, \pm 0.0011, \pm 0.0025, \pm 0.0113$): all $5/5$ subtractive-dither slices lie inside both 95\% white-uniform intervals.\par}
+\end{tabular*}
+\par\smallskip\raggedright
+CMIP6 uses ocean temperature levels from index 26 onward. ERA5 uses the last axis. JWST units are MJy/sr; QA is dimensionless. The ideal independent uniform model predicts AC$_1=0$ and $\kappa=1.8$. The measured values are descriptive, not proof of independence. For example, the first dithered row lies outside the nominal i.i.d.\ 95\% kurtosis band $1.8\pm2.25/\sqrt{369936}\approx1.8\pm0.0037$.
 \end{table}
 
 \paragraph{Practical oceanography demonstration across illustrative tolerances.}
-Figure~\ref{fig:dither_practical} illustrates these effects visually on 8 days ($32$ six-hourly steps) of ERA5 Pacific sea-surface temperature ($166^\circ\text{E}\text{--}222^\circ\text{E}$, $25^\circ\text{N}\text{--}6^\circ\text{S}$). Because tropical/subtropical SST drifts by only $0.02\text{--}0.10\,\text{K}$ over several days, undithered \texttt{float16} ($\Delta = 0.25\,\text{K}$) freezes entire isotherm bands across all 32 steps, leaving coherent $\pm 0.09\,\text{K}$ contour-ring errors in the 8-day climatological mean (Figure~\ref{fig:dither_practical}b, global $\text{RMSE}_{32} = 0.0298\,\text{K}$) and turning smooth meridional slopes into $0.25\,\text{K}$ stairs (Figure~\ref{fig:dither_practical}e). Adding user TPDF before \texttt{float16} breaks the rings only by violating the error bound $3\times$ ($\max|e| = 0.374\,\text{K}$) while leaving $25\%$ discrete lattice terracing (Figure~\ref{fig:dither_practical}c). By contrast, \texttt{LPCodec1} subtractive RPDF produces spatially white 8-day mean errors at $31.8\times$ compression ($\max|e| \le 0.125\,\text{K}$, $\text{RMSE}_{32} = 0.0127\,\text{K}$; Figure~\ref{fig:dither_practical}d). Stepping across practical tolerances $e_{\max} \in \{0.25, 0.125, 0.05, 0.02, 0.01\}\,\text{K}$ (Figure~\ref{fig:dither_practical}f--g), subtractive RPDF compresses the 3D ocean grid by \textbf{$33.6\times \to 24.4\times$}, holds terracing $\le 0.012\%$ at \emph{every} tolerance (vs.\ $47.2\% \to 6.8\%$ undithered), and lowers 8-day mean SST error by \textbf{$2.1\times\text{--}2.9\times$} across the entire ladder---reaching $5.1\,\text{mK}$ at $e_{\max} = 0.05\,\text{K}$ ($28.5\times$) and $1.0\,\text{mK}$ at WMO/GHRSST $e_{\max} = 0.01\,\text{K}$ ($24.4\times$).
+The Pacific crop in Figure~\ref{fig:dither_practical} shows how rounding SST to a $0.25\,\text{K}$ grid can leave contour-shaped errors in an eight-day mean. Adding triangular dither before casting breaks up the contours but increases the maximum error from $0.125$ to $0.374\,\text{K}$. At a fixed $0.125\,\text{K}$ bound, LPCodec1 with subtractive dither reduces the global RMSE of the temporal mean from $29.8$ to $12.7\,\text{mK}$ compared with \emph{undithered LPCodec1}. The storage trade-off is substantial: $31.8\times$ rather than $147.5\times$. Across all five bounds the mean-error reduction is a factor of $2.1$--$2.9$; at $0.01\,\text{K}$ the dithered result is $1.0\,\text{mK}$ RMSE at $24.4\times$.
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_dither_practical.pdf}
-\caption{Practical visual impact of subtractive dithering on Copernicus C3S ERA5 sea-surface temperature across illustrative tolerances: (a--d)~8-day ($32$-step) Pacific mean SST and mean error maps comparing undithered \texttt{float16}, user \texttt{float16 + TPDF}, and \texttt{LPCodec1 Absolute($0.125\,\text{K}$) + Subtractive RPDF} ($31.8\times$); (e)~1D meridional slope recovery at $\pm 0.125\,\text{K}$ and $\pm 0.05\,\text{K}$ ($28.5\times$); (f)~terracing fraction and compression ratio and (g)~8-day mean SST RMSE across $e_{\max} \in \{0.25, 0.125, 0.05, 0.02, 0.01\}\,\text{K}$.}\label{fig:dither_practical}
+\caption{ERA5 SST, 32 six-hourly steps. (a)~Pacific crop of the eight-day mean; (b--d)~mean of reconstruction minus original, common color limits $\pm0.09\,\text{K}$ (saturated beyond these limits). Maxima and terracing refer to individual samples and pairs, not the displayed mean. (e)~Meridional transect at the first time step except the green dashed $0.125\,\text{K}$ curve, averaged over eight steps; this illustrates smoothing, not a matched-time comparison. (f,g)~Full ocean grid, canonical NaNs, LPCodec1 absolute quantization with and without dither. The f16 tick marks an equivalent tolerance, not a cast. Terracing uses originally unequal finite neighbors along the last axis; parenthesized ratios are dithered compression factors. RMSE compares 32-step means, not individual frames.}\label{fig:dither_practical}
 \end{figure}
 
 \subsection{Comparison against ZFP, SZ3, SZ2, and MGARD, and per-(sub-)chunk tolerance seams}\label{sec:lossy_baselines}
 
 To compare \texttt{LPCodec1} directly against established HPC error-bounded and transform codecs, we evaluated single-threaded in-memory bindings of \textbf{ZFP~1.0.1}~\cite{lindstrom2014zfp} (\texttt{REVERSIBLE} lossless, \texttt{FIXED\_ACCURACY}, \texttt{FIXED\_PRECISION}), \textbf{SZ3~3.4.0}~\cite{liang2022sz3} (cubic-spline/Lorenzo + uniform quantization + Huffman + Zstd), \textbf{SZ2~2.1.6.2}~\cite{liang2018error} ($6^d$ block regression/Lorenzo + logarithmic \texttt{PW\_REL}), and \textbf{MGARD~1.7.0}~\cite{ainsworth2018mgard,gong2023mgardx} (\texttt{mgard-x} serial CPU hierarchical finite-element decomposition under $s = \infty$ pointwise $L^\infty$ bounds):
 
-\begin{table}[!t]
+\begin{table}[!htbp]
 \centering
-\caption{Head-to-head comparison of \texttt{LPCodec1} against \texttt{ZFP~1.0.1}, \texttt{SZ3~3.4.0}, \texttt{SZ2~2.1.6.2}, and \texttt{MGARD~1.7.0} across (top)~error autocorrelation, wavenumber PSD ratio, $64\times 64$ basin-averaging excess, and block-boundary gradient spikes (\texttt{Seam BGER}) on the 2D geophysical PDE ($e_{\max} = 0.005\,\text{K}$); and (bottom)~real observational/reanalysis datasets at matched \texttt{Absolute} and pointwise \texttt{Relative} bounds.}\label{tab:eb_codecs}
+\caption{Synthetic-field comparison at the same requested absolute bound ($5\,\text{mK}$). A $512\times512$ float32 grid combines three smooth oblique sinusoidal modes around $275\,\text{K}$. LP1 is LPCodec1 with subtractive dither (Sub) or without (None). The data are from the same run as Figure~\ref{fig:moments}c--d.}\label{tab:eb_codecs}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lrrrrrrr@{}}
+\footnotesize\setlength{\tabcolsep}{2.5pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
 \toprule
-PDE Spectral \& Seam Metrics ($e_{\max} = 0.005\,\text{K}$) & \textbf{LP1 SubDith} & LP1 Undith & ZFP 1.0 & SZ3 3.4 & SZ2 2.1 & MGARD 1.7 \\
+Metric & LP1 Sub & LP1 None & ZFP 1.0 & SZ3 3.4 & SZ2 2.1 & MGARD 1.7 \\
 \midrule
-Compression ratio ($512\times 512$ \texttt{f32}) & 21.90$\times$ & 82.14$\times$ & 8.30$\times$ & \textbf{791.98$\times$} & 228.40$\times$ & 50.29$\times$ \\
-Achieved RMSE ($\text{mK}$, at $e_{\max} = 5.0\,\text{mK}$) & 2.88 & 2.85 & \textbf{0.16} & 2.16 & 0.74 & 0.59 \\
-Lag-1 error autocorrelation $\mathrm{AC}_1$ & $\mathbf{-0.0008}$ & $+0.6450$ & $+0.4811$ & $+0.9839$ & $+0.7691$ & $+0.9709$ \\
-Low/high wavenumber PSD ratio & \textbf{1.00$\times$} & 12.92$\times$ & 5.01$\times$ & 2{,}332$\times$ & 20.37$\times$ & 1{,}523$\times$ \\
-$64\times 64$ box-mean RMSE / $(\text{RMSE}/64)$ & \textbf{1.15$\times$} & 4.44$\times$ & 16.79$\times$ & 17.98$\times$ & 3.64$\times$ & 16.01$\times$ \\
-Block-boundary \texttt{Seam BGER} ($p = 4 \;/\; 8$) & \textbf{1.00 / 0.99} & 1.01 / 1.02 & \textbf{2.82} / 1.98 & 0.88 / 0.90 & \textbf{4.31 / 6.10} & 1.03 / \textbf{1.27} \\
-\midrule
-\textbf{Real Datasets: Matched \texttt{Absolute} \& \texttt{Relative}} & \textbf{LP1 SubDith} & \textbf{LP1 Undith} & ZFP 1.0* & SZ3 3.4 & SZ2 2.1 & MGARD 1.7* \\
-\midrule
-\codeid{era5\_mslp\_3d} ($e_{\max} = 1.0\,\text{Pa}$) & 7.41$\times$ & \textbf{7.63$\times$} & 2.96$\times$ & 5.71$\times$ & 6.56$\times$ & 3.33$\times$ \\
-\codeid{ligo\_gw150914\_strain\_1d} ($3.5\times 10^{-23}$) & 6.34$\times$ & \textbf{6.35$\times$} & 3.65$\times$ & 6.29$\times$ & 6.10$\times$ & 4.43$\times$ \\
-\codeid{era5\_sst\_3d} (canon.\ \texttt{NaN}, $0.01\,\text{K}$) & \textbf{24.43$\times$} & \textbf{72.90$\times$} & 5.11$\times$* & 15.19$\times$ & 21.60$\times$ & 7.63$\times$* \\
-\codeid{cmip6\_ocean\_thetao\_4d} ($0.002\,^\circ\text{C}$) & \textbf{12.00$\times$} & \textbf{12.73$\times$} & 3.44$\times$* & 5.44$\times$ & 6.52$\times$ & 1.76$\times$* \\
-\codeid{era5\_u10\_wind\_3d} ($0.02\,\text{m/s}$) & 6.47$\times$ & \textbf{6.57$\times$} & 2.91$\times$ & 5.43$\times$ & 5.36$\times$ & 3.65$\times$ \\
-\codeid{cris\_fs\_lwir\_4d} ($0.018$) & 6.79$\times$ & \textbf{6.83$\times$} & 1.70$\times$ & 4.13$\times$ & 5.75$\times$ & 1.22$\times$ \\
-\codeid{cris\_fs\_swir\_4d} ($0.0021$) & 8.72$\times$ & \textbf{8.81$\times$} & 2.18$\times$ & 7.79$\times$ & 7.77$\times$ & 2.42$\times$ \\
-\codeid{jwst\_smacs0723\_nircam\_3d} ($0.0005$) & 7.98$\times$ & \textbf{8.08$\times$} & 2.31$\times$ & 7.34$\times$ & 7.23$\times$ & 4.43$\times$ \\
-\codeid{sdo\_hmi\_bvec\_4d} ($2.5\,\text{G}$) & 7.43$\times$ & \textbf{7.45$\times$} & 2.05$\times$ & 6.22$\times$ & 5.34$\times$ & 2.48$\times$ \\
-\codeid{cloudnet\_lidar\_beta\_2d} (\texttt{Rel}, $p=7$, $0.39\%$) & 11.45$\times^\dagger$ & \textbf{17.91$\times$} & 2.66$\times$* & \emph{viol 91\%}$^\ddagger$ & 12.46$\times$ & \emph{viol 96\%}$^\ddagger$ \\
-\codeid{sentinel1\_rtc\_4d} (\texttt{Rel}, $p=5$, $1.54\%$) & 4.71$\times^\dagger$ & \textbf{5.62$\times$} & 2.08$\times$ & \emph{viol 99\%}$^\ddagger$ & 5.46$\times$ & --- \\
+Compression factor & 21.90 & 82.14 & 8.30 & 791.98 & 228.40 & 50.29 \\
+RMSE (mK) & 2.88 & 2.85 & 0.16 & 2.16 & 0.74 & 0.59 \\
+Lag-one AC$_1$ & $-0.00075$ & 0.6450 & 0.4811 & 0.9839 & 0.7691 & 0.9710 \\
+Low/high spectral power & 1.00 & 12.92 & 5.01 & 2,332 & 20.37 & 1,523 \\
+Box RMSE / white reference & 0.94 & 4.44 & 16.79 & 17.98 & 3.64 & 16.01 \\
+Boundary ratio, $p=4$ & 1.00 & 1.01 & 2.82 & 0.88 & 4.31 & 1.03 \\
+Boundary ratio, $p=8$ & 1.00 & 1.02 & 1.98 & 0.90 & 6.10 & 1.28 \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *Lossy \texttt{ZFP} and \texttt{MGARD} destroy \texttt{NaN} masks on raw inputs (turning \texttt{NaN}s into finite $\sim 1024$ or $-4.6\times 10^{16}$); starred entries impute \texttt{NaN}s before compression and evaluate errors on valid pixels. $^\dagger$\texttt{AutoWithRelative}. $^\ddagger$\texttt{SZ3} and \texttt{MGARD} implement value-range \texttt{REL} ($e_{\text{rel}}(x_{\max}-x_{\min})$), violating pointwise $|e_i| \le e_{\text{rel}}|x_i|$ on $>91\%$ of multi-decade pixels.\par}
+\end{tabular*}
+\par\smallskip\raggedright
+AC$_1$ (Table~\ref{tab:moments}) and gradients are measured along rows. Low/high divides mean error power in spatial frequency bins 1--16 by that in bins 129--256. The white reference for a $64\times64$ box is each codec's pixel RMSE divided by 64. Boundary gradient error ratio (BGER) divides RMS error in first differences crossing every $p$th column boundary by that elsewhere. White noise predicts AC$_1=0$ and unity for the last four rows. Larger BGER indicates stronger seams; the box ratio measures averaging efficiency, not absolute error.
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Compression factors on real arrays from the archived LPCodec~0.1.0 comparison. The first nine rows use the stated absolute bound. The final two test pointwise relative error $\epsilon=1/(2^{p+1}+1)$; percentages in the \emph{body} are violation rates, not compression factors. Bold marks the highest reported factor meeting the target, including ties at displayed precision.}\label{tab:eb_real}
+\smallskip
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Array and target & LP1 Sub & LP1 None & ZFP & SZ3 & SZ2 & MGARD \\
+\midrule
+ERA5 pressure (1 Pa) & 7.41 & \textbf{7.63} & 2.96 & 5.71 & 6.56 & 3.33 \\
+LIGO strain ($3.5\cdot10^{-23}$) & 6.34 & \textbf{6.35} & 3.65 & 6.29 & 6.10 & 4.43 \\
+ERA5 SST (0.01 K) & 24.41 & \textbf{72.90} & 5.11* & 15.19 & 21.60 & 7.63* \\
+CMIP6 ocean ($0.002\,^\circ$C) & 12.01 & \textbf{12.73} & 3.44* & 5.44 & 6.52 & 1.76* \\
+ERA5 wind (0.02 m/s) & 6.47 & \textbf{6.57} & 2.91 & 5.43 & 5.36 & 3.65 \\
+CrIS LWIR (0.018 R) & 6.79 & \textbf{6.83} & 1.70 & 4.13 & 5.75 & 1.22 \\
+CrIS SWIR (0.0021 R) & 8.72 & \textbf{8.81} & 2.18 & 7.79 & 7.77 & 2.42 \\
+JWST (0.0005 MJy/sr) & 7.98 & \textbf{8.08} & 2.31* & 7.34 & 7.23 & 4.43* \\
+SDO HMI (2.5 G) & 7.43 & \textbf{7.45} & 2.05 & 6.22 & 5.34 & 2.48 \\
+\midrule
+Cloudnet ($p=7$, 0.39\%) & 16.46 & \textbf{17.91} & 21.8\%* & 91.1\% & 12.46 & 96.3\%* \\
+Sentinel-1 ($p=5$, 1.54\%) & \textbf{5.62} & \textbf{5.62} & 83.6\% & 99.2\% & 5.46 & --- \\
+\bottomrule
+\end{tabular*}
+\par\smallskip\raggedright
+R is the radiance unit in Table~\ref{tab:lossy_bitdepth}. NaNs were canonicalized; * marks imputation before compression (mask restoration not charged). A dash means no result. Sub denotes requested subtractive dither, not verified coverage of every tile in this historical run. Relative modes: LP1 and SZ2 target individual values; SZ3 and MGARD use global scales; ZFP uses fixed precision $p+5$. Violations count finite pairs with $x\ne0$ and $|e|/|x|>1.001\epsilon$, not failures of those codecs' own contracts.
 \end{table}
 
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
   \item \textbf{Lossless mode (\texttt{ZFP Reversible}):} Among the four baselines, only \texttt{ZFP} offers a bit-exact lossless mode (\texttt{REVERSIBLE}, 1D--4D \texttt{i32}/\texttt{i64}/\texttt{f32}/\texttt{f64}). Across all 21 eligible development arrays ($104.4\,\text{MB}$), \texttt{LPCodec1} achieves \textbf{$2.05\times$ ($55 / 266\,\text{MB/s}$)} vs.\ \texttt{ZFP Reversible}'s \textbf{$1.15\times$ ($140 / 72\,\text{MB/s}$)}, and \textbf{$1.86\times$ vs.\ $1.49\times$} across the 6 eligible held-out arrays ($1.80\times$ vs.\ $1.49\times$ on ARCO-ERA5 3D \texttt{float32}), as a single \texttt{NaN} or large exponent forces \texttt{ZFP}'s shared $4^d$ block exponent to its ceiling.
-  \item \textbf{Autocorrelated basis errors, regional-mean breakdown, and block seams (Table~\ref{tab:eb_codecs}):} On noiseless analytic PDEs, \texttt{SZ3} ($792\times$) and \texttt{SZ2} ($228\times$) achieve higher ratios than \texttt{LPCodec1} precisely by fitting smooth cubic splines or $6\times 6$ planes within $\pm e_{\max}$, turning $e(y,x)$ into a coherent low-wavenumber wave ($\mathrm{AC}_1 = +0.984$ in \texttt{SZ3} and $+0.971$ in \texttt{MGARD}; $1{,}523\times\text{--}2{,}332\times$ low-wavenumber PSD excess; $16.0\times\text{--}18.0\times$ excess error on $64\times 64$ basin averages), while \texttt{ZFP} and \texttt{SZ2} introduce $2.82\times\text{--}6.10\times$ periodic block-boundary gradient spikes. Even on white-noise-dominated \codeid{era5\_mslp\_3d} and \codeid{jwst\_smacs0723\_nircam\_3d}, \texttt{ZFP} ($\mathrm{AC}_1 = +0.11\text{--}0.12$) and \texttt{MGARD} ($\mathrm{AC}_1 = +0.24\text{--}0.44$) correlate adjacent errors across multi-point basis functions. Conversely, across \textbf{all nine real scientific \texttt{Absolute} datasets}, \texttt{LPCodec1} (both undithered and subtractive-dithered) achieves the \textbf{highest compression ratio on 9/9 arrays} while holding $|\mathrm{AC}_1| \le 0.005$ and preserving \texttt{NaN} masks bit-for-bit. On multi-decade fields, \texttt{SZ3} and \texttt{MGARD}'s value-range \texttt{REL} violates pointwise bounds on $91\%\text{--}99\%$ of pixels, whereas \texttt{LPCodec1 Relative} enforces Verus-proved pointwise bounds across normals and subnormals and outperforms \texttt{SZ2 PW\_REL} on every dataset ($17.91\times$ vs.\ $12.46\times$ on \codeid{cloudnet\_lidar\_beta\_2d}).
-  \item \textbf{Per-(sub-)chunk tolerance seams with and without subtractive dithering:} Under a \emph{uniform} chunk-wide tolerance, \texttt{LPCodec1}'s data-independent \texttt{scale\_bits} and \codeid{SC\_TAG\_DITHERED} envelope eliminate both predictor and quantizer seams ($\text{Seam BGER} \approx 1.00$). When the allowed error itself varies across sub-chunks (\codeid{encode\_array\_heteroscedastic} / \codeid{encode\_array\_noise\_sigma\_map}, $\Delta_{\text{tile}} \propto \min_{i\in\text{tile}}\sigma_i$), \emph{undithered} quantization snaps adjacent tiles onto incommensurate lattices $\Delta_A\Z \neq \Delta_B\Z$, creating first-order step edges up to $\frac{1}{2}(\Delta_A + \Delta_B)$ ($\text{Seam BGER} = 1.15\text{--}1.21$). Enabling \texttt{Threefry-4x32-12} subtractive dithering eliminates all first-order value and gradient-bias seams ($\E[\hat{x}_i \mid \mathbf{x}] = x_i$), leaving only a second-order variance step ($\Delta_A^2/12$ vs.\ $\Delta_B^2/12$): when $\sigma_i$ reflects true additive sensor noise in $x_i$ and $\text{step\_over\_sigma} \le 1.0$, total pixel variance $\sigma_i^2 + \Delta_{\text{tile}}^2/12 \le 1.08\sigma_i^2$ ($\le +4\%$ RMS) masks the tile step beneath physical noise (saving $5.6\%\text{--}13.2\%$ over flat-minimum tolerances across TROPOMI, Cloudnet, and JWST), whereas multiplicative uncertainty ($\sigma_i \propto |x_i|$) should use \texttt{Tolerance::Relative} + \texttt{AutoWithRelative} for continuous per-sample scaling with zero tile variance steps.
+  \item \textbf{Pixel error versus averaging efficiency.} On the synthetic field (Table~\ref{tab:eb_codecs}), SZ3 has the highest compression factor, while ZFP has the smallest pixel RMSE. Neither result predicts how rapidly error averages away. With $64\times64$ boxes, ZFP's normalized factor of 16.79 corresponds to roughly $0.042\,\text{mK}$ absolute RMSE, close to dithered LPCodec1's $0.042\,\text{mK}$ despite its factor of only 0.94. Only 64 nonoverlapping boxes contribute at this scale. At period four the boundary ratio is 2.82 for ZFP and 4.31 for SZ2.
+  \item \textbf{Real arrays.} Undithered LPCodec1 gave the highest compression ratio on all nine absolute-error rows (Table~\ref{tab:eb_real}). The dithered setting also outcompressed the four external baselines on each row, but sacrificed substantial compression on SST. There, lag-one error correlation along the last axis fell from $0.0965$ to $0.0010$. The two relative-error rows compare different contracts. In particular, the archived relative-dither setting predates the octave-crossing fixes; identical rounded results on Sentinel-1 do not demonstrate that dithering was active.
+  \item \textbf{Changing tolerance across tiles.} With uniform tolerance, measured LPCodec1 BGER is close to one. In separate heteroscedastic experiments, choosing each tile's step from its minimum uncertainty (\codeid{encode\_array\_heteroscedastic}, \codeid{encode\_array\_noise\_sigma\_map}) gave undithered BGER of 1.15--1.21. Under the ideal subtractive model the conditional mean error vanishes, but the variance changes from $\Delta_A^2/12$ to $\Delta_B^2/12$ across a boundary. This is not a proof of unbiased finite-precision reconstruction at the rails. For independent additive sensor and quantization noise with $\Delta_{\text{tile}}\le\sigma_i$, total variance is at most $(13/12)\sigma_i^2$, or about 4.1\% higher RMS. The tested maps saved 5.6\%--13.2\% over a global minimum tolerance on TROPOMI, Cloudnet and JWST. For multiplicative uncertainty, relative quantization instead varies spacing with the sample exponent.
 \end{enumerate}
 
 \section{Practitioner Guide: \texttt{dtype}, CF Metadata, and Zarr \texttt{scale\_offset}}\label{sec:practitioner}
@@ -456,44 +686,77 @@ Planetary 10\,m Earth foundation-model archives such as \textbf{TESSERA}~\cite{f
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_tessera_case_study.pdf}
-\caption{Holistic Zarr~v3 structuring and compression of native \texttt{float32} \texttt{TESSERA-V-2.0-2B-L} embeddings across $100\%$-land inland and coastal cubes: (a)~2020 first-3-dim RGB maps for continental-interior WI Driftless ($100\%$ land, $0\%$ water) and estuarine CA Delta ($31.9\%$ water, $0\,\text{B}$ unwritten Zarr chunk + $1\,\text{B}$ \codeid{SC\_MODE\_ALL\_NODATA} sub-chunk); (b)~compressed bytes per valid land pixel vs.\ non-local ($>320\,\text{m}$) cosine $k$-NN \texttt{Recall@10} ($K=128$) on WI $100\%$ land (solid) and CA coastal (hollow); (c)~zero-gradient plateau terracing ($50.1\% \to 0.01\%$) vs.\ cross-revisit (\texttt{odd} $\to$ \texttt{even} S1/S2) \texttt{Precision@10}; and (d)~unconfounded $100\%$-land Zarr~v3 byte-transfer budgets across full-cube, 1-year $K=16$ prefix, and $64\times 64$ $K=32$ parcel queries.}\label{fig:tessera}
+\caption{TESSERA v2 embeddings in Wisconsin (WI, all land) and California (CA, 31.9\% water). (a)~First three components in 2020 as false color. A fully masked Zarr chunk is omitted; a masked sub-chunk in a mixed chunk costs one byte. (b)~Fraction of the ten nearest float32 neighbors recovered using all 128 components, versus bytes per land pixel-year. Filled markers denote WI, open markers CA; the star is graded WI. The 16-component comparison is separate (Table~\ref{tab:tessera_fidelity}). (c)~Terracing (bars, left; labels for WI) and cross-revisit class precision (lines, right). (d)~WI transfers for the full three-year cube, one year's first 16 components and a one-year $64^2$ parcel with 32 components. Lower is better for bytes and terracing; higher for recall and precision.}\label{fig:tessera}
 \end{figure}
 
-\begin{table}[!t]
+\begin{table}[!htbp]
 \centering
-\caption{Side-by-side comparison of two-array \texttt{int8+scales} TESSERA layouts and \texttt{bfloat16}/\texttt{float16} pre-casting against holistic single-array \texttt{float32} \texttt{LPCodec1} across the \textbf{$100.0\%$-land} WI Driftless 4D cube ($402.65\,\text{MB}$, $786{,}432$ land pixel-years, $0\%$ water) and \textbf{$31.9\%$-water} CA Delta 4D cube ($535{,}549$ land pixel-years); downstream fidelity columns shown on unconfounded $100\%$-land WI Driftless (full CA Delta \& Cambridge UK tables in \texttt{docs/experiments/tessera\_v2\_case\_study.md}).}\label{tab:tessera}
+\caption{TESSERA storage and transfer costs. WI and CA each cover $3\times512^2$ pixel-years, with 786,432 and 535,549 land pixel-years respectively. B/px divides total stored bytes by land pixel-years. Scene and parcel are WI bytes read for one year: the first 16 components over the scene and the first 32 over $64\times64$ pixels. MB and kB are decimal. Lower is better.}\label{tab:tessera}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lcrrrrrrrrrrr@{}}
+\footnotesize\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
 \toprule
-Product Structure / Codec & Arr & WI Store & \textbf{WI Land B/px} & CA Land B/px & $K{=}16$ 1yr & $64^2$ $K{=}32$ & RMSE & Pcl F1 & Lin F1 & \texttt{R@10} ($16 / 128$) & Cross-View & Terrace \\
+Method & Arrays & WI MB & WI B/px & CA B/px & Scene kB & Parcel kB \\
 \midrule
-\texttt{FP32} Ground Truth & 1 & 402.7M & 512.0 B & 512.0 B & 16{,}777K & 524.3K & 0.0000 & 0.788 & 0.624 & 1.000 / 1.000 & 68.05\% & 0.000\% \\
-\texttt{PreCast float16 + Blosc2-Shf} & 1 & 155.5M & 197.7 B & 205.2 B & 6{,}213K & 778.1K & 0.0002 & 0.788 & 0.624 & 0.997 / 0.999 & 68.07\% & 0.145\% \\
-\texttt{PreCast bfloat16 + Blosc2-Shf} & 1 & 124.1M & 157.8 B & 164.1 B & 4{,}978K & 623.0K & 0.0016 & 0.788 & 0.624 & 0.986 / 0.991 & 68.06\% & 1.15\% \\
-\texttt{TESSERA Raw NPY (int8 + scale)} & 2 & 103.8M & 132.0 B & 193.8 B & 103{,}809K & 2{,}162.7K & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09\% & 0.270\% \\
-\texttt{dClimate v1.1 (int8 Zstd3 + scale Pco8)} & 2 & 87.5M & 111.3 B & 110.3 B & 29{,}092K & 1{,}853.1K & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09\% & 0.270\% \\
-\texttt{dClimate ADR-031 v2 (sharded Zstd1 + scale)} & 2 & 79.9M & 101.5 B & 103.2 B & 4{,}478K & 484.8K & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09\% & 0.270\% \\
-\texttt{Lloyd-Max int8 + scale + Zstd3} & 2 & 77.6M & 98.7 B & 100.9 B & --- & --- & 0.0086 & 0.788 & 0.623 & 0.945 / 0.965 & --- & --- \\
-\texttt{Int8 + Scale} + Lossless \texttt{LPCodec1} & 2 & \textbf{53.4M} & \textbf{67.9 B} & \textbf{68.6 B} & 3{,}100K & 109.7K & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09\% & 0.270\% \\
+Raw float32 & 1 & 402.7 & 512.0 & 751.9 & 16{,}777 & 524.3 \\
+Float16 + B2 & 1 & 155.5 & 197.7 & 205.2 & 6{,}213 & 778.2 \\
+Bfloat16 + B2 & 1 & 124.1 & 157.8 & 164.1 & 4{,}978 & 623.0 \\
+Raw int8 + scale (NPY) & 2 & 103.8 & 132.0 & 193.8 & 103{,}809 & 2{,}162.7 \\
+dClimate v1.1 & 2 & 87.5 & 111.3 & 110.3 & 29{,}092 & 1{,}853.4 \\
+dClimate ADR-031 v2 & 2 & 79.9 & 101.5 & 103.2 & 4{,}478 & 485.1 \\
+Lloyd--Max + Zstd-3 & 2 & 77.6 & 98.7 & 100.9 & --- & --- \\
+Int8 + scale + LP1 & 2 & 53.4 & 67.9 & 68.6 & 3{,}100 & 109.9 \\
 \midrule
-\textbf{Holistic \texttt{LP1} Matched-RMSE ($0.015$, SubDith)} & \textbf{1} & \textbf{52.3M} & \textbf{66.5 B} & \textbf{67.4 B} & \textbf{2{,}442K} & \textbf{66.3K} & \textbf{0.0086} & \textbf{0.792} & \textbf{0.624} & \textbf{0.947 / 0.964} & 68.08\% & 0.002\% \\
-\texttt{LP1} $0.5\sigma_{\text{obs}}$ (\emph{Undithered}) & 1 & 32.6M & 41.4 B & 45.3 B & 1{,}585K & 41.1K & 0.0280 & 0.788 & 0.627 & 0.847 / 0.901 & 68.01\% & \textbf{30.51\%} \\
-\textbf{Holistic \texttt{LP1} $0.5\sigma_{\text{obs}}$ (SubDith)} & \textbf{1} & \textbf{34.4M} & \textbf{43.7 B} & \textbf{47.9 B} & \textbf{1{,}646K} & \textbf{43.6K} & 0.0280 & \textbf{0.792} & \textbf{0.628} & 0.837 / 0.897 & \textbf{68.16\%} & \textbf{0.007\%} \\
-\quad $\hookrightarrow$ \emph{same store} via \texttt{zarr\_view(bf16, stoch)} & \textbf{1} & \emph{34.4M} & \emph{43.7 B*} & \emph{47.9 B*} & \emph{1{,}646K} & \emph{43.6K} & 0.0280 & \textbf{0.792} & 0.627 & 0.837 / 0.896 & --- & 1.05\% \\
-\textbf{\texttt{LP1/LP2} Matryoshka-Graded (SubDith)} & \textbf{1} & \textbf{31.8M} & \textbf{40.4 B} & \textbf{44.3 B} & \textbf{1{,}929K} & \textbf{48.0K} & 0.0391 & 0.788 & \textbf{0.624} & \textbf{0.898} / 0.871 & 68.08\% & \textbf{0.009\%} \\
-\textbf{Holistic \texttt{LP1} $1.0\sigma_{\text{obs}}$ (SubDith)} & \textbf{1} & \textbf{26.4M} & \textbf{33.6 B} & \textbf{37.2 B} & \textbf{1{,}279K} & \textbf{33.6K} & 0.0559 & \textbf{0.792} & 0.623 & 0.710 / 0.799 & 68.03\% & \textbf{0.012\%} \\
+LP1, $e_{\max}=0.015$ & 1 & 52.3 & 66.5 & 67.4 & 2{,}442 & 66.3 \\
+LP1, $0.5\sigma$, no dither & 1 & 32.6 & 41.4 & 45.3 & 1{,}585 & 41.1 \\
+LP1, $0.5\sigma$ & 1 & 34.4 & 43.7 & 47.9 & 1{,}646 & 43.6 \\
+\quad same store, bf16 read & 1 & 34.4 & 43.7 & 47.9 & 1{,}646 & 43.6 \\
+LP1, graded & 1 & 31.8 & 40.4 & 44.3 & 1{,}929 & 48.0 \\
+LP1, $1.0\sigma$ & 1 & 26.4 & 33.6 & 37.2 & 1{,}279 & 33.6 \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *Decoded into $192\,\text{MiB}$ \texttt{bfloat16} RAM ($0$ extra cloud bytes). On $100\%$-land Cambridge UK ($256^2\times 128$), rates match closely: \texttt{dClimate v1.1} $109.2\,\text{B/px}$, \texttt{ADR-031 v2} $98.7\,\text{B/px}$, \texttt{LP1 Matched-RMSE} $71.6\,\text{B/px}$, \texttt{LP1} $0.5\sigma_{\text{obs}}$ $48.4\,\text{B/px}$, \texttt{Matryoshka-Graded} $44.6\,\text{B/px}$, \texttt{LP1} $1.0\sigma_{\text{obs}}$ $36.7\,\text{B/px}$. Crop-rotation ROC-AUC holds at $0.9645\text{--}0.9648$ on WI (vs.\ $0.9648$ \texttt{FP32}) and $0.9275\text{--}0.9279$ on CA (vs.\ $0.9279$ \texttt{FP32}).\par}
+\end{tabular*}
+\par\smallskip\raggedright
+B2 uses byte-shuffled Blosc2-Zstd. Two-array layouts store int8 codes and per-pixel scales; LP1 preserves those codes, not the original floats. Below the rule, LP1 stores one float32 array with subtractive dither unless noted. Graded uses absolute bounds of $(0.32,0.45,0.60,0.85)$ times revisit noise $\sigma_{\rm obs}$ for successive groups of $(16,16,32,64)$ components. The bf16 read uses stochastic rounding without changing the store. Dashes denote unreported results.
 \end{table}
 
-Evaluating all formats across five downstream tasks---spatially blocked USDA CDL linear-probe Macro-F1, field-parcel polygon-mean 3-NN Macro-F1 ($210$ WI / $166$ CA contiguous parcels), non-local cosine $k$-NN \texttt{Recall@10}, cross-revisit retrieval \texttt{Precision@10} (\texttt{odd} vs.\ \texttt{even} clear satellite acquisitions), and 2019--2021 crop-rotation ROC-AUC ($0.9648$ WI / $0.9279$ CA in \texttt{FP32})---yields four key lessons (Figure~\ref{fig:tessera} and Table~\ref{tab:tessera}):
+\begin{table}[!htbp]
+\centering
+\caption{TESSERA fidelity on WI, in the order of Table~\ref{tab:tessera}. RMSE is the root mean squared difference from float32 across all land components and years. Parcel and linear scores are macro-F1 for parcel-mean 3-nearest-neighbor and spatially blocked linear classifiers. Recall measures the fraction of the ten nonlocal cosine neighbors retained versus float32 in 2020 at the \emph{same} prefix length (16 or 128).}\label{tab:tessera_fidelity}
+\smallskip
+\footnotesize\setlength{\tabcolsep}{1.7pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Method & RMSE & Parcel F1 & Linear F1 & Recall 16 / 128 & Cross (\%) & Flat (\%) \\
+\midrule
+Raw float32 & 0.0000 & 0.788 & 0.624 & 1.000 / 1.000 & 68.05 & 0.000 \\
+Float16 + B2 & 0.0002 & 0.788 & 0.624 & 0.997 / 0.999 & 68.07 & 0.145 \\
+Bfloat16 + B2 & 0.0016 & 0.788 & 0.624 & 0.986 / 0.991 & 68.06 & 1.15 \\
+Raw int8 + scale (NPY) & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09 & 0.270 \\
+dClimate v1.1 & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09 & 0.270 \\
+dClimate ADR-031 v2 & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09 & 0.270 \\
+Lloyd--Max + Zstd-3 & 0.0086 & 0.788 & 0.623 & 0.945 / 0.965 & --- & --- \\
+Int8 + scale + LP1 & 0.0087 & 0.792 & 0.626 & 0.947 / 0.965 & 68.09 & 0.270 \\
+\midrule
+LP1, $e_{\max}=0.015$ & 0.0086 & 0.792 & 0.624 & 0.947 / 0.964 & 68.08 & 0.002 \\
+LP1, $0.5\sigma$, no dither & 0.0280 & 0.788 & 0.627 & 0.847 / 0.901 & 68.01 & 30.51 \\
+LP1, $0.5\sigma$ & 0.0280 & 0.792 & 0.628 & 0.837 / 0.897 & 68.16 & 0.007 \\
+\quad same store, bf16 read & 0.0280 & 0.792 & 0.627 & 0.837 / 0.896 & --- & 1.05 \\
+LP1, graded & 0.0391 & 0.788 & 0.624 & 0.898 / 0.871 & 68.08 & 0.009 \\
+LP1, $1.0\sigma$ & 0.0559 & 0.792 & 0.623 & 0.710 / 0.799 & 68.03 & 0.012 \\
+\bottomrule
+\end{tabular*}
+\par\smallskip\raggedright
+Cross is the percentage of the ten neighbors from even acquisitions matching the odd-acquisition query's crop class, using 128 components. Retrieval excludes distances below 320 m. Flat measures identical component values across valid horizontal land pairs in 2020, not equality of entire vectors. Lower RMSE and Flat, higher F1, recall and Cross are better. Dashes mean not reported. WI crop-rotation ROC-AUC ranges from 0.9645 to 0.9648 (float32: 0.9648); CA ranges from 0.9275 to 0.9279 (float32: 0.9279). See \texttt{docs/experiments/tessera\_v2\_case\_study.md} for CA and Cambridge, UK.
+\end{table}
+
+We compared the layouts using five downstream tasks---spatially blocked USDA CDL linear-probe Macro-F1, field-parcel polygon-mean 3-NN Macro-F1 ($210$ WI / $166$ CA contiguous parcels), non-local cosine $k$-NN \texttt{Recall@10}, cross-revisit retrieval \texttt{Precision@10} (\texttt{odd} vs.\ \texttt{even} clear satellite acquisitions), and 2019--2021 crop-rotation ROC-AUC ($0.9648$ WI / $0.9279$ CA in \texttt{FP32})---where available (Figure~\ref{fig:tessera} and Tables~\ref{tab:tessera}--\ref{tab:tessera_fidelity}). Four observations follow:
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{\texttt{LPCodec1}'s $2.3\times\text{--}2.8\times$ savings hold equally on $100\%$-land continental/maritime cubes and coastal cubes:} Splitting odd vs.\ even clear satellite acquisitions measures TESSERA~v2's intrinsic revisit noise floor at $\sigma_{\text{obs}} = 0.0972$ on continental WI Driftless ($d_{\cos} = 0.0095$; Procrustes \texttt{Medium}-vs-\texttt{Large} $d_{\cos} = 0.0048$), $\sigma_{\text{obs}} = 0.0816$ on CA Delta ($d_{\cos} = 0.0067$), and $\sigma_{\text{obs}} = 0.0912$ on Cambridge UK---$9.5\times\text{--}11\times$ above \texttt{int8 + scale}'s $0.0086\text{--}0.0087$ RMSE. Notably, \texttt{Zstd} already compresses zero-filled water blocks to near-zero overhead in \texttt{dClimate v1.1} ($111.3$ WI / $109.2$ UK vs.\ $110.3\,\text{B/land px}$ CA) and \texttt{ADR-031 v2} ($101.5$ WI / $98.7$ UK vs.\ $103.2\,\text{B/land px}$ CA), whereas shoreline \texttt{ZeroReset} boundaries slightly \emph{increase} \texttt{LPCodec1} per-land-pixel cost on CA relative to pure land ($47.9$ vs.\ $43.7\,\text{B/px}$ at $0.5\sigma_{\text{obs}}$). Even as a \emph{lossless} drop-in on \texttt{int8 + scales}, \texttt{LPCodec1} cuts $100\%$-land WI storage from $87.5\,\text{MB}$ (\texttt{v1.1}) and $79.9\,\text{MB}$ (\texttt{ADR-031 v2}) to \textbf{$53.4\,\text{MB}$ ($67.9\,\text{B/px}$, $-33.1\%$ to $-39.0\%$)}. Replacing both arrays with a \textbf{single native \texttt{float32} Zarr~v3 array} ($[1, 16, 128, 128]$ chunks, $[1, 1, 64, 64]$ L1 sub-chunks; unwritten water chunks = $0\,\text{B}$ and \codeid{SC\_MODE\_ALL\_NODATA} coastal tiles = $1\,\text{B}$ where water occurs) reaches \textbf{$52.3\,\text{MB}$ ($66.5\,\text{B/px}$ WI; $67.4\,\text{B/px}$ CA) at matched $0.0086$ RMSE} and \textbf{$34.4\,\text{MB}$ ($43.7\,\text{B/px}$ WI, $2.54\times$ smaller than \texttt{dClimate v1.1} and $2.32\times$ smaller than \texttt{ADR-031 v2}; $47.9\,\text{B/px}$ CA; $48.4\,\text{B/px}$ UK)} at $0.5\sigma_{\text{obs}}$ ($33.0\,\text{MB}$ / $41.9\,\text{B/px}$ WI with 3-year temporal chunking), matching \texttt{FP32} on cross-revisit retrieval ($68.16\%$ vs.\ $68.05\%$ WI; $37.83\%$ vs.\ $37.85\%$ CA), linear probe ($0.628$ vs.\ $0.624$ WI), and rotation AUC ($0.9648$ vs.\ $0.9648$ WI).
-  \item \textbf{Subtractive dithering eliminates $28.9\%\text{--}50.1\%$ intra-field embedding terracing:} Across both smooth inland crop/forest gradients and delta parcels, undithered quantization locks \textbf{$30.51\%$} ($0.5\sigma_{\text{obs}}$) to \textbf{$50.09\%$} ($1.0\sigma_{\text{obs}}$) of adjacent WI pixels ($28.85\%\text{--}47.83\%$ on CA) onto identical quantized plateaus (Figure~\ref{fig:tessera}c). \texttt{Threefry-4x32-12} subtractive RPDF dithering reduces plateau terracing by \textbf{$>4{,}000\times$ ($0.007\%\text{--}0.012\%$)} while keeping cross-revisit retrieval flat through $1.0\sigma_{\text{obs}}$ ($33.6\,\text{B/px}$ WI / $37.2\,\text{B/px}$ CA, $3.0\times\text{--}3.3\times$ smaller than \texttt{dClimate v1.1}).
-  \item \textbf{$8.7\times\text{--}43\times$ lower cloud partial-read I/O and $8\,\text{KiB}$ zero-materialization tile streaming:} Even on unconfounded $100\%$-land WI Driftless (zero elided water chunks), absorbing \texttt{scales} into Matryoshka-aligned \texttt{float32} chunks cuts 1-year $K=16$ transfers from $29.1\,\text{MB}$ (\texttt{dClimate v1.1}) and $4.48\,\text{MB}$ (\texttt{ADR-031 v2}) to \textbf{$1.65\,\text{MB}$ ($17.7\times$ less I/O; $1.21\,\text{MB}$ on CA)}, and cuts $64\times 64$ $K=32$ parcel reads from $1{,}853\,\text{KB}$ / $485\,\text{KB}$ to \textbf{$43.6\,\text{KB}$ ($11.1\times\text{--}42.5\times$ less I/O; $8.7\times\text{--}31\times$ on CA)} via sub-chunk range reads (Figure~\ref{fig:tessera}d). On the same archive, \texttt{zarr\_\allowbreak view(..., out\_\allowbreak dtype=\allowbreak "bfloat16"|\allowbreak "float16", rounding=\allowbreak "stochastic")} halves client RAM ($192\,\text{MiB}$ vs.\ $384\,\text{MiB}$) without hurting accuracy, while \texttt{iter\_\allowbreak zarr\_\allowbreak subchunks} streams all $1{,}024$ WI ($960$ CA) non-empty $K=16$ tiles inside an \textbf{$8\,\text{KiB}$ peak tile buffer}.
-  \item \textbf{What helps vs.\ what is unnecessary for \texttt{LPCodec2}:} Grading tolerances across the four Matryoshka tiers ($[0.32, 0.45, 0.60, 0.85]\,\sigma_{\text{obs}}$ for $[0{:}16, 16{:}32, 32{:}64, 64{:}128]$, supported today in frozen \texttt{LPCodec1} via declarative \texttt{per\_\allowbreak axis\_\allowbreak absolute}, zero-expansion broadcast \texttt{max\_\allowbreak error\_\allowbreak map}, and \texttt{write\_\allowbreak zarr}/\codeid{store\_subset\_heteroscedastic} whenever $\text{sc\_shape}[\text{band}] = 1$) shrinks storage another $7.5\%\text{--}7.6\%$ to \textbf{$31.8\,\text{MB}$ ($40.4\,\text{B/px}$ WI, $2.75\times$ smaller than \texttt{dClimate v1.1}; $44.3\,\text{B/px}$ CA; $44.6\,\text{B/px}$ UK)} while lifting $K=16$ \texttt{Recall@10} by \textbf{$+6.1\%$ on WI ($0.837 \to 0.898$)} and \textbf{$+4.2\%$ on CA ($0.877 \to 0.919$)}; and on cloudy Cambridge UK, adapting $\Delta(y, x)$ to $\hat{\sigma}_{\text{obs}}(n_{\text{s2}})$ via a shared 2D \texttt{LP2-SmoothKnot} grid costs just \textbf{$66\,\text{B}$} and saves $-3.5\%$ over flat-minimum tolerances ($2.30\times$ smaller than \texttt{dClimate v1.1}) without shipping an \texttt{s2\_obs\_count} array. Conversely, block-16 orthogonal Walsh--Hadamard channel pre-rotation (\texttt{LP2-WHT16}) yields \textbf{$0.0\%$ bitrate gain} on both WI ($34.6\,\text{MB}$ vs.\ $34.4\,\text{MB}$) and CA ($25.7\,\text{MB}$ vs.\ $25.6\,\text{MB}$), because TESSERA~v2's dense \texttt{Linear(512, 128) + LayerNorm(128)} head already produces near-Gaussian channel marginals (mean kurtosis $3.19\text{--}3.22$) whose spatial correlation is captured directly by 2D AR(2) passes.
+  \item \textbf{\texttt{LPCodec1}'s storage cost depends on the land fraction and tolerance:} Splitting odd vs.\ even clear satellite acquisitions measures TESSERA~v2's intrinsic revisit noise floor at $\sigma_{\text{obs}} = 0.0972$ on continental WI Driftless ($d_{\cos} = 0.0095$; Procrustes \texttt{Medium}-vs-\texttt{Large} $d_{\cos} = 0.0048$), $\sigma_{\text{obs}} = 0.0816$ on CA Delta ($d_{\cos} = 0.0067$), and $\sigma_{\text{obs}} = 0.0912$ on Cambridge UK---$9.5\times\text{--}11\times$ above \texttt{int8 + scale}'s $0.0086\text{--}0.0087$ RMSE. Notably, \texttt{Zstd} already compresses zero-filled water blocks to near-zero overhead in \texttt{dClimate v1.1} ($111.3$ WI / $109.2$ UK vs.\ $110.3\,\text{B/land px}$ CA) and \texttt{ADR-031 v2} ($101.5$ WI / $98.7$ UK vs.\ $103.2\,\text{B/land px}$ CA), whereas shoreline \texttt{ZeroReset} boundaries slightly \emph{increase} \texttt{LPCodec1} per-land-pixel cost on CA relative to pure land ($47.9$ vs.\ $43.7\,\text{B/px}$ at $0.5\sigma_{\text{obs}}$). Even as a \emph{lossless} drop-in on \texttt{int8 + scales}, \texttt{LPCodec1} cuts $100\%$-land WI storage from $87.5\,\text{MB}$ (\texttt{v1.1}) and $79.9\,\text{MB}$ (\texttt{ADR-031 v2}) to \textbf{$53.4\,\text{MB}$ ($67.9\,\text{B/px}$, $-33.1\%$ to $-39.0\%$)}. Replacing both arrays with a \textbf{single native \texttt{float32} Zarr~v3 array} ($[1, 16, 128, 128]$ chunks, $[1, 1, 64, 64]$ L1 sub-chunks; unwritten water chunks = $0\,\text{B}$ and \codeid{SC\_MODE\_ALL\_NODATA} coastal tiles = $1\,\text{B}$ where water occurs) reaches \textbf{$52.3\,\text{MB}$ ($66.5\,\text{B/px}$ WI; $67.4\,\text{B/px}$ CA) at matched $0.0086$ RMSE} and \textbf{$34.4\,\text{MB}$ ($43.7\,\text{B/px}$ WI, $2.54\times$ smaller than \texttt{dClimate v1.1} and $2.32\times$ smaller than \texttt{ADR-031 v2}; $47.9\,\text{B/px}$ CA; $48.4\,\text{B/px}$ UK)} at $0.5\sigma_{\text{obs}}$ ($33.0\,\text{MB}$ / $41.9\,\text{B/px}$ WI with 3-year temporal chunking), giving results close to \texttt{FP32} on cross-revisit retrieval ($68.16\%$ vs.\ $68.05\%$ WI; $37.83\%$ vs.\ $37.85\%$ CA), linear probe ($0.628$ vs.\ $0.624$ WI), and rotation AUC ($0.9648$ vs.\ $0.9648$ WI).
+  \item \textbf{Subtractive dithering reduces component-wise terracing:} Across both smooth inland crop/forest gradients and delta parcels, undithered quantization locks \textbf{$30.51\%$} ($0.5\sigma_{\text{obs}}$) to \textbf{$50.09\%$} ($1.0\sigma_{\text{obs}}$) of horizontally adjacent WI land-component pairs ($28.85\%\text{--}47.83\%$ on CA) onto identical quantized plateaus (Figure~\ref{fig:tessera}c). \texttt{Threefry-4x32-12} subtractive RPDF dithering reduces plateau terracing to 0.007\%--0.012\% while keeping cross-revisit retrieval flat through $1.0\sigma_{\text{obs}}$ ($33.6\,\text{B/px}$ WI / $37.2\,\text{B/px}$ CA, $3.0\times\text{--}3.3\times$ smaller than \texttt{dClimate v1.1}).
+  \item \textbf{Partial reads and tile streaming.} For one year of WI data at $K=16$, \texttt{dClimate v1.1} and \texttt{ADR-031 v2} transfer $29.1$ and $4.48\,\text{MB}$, respectively. Dithered LPCodec1 at $0.5\sigma_{\rm obs}$ transfers $1.65\,\text{MB}$ ($1.21\,\text{MB}$ on CA). For a $64\times64$ WI parcel at $K=32$, the two baselines transfer $1{,}853.4$ and $485.1\,\text{kB}$ versus $43.6\,\text{kB}$ with LPCodec1 (Figure~\ref{fig:tessera}d). That is $42.5\times$ and $11.1\times$ as many bytes, respectively ($30.9\times$ and $8.7\times$ on CA). On the same archive, \texttt{zarr\_\allowbreak view} with stochastic \texttt{bfloat16} output halves the decoded buffer ($192\,\text{MiB}$ vs.\ $384\,\text{MiB}$) with unchanged RMSE to four decimals but more exact ties (Table~\ref{tab:tessera_fidelity}). Alternatively, \texttt{iter\_\allowbreak zarr\_\allowbreak subchunks} streams all $1{,}024$ WI ($960$ CA) non-empty $K=16$ tiles with an $8\,\text{KiB}$ peak tile buffer.
+  \item \textbf{Prefix fidelity versus full-vector fidelity:} Grading tolerances across the four Matryoshka tiers ($[0.32, 0.45, 0.60, 0.85]\,\sigma_{\text{obs}}$ for $[0{:}16, 16{:}32, 32{:}64, 64{:}128]$, supported today in frozen \texttt{LPCodec1} via declarative \texttt{per\_\allowbreak axis\_\allowbreak absolute}, zero-expansion broadcast \texttt{max\_\allowbreak error\_\allowbreak map}, and \texttt{write\_\allowbreak zarr}/\codeid{store\_subset\_heteroscedastic} whenever $\text{sc\_shape}[\text{band}] = 1$) shrinks storage another $7.5\%\text{--}7.6\%$ to \textbf{$31.8\,\text{MB}$ ($40.4\,\text{B/px}$ WI, $2.75\times$ smaller than \texttt{dClimate v1.1}; $44.3\,\text{B/px}$ CA; $44.6\,\text{B/px}$ UK)} while lifting $K=16$ \texttt{Recall@10} by 6.1 percentage points on WI ($0.837 \to 0.898$) and 4.2 points on CA ($0.877 \to 0.919$) versus flat $0.5\sigma_{\rm obs}$. At $K=128$, WI recall instead falls from 0.897 to 0.871. On cloudy Cambridge UK, adapting $\Delta(y, x)$ to $\hat{\sigma}_{\text{obs}}(n_{\text{s2}})$ via a shared 2D \texttt{LP2-SmoothKnot} grid costs just \textbf{$66\,\text{B}$} and saves $3.5\%$ over flat-minimum tolerances ($2.30\times$ smaller than \texttt{dClimate v1.1}) without shipping an \texttt{s2\_obs\_count} array.
+
+  At $0.5\sigma_{\rm obs}$, applying a Walsh--Hadamard rotation to blocks of 16 channels (\texttt{LP2-WHT16}) slightly increased storage on both WI ($34.6$ vs.\ $34.4\,\text{MB}$) and CA ($25.7$ vs.\ $25.6\,\text{MB}$). For the original 2020 embeddings, the mean of the 128 channel kurtoses over valid land pixels was 2.84 in WI and 3.22 in CA. These means are close to the Gaussian value of 3 but do not establish that individual channels are Gaussian.
 \end{enumerate}
 
 \subsection{CF \texttt{scale\_factor} vs.\ Zarr \texttt{scale\_offset} codec vs.\ native \texttt{LPCodec1}}\label{sec:scale_offset}
@@ -530,12 +793,12 @@ To demonstrate that \texttt{LPCodec1}'s FPU-free, table-free design scales down 
   \item \textbf{Zero-transcode Cloud Zarr~v3 ingestion (\codeid{mux\_subchunks\_to\_chunk}):} Because each \texttt{LPCodec-\allowbreak Micro} radio packet is already a canonical byte-aligned \texttt{LPCodec1} sub-chunk, a gateway or cloud ingester concatenates $K$ arriving packets behind a $\sim 20$-byte \texttt{LPCodec1} header and $2K$-byte \texttt{u16} length directory \emph{without decompressing or re-encoding a single bit}, immediately yielding a random-access, Verus-verified Zarr~v3 chunk.
 \end{itemize}
 
-Figure~\ref{fig:micro}a compares \texttt{LPCodec-Micro} across five real packetized sensor streams against full cloud \texttt{LPCodec1}, packet-level \texttt{ByteShuffle+Zstd-3}, classic WSN \texttt{LEC}~\cite{marcelloni2009simple}, and 8-sample bit-packed \texttt{Sprintz}~\cite{blalock2018sprintz}. Zero-transcode muxed \texttt{LPCodec-Micro} chunks come within \textbf{$1.7\text{--}5.4\%$ of full cloud \texttt{LPCodec1}} ($7.47\times$ vs.\ $7.81\times$ on 12-channel PMS5003 air-quality packets; $10.80\times$ vs.\ $11.42\times$ on Jason-3 orbital altimetry; $3.25\times$ vs.\ $3.38\times$ on $384\,\text{B}$ GOES-18 4-band radiometer packets; $1.77\times$ vs.\ $1.80\times$ on stereo acoustics), outperforming \texttt{Sprintz} by $11\text{--}380\%$, \texttt{LEC} by $16\text{--}660\%$, and packet \texttt{ByteShuffle+Zstd-3} by $52\text{--}490\%$ (plus $5.25\times$ at $0.5\sigma$ \texttt{int\_step} on noisy ocean altimetry).
+Across the five lossless streams in Figure~\ref{fig:micro}a, the compression factor of framed \texttt{LPCodec-Micro} packets was $0.3\text{--}5.4\%$ below the full cloud encoder's. The gap was smallest for Jason-3 ocean range ($1.894\times$ vs.\ $1.900\times$) and largest for Jason-3 orbit ($10.80\times$ vs.\ $11.42\times$). Relative to the packet codecs, Micro's compression factor was $4\text{--}379\%$ higher than 8-sample bit-packed \texttt{Sprintz}~\cite{blalock2018sprintz}, $16\text{--}663\%$ higher than \texttt{LEC}~\cite{marcelloni2009simple} and $24\text{--}492\%$ higher than \texttt{ByteShuffle+Zstd-3}. A separate lossy test on ocean range reached $5.25\times$ at $0.5\sigma$ (\texttt{int\_step}=1915).
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{fig_micro_sensor.pdf}
-\caption{\texttt{LPCodec-Micro} edge evaluation: (a)~packet-level lossless ratios and zero-transcode Zarr muxing across five real sensor streams vs.\ full \texttt{LPCodec1}, \texttt{Sprintz}, WSN \texttt{LEC}, and \texttt{ByteShuffle+Zstd-3}; (b)~compiled \texttt{riscv32imac-unknown-none-elf} memory footprint relative to the ESP32-C6's $16\,\text{KiB}$ deep-sleep LP SRAM.}\label{fig:micro}
+\caption{LPCodec-Micro. (a)~Lossless ratios for packet streams (samples $\times$ channels). Micro includes the Zarr framing assembled without transcoding; the full cloud encoder is a separate reference, not a packet codec. (b)~Estimated LP SRAM use on ESP32-C6. The code segment is compiled RV32IMAC \texttt{.text}; the other segments budget $4N+224$ bytes for working memory and stack and $1+2N$ for output. All examples use $N$ 16-bit samples, even with the multi-type encoder. The dashed line marks 16 KiB; only the two sensor configurations fit this budget.}\label{fig:micro}
 \end{figure}
 
 \subsection{Multi-generation lossy recompression and sensor-to-gateway transcoding}\label{sec:multigen}
@@ -543,14 +806,16 @@ Figure~\ref{fig:micro}a compares \texttt{LPCodec-Micro} across five real packeti
 Multi-tier scientific pipelines routinely re-encode already-compressed data---for instance, when an edge gateway merges incoming \texttt{LPCodec-Micro} lossy sensor packets into 3D/4D Zarr~v3 chunks, or when an archive tier upgrades \texttt{Effort::Fast} ingest chunks to \texttt{Effort::Best} (Figure~\ref{fig:multigen}):
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
   \item \textbf{Exact idempotence of undithered modes (\texttt{DitherMode::None}):} Across \texttt{IntAbs}, \texttt{FloatAbs} (whose dyadic step $\Delta$ depends solely on \texttt{(dtype, max\_error)}), and \texttt{FloatRel}, deterministic rounding is a mathematical projector ($Q(Q(x)) = Q(x)$): $\hat{x}^{(G)} \equiv \hat{x}^{(1)}$ bit-for-bit across all $G \ge 1$, even when \texttt{subchunk\_shape}, \texttt{dim\_order}, or \texttt{Effort} changes.
-  \item \textbf{$\sqrt{G}$ random walk under fresh dither vs.\ exact projector under locked \texttt{(sc\_key, sc\_shape)}:} Naive \texttt{decode $\to$ encode} with fresh \texttt{DitherMode::Auto} seeds injects independent $\varepsilon^{(g)} \sim \mathrm{Uniform}[-\Delta/2, +\Delta/2)$ at every generation, inflating $\mathrm{RMSE}(G) = \sqrt{G}\,\mathrm{RMSE}(1)$ ($3.16\times$ at $G = 10$ on \codeid{cmip6\_ocean\_thetao\_4d}) and violating $e_{\max}$ already at $G = 2$. Conversely, reusing the exact sub-chunk key \codeid{sc\_key} and sub-chunk geometry \codeid{sc\_shape} makes subtractive dithering an \textbf{exact bit-for-bit projector across both integers and IEEE~754 floats} ($D_{K,\Delta}(D_{K,\Delta}(x)) \equiv D_{K,\Delta}(x)$, even across $\mathrm{ulp} = \Delta/2$ and $\mathrm{ulp} = \Delta$ boundaries, because \texttt{FloatAbs} uses odd sub-step offsets $u_i = 2d_i + 1 - 2^B$ that avoid exact $\frac{1}{2}\mathrm{ulp}$ midpoints and zero collisions, while \texttt{Threefry-4x32-12} addresses unpermuted local indices \codeid{i\_local} independent of \texttt{Effort}/\texttt{dim\_order}). Two pitfalls break naive seed reuse: (a)~leaving \texttt{subchunk\_shape = None} lets Gen-1 quantization alter lag-1 MAD axis correlations and shift \codeid{sc\_shape} at $G = 2$ (e.g., $[1,128,128] \to [2,128,64]$ on \codeid{jwst\_smacs0723\_nircam\_3d}, shifting $786{,}001 / 786{,}432$ pixels and tripling $\mathrm{MaxErr}$); and (b)~tiny $\le 36\,\text{B}$ edge remainder tiles omit the 36-byte \texttt{0xA6} header to honor $1 + N B$ worst-case bounds. Verus-verified \codeid{reencode\_preserving\_dither} (\codeid{lpcodec.reencode}, alongside \codeid{ChunkDirectory::subchunk\_dither\_keys} and \codeid{EncodeStats::dither\_chunk\_key}) resolves both with zero wire-format changes and \textbf{deductively proves exact zero additional error} (\codeid{spec\_decode\_array}$(\text{reencoded}) = \text{Some}((\text{dtype}, \text{shape}, \text{orig\_bytes}))$, pinned with \texttt{.unwrap()} on both re-encode and decode in \codeid{audit\_e2e\_reencode\_zero\_additional\_error}): it locks \codeid{sc\_shape}, transcodes each \texttt{0xA6} tile's inner quantized lattice directly under the new \texttt{Effort}/\texttt{OrderStrategy} while keeping its 36-byte \texttt{0xA6} header + 128-bit \codeid{sc\_key} + passthrough slice untouched (requiring neither \texttt{Tolerance} nor heteroscedastic \texttt{noise\_sigma\_map} at re-encode time), and preserves non-\texttt{0xA6} remainder tiles losslessly (\textbf{$0$ drifted bits across $G = 1\dots 10$}).
-  \item \textbf{\texttt{LPCodec-Micro} gateway workflows:} Because \texttt{LPCodec-Micro} omits \texttt{0xA6} dithering, gateways should either frame packets directly via zero-transcode \codeid{mux\_subchunks\_to\_chunk} ($0$ drift, $0$ CPU) or merge packets into 3D/4D \texttt{Effort::Best} Zarr sub-chunks with \codeid{reencode\_preserving\_dither} / \texttt{DitherMode::None}---lifting \codeid{goes18\_abi\_radm\_4d} from $4.13\times \to \mathbf{6.15\times}$ and \codeid{openneuro\_fmri\_bold\_4d} from $2.97\times \to \mathbf{6.73\times}$ with \textbf{$0$ incremental error}, whereas naive gateway \texttt{DitherMode::Auto} adds dither atop undithered MCU levels ($\mathrm{MaxErr} \le 2 e_{\max}$, $+3.0\,\text{dB}$ MSE; Figure~\ref{fig:multigen}b).
+  \item \textbf{Fresh dither accumulates error.} Modeling each generation's error as an independent uniform draw on $[-\Delta/2,\Delta/2)$ predicts $\mathrm{RMSE}(G)/\mathrm{RMSE}(1)\approx\sqrt{G}$. At $G=10$ the prediction is $3.16$; we measured $3.20$ on \codeid{cmip6\_ocean\_thetao\_4d}. By $G=2$ the maximum error relative to the original was $0.00987\,^\circ$C, above the $0.005\,^\circ$C bound for a \emph{single} encoding. Each encoding bounds error relative to its own input.
+  \item \textbf{Reusing a seed does not fix the quantization grid.} The random word for a sample depends on the tile key \codeid{sc\_key} and local index \codeid{i\_local}. After one generation, changed correlations can cause automatic tiling to choose a different \codeid{sc\_shape}. On \codeid{jwst\_smacs0723\_nircam\_3d}, changing from $[1,128,128]$ to $[2,128,64]$ at $G=2$ changed $786{,}001$ of $786{,}432$ values despite using the same seed. The maximum error rose from $0.0498$ to $0.0995$ MJy/sr, reaching $0.1481$ at $G=3$. Also, small edge tiles may lack a dither header because the 36-byte header alone would exceed the raw-size budget.
+  \item \textbf{Transcoding without requantizing.} The Python function \codeid{lpcodec.reencode} calls the verified Rust function \codeid{reencode\_preserving\_dither}. It retains the tile geometry and transcodes the inner integer lattice of each \texttt{0xA6} tile under the new effort or axis-order strategy. It preserves the header, including the 128-bit key, and the passthrough values. Other tiles are recompressed losslessly. No original tolerance or \texttt{noise\_sigma\_map} is needed. The theorem checked by \codeid{audit\_e2e\_reencode\_zero\_additional\_error} guarantees identical decoded bytes, not identical compressed bytes. We also observed no drift through ten generations.
+  \item \textbf{\texttt{LPCodec-Micro} gateway workflows:} Because \texttt{LPCodec-Micro} omits \texttt{0xA6} dithering, gateways should either frame packets directly via zero-transcode \codeid{mux\_subchunks\_to\_chunk} (no decoding or re-encoding) or merge packets into 3D/4D \texttt{Effort::Best} Zarr sub-chunks by decoding the MCU values and using the same integer step with \texttt{DitherMode::None}---lifting \codeid{goes18\_abi\_radm\_4d} from $4.13\times \to \mathbf{6.15\times}$ and \codeid{openneuro\_fmri\_bold\_4d} from $2.97\times \to \mathbf{6.73\times}$ with \textbf{$0$ incremental error}, whereas naive gateway \texttt{DitherMode::Auto} adds dither atop undithered MCU levels ($\mathrm{MaxErr} \le 2 e_{\max}$, $+3.0\,\text{dB}$ MSE; Figure~\ref{fig:multigen}b).
 \end{enumerate}
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{fig_multigen.pdf}
-\caption{Multi-generation lossy recompression and edge-gateway transcoding: (a)~normalized error evolution across $G = 1\dots 10$ generations on \codeid{cmip6\_ocean\_thetao\_4d} ($e_{\max} = 0.005\,\text{K}$) and \codeid{jwst\_smacs0723\_nircam\_3d} ($e_{\max} = 0.05$), comparing naive \texttt{Dither=Auto}, auto-\codeid{sc\_shape} drift under seed reuse, and zero-drift \codeid{lpcodec.reencode} ($\texttt{Fast} \to \texttt{Best}$); (b)~\texttt{LPCodec-Micro} packet muxing vs.\ 4D gateway re-encoding (\texttt{dither=none} vs.\ naive \texttt{dither=auto} trap).}\label{fig:multigen}
+\caption{Error relative to the original input, not the previous generation. (a)~Dashed lines show maximum absolute error and solid lines RMSE, divided by the requested bound ($0.005\,^\circ$C for CMIP6; $0.05$ MJy/sr for JWST). Fresh dither accumulates error. Reusing a seed does not fix a changing tile layout (JWST); preserving the quantized data and keys when changing effort from Fast to Best adds no error (CMIP6). (b)~Labels give the compression factor above the measured maximum error divided by the bound, in integer units. Zero drift means identical to the first decoded samples, not to the original signal.}\label{fig:multigen}
 \end{figure}
 
 \section{Deductive Formal Verification and Proof-Gated Optimization}\label{sec:verification}
@@ -564,67 +829,89 @@ Array codecs sit directly on a security and scientific-integrity boundary: decod
   \item \textbf{Untrusted FPU heuristic isolation and dyadic accuracy bounds:} Floating-point OLS, correlation probing, and scale search execute as untrusted postcondition-free hints outside the trusted computing base (TCB), whose integer outputs pass through verified sanitizers (\codeid{sanitize\_ar2}, Mersenne-safe \texttt{int\_step}, \texttt{tz}/\texttt{eff\_width} bounds). Lossless round-trip (\codeid{decode\_array} $\circ$ \codeid{encode\_array}) follows inductively from the bitvector group identity $(u \ominus \hat{u}) \oplus \hat{u} = u$ (\codeid{lemma\_wrap\_add\_sub\_inverse}) across all 12 dtypes (including \texttt{-0.0}, \texttt{$\pm$Inf}, and non-canonical \texttt{NaN} payloads); \texttt{Absolute} bounds are proved in exact $2^{-1074}$ dyadic units against \texttt{f64::to\_bits(max\_error)}; \texttt{Relative} bounds are proved across IEEE~754 normals and subnormals; \texttt{Threefry-4x32-12} subtractive dithering bounds hold unconditionally for every keystream; and decibel tolerance tables are checked by an independent pure-integer \texttt{U256}/\texttt{U512} Taylor-series rational certificate.
   \item \textbf{Verified partial-decode slice equivalence:} Prefix directory parsing and both arbitrary-coordinate (\codeid{plan\_partial\_decode}) and axis-aligned hyperslab (\codeid{plan\_box\_partial\_decode}) partial decoders are proved to return elements bit-for-bit identical to indexing the full \codeid{spec\_decode\_array} output, across any thread count.
   \item \textbf{Automated TCB scanner, theorem sentinels, and golden wire fixtures (``The Proof is the Ratchet''):} A static source scanner (\texttt{verification\_\allowbreak harness\_\allowbreak audit.rs}) rejects any \texttt{unsafe}, \texttt{assume}, \texttt{admit}, \texttt{uninterp}, \texttt{axiom}, or unallowlisted \texttt{external\_body} (restricting the TCB beyond Rust/Verus/Z3 to pure IEEE~754 bit-reinterpretation wrappers and a minimal safe-Rust scoped-thread map dispatcher \codeid{par::run} with verified serial fallback); standalone theorem sentinels restate end-to-end contracts in self-contained definitions; and pinned \texttt{LPCodec1} golden byte fixtures prevent simultaneous spec+encoder wire drift. Full-crate SMT verification (\texttt{cargo verus verify -- --output-json} plus \texttt{verify\_verus\_report.py}) completes in $\sim 3\,\text{minutes}$ on a standard x86-64 Linux workstation or GitHub Actions runner while erasing all \texttt{vstd} ghost annotations under ordinary \texttt{cargo build}. This machine-checked ratchet enabled aggressive low-level optimizations---branchless 4-lane SIMD \texttt{i32}/\texttt{i64} cascade kernels, 2-wide \texttt{f64} OLS, lazy 64-bit bit-buffers, and parallel row-slab tile scatter without upfront zero-fill---with zero regressions.
-  \item \textbf{First-order algebraic proxy characterizations for dither integrity and whole-class loophole closure (\codeid{audit\_e2e\_dither\_no\_undithered\_fallback}):} SMT solvers verify deterministic bitvector formulas rather than probability distributions, yet production deployment revealed that unchecked fallback paths (e.g.\ dropping to undithered \texttt{bitround} when subtractive dither borrowed across a $2^e$ octave boundary) silently re-injected lag-1 error autocorrelation. Even a strict coset disjunction ($\hat{x}_i = x_i \lor \exists q:\hat{x}_i = F_{\mathrm{dec}}(q, r_{64,i})$) leaves two subtler loopholes inside or around $F_{\mathrm{dec}}$: carrying top-of-octave \texttt{FloatRel} values at $e = e_{\max} - 2$ into $w_{\text{exp}} = e_{\max} - 1$ triggered the decoder's rail guard and pinned $>96\%$ of samples to a single constant, while sizing \texttt{FloatAbs} step margins from $\mathrm{ulp}(|x|_{\max})$ allowed a single coarse-ULP bright star to drop an entire 16K-pixel sub-chunk to $0$-error lossless passthrough instead of isolating the spike in \texttt{0xA6} \texttt{pt\_words}. To catch entire classes of similar defects without probabilistic logic, \texttt{lpcodec} proves four decidable algebraic proxies alongside coset integrity: (a)~\emph{Klein 4-group macro-phase orbit min-entropy ($H_\infty \ge 1\,\text{bit}$):} partitioning \texttt{u64} into disjoint 4-element orbits $\{r, r\oplus g_1, r\oplus g_2, r\oplus g_1\oplus g_2\}$ under commuting involutions $g_1 = 2^{D-1}$ ($\Delta/2$ flip) and $g_2 = 2^{D-2}$ ($\Delta/4$ flip for $D \ge 2$, or tie-bit \texttt{1<<56} for $D = 1$) proves $f(r) \ne f(r\oplus g_1) \lor f(r) \ne f(r\oplus g_2)$ across all active normal octaves $2 \le e \le e_{\max} - 2$ ($p + 2 \le M$, \codeid{lemma\_float\_rel\_pure\_elem\_klein4\_min\_entropy}), bounding every output level's multiplicity to $\le 2/4 = 50\%$ ($\max_y \Pr[\hat{x} = y] \le 1/2$) and ruling out flat clamping, \texttt{bitround} fallback, and $e = e_{\max} - 2$ rail-pinning; (b)~\emph{context-independent single-element \texttt{FloatRel} purity:} every valid finite sample satisfies $\hat{x}_i = \Phi(x_i, r_{64,i})$ (\codeid{float\_rel\_dither\_pure\_elem\_spec}, taking zero neighbor, slice, or tile arguments; paired with 90th-percentile finite-ULP step sizing in \codeid{select\_float\_abs\_scale\_bits}); (c)~\emph{antithetic involution symmetry (\texttt{r64 <-> !r64}):} \codeid{lemma\_dither\_antithetic\_involution} proves exact zero-sum odd sub-steps in \texttt{FloatAbs} and exact $2^D$-complement pairing in \texttt{FloatRel}, ruling out missing centering offsets or one-sided tie bias; and (d)~\emph{\texttt{Threefry-4x32-12} permutation bijectivity and key injectivity:} \codeid{threefry4x32\_12\_inv\_spec} and \codeid{lemma\_derive\_subchunk\_key\_injective} prove an exact 12-round inverse on \texttt{[u32; 4]} and $0\%$ intra-chunk \texttt{sc\_key} collisions.
-  \item \textbf{Explicit boundary between Verus-proved guarantees, statistical/empirical properties, unverified adapters, and frozen \texttt{LPCodec1} wire limits (Table~\ref{tab:tcb}):} Only \texttt{crates/lpcodec} is deductively verified in Verus (covering all 52 public full/partial/tile decoder, FPU-free \codeid{decode\_array\_as}, lossless, bounded-error, broadcast heteroscedastic, coset-dither-integrity, and zero-drift re-encoding entry points and 16 standalone \texttt{theorem\_audit} sentinels). \textbf{Pointwise deterministic bounds ($|\hat{x}_i - x_i| \le e_{\max,i}$ and $2|\hat{x}_i - x_i| \le \sigma_i\cdot\text{step\_over\_sigma}$ for every 64-bit \texttt{Threefry} word), coset-dither integrity + the four algebraic dither proxies above, lossless bit-identity, partial-read equivalence, zero-drift \codeid{reencode\_preserving\_dither}, and untrusted-input crash/zip-bomb freedom are machine-checked SMT theorems}; \textbf{distributional properties ($\text{RMSE} \approx \Delta/\sqrt{12}$, $\mathrm{AC}_1 \approx 0$, $\kappa \approx 1.80$, terracing rates, $1/\sqrt{M}$ regional-mean convergence, and OS CSPRNG entropy), compression ratios, host OOM abort behavior, and MB/s throughputs are analytical/empirical properties outside Verus}; and \textbf{five stronger invariants are genuinely false under \texttt{LPCodec1}'s frozen wire format and require \texttt{LPCodec2} (\S\ref{sec:conclusion}) to become true and Verus-provable}: (i)~arbitrary-\texttt{subchunk\_shape} zero-drift re-tiling across $< 36\,\text{B}$ remainder tiles (requires a single chunk-level 128-bit \texttt{chunk\_key} + global element coordinates instead of 36-byte per-subchunk \texttt{0xA6} headers keyed by \texttt{(tile\_id, i\_local)}); (ii)~exact discrete conditional unbiasedness $\frac{1}{2^B}\sum_{u=0}^{2^B-1}\hat{x}(x, u) = x$ at integer/float rails, subnormals/$e \le 1$, and $p = M - 1$ (requires 1 extra boundary range/exponent bit in \texttt{0xA6}); (iii)~$C^0$ Lipschitz heteroscedastic step continuity across tile borders and single-pixel $\sigma_j = 0$ isolation (requires \texttt{LP2-SmoothKnot} + \texttt{pt\_words}); (iv)~sub-chunk-count-independent raw expansion ceilings $\le H_{\min} + \text{data.len()}$ (requires a 1-bit chunk-level raw bypass omitting the $5K$-byte directory + tile tags); and (v)~cross-platform bit-identical encoder output across host CPUs, WASM, and 32-bit MCUs (requires an optional 100\% integer OLS/step-down encoder profile inside \texttt{verus!}). Surrounding bindings---\texttt{lpcodec-zarrs}, \texttt{lpcodec-py}, \texttt{lpcodec-wasm}, \texttt{lpcodec-cli}, and \texttt{lpcodec-capi}---delegate all bitstream work to \texttt{lpcodec} while keeping container/FFI glue outside Verus; likewise, \texttt{lpcodec-micro} (\texttt{\#![no\_std]} Rust) and \codeid{lpcodec\_micro.h} (C99) are independent unverified 32-bit MCU encoders decoded by verified \texttt{lpcodec}, guarded in CI by 3-way Zarr~v3 store interop (\texttt{zarrs} $\leftrightarrow$ \texttt{zarr-python} $\leftrightarrow$ \texttt{zarrita}), CLI $\leftrightarrow$ Python \texttt{.lpc} box-slice tests, and a 648-case \texttt{gcc -std=c99 -fsanitize=undefined} MCU differential matrix.
+  \item \textbf{What the dither proofs establish.} A bound on $|\hat{x}_i-x_i|$ alone permits undithered rounding. Even checking that an output is either unchanged or a valid reconstruction for its random word does not exclude a reconstruction function that returns a constant near an exponent boundary. Earlier encoders could silently revert to undithered rounding when a relative dither step crossed a power of two. We therefore check four additional properties alongside \codeid{audit\_e2e\_dither\_no\_undithered\_fallback}:
+  \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
+    \item \emph{Output diversity.} Fix a valid \texttt{FloatRel} input with $p+2\le M$ and biased exponent from 2 through the largest finite exponent minus one. For $D$ dropped bits, flip bit $D-1$ and independently bit $D-2$ (bit 56 instead if $D=1$). The original word and the three variants form a four-element orbit. No output occurs more than twice in any orbit (\codeid{lemma\_float\_rel\_pure\_elem\_klein4\_min\_entropy}). Thus \emph{if} the word is uniform, no single reconstruction has probability above $1/2$.
+    \item \emph{Sample locality.} With fixed options, a valid finite \texttt{FloatRel} reconstruction depends on its own input and random word, not on neighboring values (\codeid{float\_rel\_dither\_pure\_elem\_spec}). This is distinct from the encoder heuristic for absolute tolerances, \codeid{select\_float\_abs\_scale\_bits}.
+    \item \emph{Symmetric offsets.} Complementing the random word gives opposite signed sub-steps for \texttt{FloatAbs} and a pair summing to $2^D$ in the unsigned \texttt{FloatRel} grid (\codeid{lemma\_dither\_antithetic\_involution}). This describes offsets before reconstruction, not exact unbiasedness after rounding or clamping.
+    \item \emph{Distinct keys within a chunk.} The 12-round permutation has an explicit inverse (\codeid{threefry4x32\_12\_inv\_spec}). Distinct tile IDs under one chunk key give distinct sub-chunk keys (\codeid{lemma\_derive\_subchunk\_key\_injective}). Neither property establishes statistical independence.
+  \end{enumerate}
+  \item \textbf{Proof boundary (Table~\ref{tab:tcb}).} Verus checks the Rust core, including lossless reconstruction, partial-read equivalence, output conversion, dither integrity and zero additional error on transcoding. For example, the noise-scaled bound $2|\hat{x}_i-x_i|\le\sigma_i\cdot\texttt{step\_over\_sigma}$ does not depend on the entropy of the host's random source. Compression, speed and the error statistics in \S\ref{sec:dither} are measurements or model predictions, not consequences of that bound.
+
+  The Zarr, Python, WebAssembly, CLI and C adapters lie outside the proof, as do the independent \texttt{lpcodec-micro} Rust and \codeid{lpcodec\_micro.h} C99 encoders. CI checks interoperability among \texttt{zarrs}, \texttt{zarr-python} and \texttt{zarrita}, compares CLI and Python box reads, and runs 648 MCU differential cases.
+
+  The last row of Table~\ref{tab:tcb} lists five limits, not impossibility results. For example, a future format could address tile-dependent random words with a chunk key and global sample coordinates, or avoid per-tile overhead on incompressible data by storing an entire chunk raw. A purely integer encoder profile could help reproduce encoder decisions across platforms. Bit-identical decoding does not require identical encoder decisions.
 \end{enumerate}
 
-\begin{table}[!t]
+\begin{table}[!htbp]
 \centering
-\caption{Verification scope, Trusted Computing Base (TCB), untrusted hints, unverified ecosystem crates, and frozen \texttt{LPCodec1} wire limits.}\label{tab:tcb}
+\caption{Scope of verification. The trusted computing base (TCB) is what must be accepted for the proofs to apply. Tests and measured properties are not additional theorems.}\label{tab:tcb}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llp{9.2cm}@{}}
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lp{0.22\linewidth}>{\raggedright\arraybackslash}p{0.52\linewidth}@{}}
 \toprule
-Boundary Layer & Status & Components \& Guarantees / CI Enforcement \\
+Layer & Evidence & Scope and limitations \\
 \midrule
-\textbf{Verified Core} (\texttt{crates/lpcodec}) & \textbf{Verus SMT proved} & \raggedright\arraybackslash All 52 \texttt{pub fn}/\texttt{const fn} items (\texttt{requires: true}, \texttt{0 unsafe/assume/admit}) \& 16 \texttt{theorem\_audit} sentinels: untrusted-input crash/zip-bomb freedom (\codeid{audit\_corrupt\_input\_decoder\_no\_panic}), lossless round-trip (\codeid{audit\_e2e\_lossless}), scalar \& broadcast heteroscedastic error bounds (\codeid{audit\_e2e\_heteroscedastic\_and\_sigma\_map}), coset-dither integrity + 4 algebraic proxies ($H_\infty \ge 1\,\text{bit}$ Klein-4 orbits, single-element \texttt{FloatRel} purity, \texttt{r64 <-> !r64} symmetry, \texttt{Threefry} bijectivity; \codeid{audit\_e2e\_dither\_no\_undithered\_fallback}), partial/box slice equivalence (\codeid{audit\_e2e\_box\_partial\_decode}), zero-drift re-encode (\codeid{audit\_e2e\_reencode\_zero\_additional\_error}), and FPU-free \codeid{decode\_array\_as} rounding (\codeid{audit\_e2e\_decode\_as\_and\_tile\_decode}) + golden wire fixtures. \\
-\textbf{Trusted Computing Base (TCB)} & Assumed / audited & \raggedright\arraybackslash \texttt{rustc}/LLVM, Verus/Z3 + \texttt{vstd}, pure FPU-free \codeid{spec\_decode\_array} (audited 1-to-1 against wire spec), 2 IEEE~754 \texttt{f64} bit-cast wrappers (\codeid{f64\_to\_bits\_exec}, \codeid{f64\_from\_bits\_exec}), and 25-line safe-Rust scoped-thread map \codeid{par::run} (verified serial fallback on \texttt{None}; body pinned verbatim by scanner). \\
-\textbf{Untrusted Encoder Hints} (\texttt{lpcodec}) & Outside TCB (\texttt{ensures: true}) & \raggedright\arraybackslash 12 allowlisted \texttt{external\_body} functions (FPU OLS, correlation/order/sub-chunk probes, decimal-scale search, mask/entropy hints, thread count): outputs pass through verified integer sanitizers and per-element dyadic bound checks---never trusted for safety or accuracy. \\
-\textbf{Adapters \& MCU Encoders} & Unverified (CI-tested) & \raggedright\arraybackslash \texttt{lpcodec-zarrs}, \texttt{lpcodec-py}, \texttt{lpcodec-wasm}, \texttt{lpcodec-cli}, \texttt{lpcodec-capi} (metadata/striding/FFI glue over \texttt{lpcodec}); \texttt{lpcodec-micro} \& \codeid{lpcodec\_micro.h} (independent 32-bit \texttt{RV32IMAC} encoders, decoded by verified \texttt{lpcodec}); tested via 3-way Zarr~v3 + 648-case C99 UBSan suites. \\
-\textbf{\texttt{LPCodec1} Wire Limits} ($\to$ \texttt{LPCodec2}) & False in v1 wire format & \raggedright\arraybackslash Arbitrary-\texttt{sc\_shape} zero-drift re-tiling across $<36\,\text{B}$ tiles (needs chunk-level \texttt{chunk\_key} + global coords); exact rail/$e \le 1$/$p = M-1$ discrete dither unbiasedness (needs $+1$ envelope bit); $C^0$ heteroscedastic step continuity + $\sigma_j = 0$ \texttt{pt\_words}; $O(1)$-overhead chunk-raw bypass; pure-integer host==MCU encoder profile. \\
+Rust core & Verus proofs & 52 public functions and 16 theorem checks: safe bounded decode, lossless round trip, pointwise error bounds, dither integrity, partial reads, output rounding and zero additional error on transcoding. \\
+\addlinespace
+TCB & Assumed or audited & Compiler and proof tools, \texttt{vstd}, the mathematical decoder specification, two float bit casts and the pinned parallel dispatcher. The serial fallback is verified. \\
+\addlinespace
+External hints & Untrusted & Eleven functions have no assumed postconditions: ten guide encoding and one selects the thread count. Verified code checks proposed coding parameters. \\
+\addlinespace
+Adapters and MCU & Integration tests & Zarr, Python, WebAssembly, CLI and C bindings and the independent Rust and C microcontroller encoders are outside the core proof. \\
+\addlinespace
+Statistics and speed & Models and tests & Noise distributions, generator entropy, error correlation, compression ratio and throughput are not proved by the pointwise error bound. \\
+\addlinespace
+LPCodec1 limits & Not guaranteed & Arbitrary zero-drift retiling, exact unbiasedness at rails, continuous spatial steps, constant per-chunk expansion overhead and identical encoder decisions on all hosts. \\
 \bottomrule
-\end{tabular}}
+\end{tabular*}
+\par\smallskip\raggedright
+The proof applies to the core specification and checked bounds, not to host resource availability. Section~\ref{sec:verification} describes the audited functions, the four algebraic dither properties and the specific limitations of the frozen format.
 \end{table}
 
 \section{Held-Out Empirical Evaluation and Failure-Mode Taxonomy}\label{sec:eval}
 
-To prevent benchmark overfitting, repository policy (\texttt{AGENTS.md}~\S9) and git history strictly partitioned all data into two disjoint suites: (1)~the 40-array development corpus ($228.1\,\text{MiB}$, 1D--5D across six domains, fetched by \texttt{scripts/download\_samples.py} and SHA-256 pinned in \texttt{scripts/sample\_checksums.json}; Figure~\ref{fig:pareto_dev}), on which every algorithmic ablation was conducted; and (2)~\textbf{16 unseen held-out arrays ($232.54\,\text{MB}$; exact shapes, dtypes, and sizes in Appendix~\ref{app:heldout_table}, Table~\ref{tab:heldout_full})}, which were neither fetched nor inspected until after the \texttt{b"LPCodec1"} wire format and encoder heuristics were frozen and Verus-verified, and on which \texttt{LPCodec1} was evaluated \textbf{as-is with zero code or parameter changes} (\texttt{scripts/bench\_heldout.py}). The 16 held-out arrays are drawn directly from the canonical benchmark suites of five competing codecs---3D band-sequential (BSQ) hyperspectral cubes (\codeid{hsi\_indian\_pines\_3d}, \codeid{hsi\_salinas\_3d}, \codeid{hsi\_paviau\_3d}) for the CCSDS~123.0-B-2 Hybrid Entropy Coder (\texttt{Daniel-BG/\allowbreak CCSDS-123.0-B-2}, \texttt{gcc 15.2.0 -O3}, lossless defaults $P = 3$ previous bands, \texttt{WIDE\_\allowbreak NEIGHBOR\_\allowbreak ORIENTED} local sums, full prediction, \texttt{depth=16}, BSQ order, 1T), Silesia medical imaging (\codeid{silesia\_mr\_3d}, \codeid{silesia\_xray\_2d}) for Zstd (\texttt{zstandard 0.26.0}, levels $3$ and $9$), ARCO-ERA5 3D \texttt{float32} grids (\texttt{mslp}, \texttt{u10\_wind}, \texttt{precip\_6hr}, \texttt{sst}) for Blosc2 (\texttt{blosc2 4.17.0}, \texttt{Codec.ZSTD} \texttt{clevel=3} with \texttt{Filter.SHUFFLE} and \texttt{Filter.BITSHUFFLE}, 1T \& 18T), Devin Smith Air Quality Parquet columns for PCodec (\texttt{pcodec 1.1.0}, default \texttt{compression\_level=8}), and Xiph Elephants Dream 48\,kHz 16-bit PCM (stereo \& mono) for FLAC (\texttt{libsndfile 1.2.2}, default level; \texttt{uint16} arrays XORed with \texttt{0x8000} outside the timer)---plus an unordered 2D categorical land-cover classification map (\codeid{esa\_worldcover\_2d}, $4096\times 4096$ \texttt{uint8}, \texttt{imagecodecs 2026.11.11} \texttt{libpng} level~6) and the 5 CF-prepared Air Quality variants from §\ref{sec:airq}. Every codec received the exact same uncompressed array bytes on the identical uncontended Intel Core Ultra~5 125H host (14 cores / 18 logical CPUs, AVX2/BMI2, $448\,\text{KiB}$ L1d / $14\,\text{MiB}$ L2 / $18\,\text{MiB}$ L3, $61\,\text{GiB}$ RAM, Ubuntu~26.04.1 LTS, Linux \texttt{7.0}, portable release \texttt{rustc 1.96.0-nightly}) with 100\% bit-exact round-trip verification on every run. Lossless byte counts are strictly deterministic ($0$ variance across runs and thread counts); across five full-corpus repetitions, aggregate \texttt{LPCodec1 Default} throughput is $41.6 \pm 0.3 / 172.2 \pm 1.4\,\text{MB/s}$ (1T, $\text{CV} < 0.9\%$) and $282.8 \pm 5.6 / 943.1 \pm 55.8\,\text{MB/s}$ (Auto MT, 18 logical CPUs).
+To prevent benchmark overfitting, repository policy (\texttt{AGENTS.md}~\S9) and git history strictly partitioned all data into two disjoint suites: (1)~the 40-array development corpus ($228.1\,\text{MiB}$, 1D--5D across six domains, fetched by \texttt{scripts/download\_samples.py} and SHA-256 pinned in \texttt{scripts/sample\_checksums.json}; Figure~\ref{fig:pareto_dev}), on which every algorithmic ablation was conducted; and (2)~\textbf{16 unseen held-out arrays ($232.54\,\text{MB}$; shapes, types and sizes in Appendix~\ref{app:heldout_table}, Table~\ref{tab:heldout_speed})}, which were neither fetched nor inspected until after the \texttt{b"LPCodec1"} wire format and encoder heuristics were frozen and Verus-verified, and on which \texttt{LPCodec1} was evaluated \textbf{as-is with zero code or parameter changes} (\texttt{scripts/bench\_heldout.py}). The 16 held-out arrays are drawn directly from the canonical benchmark suites of five competing codecs---3D band-sequential (BSQ) hyperspectral cubes (\codeid{hsi\_indian\_pines\_3d}, \codeid{hsi\_salinas\_3d}, \codeid{hsi\_paviau\_3d}) for the CCSDS~123.0-B-2 Hybrid Entropy Coder (\texttt{Daniel-BG/\allowbreak CCSDS-123.0-B-2}, \texttt{gcc 15.2.0 -O3}, lossless defaults $P = 3$ previous bands, \texttt{WIDE\_\allowbreak NEIGHBOR\_\allowbreak ORIENTED} local sums, full prediction, \texttt{depth=16}, BSQ order, 1T), Silesia medical imaging (\codeid{silesia\_mr\_3d}, \codeid{silesia\_xray\_2d}) for Zstd (\texttt{zstandard 0.26.0}, levels $3$ and $9$), ARCO-ERA5 3D \texttt{float32} grids (\texttt{mslp}, \texttt{u10\_wind}, \texttt{precip\_6hr}, \texttt{sst}) for Blosc2 (\texttt{blosc2 4.17.0}, \texttt{Codec.ZSTD} \texttt{clevel=3} with \texttt{Filter.SHUFFLE} and \texttt{Filter.BITSHUFFLE}, 1T \& 18T), Devin Smith Air Quality Parquet columns for PCodec (\texttt{pcodec 1.1.0}, default \texttt{compression\_level=8}), and Xiph Elephants Dream 48\,kHz 16-bit PCM (stereo \& mono) for FLAC (\texttt{libsndfile 1.2.2}, default level; \texttt{uint16} arrays XORed with \texttt{0x8000} outside the timer)---plus an unordered 2D categorical land-cover classification map (\codeid{esa\_worldcover\_2d}, $4096\times 4096$ \texttt{uint8}, \texttt{imagecodecs 2026.11.11} \texttt{libpng} level~6) and the 5 CF-prepared Air Quality variants from §\ref{sec:airq}. Every codec received the exact same uncompressed array bytes on the identical uncontended Intel Core Ultra~5 125H host (14 cores / 18 logical CPUs, AVX2/BMI2, $448\,\text{KiB}$ L1d / $14\,\text{MiB}$ L2 / $18\,\text{MiB}$ L3, $61\,\text{GiB}$ RAM, Ubuntu~26.04.1 LTS, Linux \texttt{7.0}, portable release \texttt{rustc 1.96.0-nightly}) with 100\% bit-exact round-trip verification on every run. Lossless byte counts are strictly deterministic ($0$ variance across runs and thread counts); in a separate series of five full-corpus repetitions, aggregate \texttt{LPCodec1 Default} throughput is $41.6 \pm 0.3 / 172.2 \pm 1.4\,\text{MB/s}$ (1T, $\text{CV} < 0.9\%$) and $282.8 \pm 5.6 / 943.1 \pm 55.8\,\text{MB/s}$ (Auto MT, 18 logical CPUs).
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\textwidth]{fig_heldout.pdf}
-\caption{Final held-out lossless evaluation ($232.5\,\text{MB}$ primary corpus + CF-prepared Air Quality): (a)~suite compression ratios on a \emph{linear} scale with a split y-axis ($0\text{--}7.3\times$ and $15\text{--}30.5\times$) for Land Cover 2D (bars show each compared codec; parenthetical labels indicate dataset source and uncompressed size); (b)~decode throughput vs.\ ratio across the five 16-bit 2D/3D imaging datasets ($114.9\,\text{MB}$).}\label{fig:heldout}
+\caption{Lossless evaluation. (a)~Ratios of total input to total stored bytes. The linear axis skips $8$--$15\times$; labels in parentheses give the data source and rounded decimal MB. Bold marks the largest ratio within each group. Only codecs measured on the entire group appear. AirQ CF is an alternative scaling, excluded from All 16. (b)~Higher and farther right are better for the five 16-bit imaging arrays ($114.9\,\text{MB}$). 1T means one thread; MT uses automatic LPCodec1 parallelism or 18 Blosc2 threads on an 18-logical-CPU host.}\label{fig:heldout}
 \end{figure}
 
-\begin{table}[!t]
+\begin{table}[!htbp]
 \centering
-\caption{Held-out lossless compression ratios ($\sum\text{uncompressed}/\sum\text{compressed}$) and \texttt{LPCodec1} throughput across all 16 unseen primary datasets ($232.54\,\text{MB}$) plus CF-prepared Air Quality (\S\ref{sec:airq}).}\label{tab:heldout}
+\caption{Held-out lossless compression factors (total input bytes / total stored bytes; bold: largest full-group ratio). Last column: LPCodec1 decode MB/s, one thread / automatic multithreading, from the archived run, not the five-run mean. Imaging includes the next two rows; the last two rows overlap earlier suites. CF replaces raw columns and does not enter the primary total.}\label{tab:heldout}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\scriptsize\setlength{\tabcolsep}{1.4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
 \toprule
-Held-Out Suite (Source) & Size & Zstd-3 & B2-Shf & B2-Bit & Pco-8 & ZFP-R & FLAC & CCSDS & PNG-6 & \textbf{LP1 Def.} & LP1 1T / MT Dec \\
+Suite & MB & Zstd & B2-S & B2-B & Pco & ZFP & FLAC & CCSDS & PNG & LP1 & Dec 1T / MT \\
 \midrule
-\textbf{All 16 Primary Arrays} (1D--3D) & 232.5M & 1.66$\times$ & 1.95$\times$ & 1.75$\times$ & 2.15$\times$ & --- & --- & --- & --- & \textbf{2.39$\times$} & 171 / 876 MB/s \\
-5 16-bit 2D/3D Imaging (HSI+Med) & 114.9M & 1.61$\times$ & 1.91$\times$ & 1.72$\times$ & 2.07$\times$ & --- & 1.97$\times$ & \textbf{2.80$\times$} & --- & 2.68$\times$* & 151 / 651 MB/s \\
-\quad 3 Hyperspectral 3D (CCSDS) & 96.5M & 1.57$\times$ & 1.84$\times$ & 1.63$\times$ & 1.97$\times$ & --- & 1.87$\times$ & \textbf{2.77$\times$} & --- & 2.59$\times$* & 145 / 611 MB/s \\
-\quad 2 Silesia Medical (\texttt{mr}, \texttt{x-ray}) & 18.4M & 1.91$\times$ & 2.37$\times$ & 2.40$\times$ & 2.76$\times$ & --- & 2.81$\times$ & 2.95$\times$ & 1.68$\times^\dagger$ & \textbf{3.34$\times$} & 189 / 989 MB/s \\
-4 ARCO-ERA5 3D \texttt{f32} (Blosc2) & 67.1M & 1.56$\times$ & 1.69$\times$ & 1.54$\times$ & 1.78$\times$ & 1.49$\times$ & --- & --- & --- & \textbf{1.80$\times$} & 260 / 1304 MB/s \\
-4 Air Quality 1D (raw Parquet) & 16.5M & 1.53$\times$ & 2.71$\times$ & 2.15$\times$ & \textbf{6.24$\times$} & 1.46$\times^\S$ & --- & --- & --- & 2.44$\times$ & 357 / 1857 MB/s \\
-4 Air Quality 1D (CF unit-scaled) & 16.5M & 2.98$\times$ & 3.99$\times$ & 3.24$\times$ & \textbf{6.24$\times$} & 1.71$\times^\S$ & --- & --- & --- & 4.69$\times^\ddagger$ & 366 / 1875 MB/s \\
-2 Xiph 48\,kHz Audio (stereo/mono) & 17.3M & 1.19$\times$ & 1.38$\times$ & 1.33$\times$ & 1.50$\times$ & --- & \textbf{1.86$\times$} & --- & --- & 1.79$\times$ & 153 / 1246 MB/s \\
-1 Land Cover 2D \texttt{u8} (WorldCover) & 16.8M & 19.07$\times$ & 20.51$\times$ & 12.86$\times$ & \textbf{25.77$\times$} & --- & --- & --- & 21.74$\times$ & 18.00$\times$ & 94 / 667 MB/s \\
-All 9 16-bit Int Arrays (FLAC set) & 135.5M & 1.56$\times$ & 1.84$\times$ & 1.67$\times$ & 2.00$\times$ & --- & 1.98$\times$ & --- & --- & \textbf{2.54$\times$} & 152 / 700 MB/s \\
-All 6 \texttt{f32}/\texttt{i64} Arrays (ZFP set) & 80.3M & 1.53$\times$ & 1.80$\times$ & 1.62$\times$ & \textbf{2.02$\times$} & 1.49$\times$ & --- & --- & --- & 1.86$\times$ & 285 / 1370 MB/s \\
+All 16 primary & 232.5 & 1.66 & 1.95 & 1.75 & 2.15 & --- & --- & --- & --- & \textbf{2.39} & 171 / 876 \\
+\midrule
+Imaging (5) & 114.9 & 1.61 & 1.91 & 1.72 & 2.07 & --- & 1.97 & \textbf{2.80} & --- & 2.68* & 151 / 651 \\
+\quad Hyperspectral (3) & 96.5 & 1.57 & 1.84 & 1.63 & 1.97 & --- & 1.87 & \textbf{2.77} & --- & 2.59* & 145 / 611 \\
+\quad Medical (2) & 18.4 & 1.91 & 2.37 & 2.40 & 2.76 & --- & 2.81 & 2.95 & 1.68$^\dagger$ & \textbf{3.34} & 189 / 989 \\
+ERA5 (4) & 67.1 & 1.56 & 1.69 & 1.54 & 1.78 & 1.49 & --- & --- & --- & \textbf{1.80} & 260 / 1304 \\
+Air quality (4) & 16.5 & 1.53 & 2.71 & 2.15 & \textbf{6.24} & 1.46$^\S$ & --- & --- & --- & 2.44 & 357 / 1857 \\
+Air quality CF (4) & 16.5 & 2.98 & 3.99 & 3.24 & \textbf{6.24} & 1.71$^\S$ & --- & --- & --- & 4.69$^\ddagger$ & 366 / 1875 \\
+Audio (2) & 17.3 & 1.19 & 1.38 & 1.33 & 1.50 & --- & \textbf{1.86} & --- & --- & 1.79 & 153 / 1246 \\
+Land cover (1) & 16.8 & 19.07 & 20.51 & 12.86 & \textbf{25.77} & --- & --- & --- & 21.74 & 18.00 & 94 / 667 \\
+\midrule
+All 16-bit ints (9) & 135.5 & 1.56 & 1.84 & 1.67 & 2.00 & --- & 1.98 & --- & --- & \textbf{2.54} & 152 / 700 \\
+All f32/i64 (6) & 80.3 & 1.53 & 1.80 & 1.62 & \textbf{2.02} & 1.49 & --- & --- & --- & 1.86 & 285 / 1370 \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *\texttt{LPCodec1 Best} reaches $2.41\times$ overall, $2.73\times$ on 5 imaging arrays, and $2.64\times$ on HSI. $^\dagger$\texttt{PNG-6} on 2D \codeid{silesia\_xray\_2d} ($1.68\times$ vs.\ LP1 $2.33\times$). $^\ddagger$$5.55\times$ decoupled; $8.21\times$ on 2D 12-ch. $^\S$\texttt{ZFP-R} (\texttt{REVERSIBLE}) on the two \texttt{i64} columns ($13.2\,\text{MB}$).\par}
+\end{tabular*}
+\par\smallskip\raggedright
+LP1: LPCodec1 Default; Zstd: level 3; B2-S/B: Blosc2-Zstd-3 with byte/bit shuffle; Pco: PCodec-8; ZFP: reversible; CCSDS: 123.0-B-2 Hybrid; PNG: level 6. Dashes mean no result for that comparison.
+\par *LPCodec1 Best reaches $2.41\times$ overall, $2.73\times$ on imaging and $2.64\times$ on hyperspectral arrays. $^\dagger$PNG covers only the 2D X-ray (LP1: $2.33\times$). $^\ddagger$Replacing the second clock with latency gives $5.55\times$; the separate 12-channel array gives $8.21\times$ (\S\ref{sec:airq}). $^\S$ZFP covers only the two \texttt{i64} columns ($13.2\,\text{MB}$).
 \end{table}
 
 Figure~\ref{fig:heldout} and Table~\ref{tab:heldout} summarize both \texttt{LPCodec1}'s strengths and its explicit boundaries:
 \begin{itemize}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{Overall general-purpose lead ($2.39\times$ Default / $2.41\times$ Best across $232.5\,\text{MB}$; full 21-row per-dataset table in Appendix~\ref{app:heldout_table}, Table~\ref{tab:heldout_full}):} Without tuning, \texttt{LPCodec1} compresses the $232{,}541{,}244\,\text{B}$ primary corpus to $97{,}362{,}251\,\text{B}$ ($2.3884\times$; non-payload headers and directories $<0.15\%$ of compressed bytes; worst-case per-array ratio $1.32\times$ on spiky \codeid{era5\_precip\_6hr\_3d} and $1.37\times$ on turbulent \codeid{era5\_u10\_wind\_3d}), producing $9.9\%$ smaller archives than \texttt{PCodec-8} ($108{,}120{,}270\,\text{B} = 2.1508\times$; winning $9/16$ arrays), $18.4\%$ smaller than \texttt{Blosc2-\allowbreak Zstd} \texttt{ByteShuffle} ($119{,}260{,}314\,\text{B} = 1.9499\times$; $11/16$ wins), and $30.6\%$ smaller than \texttt{Zstd-3} ($140{,}362{,}631\,\text{B} = 1.6567\times$; $13/16$ wins), scaling from $41.5 / 171.3\,\text{MB/s}$ (1T) to $286.6 / 875.9\,\text{MB/s}$ (MT). Across 10,000 non-parametric dataset-cluster bootstrap resamples ($N = 16$), 95\% aggregate-ratio intervals are $2.39\times\,[1.91, 3.06]$ (\texttt{LPCodec1}) vs.\ $2.15\times\,[1.76, 2.94]$ (\texttt{PCodec-8}), $1.95\times\,[1.62, 2.55]$ (\texttt{Blosc2}), and $1.66\times\,[1.33, 2.25]$ (\texttt{Zstd-3}); exact two-sided paired Wilcoxon signed-rank tests on per-dataset log-ratios $\ln(R_{\text{LP1}}/R_{\text{base}})$ yield $W^+ = 136/136$ ($p = 3.1\times 10^{-5}$) vs.\ \texttt{Blosc2-\allowbreak BitShuffle}, $W^+ = 117/136$ ($p = 0.0092$) vs.\ \texttt{Zstd-3}, and $W^+ = 114/136$ ($p = 0.0155$; $W^+ = 126/136, p = 0.0013$ with CF scaling) vs.\ \texttt{Blosc2-\allowbreak ByteShuffle}. Against \texttt{PCodec-8}, unweighted per-dataset geometric mean favors \texttt{PCodec-8} on raw inputs ($3.18\times$ vs.\ $2.86\times$; $W^+ = 69/136, p = 0.98$) solely because the four small $1.6\text{--}6.6\,\text{MB}$ unscaled $\gcd > 1$ 1D Air Quality columns carry $25\%$ of unweighted weight vs.\ $7.1\%$ of bytes; across the 12 non-tabular arrays ($216.1\,\text{MB}$), \texttt{LPCodec1} wins $9/12$ ($W^+ = 61/78$, two-sided $p = 0.092$, one-sided $p = 0.046$) and leads on both aggregate ($2.38\times$ vs.\ $2.05\times$) and geometric mean ($2.70\times$ vs.\ $2.44\times$), and across all 16 arrays once CF unit/scale metadata is applied ($2.46\times$ vs.\ $2.14\times$ aggregate; $2.91\times$ vs.\ $2.88\times$ geometric mean).
-  \item \textbf{Fair integer-only comparison to CCSDS~123.0-B-2, PNG, and FLAC:} Because \texttt{CCSDS~\allowbreak 123.0-B-2} targets $\le 16$-bit integer imagery without floats or \texttt{NaN}s, it is evaluated \emph{exclusively on the restricted 5-array 16-bit integer 2D/3D imaging subset} ($114.9\,\text{MB}$, zero floats or \texttt{NaN}s; Table~\ref{tab:heldout} rows 2--4). On the three unmasked hyperspectral cubes, \texttt{CCSDS~\allowbreak 123.0-B-2} leads in ratio ($2.77\times$ vs.\ $2.59\times$ Default / $2.64\times$ Best; tied at $2.40\times$ on ROSIS PaviaU) via per-sample LMS and V2V tables, but decodes at only $15.9\,\text{MB/s}$ backwards without random access; \texttt{LPCodec1} decodes \textbf{$9.1\times$ faster (1T) and $38\times$ faster (MT)} with sub-chunk partial reads, and beats \texttt{CCSDS~\allowbreak 123.0-B-2} by \textbf{$+42\%$} on cranial 3D MRI (\codeid{silesia\_mr\_3d}, pure \texttt{uint16} with \texttt{0}-valued air voxels, no \texttt{NaN} mask: $5.28\times$ vs.\ $3.72\times$, via automatic \texttt{dominant\_bg} pre-masking). On 2D 16-bit medical X-ray, \texttt{LPCodec1} ($2.33\times$) beats native 16-bit grayscale \texttt{PNG-6} ($1.68\times$) by $+39\%$ because PNG's RFC~2083 scanline filters act mod~256 per byte without 16-bit carry propagation. On 48\,kHz music, \texttt{LPCodec1} ($1.79\times$) sits within $3.8\%$ of audio-specialized \texttt{FLAC} ($1.86\times$) while leading by $+28\%$ across all nine 16-bit arrays ($2.54\times$ vs.\ $1.98\times$).
+  \item \textbf{Overall general-purpose lead ($2.39\times$ Default / $2.41\times$ Best across $232.5\,\text{MB}$; Appendix~\ref{app:heldout_table}, Tables~\ref{tab:heldout_full}--\ref{tab:heldout_speed}):} Without tuning, \texttt{LPCodec1} compresses the $232{,}541{,}244\,\text{B}$ primary corpus to $97{,}362{,}251\,\text{B}$ ($2.3884\times$; non-payload headers and directories $<0.15\%$ of compressed bytes; worst-case per-array ratio $1.32\times$ on spiky \codeid{era5\_precip\_6hr\_3d} and $1.37\times$ on turbulent \codeid{era5\_u10\_wind\_3d}), producing $9.9\%$ smaller archives than \texttt{PCodec-8} ($108{,}120{,}270\,\text{B} = 2.1508\times$; winning $9/16$ arrays), $18.4\%$ smaller than \texttt{Blosc2-\allowbreak Zstd} \texttt{ByteShuffle} ($119{,}260{,}314\,\text{B} = 1.9499\times$; $11/16$ wins), and $30.6\%$ smaller than \texttt{Zstd-3} ($140{,}362{,}631\,\text{B} = 1.6567\times$; $13/16$ wins), with archived encode/decode rates from $41.5 / 171.3\,\text{MB/s}$ (1T) to $286.6 / 875.9\,\text{MB/s}$ (MT). Across 10,000 non-parametric dataset-cluster bootstrap resamples ($N = 16$), 95\% aggregate-ratio intervals are $2.39\times\,[1.91, 3.06]$ (\texttt{LPCodec1}) vs.\ $2.15\times\,[1.76, 2.94]$ (\texttt{PCodec-8}), $1.95\times\,[1.62, 2.55]$ (\texttt{Blosc2}), and $1.66\times\,[1.33, 2.25]$ (\texttt{Zstd-3}); exact two-sided paired Wilcoxon signed-rank tests on per-dataset log-ratios $\ln(R_{\text{LP1}}/R_{\text{base}})$ yield $W^+ = 136/136$ ($p = 3.1\times 10^{-5}$) vs.\ \texttt{Blosc2-\allowbreak BitShuffle}, $W^+ = 117/136$ ($p = 0.0092$) vs.\ \texttt{Zstd-3}, and $W^+ = 114/136$ ($p = 0.0155$; $W^+ = 126/136, p = 0.0013$ with CF scaling) vs.\ \texttt{Blosc2-\allowbreak ByteShuffle}. Against \texttt{PCodec-8}, unweighted per-dataset geometric mean favors \texttt{PCodec-8} on raw inputs ($3.18\times$ vs.\ $2.86\times$; $W^+ = 69/136, p = 0.98$) in part because the four small $1.6\text{--}6.6\,\text{MB}$ unscaled $\gcd > 1$ 1D Air Quality columns carry $25\%$ of unweighted weight vs.\ $7.1\%$ of bytes; across the 12 non-tabular arrays ($216.1\,\text{MB}$), \texttt{LPCodec1} wins $9/12$ ($W^+ = 61/78$, two-sided $p = 0.092$, one-sided $p = 0.046$) and leads on both aggregate ($2.38\times$ vs.\ $2.05\times$) and geometric mean ($2.70\times$ vs.\ $2.44\times$), and across all 16 arrays once CF unit/scale metadata is applied ($2.46\times$ vs.\ $2.14\times$ aggregate; $2.91\times$ vs.\ $2.88\times$ geometric mean).
+  \item \textbf{Fair integer-only comparison to CCSDS~123.0-B-2, PNG, and FLAC:} We configured \texttt{CCSDS~\allowbreak 123.0-B-2} for 16-bit samples and evaluated it on the five eligible 2D/3D imaging arrays ($114.9\,\text{MB}$, zero floats or \texttt{NaN}s; Table~\ref{tab:heldout} rows 2--4). On the three unmasked hyperspectral cubes, \texttt{CCSDS~\allowbreak 123.0-B-2} leads in ratio ($2.77\times$ vs.\ $2.59\times$ Default / $2.64\times$ Best; tied at $2.40\times$ on ROSIS PaviaU) via per-sample LMS and V2V tables, but decodes at only $15.9\,\text{MB/s}$ backwards without random access; \texttt{LPCodec1} decodes \textbf{$9.1\times$ faster (1T) and $38\times$ faster (MT)} with sub-chunk partial reads, and beats \texttt{CCSDS~\allowbreak 123.0-B-2} by \textbf{$+42\%$} on cranial 3D MRI (\codeid{silesia\_mr\_3d}, pure \texttt{uint16} with \texttt{0}-valued air voxels, no \texttt{NaN} mask: $5.28\times$ vs.\ $3.72\times$, via automatic \texttt{dominant\_bg} pre-masking). On 2D 16-bit medical X-ray, \texttt{LPCodec1} ($2.33\times$) beats native 16-bit grayscale \texttt{PNG-6} ($1.68\times$) by $+39\%$ because PNG's RFC~2083 scanline filters act mod~256 per byte without 16-bit carry propagation. On 48\,kHz music, \texttt{LPCodec1} ($1.79\times$) sits within $3.8\%$ of audio-specialized \texttt{FLAC} ($1.86\times$) while leading by $+28\%$ across all nine 16-bit arrays ($2.54\times$ vs.\ $1.98\times$).
   \item \textbf{When \emph{not} to use \texttt{LPCodec1}:} (1)~Unordered 8-bit nominal categorical rasters (\codeid{esa\_worldcover\_2d}: numeric class differences carry no ordinal meaning, so \texttt{PCodec-8} $25.77\times$, \texttt{PNG-6} $21.74\times$, and \texttt{Blosc2-\allowbreak Zstd} $20.51\times$ beat \texttt{LPCodec1}'s $18.00\times$); (2)~unscaled $\gcd > 1$ bimodal 1D tabular columns when CF unit/scale normalization is not applied (\texttt{PCodec-8} $6.24\times$); (3)~raw multi-megabyte cross-frame byte cloning when non-canonical \texttt{NaN} payloads are left unnormalized (\S\ref{sec:nan_hygiene}); and (4)~CPU-bound scratch workloads requiring $>2\,\text{GB/s}$ throughput (\texttt{Blosc2-\allowbreak Zstd} reaches $1.6\text{--}9.9\,\text{GB/s}$ MT).
 \end{itemize}
 
@@ -638,7 +925,7 @@ The public-domain repository (\url{https://github.com/OlliNiemitalo/LPCodec}) se
   \item \textbf{Verus proof \& SMT sentinel gate:} \texttt{cargo verus verify --manifest-path crates/\allowbreak lpcodec/\allowbreak Cargo.toml -- --output-json > out.json} and \texttt{python3 scripts/\allowbreak verify\_verus\_report.py out.json}.
   \item \textbf{Workspace, C99 UBSan \& Zarr~v3 interop tests:} \texttt{cargo test --workspace --locked} and \texttt{pytest crates/lpcodec-py/tests}.
   \item \textbf{Development \& held-out benchmarks:} \texttt{python3 scripts/download\_samples.py}, \texttt{cargo run --release -p lpcodec-bench -- --mode prod}, and \texttt{python3 scripts/bench\_heldout.py}.
-  \item \textbf{Figure \& table script/JSON map (\texttt{docs/experiments/*.json}):} Fig.~\ref{fig:gallery}, Fig.~\ref{fig:lossy_bitdepth}--Fig.~\ref{fig:dither_practical} \& Tables~\ref{tab:lossy_bitdepth}--\ref{tab:eb_codecs}: \texttt{scripts/exp\_lossy\_vs\_bitdepth.py}, \texttt{exp\_noise\_moments\_psd.py}, \texttt{exp\_error\_bounded\_codecs.py}, \texttt{exp\_heteroscedastic\_seams\_and\_v2.py}, and \texttt{generate\_paper\_figures.py} (\texttt{lossy\_vs\_bitdepth.json}, \texttt{noise\_moments\_psd.json}, \texttt{error\_bounded\_codecs.json}, \texttt{heteroscedastic\_seams\_and\_v2.json}); Fig.~\ref{fig:pareto_dev}: \texttt{lpcodec-bench --mode pareto} \& \texttt{plot\_pareto.py} (\texttt{pareto\_results.json}); Fig.~\ref{fig:tessera} \& Table~\ref{tab:tessera}: \texttt{prepare\_tessera\_v2\_case\_study.py}, \texttt{bench\_tessera\_v2\_case\_study.py} \& \texttt{plot\_tessera\_case\_study.py} (\texttt{tessera\_v2\_case\_study.json}); Fig.~\ref{fig:micro}--\ref{fig:multigen}: \texttt{bench\_micro} \& \texttt{exp\_multigen\_recompression.py} (\texttt{lpcodec\_micro\_results.json}, \texttt{multigen\_recompression.json}); Fig.~\ref{fig:heldout} \& Tables~\ref{tab:heldout}, \ref{tab:heldout_full}: \texttt{prepare\_heldout.py}, \texttt{bench\_heldout.py} \& \texttt{plot\_heldout.py} (\texttt{heldout\_results.json}).
+  \item \textbf{Figure \& table script/JSON map (\texttt{docs/experiments/*.json}):} Fig.~\ref{fig:gallery}, Fig.~\ref{fig:lossy_bitdepth}--Fig.~\ref{fig:dither_practical} \& Tables~\ref{tab:lossy_bitdepth}--\ref{tab:eb_real}: \texttt{scripts/exp\_lossy\_vs\_bitdepth.py}, \texttt{exp\_noise\_moments\_psd.py}, \texttt{exp\_error\_bounded\_codecs.py}, \texttt{exp\_heteroscedastic\_seams\_and\_v2.py}, and \texttt{generate\_paper\_figures.py} (\texttt{lossy\_vs\_bitdepth.json}, \texttt{noise\_moments\_psd.json}, \texttt{error\_bounded\_codecs.json}, \texttt{heteroscedastic\_seams\_and\_v2.json}); Fig.~\ref{fig:pareto_dev}: \texttt{lpcodec-bench --mode pareto} \& \texttt{generate\_paper\_figures.py} (\texttt{pareto\_results.json}); Fig.~\ref{fig:tessera} \& Tables~\ref{tab:tessera}--\ref{tab:tessera_fidelity}: \texttt{prepare\_tessera\_v2\_case\_study.py}, \texttt{bench\_tessera\_v2\_case\_study.py} \& \texttt{plot\_tessera\_case\_study.py} (\texttt{tessera\_v2\_case\_study.json}); Fig.~\ref{fig:micro}--\ref{fig:multigen}: \texttt{bench\_micro} \& \texttt{exp\_multigen\_recompression.py} (\texttt{lpcodec\_micro\_results.json}, \texttt{multigen\_recompression.json}); Fig.~\ref{fig:heldout} \& Tables~\ref{tab:heldout}, \ref{tab:heldout_full}--\ref{tab:heldout_speed}: \texttt{prepare\_heldout.py}, \texttt{bench\_heldout.py} \& \texttt{generate\_paper\_figures.py} (\texttt{heldout\_results.json}).
 \end{itemize}
 
 \subsection*{Data Provenance and License Attributions}
@@ -668,46 +955,86 @@ and therefore $\Delta_{\mathrm{sub}}(k - 1) - \Delta_{\mathrm{sub}}(k) = (A_{k-1
 For \texttt{Rice($k$)+Esc16}, observe that $z(0) = 0$ ($\mathrm{ubd}=0$), $z(-1) = 1$ ($\mathrm{ubd}=1$), and for $b(r) = b \ge 2$, $r \in [-2^{b-1}, -2^{b-2}-1] \cup [2^{b-2}, 2^{b-1}-1]$ maps bijectively under $z(r) = (r \ll 1) \oplus (r \gg 63)$ onto $[2^{b-1}, 2^b - 1]$, so $\mathrm{ubd}(z(r)) = b(r)$ for all $r$. When $b = \mathrm{ubd}(z) \le k$, $\lfloor z / 2^k \rfloor = 0$ ($\ell_{\mathrm{rice16}} = k + 1$). When $b \ge k + 5$, $z \ge 2^{b-1} \ge 2^{k+4} = 16\cdot 2^k$, so $\lfloor z / 2^k \rfloor \ge 16$ ($\ell_{\mathrm{rice16}} = 16 + W$). For the remaining four depths $b \in \{k + 1, k + 2, k + 3, k + 4\}$, writing $z = 2^{b-1} + m_3 2^{b-4} + \text{rem}$ with $m_3 \in \{0, \dots, 7\}$ (padded with zeros when $b < 4$) and $0 \le \text{rem} < 2^{b-4} \le 2^k$ gives $\lfloor z / 2^k \rfloor = \lfloor (8 + m_3) / 2^{k + 4 - b} \rfloor \in \{1, \dots, 15\}$, which depends solely on $(b, m_3)$. Hence summing over the $(b, m_3)$ bins computes $B_{\mathrm{rice16}}(k)$ with zero approximation for every $k \in \{0, \dots, W - 1\}$.
 \end{proof}
 
+\clearpage
 \section{Per-Dataset Held-Out Benchmark Results}\label{app:heldout_table}
 
-Table~\ref{tab:heldout_full} reports exact lossless compression ratios and 1T/MT throughputs on all 16 primary unseen held-out arrays ($232.54\,\text{MB}$) and the 5 lossless CF-prepared Air Quality arrays from §\ref{sec:airq}.
+Tables~\ref{tab:heldout_full} and~\ref{tab:heldout_speed} report the same archived run for the 16 primary arrays ($232.54\,\text{MB}$) and five alternative CF preparations (\S\ref{sec:airq}). These alternatives are not five additional independent test datasets.
 
-\begin{table}[!ht]
+\begin{table}[!htbp]
 \centering
-\caption{Per-dataset lossless compression ratios and \texttt{LPCodec1 Default} encode/decode throughputs across all 16 unseen primary held-out arrays and 5 lossless CF Air Quality preparations.}\label{tab:heldout_full}
+\caption{Per-array lossless compression factors. Bold marks the largest ratio at displayed precision. Below the rule: CF-prepared variants (*), excluded from the primary aggregate.}\label{tab:heldout_full}
 \smallskip
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llllrrrrrrrrrrrr@{}}
+\footnotesize\setlength{\tabcolsep}{1.8pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
 \toprule
-Dataset & Suite & Shape & Type & MB & \textbf{LP1} & Zstd3 & B2-Shf & B2-Bit & Pco-8 & ZFP-R & FLAC & CCSDS & PNG-6 & LP1 1T E/D & LP1 MT E/D \\
+Dataset & LP1 & Zstd & B2-S & B2-B & Pco & ZFP & FLAC & CCSDS & PNG \\
 \midrule
-\codeid{hsi\_indian\_pines\_3d} & CCSDS & $200{\times}145{\times}145$ & \texttt{u16} & 8.41 & 2.26$\times$ & 1.52$\times$ & 1.75$\times$ & 1.65$\times$ & 1.97$\times$ & --- & 1.97$\times$ & \textbf{2.46$\times$} & --- & 43 / 136 & 308 / 782 \\
-\codeid{hsi\_salinas\_3d} & CCSDS & $204{\times}512{\times}217$ & \texttt{i16} & 45.33 & 2.87$\times$ & 2.11$\times$ & 2.36$\times$ & 1.89$\times$ & 2.51$\times$ & --- & 2.18$\times$ & \textbf{3.34$\times$} & --- & 39 / 140 & 286 / 651 \\
-\codeid{hsi\_paviau\_3d} & CCSDS & $103{\times}610{\times}340$ & \texttt{u16} & 42.72 & \textbf{2.40$\times$} & 1.24$\times$ & 1.50$\times$ & 1.42$\times$ & 1.61$\times$ & --- & 1.60$\times$ & \textbf{2.40$\times$} & --- & 42 / 153 & 272 / 622 \\
-\codeid{silesia\_mr\_3d} & Silesia & $19{\times}512{\times}512$ & \texttt{u16} & 9.96 & \textbf{5.28$\times$} & 2.81$\times$ & 3.22$\times$ & 3.34$\times$ & 3.39$\times$ & --- & 3.54$\times$ & 3.72$\times$ & --- & 56 / 217 & 381 / 1053 \\
-\codeid{silesia\_xray\_2d} & Silesia & $2230{\times}1900$ & \texttt{u16} & 8.47 & 2.33$\times$ & 1.39$\times$ & 1.80$\times$ & 1.81$\times$ & 2.26$\times$ & --- & 2.26$\times$ & \textbf{2.38$\times$} & 1.68$\times$ & 55 / 168 & 379 / 1051 \\
-\codeid{era5\_mslp\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & \textbf{2.72$\times$} & 1.30$\times$ & 1.91$\times$ & 1.81$\times$ & 2.20$\times$ & 1.93$\times$ & --- & --- & --- & 73 / 258 & 411 / 1263 \\
-\codeid{era5\_u10\_wind\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & \textbf{1.37$\times$} & 1.08$\times$ & 1.24$\times$ & 1.14$\times$ & 1.28$\times$ & 1.11$\times$ & --- & --- & --- & 36 / 230 & 235 / 1341 \\
-\codeid{era5\_precip\_6hr\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 1.32$\times$ & 1.36$\times$ & 1.45$\times$ & 1.30$\times$ & \textbf{1.49$\times$} & 1.10$\times$ & --- & --- & --- & 41 / 269 & 227 / 1197 \\
-\codeid{era5\_sst\_3d}$^\dagger$ & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 2.78$\times$ & \textbf{8.23$\times$} & 2.89$\times$ & 2.48$\times$ & 2.92$\times$ & 2.84$\times$ & --- & --- & --- & 64 / 286 & 390 / 1593 \\
-\codeid{pco\_airq\_timestamp\_1d} & PCodec & $823{,}743$ & \texttt{i64} & 6.59 & 2.22$\times$ & 1.26$\times$ & 2.40$\times$ & 1.88$\times$ & \textbf{4.27$\times$} & 1.40$\times$ & --- & --- & --- & 181 / 463 & 924 / 2325 \\
-\codeid{pco\_airq\_kafkats\_1d} & PCodec & $823{,}743$ & \texttt{i64} & 6.59 & 2.25$\times$ & 1.48$\times$ & 2.89$\times$ & 2.13$\times$ & \textbf{14.91$\times$} & 1.51$\times$ & --- & --- & --- & 191 / 482 & 839 / 2298 \\
-\codeid{pco\_airq\_pm25\_1d} & PCodec & $823{,}743$ & \texttt{i16} & 1.65 & 11.25$\times$ & 6.84$\times$ & 9.06$\times$ & 8.13$\times$ & \textbf{12.33$\times$} & --- & 10.46$\times$ & --- & --- & 53 / 170 & 404 / 1054 \\
-\codeid{pco\_airq\_p03\_1d} & PCodec & $823{,}743$ & \texttt{i16} & 1.65 & 2.33$\times$ & 1.94$\times$ & 1.90$\times$ & 1.88$\times$ & \textbf{3.15$\times$} & --- & 2.33$\times$ & --- & --- & 93 / 191 & 497 / 1026 \\
-\codeid{xiph\_ed\_audio\_stereo\_2d} & FLAC & $2{,}880{,}000{\times}2$ & \texttt{i16} & 11.52 & 1.82$\times$ & 1.19$\times$ & 1.36$\times$ & 1.33$\times$ & 1.45$\times$ & --- & \textbf{1.89$\times$} & --- & --- & 49 / 139 & 331 / 1139 \\
-\codeid{xiph\_ed\_audio\_mono\_1d} & FLAC & $2{,}880{,}000$ & \texttt{i16} & 5.76 & 1.74$\times$ & 1.19$\times$ & 1.41$\times$ & 1.32$\times$ & 1.61$\times$ & --- & \textbf{1.81$\times$} & --- & --- & 82 / 193 & 541 / 1294 \\
-\codeid{esa\_worldcover\_2d} & Categ. & $4096{\times}4096$ & \texttt{u8} & 16.78 & 18.00$\times$ & 19.07$\times$ & 20.51$\times$ & 12.86$\times$ & \textbf{25.77$\times$} & --- & --- & --- & 21.74$\times$ & 15 / 94 & 137 / 667 \\
+\codeid{hsi\_indian\_pines\_3d} & 2.26 & 1.52 & 1.75 & 1.65 & 1.97 & --- & 1.97 & \textbf{2.46} & --- \\
+\codeid{hsi\_salinas\_3d} & 2.87 & 2.11 & 2.36 & 1.89 & 2.51 & --- & 2.18 & \textbf{3.34} & --- \\
+\codeid{hsi\_paviau\_3d} & \textbf{2.40} & 1.24 & 1.50 & 1.42 & 1.61 & --- & 1.60 & \textbf{2.40} & --- \\
+\codeid{silesia\_mr\_3d} & \textbf{5.28} & 2.81 & 3.22 & 3.34 & 3.39 & --- & 3.54 & 3.72 & --- \\
+\codeid{silesia\_xray\_2d} & 2.33 & 1.39 & 1.80 & 1.81 & 2.26 & --- & 2.26 & \textbf{2.38} & 1.68 \\
+\codeid{era5\_mslp\_3d} & \textbf{2.72} & 1.30 & 1.91 & 1.81 & 2.20 & 1.93 & --- & --- & --- \\
+\codeid{era5\_u10\_wind\_3d} & \textbf{1.37} & 1.08 & 1.24 & 1.14 & 1.28 & 1.11 & --- & --- & --- \\
+\codeid{era5\_precip\_6hr\_3d} & 1.32 & 1.36 & 1.45 & 1.30 & \textbf{1.49} & 1.10 & --- & --- & --- \\
+\codeid{era5\_sst\_3d}$^\dagger$ & 2.78 & \textbf{8.23} & 2.89 & 2.48 & 2.92 & 2.84 & --- & --- & --- \\
+\codeid{pco\_airq\_timestamp\_1d} & 2.22 & 1.26 & 2.40 & 1.88 & \textbf{4.27} & 1.40 & --- & --- & --- \\
+\codeid{pco\_airq\_kafkats\_1d} & 2.25 & 1.48 & 2.89 & 2.13 & \textbf{14.91} & 1.51 & --- & --- & --- \\
+\codeid{pco\_airq\_pm25\_1d} & 11.25 & 6.84 & 9.06 & 8.13 & \textbf{12.33} & --- & 10.46 & --- & --- \\
+\codeid{pco\_airq\_p03\_1d} & 2.33 & 1.94 & 1.90 & 1.88 & \textbf{3.15} & --- & 2.33 & --- & --- \\
+\codeid{xiph\_ed\_audio\_stereo\_2d} & 1.82 & 1.19 & 1.36 & 1.33 & 1.45 & --- & \textbf{1.89} & --- & --- \\
+\codeid{xiph\_ed\_audio\_mono\_1d} & 1.74 & 1.19 & 1.41 & 1.32 & 1.61 & --- & \textbf{1.81} & --- & --- \\
+\codeid{esa\_worldcover\_2d} & 18.00 & 19.07 & 20.51 & 12.86 & \textbf{25.77} & --- & --- & --- & 21.74 \\
 \midrule
-\codeid{pco\_airq\_kafkats\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i64} & 6.59 & 7.49$\times$ & 3.82$\times$ & 6.41$\times$ & 4.17$\times$ & \textbf{14.91$\times$} & 1.91$\times$ & --- & --- & --- & 193 / 510 & 1114 / 2433 \\
-\codeid{pco\_airq\_timestamp\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i64} & 6.59 & 3.39$\times$ & 2.42$\times$ & 3.12$\times$ & 2.55$\times$ & \textbf{4.27$\times$} & 1.55$\times$ & --- & --- & --- & 191 / 482 & 1017 / 2307 \\
-\codeid{pco\_airq\_ingest\_lag\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i32} & 3.29 & 2.36$\times$ & 1.90$\times$ & 2.46$\times$ & 2.13$\times$ & \textbf{2.50$\times$} & 1.56$\times$ & --- & --- & --- & 170 / 344 & 807 / 1731 \\
-\codeid{pco\_airq\_p03\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i16} & 1.65 & 3.02$\times$ & 1.97$\times$ & 2.03$\times$ & 2.31$\times$ & \textbf{3.15$\times$} & --- & 3.01$\times$ & --- & --- & 92 / 190 & 487 / 994 \\
-\codeid{pco\_airq\_sensors\_cf\_2d}* & AirQ CF & $823{,}743{\times}12$ & \texttt{i16} & 19.77 & \textbf{8.21$\times$} & 4.49$\times$ & 5.62$\times$ & 4.96$\times$ & 3.87$\times$ & --- & --- & --- & --- & 40 / 197 & 330 / 1002 \\
+\codeid{pco\_airq\_kafkats\_cf\_1d}* & 7.49 & 3.82 & 6.41 & 4.17 & \textbf{14.91} & 1.91 & --- & --- & --- \\
+\codeid{pco\_airq\_timestamp\_cf\_1d}* & 3.39 & 2.42 & 3.12 & 2.55 & \textbf{4.27} & 1.55 & --- & --- & --- \\
+\codeid{pco\_airq\_ingest\_lag\_cf\_1d}* & 2.36 & 1.90 & 2.46 & 2.13 & \textbf{2.50} & 1.56 & --- & --- & --- \\
+\codeid{pco\_airq\_p03\_cf\_1d}* & 3.02 & 1.97 & 2.03 & 2.31 & \textbf{3.15} & --- & 3.01 & --- & --- \\
+\codeid{pco\_airq\_sensors\_cf\_2d}* & \textbf{8.21} & 4.49 & 5.62 & 4.96 & 3.87 & --- & --- & --- & --- \\
 \bottomrule
-\end{tabular}}
-\par\smallskip{\scriptsize *Lossless CF-prepared Air Quality variants (\S\ref{sec:airq}); excluded from the 16-array primary aggregate. $^\dagger$Reaches $18.45\times$ bit-exact with \texttt{NodataValue::Bits(0xFFC0\_0000)} (\S\ref{sec:nan_hygiene}).\par}
+\end{tabular*}
+\par\smallskip\raggedright
+LP1: LPCodec1 Default; Zstd: level 3; B2-S/B: Blosc2-Zstd-3 with byte/bit shuffle; Pco: PCodec-8; ZFP: reversible; CCSDS: 123.0-B-2 Hybrid; PNG: level 6. Dashes mean no result for that comparison. $^\dagger$The default SST result preserves negative NaN bits; specifying the sentinel \texttt{0xFFC0\_0000} gives $18.45\times$ without changing a bit (\S\ref{sec:nan_hygiene}).
 \end{table}
 
+\begin{table}[!htbp]
+\centering
+\caption{Array dimensions, uncompressed decimal MB and LPCodec1 Default throughput in MB/s. Each pair gives encode / decode (E / D), first for one thread (1T), then with automatic multithreading (MT) on an Intel Core Ultra 5 125H, 18 logical CPUs.}\label{tab:heldout_speed}
+\smallskip
+\footnotesize\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrlrrr@{}}
+\toprule
+Dataset & Source & Shape & Type & MB & 1T E / D & MT E / D \\
+\midrule
+\codeid{hsi\_indian\_pines\_3d} & CCSDS & $200{\times}145{\times}145$ & \texttt{u16} & 8.41 & 43 / 136 & 307 / 782 \\
+\codeid{hsi\_salinas\_3d} & CCSDS & $204{\times}512{\times}217$ & \texttt{i16} & 45.33 & 39 / 140 & 286 / 651 \\
+\codeid{hsi\_paviau\_3d} & CCSDS & $103{\times}610{\times}340$ & \texttt{u16} & 42.72 & 42 / 153 & 272 / 622 \\
+\codeid{silesia\_mr\_3d} & Silesia & $19{\times}512{\times}512$ & \texttt{u16} & 9.96 & 56 / 217 & 381 / 1053 \\
+\codeid{silesia\_xray\_2d} & Silesia & $2230{\times}1900$ & \texttt{u16} & 8.47 & 55 / 168 & 379 / 1050 \\
+\codeid{era5\_mslp\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 73 / 258 & 411 / 1263 \\
+\codeid{era5\_u10\_wind\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 36 / 230 & 235 / 1341 \\
+\codeid{era5\_precip\_6hr\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 41 / 269 & 227 / 1197 \\
+\codeid{era5\_sst\_3d} & Blosc2 & $32{\times}512{\times}256$ & \texttt{f32} & 16.78 & 64 / 286 & 389 / 1593 \\
+\codeid{pco\_airq\_timestamp\_1d} & PCodec & $823{,}743$ & \texttt{i64} & 6.59 & 181 / 463 & 924 / 2325 \\
+\codeid{pco\_airq\_kafkats\_1d} & PCodec & $823{,}743$ & \texttt{i64} & 6.59 & 191 / 482 & 839 / 2298 \\
+\codeid{pco\_airq\_pm25\_1d} & PCodec & $823{,}743$ & \texttt{i16} & 1.65 & 53 / 170 & 404 / 1054 \\
+\codeid{pco\_airq\_p03\_1d} & PCodec & $823{,}743$ & \texttt{i16} & 1.65 & 92 / 191 & 497 / 1026 \\
+\codeid{xiph\_ed\_audio\_stereo\_2d} & FLAC & $2{,}880{,}000{\times}2$ & \texttt{i16} & 11.52 & 49 / 139 & 331 / 1138 \\
+\codeid{xiph\_ed\_audio\_mono\_1d} & FLAC & $2{,}880{,}000$ & \texttt{i16} & 5.76 & 82 / 193 & 541 / 1294 \\
+\codeid{esa\_worldcover\_2d} & Categ. & $4096{\times}4096$ & \texttt{u8} & 16.78 & 15 / 94 & 137 / 667 \\
+\midrule
+\codeid{pco\_airq\_kafkats\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i64} & 6.59 & 193 / 509 & 1114 / 2432 \\
+\codeid{pco\_airq\_timestamp\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i64} & 6.59 & 191 / 482 & 1017 / 2307 \\
+\codeid{pco\_airq\_ingest\_lag\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i32} & 3.29 & 170 / 344 & 807 / 1731 \\
+\codeid{pco\_airq\_p03\_cf\_1d}* & AirQ CF & $823{,}743$ & \texttt{i16} & 1.65 & 92 / 190 & 487 / 994 \\
+\codeid{pco\_airq\_sensors\_cf\_2d}* & AirQ CF & $823{,}743{\times}12$ & \texttt{i16} & 19.77 & 40 / 197 & 330 / 1002 \\
+\bottomrule
+\end{tabular*}
+\par\smallskip\raggedright
+Source identifies the benchmark suite, not the codec used for timing. Types are signed integer (i), unsigned integer (u) or floating point (f), followed by the bit width. CF variants (*) are excluded from the 16-array aggregate. Rates are rounded once, after dividing uncompressed bytes by $10^6$ and by elapsed seconds.
+\end{table}
+
+\clearpage
 \begin{thebibliography}{99}\setlength{\itemsep}{2pt}
 
 \bibitem{zarrv3}

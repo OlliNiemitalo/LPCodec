@@ -408,7 +408,7 @@ def render_plots(data: dict) -> None:
         "axes.labelsize": 9.5,
         "legend.fontsize": 8.2,
     })
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.4), constrained_layout=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.4, 5.2), constrained_layout=True)
 
     # Panel (a): Multi-generation error evolution (G = 1..10) on cmip6_ocean_thetao_4d + 3D sc_shape drift
     cmip = next(d for d in data["multigen_datasets"] if d["dataset"] == "cmip6_ocean_thetao_4d")
@@ -424,19 +424,17 @@ def render_plots(data: dict) -> None:
     e_sc = sc_drift["bound"]
     max_sc_drift = [pt["max_err"] / e_sc for pt in sc_drift["seeded_auto_sc_naive"]]
 
-    sc_g1 = sc_drift["seeded_auto_sc_naive"][0]["sc_shape"]
-    sc_g2 = sc_drift["seeded_auto_sc_naive"][1]["sc_shape"]
     ax1.axhline(1.0, color="#333333", linestyle=":", linewidth=1.3, label=r"Requested ceiling $e_{\max}$ ($1.0\times$)")
     ax1.plot(gens, max_fresh, "o--", color="#d62728", linewidth=1.8, markersize=4.8,
-             label=r"Naive $\mathrm{Dither=Auto}$: $\mathrm{MaxErr}/e_{\max}$ (violates $e_{\max}$ at $G\geq 2$)")
-    ax1.plot(gens, max_sc_drift, "s-.", color="#ff7f0e", linewidth=1.7, markersize=4.6,
-             label=rf"JWST 3D same seed, $\mathrm{{sc\_shape=None}}$: $\mathrm{{MaxErr}}/e_{{\max}}$ (${sc_g1}\to{sc_g2}$)")
-    ax1.plot(gens, rmse_fresh, "^--", color="#e377c2", linewidth=1.5, markersize=4.5,
-             label=r"Naive $\mathrm{Dither=Auto}$: $\mathrm{RMSE}/e_{\max} \approx \sqrt{G}/\sqrt{3}$")
-    ax1.plot(gens, max_reenc, "D-", color="#1f77b4", linewidth=2.1, markersize=4.8,
-             label=r"$\mathrm{lpcodec.reencode}$ ($\mathrm{Fast}\to\mathrm{Best}$): $\mathrm{MaxErr}/e_{\max}$ (0 bit drift)")
+             label="CMIP6: fresh dither, max")
+    ax1.plot(gens, max_sc_drift, "s--", color="#d97706", linewidth=1.7, markersize=4.6,
+             label="JWST: same seed, automatic tiling, max")
+    ax1.plot(gens, rmse_fresh, "^-", color="#b83280", linewidth=1.5, markersize=4.5,
+             label="CMIP6: fresh dither, RMSE")
+    ax1.plot(gens, max_reenc, "D--", color="#1f77b4", linewidth=2.1, markersize=4.6,
+             label="CMIP6: preserve dither, max")
     ax1.plot(gens, rmse_reenc, "o-", color="#2ca02c", linewidth=2.1, markersize=4.6,
-             label=r"$\mathrm{lpcodec.reencode}$ / $\mathrm{Dither=None}$: $\mathrm{RMSE}/e_{\max}$ (0 bit drift)")
+             label="CMIP6: preserve dither, RMSE")
 
     ax1.set_title("(a) Multi-Generation Lossy Recompression ($G = 1\\ldots 10$)")
     ax1.set_xlabel("Compression–Decompression Generation $G$")
@@ -464,7 +462,7 @@ def render_plots(data: dict) -> None:
     b2 = ax2.bar(x, r_gw4d, w, color="#2ca02c", edgecolor="#145a32",
                  label="Path B: Gateway 4D re-encode, dither=none (0 drift)")
     b3 = ax2.bar(x + w, r_trap, w, color="#d62728", edgecolor="#78281f", alpha=0.88,
-                 label="Path C (Trap): Naive gateway dither=auto ($2\\times e_{\\max}$!)")
+                 label="Path C: Gateway 4D, fresh dither")
 
     for bars, key in (
         (b1, "mcu_mux_2d"),
@@ -475,7 +473,7 @@ def render_plots(data: dict) -> None:
             it = gw_items[idx]
             em = it[key]["max_err"]
             mx = it["max_error"]
-            tag = f"{rect.get_height():.2f}x\n(|e|<={int(em)}/{mx})"
+            tag = f"{rect.get_height():.2f}×\n{int(em)}/{mx}"
             ax2.annotate(
                 tag,
                 xy=(rect.get_x() + rect.get_width() / 2, rect.get_height()),
@@ -491,7 +489,7 @@ def render_plots(data: dict) -> None:
     ax2.set_title("(b) LPCodec-Micro Sensor Packet $\\to$ Gateway Zarr Chunk")
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels)
-    ax2.set_ylabel("Compression Ratio ($\\times$, Annotated with $|\\hat{x}-x|_{\\max}/e_{\\max}$)")
+    ax2.set_ylabel("Compression ratio")
     ax2.set_ylim(0, max(max(r_gw4d), max(r_trap)) * 1.48)
     ax2.grid(True, axis="y", alpha=0.28)
     ax2.legend(loc="upper left", framealpha=0.94)

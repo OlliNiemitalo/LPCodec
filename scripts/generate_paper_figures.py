@@ -87,9 +87,9 @@ def build_fig_pareto_dev() -> None:
         ("pco0", "PCodec-0", "#f59e0b", "D", 55, (-54, 5)),
         ("pco8", "PCodec-8", "#d97706", "D", 72, (-56, 8)),
         ("ladder_0_min", "LPCodec1 Min (1T)", "#9ca3af", "o", 50, (7, -9)),
-        ("effort_fast", "LPCodec1 Fast (1T)", "#34d399", "o", 60, (-86, -12)),
+        ("effort_fast", "LPCodec1 Fast (1T)", "#047857", "o", 205, (-86, -12)),
         ("ladder_7_signmag", "LPCodec1 Default (1T)", "#059669", "*", 145, (-52, 11)),
-        ("effort_fast_mt", "LPCodec1 Fast (MT)", "#14b8a6", "P", 75, (-88, -13)),
+        ("effort_fast_mt", "LPCodec1 Fast (MT)", "#047857", "o", 205, (-88, -13)),
         ("default_mt", "LPCodec1 Default (MT)", "#047857", "*", 165, (-62, 12)),
     ]
     st_ids = {"zstd3", "zstd9", "bitshuf_zstd3", "byteshuf_zstd3", "pco0", "pco8", "ladder_0_min", "effort_fast", "ladder_7_signmag"}
@@ -101,7 +101,9 @@ def build_fig_pareto_dev() -> None:
         if pid in st_ids:
             xs_1t.append(x)
             ys_1t.append(y)
-        ax.scatter(x, y, c=color, marker=marker, s=sz, zorder=5, edgecolors="white", linewidths=0.6)
+        fast = pid.startswith("effort_fast")
+        ax.scatter(x, y, facecolors="none" if fast else color, marker=marker, s=sz,
+                   zorder=5, edgecolors=color if fast else "white", linewidths=1.0 if fast else 0.6)
         ax.annotate(
             lbl, (x, y), xytext=(dx, dy), textcoords="offset points",
             fontsize=7.3, fontweight="bold" if "Default" in lbl or pid == "pco8" else "normal",
@@ -125,16 +127,16 @@ def build_fig_pareto_dev() -> None:
     ladder = [
         ("ladder_0_min", "0. Minimal", (-48, 6)),
         ("ladder_1_order", "1. +Order", (-50, -9)),
-        ("ladder_2_dec", "2. +DecFloat", (-58, -4)),
-        ("ladder_3_sparse", "3. +Sparse/Bg", (7, -5)),
-        ("ladder_4_corrsc", "4. +CorrSC", (-56, -4)),
-        ("ladder_5_slicek", "5. +SliceK", (-50, 6)),
+        ("ladder_2_dec", "2. +Decimal floats", (-78, -4)),
+        ("ladder_3_sparse", "3. +Sparse masks", (7, -5)),
+        ("ladder_4_corrsc", "4. +Adaptive tiling", (-80, -4)),
+        ("ladder_5_slicek", "5. +Per-slice k", (-67, 6)),
         ("ladder_6_rice", "6. +Rice16", (8, -9)),
         ("ladder_7_signmag", "7. +SignMag [Default]", (-68, 16)),
     ]
     lx = [pts[i]["dec_mb_s"] for i, _, _ in ladder]
     ly = [pts[i]["weighted_ratio"] for i, _, _ in ladder]
-    ax.plot(lx, ly, color="#2563eb", lw=1.6, alpha=0.8, label="Accepted feature ladder (0 -> 7)")
+    ax.plot(lx, ly, color="#2563eb", lw=1.6, alpha=0.8, label="Cumulative features (0 → 7)")
     for i in range(len(lx) - 1):
         ax.annotate("", xy=(lx[i + 1], ly[i + 1]), xytext=(lx[i], ly[i]),
                     arrowprops=dict(arrowstyle="->", color="#2563eb", lw=1.0, shrinkA=4, shrinkB=5))
@@ -191,8 +193,8 @@ def build_fig_heldout() -> None:
         dec_s = sum(x["codecs"][key]["dec_s"] for x in subset)
         return orig / comp, (orig / 1e6) / dec_s
 
-    fig = plt.figure(figsize=(12.4, 4.75))
-    outer = gridspec.GridSpec(1, 2, figure=fig, width_ratios=[1.58, 1.0], wspace=0.22)
+    fig = plt.figure(figsize=(8.1, 7.5))
+    outer = gridspec.GridSpec(2, 1, figure=fig, height_ratios=[1.32, 1.0], hspace=0.34)
     left_gs = gridspec.GridSpecFromSubplotSpec(
         2, 1, subplot_spec=outer[0], height_ratios=[1.0, 2.35], hspace=0.08
     )
@@ -234,8 +236,8 @@ def build_fig_heldout() -> None:
     ]
     x = np.arange(len(groups))
     width = 0.13
-    y_bot_max = 7.35
-    y_top_min, y_top_max = 15.0, 30.5
+    y_bot_max = 8.0
+    y_top_min, y_top_max = 15.0, 33.0
     labeled = set()
     for g_idx, (_, subset) in enumerate(groups):
         present = []
@@ -251,11 +253,11 @@ def build_fig_heldout() -> None:
             ax0_bot.bar([bx], [bv], width=width * 0.90, color=col, edgecolor="white", linewidth=0.45)
             ax0_top.bar([bx], [bv], width=width * 0.90, label=bl, color=col, edgecolor="white", linewidth=0.45)
             txt = f"{bv:.2f}x" if bv < 10 else f"{bv:.1f}x"
-            fw = "bold" if key == "lpcodec1_default_1t" else "normal"
+            fw = "bold" if bv == max(item[3] for item in present) else "normal"
             if bv <= y_bot_max:
-                ax0_bot.text(bx, bv + 0.13, txt, ha="center", va="bottom", fontsize=5.9, rotation=90, fontweight=fw)
+                ax0_bot.text(bx, bv + 0.13, txt, ha="center", va="bottom", fontsize=7.5, rotation=90, fontweight=fw)
             else:
-                ax0_top.text(bx, bv + 0.45, txt, ha="center", va="bottom", fontsize=5.9, rotation=90, fontweight=fw)
+                ax0_top.text(bx, bv + 0.45, txt, ha="center", va="bottom", fontsize=7.5, rotation=90, fontweight=fw)
 
     for a in (ax0_top, ax0_bot):
         style_ax(a)
@@ -268,7 +270,7 @@ def build_fig_heldout() -> None:
     ax0_bot.set_xticks(x)
     ax0_bot.set_xticklabels([g[0] for g in groups], fontsize=7.3)
     ax0_bot.set_ylabel("Compression Ratio (linear, split y)")
-    ax0_top.set_title("(a) Unseen Held-Out Suites + CF Air Quality", fontweight="bold")
+    ax0_top.set_title("(a) Held-out suites and alternative CF preparation", fontweight="bold")
     ax0_top.legend(loc="upper left", ncol=4, frameon=True, framealpha=0.94, fontsize=7.0)
 
     # Diagonal break marks (`//`) on left spine
@@ -290,14 +292,14 @@ def build_fig_heldout() -> None:
         ("FLAC (1T)", "flac_1t", "#d95f02", "o", (8, -5)),
         ("Blosc2-Shf (1T)", "blosc2_zstd3_shf_1t", "#7570b3", "v", (-70, -22)),
         ("Blosc2-Shf (MT)", "blosc2_zstd3_shf_mt", "#7570b3", "D", (-72, 10)),
-        ("Zstd-3 (1T)", "Zstd" if False else "zstd_3_1t", "#666666", "X", (-46, -12)),
+        ("Zstd-3 (1T)", "zstd_3_1t", "#666666", "X", (-58, -9)),
     ]
     for lbl, key, col, mk, (dx, dy) in pts_img:
         ratio, dec_mbs = agg(imaging, key)
         ax1.scatter([dec_mbs], [ratio], s=110 if mk == "*" else 62, color=col, marker=mk, edgecolors="white", lw=0.6, zorder=4)
         ax1.annotate(
             f"{lbl}\n({ratio:.2f}x)", (dec_mbs, ratio), xytext=(dx, dy), textcoords="offset points",
-            fontsize=6.8, color=col, fontweight="bold" if ("Default" in lbl or "CCSDS" in lbl) else "normal",
+            fontsize=8, color=col,
             arrowprops=dict(arrowstyle="-", color=col, alpha=0.45, lw=0.6) if abs(dy) >= 12 else None,
         )
     ax1.set_xlim(10, 18000)
@@ -306,7 +308,7 @@ def build_fig_heldout() -> None:
     ax1.set_ylabel("Compression Ratio")
     ax1.set_title(f"(b) 16-bit 2D/3D Imaging ({mb_tag(imaging, ' MB', 1)}, incl. CCSDS 123)", fontweight="bold")
 
-    fig.subplots_adjust(left=0.055, right=0.99, top=0.91, bottom=0.13)
+    fig.subplots_adjust(left=0.085, right=0.985, top=0.95, bottom=0.075)
     fig.savefig(PAPER_DIR / "fig_heldout.pdf")
     plt.close(fig)
 
@@ -314,12 +316,12 @@ def build_fig_heldout() -> None:
 def build_fig_lossy_vs_bitdepth() -> None:
     d = json.loads((EXP_DIR / "lossy_vs_bitdepth.json").read_text())
     eb = json.loads((EXP_DIR / "error_bounded_codecs.json").read_text())
-    eb_rd = eb.get("rd_curves", {})
+    eb_rd = eb["rd_curves"]
     by_name = {r["name"]: r for r in d["comparisons"]}
     rd = d["rd_curves"]
     f16d = {r["name"]: r for r in d["f16_dither_study"]["datasets"]}
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.0, 7.3))
+    fig, axes = plt.subplots(2, 2, figsize=(10.6, 8.0))
 
     # Panel A: Matched 10-bit mantissa precision (`f32 -> f16` vs `LPCodec1 f32 Rel(10)`) on 6 valid in-range datasets
     ax = axes[0, 0]
@@ -378,7 +380,7 @@ def build_fig_lossy_vs_bitdepth() -> None:
     cols_m = [m[4] for m in methods]
     ax.bar(xm, ratios_m, width=0.58, color=cols_m, edgecolor="white", lw=0.5)
     for xi, (_, r_v, mx_v, tr_v, col_v) in enumerate(methods):
-        terr_lbl = f"{tr_v:.0f}% terr" if tr_v >= 1.0 else f"{tr_v:.2f}% terr"
+        terr_lbl = f"{tr_v:.1f}% terr" if tr_v >= 1.0 else f"{tr_v:.3f}% terr"
         ax.text(
             xi, r_v + 0.7,
             f"{r_v:.1f}x\nMax {mx_v:.3f}K\n({terr_lbl})",
@@ -397,7 +399,7 @@ def build_fig_lossy_vs_bitdepth() -> None:
     ax.set_title("(b) ERA5 SST: User f16 (±Dither) vs. LPCodec1 SubDith", fontweight="bold")
     ax.text(
         0.02, 0.96,
-        f"Additive dither before f16 2×–3×s MaxErr ({rpdf_mx:.2f}–{tpdf_mx:.2f} K)\nand STILL leaves {tpdf_tr:.0f}–{rpdf_tr:.0f}% 0.25 K lattice terracing!",
+        f"Adding dither before casting to f16:\nmax error {rpdf_mx:.2f}–{tpdf_mx:.2f} K, terracing {tpdf_tr:.0f}–{rpdf_tr:.0f}%",
         transform=ax.transAxes, ha="left", va="top", fontsize=6.7, color="#7f1d1d",
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#fffbeb", edgecolor="#fcd34d"),
     )
@@ -423,15 +425,18 @@ def build_fig_lossy_vs_bitdepth() -> None:
             [p["max_abs_err"] for p in rel_c], [p["ratio"] for p in rel_c],
             "--s", color="#2563eb", lw=1.35, ms=4.2, label="LPCodec1 Relative", zorder=5,
         )
-        if ds_key in eb_rd:
-            ec = eb_rd[ds_key]
-            ax.plot([p["eb"] for p in ec["sz3_abs"]], [p["ratio"] for p in ec["sz3_abs"]], "-^", color="#ea580c", lw=1.35, ms=4.2, label="SZ3 3.4 ABS", zorder=4)
-            ax.plot([p["eb"] for p in ec["sz2_abs"]], [p["ratio"] for p in ec["sz2_abs"]], ":d", color="#9333ea", lw=1.35, ms=4.2, label="SZ2 2.1 ABS", zorder=4)
-            ax.plot([p["eb"] for p in ec["mgard_abs"]], [p["ratio"] for p in ec["mgard_abs"]], "-.P", color="#0284c7", lw=1.25, ms=4.5, label="MGARD 1.7 ABS", zorder=3)
-            ax.plot([p["eb"] for p in ec["zfp_abs"]], [p["ratio"] for p in ec["zfp_abs"]], ":x", color="#64748b", lw=1.25, ms=4.5, label="ZFP 1.0 ABS", zorder=3)
+        for key, style, color, label in [
+            ("sz3_abs", "-^", "#ea580c", "SZ3 3.4 ABS"),
+            ("sz2_abs", ":d", "#9333ea", "SZ2 2.1 ABS"),
+            ("mgard_abs", "-.P", "#0284c7", "MGARD 1.7 ABS"),
+            ("zfp_abs", ":x", "#64748b", "ZFP 1.0 ABS"),
+        ]:
+            points = eb_rd[ds_key][key]
+            ax.plot([p["max_abs_err"] for p in points], [p["ratio"] for p in points],
+                    style, color=color, lw=1.35, ms=4.5, label=label, zorder=3)
         ax.scatter([f16_p["max_abs_err"]], [f16_p["blosc2_shf_ratio"]], c="#7570b3", marker="^", s=62, zorder=7, label="f16 + Blosc2-Shf")
         ax.scatter([bf16_p["max_abs_err"]], [bf16_p["blosc2_shf_ratio"]], c="#dc2626", marker="v", s=62, zorder=7, label="bf16 + Blosc2-Shf")
-        ax.set_xlabel(f"Error Bound / Max |x̂ − x| ({unit}, log)")
+        ax.set_xlabel(f"Measured max |x̂ − x| ({unit}, log)")
         ax.set_ylabel("Compression Ratio")
         ax.set_title(title_str, fontweight="bold")
         ax.legend(loc="upper left", ncol=2, frameon=True, framealpha=0.92, fontsize=6.2)
@@ -445,10 +450,11 @@ def build_fig_noise_moments_psd() -> None:
     d = json.loads((EXP_DIR / "noise_moments_psd.json").read_text())
     eb_pde = json.loads((EXP_DIR / "error_bounded_codecs.json").read_text())["pde_2d_study"]
     cond = d["conditional_moments"]
-    pde = d["pde_2d"]
+    und = eb_pde["lpcodec1_undithered"]
+    sub = eb_pde["lpcodec1_subtractive_rpdf"]
     f = np.array(cond["f_grid"])
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.4, 7.2))
+    fig, axes = plt.subplots(2, 2, figsize=(10.2, 8.1))
 
     # (a) Conditional 2nd moment E[e^2 | f] / (Delta^2 / 12)
     ax = axes[0, 0]
@@ -456,12 +462,12 @@ def build_fig_noise_moments_psd() -> None:
     ax.plot(f, cond["undithered"]["mse_norm"], "-", color="#dc2626", lw=1.7, label="Undithered staircase")
     ax.plot(f, cond["nonsub_rpdf"]["mse_norm"], "--", color="#d97706", lw=1.5, label="Non-subtractive RPDF")
     ax.plot(f, cond["nonsub_tpdf"]["mse_norm"], ":", color="#7c3aed", lw=1.7, label="Non-subtractive TPDF (3× MSE)")
-    ax.plot(f, cond["subtractive_rpdf"]["mse_norm"], "-", color="#0b6e4f", lw=2.2, label="LPCodec1 Subtractive RPDF")
+    ax.plot(f, cond["subtractive_rpdf"]["mse_norm"], "-", color="#0b6e4f", lw=2.2, label="Subtractive RPDF (simulation)")
     ax.set_xlim(0, 1)
-    ax.set_ylim(-0.15, 3.45)
+    ax.set_ylim(-0.15, 4.25)
     ax.set_xlabel("Fractional Grid Phase  f = (x / Δ) mod 1")
     ax.set_ylabel("Conditional E[e² | f] / (Δ² / 12)")
-    ax.set_title("(a) 2nd-Moment Signal Dependence (Heteroskedasticity)", fontweight="bold")
+    ax.set_title("(a) Simulated second moment", fontweight="bold")
     ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.3)
 
     # (b) Conditional 4th moment E[e^4 | f] / (Delta^4 / 80)
@@ -470,27 +476,27 @@ def build_fig_noise_moments_psd() -> None:
     ax.plot(f, cond["undithered"]["m4_norm"], "-", color="#dc2626", lw=1.6, label="Undithered staircase")
     ax.plot(f, cond["nonsub_rpdf"]["m4_norm"], "--", color="#d97706", lw=1.5, label="Non-subtractive RPDF")
     ax.plot(f, cond["nonsub_tpdf"]["m4_norm"], ":", color="#7c3aed", lw=1.7, label="Non-subtractive TPDF (5×..20×)")
-    ax.plot(f, cond["subtractive_rpdf"]["m4_norm"], "-", color="#0b6e4f", lw=2.2, label="LPCodec1 Subtractive RPDF (≈1.00)")
+    ax.plot(f, cond["subtractive_rpdf"]["m4_norm"], "-", color="#0b6e4f", lw=2.2, label="Subtractive RPDF (simulation)")
     ax.set_xlim(0, 1)
-    ax.set_ylim(-0.6, 22.0)
+    ax.set_ylim(-0.6, 28.0)
     ax.set_xlabel("Fractional Grid Phase  f = (x / Δ) mod 1")
     ax.set_ylabel("Conditional E[e⁴ | f] / (Δ⁴ / 80)")
-    ax.set_title("(b) 4th-Moment Modulation (Even TPDF Couples to x)", fontweight="bold")
+    ax.set_title("(b) Simulated fourth moment", fontweight="bold")
     ax.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.3)
 
     # (c) Normalized 1D Wavenumber Error PSD S_ee(k) / mean(S_ee) (mean = 1.0)
     ax = axes[1, 0]
     style_ax(ax)
     ax.set_yscale("log")
-    wn = np.arange(1, 65) * 4
+    wn = np.arange(1, 65) * 4 - 1.5
     def norm_p(seq: list[float]) -> np.ndarray:
         a = np.array(seq, dtype=np.float64)
         return a / np.mean(a)
     ax.plot(wn, norm_p(eb_pde["sz3_abs"]["psd64"]), "-.", color="#ea580c", lw=1.4, label=f"SZ3 3.4 (RMSE={eb_pde['sz3_abs']['rmse']*1e3:.2f}mK, AC1={eb_pde['sz3_abs']['ac1']:+.2f})")
     ax.plot(wn, norm_p(eb_pde["mgard_abs"]["psd64"]), "--", color="#0284c7", lw=1.35, label=f"MGARD 1.7 (RMSE={eb_pde['mgard_abs']['rmse']*1e3:.2f}mK, AC1={eb_pde['mgard_abs']['ac1']:+.2f})")
     ax.plot(wn, norm_p(eb_pde["zfp_abs"]["psd64"]), ":", color="#64748b", lw=1.35, label=f"ZFP 1.0 (RMSE={eb_pde['zfp_abs']['rmse']*1e3:.2f}mK, 4×4 seams)")
-    ax.plot(wn, norm_p(pde["undithered"]["psd64"]), "-", color="#dc2626", lw=1.5, label=f"LP1 Undith (RMSE={pde['undithered']['rmse']*1e3:.2f}mK, AC1={pde['undithered']['ac1']:+.2f})")
-    ax.plot(wn, norm_p(pde["subtractive_rpdf"]["psd64"]), "-", color="#0b6e4f", lw=2.1, label=f"LP1 SubDith (RMSE={pde['subtractive_rpdf']['rmse']*1e3:.2f}mK, AC1={pde['subtractive_rpdf']['ac1']:+.3f})")
+    ax.plot(wn, norm_p(und["psd64"]), "-", color="#dc2626", lw=1.5, label=f"LP1 Undith (RMSE={und['rmse']*1e3:.2f}mK, AC1={und['ac1']:+.2f})")
+    ax.plot(wn, norm_p(sub["psd64"]), "-", color="#0b6e4f", lw=2.1, label=f"LP1 SubDith (RMSE={sub['rmse']*1e3:.2f}mK, AC1={sub['ac1']:+.3f})")
     ax.axhline(1.0, color="#334155", linestyle="--", lw=1.0, label="Unit-Mean White Reference (≡ 1.0)")
     ax.set_ylim(2e-3, 2.5e3)
     ax.set_xlabel("Spatial Wavenumber Bin k (cycles / 512 px)")
@@ -503,18 +509,18 @@ def build_fig_noise_moments_psd() -> None:
     style_ax(ax)
     ax.set_xscale("log")
     ax.set_yscale("log")
-    m_vals = np.array(pde["box_M"], dtype=np.float64)
+    m_vals = np.array(eb_pde["box_M"], dtype=np.float64)
     def norm_b(seq: list[float]) -> np.ndarray:
         a = np.array(seq, dtype=np.float64)
         return a / a[0]
-    und_b = norm_b(pde["undithered"]["box_rmse"])
+    und_b = norm_b(und["box_rmse"])
     und_exc64 = float(und_b[-1] * np.sqrt(m_vals[-1]))
     ax.plot(m_vals, norm_b(eb_pde["sz3_abs"]["box_rmse"]), "-.^", color="#ea580c", lw=1.45, ms=4.5, label=f"SZ3 3.4 ABS ({eb_pde['sz3_abs']['box64_over_own_white']:.0f}× excess at 64²)")
     ax.plot(m_vals, norm_b(eb_pde["zfp_abs"]["box_rmse"]), ":x", color="#64748b", lw=1.4, ms=4.8, label=f"ZFP 1.0 ABS ({eb_pde['zfp_abs']['box64_over_own_white']:.0f}× excess at 64²)")
     ax.plot(m_vals, norm_b(eb_pde["mgard_abs"]["box_rmse"]), "--P", color="#0284c7", lw=1.4, ms=4.5, label=f"MGARD 1.7 ABS ({eb_pde['mgard_abs']['box64_over_own_white']:.0f}× excess at 64²)")
     ax.plot(m_vals, und_b, "-s", color="#dc2626", lw=1.55, ms=4.5, label=f"LP1 Undithered ({und_exc64:.1f}× excess)")
-    ax.plot(m_vals, norm_b(pde["subtractive_rpdf"]["box_rmse"]), "-o", color="#0b6e4f", lw=2.1, ms=5.0, label="LP1 Subtractive RPDF (exact 1/√M)")
-    ax.plot(m_vals, 1.0 / np.sqrt(m_vals), "--", color="#334155", lw=1.15, label="Unbiased Theory  1 / √M")
+    ax.plot(m_vals, norm_b(sub["box_rmse"]), "-o", color="#0b6e4f", lw=2.1, ms=5.0, label=f"LP1 SubDith ({sub['box64_over_own_white']:.2f}× reference at 64²)")
+    ax.plot(m_vals, 1.0 / np.sqrt(m_vals), "--", color="#334155", lw=1.15, label="White-noise reference 1/√M")
     ax.set_xlabel("Averaging Window Sample Count  M = b²  (log)")
     ax.set_ylabel("Normalized Box-Mean  RMSE(M) / RMSE(1)")
     ax.set_title("(d) Regional-Mean Averaging vs. 1/√M", fontweight="bold")
@@ -572,7 +578,7 @@ def build_fig_micro_sensor() -> None:
     profiles = [
         ("LP-SRAM Sensor Profile\n(I16 Delta1, 64×12 batch)", fp["lpsram_i16_delta1"]["text_bytes"] / 1024.0, (64 * 12 * 4 + 224) / 1024.0, (1 + 64 * 12 * 2) / 1024.0),
         ("LP-SRAM Sensor Profile\n(I16 Delta1, 128×4 batch)", fp["lpsram_i16_delta1"]["text_bytes"] / 1024.0, (128 * 4 * 4 + 224) / 1024.0, (1 + 128 * 4 * 2) / 1024.0),
-        ("Full Multi-Dtype AR(2)\n(I8..U32 + Mux, 128×12)", fp["full_all_dtypes_ar2"]["text_bytes"] / 1024.0, (128 * 12 * 4 + 224) / 1024.0, (1 + 128 * 12 * 2) / 1024.0),
+        ("Multi-type AR(2) + mux\n(i16 batch, 128×12)", fp["full_all_dtypes_ar2"]["text_bytes"] / 1024.0, (128 * 12 * 4 + 224) / 1024.0, (1 + 128 * 12 * 2) / 1024.0),
     ]
     yp = np.arange(len(profiles))[::-1]
     code_kb = [p[1] for p in profiles]
@@ -581,7 +587,7 @@ def build_fig_micro_sensor() -> None:
 
     ax1.barh(yp, code_kb, height=0.46, color="#0b6e4f", label="RV32IMAC .text Code (KiB)")
     ax1.barh(yp, work_kb, left=code_kb, height=0.46, color="#3b82f6", label="Working i32 Slice + Stack (KiB)")
-    ax1.barh(yp, out_kb, left=np.array(code_kb) + np.array(work_kb), height=0.46, color="#93c5fd", label="Max MTU Output Buffer (KiB)")
+    ax1.barh(yp, out_kb, left=np.array(code_kb) + np.array(work_kb), height=0.46, color="#93c5fd", label="i16 output budget (KiB)")
     ax1.axvline(16.0, color="#dc2626", linestyle="--", lw=1.4, label="ESP32-C6 LP SRAM Limit (16 KiB)")
     for yi, c, w_k, o_k in zip(yp, code_kb, work_kb, out_kb):
         tot = c + w_k + o_k
