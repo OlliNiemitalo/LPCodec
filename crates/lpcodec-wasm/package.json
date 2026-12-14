@@ -1,6 +1,6 @@
 {
   "name": "lpcodec-wasm",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Formally verified LPCodec1 WebAssembly codec and zarrita Zarr v3 plugin with sub-chunk HTTP range reads",
   "license": "CC0-1.0",
   "type": "module",

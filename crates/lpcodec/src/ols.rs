@@ -984,3 +984,157 @@ pub(crate) fn fit_cross_gain_robust(
     let max_g = (COEF_DIVISOR * 4) - 1;
     quantize_i32((xy / xx) * scale).clamp(-max_g, max_g)
 }
+
+/// Complete-pair Gram accumulator for 1-tap Q4 AR(1) `(c1, 0)` on short axes
+/// (`axis_len == 2` body passes and `axis_len == 3` delta passes).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ar1Gram {
+    xx: f64,
+    xy: f64,
+    rxx: f64,
+    rxy: f64,
+    count: u64,
+}
+
+impl Ar1Gram {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, y_t1: i64, y_t: i64) {
+        let x = y_t1 as f64;
+        let y = y_t as f64;
+        let x2 = x * x;
+        let y2 = y * y;
+        self.xx += x2;
+        self.xy += x * y;
+        let w = 1.0 / (1.0 + x2 + y2);
+        if w.is_finite() {
+            self.rxx += w * x2;
+            self.rxy += w * (x * y);
+        }
+        self.count += 1;
+    }
+
+    pub(crate) fn push_len2_block_all_valid(&mut self, vals: &[i64], base: usize, inner: usize) {
+        let r0 = &vals[base..base + inner];
+        let r1 = &vals[base + inner..base + 2 * inner];
+        for i in 0..inner {
+            self.push(r0[i], r1[i]);
+        }
+    }
+
+    pub(crate) fn push_masked_block(
+        &mut self,
+        vals: &[i64],
+        valid: &[bool],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+    ) {
+        if axis_len < 2 || inner == 0 {
+            return;
+        }
+        for t in 1..axis_len {
+            let b1 = base + (t - 1) * inner;
+            let b0 = base + t * inner;
+            for i in 0..inner {
+                if valid[b1 + i] && valid[b0 + i] {
+                    self.push(vals[b1 + i], vals[b0 + i]);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_delta_len3_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        inner: usize,
+        width: u32,
+    ) {
+        let r0 = &vals[..inner];
+        let r1 = &vals[inner..2 * inner];
+        let r2 = &vals[2 * inner..3 * inner];
+        for i in 0..inner {
+            let d0 = crate::subexp::wrap_sub(r1[i], r0[i], width);
+            let d1 = crate::subexp::wrap_sub(r2[i], r1[i], width);
+            self.push(d0, d1);
+        }
+    }
+
+    pub(crate) fn push_delta_masked_block(
+        &mut self,
+        vals: &[i64],
+        valid: &[bool],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+        width: u32,
+    ) {
+        if axis_len < 3 || inner == 0 {
+            return;
+        }
+        for col in 0..inner {
+            let mut prev_d: Option<i64> = None;
+            let mut prev_v: Option<(usize, i64)> = None;
+            for t in 0..axis_len {
+                let idx = base + t * inner + col;
+                if valid[idx] {
+                    let v = vals[idx];
+                    if let Some((pt, pv)) = prev_v {
+                        if t == pt + 1 {
+                            let d = crate::subexp::wrap_sub(v, pv, width);
+                            if let Some(d_prev) = prev_d {
+                                self.push(d_prev, d);
+                            }
+                            prev_d = Some(d);
+                        } else {
+                            prev_d = None;
+                        }
+                    }
+                    prev_v = Some((t, v));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn solve(&self, allow_unit_root: bool) -> Ar2Coefs {
+        if self.count < 2 || !(self.xx > 0.0) || !self.xx.is_finite() {
+            return Ar2Coefs::default();
+        }
+        let ridge = if self.count < 16 {
+            self.xx * 1e-3 + 1e-9
+        } else {
+            self.xx * 1e-6
+        };
+        let scale = COEF_DIVISOR as f64;
+        let hi = if allow_unit_root {
+            COEF_DIVISOR
+        } else {
+            COEF_DIVISOR - 1
+        };
+        let q1 = quantize_i32((self.xy / (self.xx + ridge)) * scale).clamp(-(COEF_DIVISOR - 1), hi);
+        sanitize_ar2(q1, 0)
+    }
+
+    pub(crate) fn solve_robust(&self, allow_unit_root: bool) -> Ar2Coefs {
+        if self.count < 2 || !(self.rxx > 0.0) || !self.rxx.is_finite() {
+            return Ar2Coefs::default();
+        }
+        let ridge = if self.count < 16 {
+            self.rxx * 1e-3 + 1e-9
+        } else {
+            self.rxx * 1e-6
+        };
+        let scale = COEF_DIVISOR as f64;
+        let hi = if allow_unit_root {
+            COEF_DIVISOR
+        } else {
+            COEF_DIVISOR - 1
+        };
+        let q1 =
+            quantize_i32((self.rxy / (self.rxx + ridge)) * scale).clamp(-(COEF_DIVISOR - 1), hi);
+        sanitize_ar2(q1, 0)
+    }
+}

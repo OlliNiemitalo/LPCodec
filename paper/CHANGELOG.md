@@ -8,7 +8,9 @@ Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 ## Unreleased (`v1.7` Draft — In-Repository Only)
 
-*(No unreleased changes yet.)*
+- **Section 9 (`\label{sec:conclusion}` — `LPCodec2` 1-lag spectral/Levinson step-down LUTs, adaptive short-gap toggle & palette bitplane study; `LPCodec v0.4.1` `ShortAxis-AR1`; `lpcodec-lab`, `lpcodec-bench --mode lp2`, `docs/experiments/lp2_startup_and_candidates.{md,json}`):**
+  - Proved that Itakura–Saito spectral matching and unweighted $L^2$ log-magnitude frequency-response matching for 1-lag startup/re-entry steps coincide identically with wide-sense-stationary Levinson step-down $a_1^* = \frac{c_1}{16 - c_2} = c_1 \cdot \frac{16}{16 - c_2}$, and evaluated division-free Q4 realizations (`31 B` `[u8; 31]`, `16 B` `[u8; 16]`, `8 B` `u64` register constant `0x994d_3323_1c17_1411`, and multiply-free/division-free `128 B` sign-folded Q3 2D nibble LUT), explicit 1-lag `a1`, 2-bin warmup-margin `k`, 1-bit per-masked-tile `AdaptiveShortGap`, and $\le 16$-symbol Gray-bitplane `Palette` across all 40 development arrays (`228.1 MiB`) at `16,384`, `2,048`, and `512`-element sub-chunks.
+  - Enabled `LPCodec1`-wire-compatible `ShortAxis-AR1` (`Ar1Gram` `(c1, 0)` OLS fitting on `axis_len == 2` body and `axis_len == 3` delta passes when exact layer bits improve) in `crates/lpcodec` (`v0.4.1`).
 
 ---
 

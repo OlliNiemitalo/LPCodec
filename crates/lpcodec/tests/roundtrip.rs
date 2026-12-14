@@ -2562,3 +2562,75 @@ fn multigen_seed_replay_and_reencode_preserving_dither() {
     assert_eq!(decode_array(&enc_het2, 66).unwrap().data, dec_het1.data);
 }
 
+#[test]
+fn short_axis_ar1_length_2_body_and_length_3_delta_improvement() {
+    // 1. Length-3 leading delta axis `[3, 64, 64]` with quadratic trajectory along `t = 0..3`:
+    //    `d1 = d0` (`(c1 = 16, c2 = 0)` / 1-tap `AR(1)` on deltas) crushes `t = 2` residuals!
+    let shape3 = [3usize, 64, 64];
+    let n3 = 3 * 64 * 64;
+    let mut raw3 = Vec::with_capacity(n3 * 4);
+    for t in 0..3i32 {
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                // Smooth ramp along t with spatially varying velocity (y*30 + x*12) + tiny noise:
+                let vel = y * 30 + x * 12;
+                let jitter = ((t * 7 + y * 3 + x * 5) % 3) - 1;
+                let v: i32 = 10_000 + t * vel + jitter;
+                raw3.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let cfg_fixed3 = EncodeConfig {
+        order_strategy: OrderStrategy::Fixed(DimPlan::identity(3)),
+        subchunk_shape: Some(vec![3, 64, 64]),
+        ..EncodeConfig::default()
+    };
+    let (enc3, _) = encode_array(&raw3, Dtype::I32, &shape3, &cfg_fixed3).unwrap();
+    assert_eq!(decode_array(&enc3, n3).unwrap().data, raw3);
+    // Without `axis_len == 3` delta AR(1) `(c1 = 16, c2 = 0)`, `t = 2` emitted full `vel` (~12 bits/px = ~6 KB);
+    // with `(16, 0)`, `t = 2` emits `jitter` (~2 bits/px), keeping total chunk well under 4.5 KB!
+    assert!(
+        enc3.len() < 4500,
+        "expected length-3 delta AR(1) to compress `[3, 64, 64]` ramp < 4500 B, got {} B",
+        enc3.len()
+    );
+
+    // 2. Non-trailing length-2 homogeneous body axis `[32, 2, 32]` (`p = 1 < m - 1`) with strong
+    //    `0.875x` (`c1 = 14, c2 = 0`) correlation across the 2-slice middle axis:
+    let shape2 = [32usize, 2, 32];
+    let n2 = 32 * 2 * 32;
+    let mut raw2 = Vec::with_capacity(n2 * 2);
+    let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+    let mut slice0 = vec![0i16; 32 * 32];
+    for i in 0..(32 * 32) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        slice0[i] = (((rng & 0x0FFF) as i32) - 2048) as i16;
+    }
+    for y in 0..32usize {
+        for s in 0..2usize {
+            for x in 0..32usize {
+                let base = slice0[y * 32 + x] as i32;
+                let v = if s == 0 { base } else { (base * 14) / 16 } as i16;
+                raw2.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let cfg_fixed2 = EncodeConfig {
+        order_strategy: OrderStrategy::Fixed(DimPlan::identity(3)),
+        subchunk_shape: Some(vec![32, 2, 32]),
+        ..EncodeConfig::default()
+    };
+    let (enc2, _) = encode_array(&raw2, Dtype::I16, &shape2, &cfg_fixed2).unwrap();
+    assert_eq!(decode_array(&enc2, n2).unwrap().data, raw2);
+    // Without `axis_len == 2` body AR(1), 12-bit i.i.d. white noise falls back to `SC_MODE_RAW` (4,098 B);
+    // with `c1 = 14` on `p = 1`, `enc2` drops below 3,020 B (~2,991 B, saving >1,050 B).
+    assert!(
+        enc2.len() < 3020,
+        "expected non-trailing length-2 body AR(1) to compress < 3020 B, got {} B",
+        enc2.len()
+    );
+}
+
+

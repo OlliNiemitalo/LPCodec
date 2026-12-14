@@ -33,7 +33,7 @@ use crate::framing_proof::{
     assemble_chunk_frame, encode_subchunk_raw_verified, extract_subchunk_raw_verified,
 };
 use crate::mask::encode_mask;
-use crate::ols::{Ar2Gram, fit_cross_gain, fit_cross_gain_robust};
+use crate::ols::{Ar1Gram, Ar2Gram, fit_cross_gain, fit_cross_gain_robust};
 use crate::order::{
     DimPlan, OrderStrategy, compute_strides, permute_slice, select_order_greedy_corr,
 };
@@ -554,12 +554,40 @@ fn fit_body_ar2_pair(
     eff_width: u32,
 ) -> (Ar2Coefs, Ar2Coefs) {
     let axis_len = eff_shape[p];
-    if axis_len < 3 {
+    if axis_len < 2 {
         let z = Ar2Coefs::default();
         return (z, z);
     }
     let inner = shape_product(&eff_shape[p + 1..]);
     let block = axis_len * inner;
+    if axis_len == 2 {
+        let mut g1 = Ar1Gram::new();
+        for layer in layers {
+            let outer = layer.vals.len() / block;
+            if let Some(k0) = valid_true_suffix_start(&layer.valid) {
+                let mut o = k0 / block;
+                if k0 % block != 0 && o < outer {
+                    g1.push_masked_block(&layer.vals, &layer.valid, o * block, 2, inner);
+                    o += 1;
+                }
+                while o < outer {
+                    g1.push_len2_block_all_valid(&layer.vals, o * block, inner);
+                    o += 1;
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * block;
+                    let bvalid = &layer.valid[base..base + block];
+                    if all_true(bvalid) {
+                        g1.push_len2_block_all_valid(&layer.vals, base, inner);
+                    } else if !all_false(bvalid) {
+                        g1.push_masked_block(&layer.vals, &layer.valid, base, 2, inner);
+                    }
+                }
+            }
+        }
+        return (g1.solve(false), g1.solve_robust(false));
+    }
     let mut gram = Ar2Gram::new();
     let mut li = 0;
     while li < layers.len() {
@@ -927,6 +955,15 @@ fn fit_undiff_delta_ar2_pair(
     tail_len: usize,
     eff_width: u32,
 ) -> (Ar2Coefs, Ar2Coefs) {
+    if axis_len == 3 && axis_len * tail_len >= 12 && tail_len > 0 {
+        let mut g1 = Ar1Gram::new();
+        if all_true(&undiff.valid) {
+            g1.push_delta_len3_block_all_valid(&undiff.vals, tail_len, eff_width);
+        } else {
+            g1.push_delta_masked_block(&undiff.vals, &undiff.valid, 0, 3, tail_len, eff_width);
+        }
+        return (g1.solve(true), g1.solve_robust(true));
+    }
     if axis_len < 4 || axis_len * tail_len < 16 {
         let z = Ar2Coefs::default();
         return (z, z);
@@ -3843,7 +3880,7 @@ pub(crate) fn choose_pass_hint_outside(
         BodyPass::Identity
     } else if !can_channel {
         let (c_ols, c_rob) = fit_body_ar2_pair(diff_layers, eff_shape, p, eff_width);
-        let coefs = if c_rob != c_ols {
+        let mut coefs = if c_rob != c_ols {
             let costs = eval_ar2_layers_bits_multi(
                 diff_layers,
                 eff_shape,
@@ -3855,6 +3892,14 @@ pub(crate) fn choose_pass_hint_outside(
         } else {
             c_ols
         };
+        if axis_len == 2 && !coefs.is_zero() {
+            let z = Ar2Coefs::default();
+            let z_costs =
+                eval_ar2_layers_bits_multi(diff_layers, eff_shape, p, &[coefs, z], eff_width);
+            if z_costs[1] <= z_costs[0] + 2 {
+                coefs = z;
+            }
+        }
         if coefs.is_zero() {
             BodyPass::Identity
         } else {
@@ -4004,34 +4049,67 @@ pub(crate) fn choose_pass_hint_outside(
             c1: COEF_DIVISOR,
             c2: 0,
         };
-        let mut d_cands = [c_ols; 3];
-        let mut n_d = 1usize;
-        if axis_len >= 4 && c_rob != c_ols {
-            d_cands[n_d] = c_rob;
-            n_d += 1;
-        }
-        if axis_len >= 4 && c_d2 != c_ols && c_d2 != c_rob {
-            d_cands[n_d] = c_d2;
-            n_d += 1;
-        }
-        let d_costs = eval_peel_delta_bits_multi(u, axis_len, tail_len, &d_cands[..n_d], eff_width);
-        let mut c_delta = d_cands[0];
-        let mut bits_d_total = d_costs[0];
-        let mut di = 1;
-        while di < n_d {
-            if d_costs[di] < bits_d_total {
-                c_delta = d_cands[di];
-                bits_d_total = d_costs[di];
+        let (c_delta, bits_d_total) = if axis_len == 3 {
+            let z = Ar2Coefs::default();
+            let mut d_cands = [z; 3];
+            let mut n_d = 1usize;
+            if !c_ols.is_zero() {
+                d_cands[n_d] = c_ols;
+                n_d += 1;
             }
-            di += 1;
-        }
+            if !c_rob.is_zero() && c_rob != c_ols && n_d < 3 {
+                d_cands[n_d] = c_rob;
+                n_d += 1;
+            }
+            if c_d2 != c_ols && c_d2 != c_rob && n_d < 3 {
+                d_cands[n_d] = c_d2;
+                n_d += 1;
+            }
+            let d_costs =
+                eval_peel_delta_bits_multi(u, axis_len, tail_len, &d_cands[..n_d], eff_width);
+            let mut best_c = d_cands[0];
+            let mut best_b = d_costs[0];
+            let mut di = 1;
+            while di < n_d {
+                if d_costs[di] + 2 < best_b {
+                    best_c = d_cands[di];
+                    best_b = d_costs[di];
+                }
+                di += 1;
+            }
+            (best_c, best_b)
+        } else {
+            let mut d_cands = [c_ols; 3];
+            let mut n_d = 1usize;
+            if axis_len >= 4 && c_rob != c_ols {
+                d_cands[n_d] = c_rob;
+                n_d += 1;
+            }
+            if axis_len >= 4 && c_d2 != c_ols && c_d2 != c_rob {
+                d_cands[n_d] = c_d2;
+                n_d += 1;
+            }
+            let d_costs =
+                eval_peel_delta_bits_multi(u, axis_len, tail_len, &d_cands[..n_d], eff_width);
+            let mut best_c = d_cands[0];
+            let mut best_b = d_costs[0];
+            let mut di = 1;
+            while di < n_d {
+                if d_costs[di] < best_b {
+                    best_c = d_cands[di];
+                    best_b = d_costs[di];
+                }
+                di += 1;
+            }
+            (best_c, best_b)
+        };
 
         let anchor_est = estimate_peel_anchor_bits(u, eff_shape, p, axis_len, tail_len, eff_width);
         let cost_delta = bits_d_total + anchor_est;
 
         let u_slice = core::slice::from_ref(u);
         let (c_nd_ols, c_nd_rob) = fit_body_ar2_pair(u_slice, eff_shape, p, eff_width);
-        let (c_nodelta, cost_nodelta) = if c_nd_rob != c_nd_ols {
+        let (mut c_nodelta, mut cost_nodelta) = if c_nd_rob != c_nd_ols {
             let nd_costs = eval_ar2_layers_bits_multi(
                 u_slice,
                 eff_shape,
@@ -4049,6 +4127,14 @@ pub(crate) fn choose_pass_hint_outside(
                 eval_ar2_layers_bits_multi(u_slice, eff_shape, p, &[c_nd_ols], eff_width);
             (c_nd_ols, nd_costs[0])
         };
+        if axis_len == 2 && !c_nodelta.is_zero() {
+            let z = Ar2Coefs::default();
+            let z_cost = eval_ar2_layers_bits_multi(u_slice, eff_shape, p, &[z], eff_width)[0];
+            if z_cost <= cost_nodelta + 2 {
+                c_nodelta = z;
+                cost_nodelta = z_cost;
+            }
+        }
 
         use_delta = cost_delta <= cost_nodelta;
         chosen_coefs = if use_delta { c_delta } else { c_nodelta };
@@ -4384,10 +4470,30 @@ fn fit_undiff_delta_ar2_strided(
     eff_width: u32,
 ) -> Ar2Coefs {
     let tail_len = outer * inner;
-    if axis_len < 4 || axis_len * tail_len < 16 || tail_len == 0 {
+    if tail_len == 0 {
         return Ar2Coefs::default();
     }
     let block = axis_len * inner;
+    if axis_len == 3 && axis_len * tail_len >= 12 {
+        let mut g1 = Ar1Gram::new();
+        if all_true(u_valid) {
+            for o in 0..outer {
+                g1.push_delta_len3_block_all_valid(
+                    &u_vals[o * block..(o + 1) * block],
+                    inner,
+                    eff_width,
+                );
+            }
+        } else {
+            for o in 0..outer {
+                g1.push_delta_masked_block(u_vals, u_valid, o * block, 3, inner, eff_width);
+            }
+        }
+        return g1.solve(true);
+    }
+    if axis_len < 4 || axis_len * tail_len < 16 {
+        return Ar2Coefs::default();
+    }
     let mut gram = Ar2Gram::new();
     if all_true(u_valid) {
         for o in 0..outer {
@@ -4601,14 +4707,39 @@ fn greedy_step_score_only(
 
     if !diff_layers.is_empty() {
         let mut gram = Ar2Gram::new();
+        let mut g1 = Ar1Gram::new();
         for (vals, valid, shape) in diff_layers {
             let axis_len = shape[axis_in_diff];
-            if axis_len < 3 {
+            if axis_len < 2 {
                 continue;
             }
             let inner = shape_product(&shape[axis_in_diff + 1..]);
             let block = axis_len * inner;
             let outer = vals.len() / block;
+            if axis_len == 2 {
+                if let Some(k0) = valid_true_suffix_start(valid) {
+                    let mut o = k0 / block;
+                    if k0 % block != 0 && o < outer {
+                        g1.push_masked_block(vals, valid, o * block, 2, inner);
+                        o += 1;
+                    }
+                    while o < outer {
+                        g1.push_len2_block_all_valid(vals, o * block, inner);
+                        o += 1;
+                    }
+                } else {
+                    for o in 0..outer {
+                        let base = o * block;
+                        let bvalid = &valid[base..base + block];
+                        if all_true(bvalid) {
+                            g1.push_len2_block_all_valid(vals, base, inner);
+                        } else if !all_false(bvalid) {
+                            g1.push_masked_block(vals, valid, base, 2, inner);
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(k0) = valid_true_suffix_start(valid) {
                 let mut o = k0 / block;
                 if k0 % block != 0 && o < outer {
@@ -4637,7 +4768,11 @@ fn greedy_step_score_only(
                 }
             }
         }
-        let coefs = gram.solve();
+        let coefs = if gram.count() >= 2 {
+            gram.solve()
+        } else {
+            g1.solve(false)
+        };
         est_bits += coef_bit_cost(coefs);
         let cands = [coefs];
         let mut base_counts = [0u64; 65];
@@ -4828,14 +4963,39 @@ fn greedy_step_pass(
     let axis_in_diff = chosen_so_far + rem_axis_idx;
     if !diff_layers.is_empty() {
         let mut gram = Ar2Gram::new();
+        let mut g1 = Ar1Gram::new();
         for (vals, valid, shape) in diff_layers {
             let axis_len = shape[axis_in_diff];
-            if axis_len < 3 {
+            if axis_len < 2 {
                 continue;
             }
             let inner = shape_product(&shape[axis_in_diff + 1..]);
             let block = axis_len * inner;
             let outer = vals.len() / block;
+            if axis_len == 2 {
+                if let Some(k0) = valid_true_suffix_start(valid) {
+                    let mut o = k0 / block;
+                    if k0 % block != 0 && o < outer {
+                        g1.push_masked_block(vals, valid, o * block, 2, inner);
+                        o += 1;
+                    }
+                    while o < outer {
+                        g1.push_len2_block_all_valid(vals, o * block, inner);
+                        o += 1;
+                    }
+                } else {
+                    for o in 0..outer {
+                        let base = o * block;
+                        let bvalid = &valid[base..base + block];
+                        if all_true(bvalid) {
+                            g1.push_len2_block_all_valid(vals, base, inner);
+                        } else if !all_false(bvalid) {
+                            g1.push_masked_block(vals, valid, base, 2, inner);
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(k0) = valid_true_suffix_start(valid) {
                 let mut o = k0 / block;
                 if k0 % block != 0 && o < outer {
@@ -4858,7 +5018,11 @@ fn greedy_step_pass(
                 }
             }
         }
-        let coefs = gram.solve();
+        let coefs = if gram.count() >= 2 {
+            gram.solve()
+        } else {
+            g1.solve(false)
+        };
         extra_bits += coef_bit_cost(coefs);
         for (vals, valid, shape) in diff_layers {
             let mut v = vals.clone();

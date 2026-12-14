@@ -14,6 +14,11 @@ pub struct Ar2Gram {
     g22: f64,
     b1: f64,
     b2: f64,
+    rg11: f64,
+    rg12: f64,
+    rg22: f64,
+    rb1: f64,
+    rb2: f64,
     count: u64,
 }
 
@@ -28,11 +33,22 @@ impl Ar2Gram {
         let x1 = y_t1 as f64;
         let x2 = y_t2 as f64;
         let y = y_t as f64;
-        self.g11 += x1 * x1;
+        let x1_sq = x1 * x1;
+        let x2_sq = x2 * x2;
+        let y_sq = y * y;
+        self.g11 += x1_sq;
         self.g12 += x1 * x2;
-        self.g22 += x2 * x2;
+        self.g22 += x2_sq;
         self.b1 += x1 * y;
         self.b2 += x2 * y;
+        let w = 1.0 / (1.0 + x1_sq + x2_sq + y_sq);
+        if w.is_finite() {
+            self.rg11 += w * x1_sq;
+            self.rg12 += w * (x1 * x2);
+            self.rg22 += w * x2_sq;
+            self.rb1 += w * (x1 * y);
+            self.rb2 += w * (x2 * y);
+        }
         self.count += 1;
     }
 
@@ -159,6 +175,192 @@ impl Ar2Gram {
         let q1 = quantize_i32(c1 * scale);
         let q2 = quantize_i32(c2 * scale);
         sanitize_ar2(q1, q2, shift)
+    }
+
+    /// Solve Cauchy/directional outlier-robust AR(2) coefficients.
+    pub fn solve_robust(&self, shift: u32) -> Ar2Coefs {
+        if self.count < 2 {
+            return Ar2Coefs::default();
+        }
+        let trace = self.rg11 + self.rg22;
+        if !(trace > 0.0) || !trace.is_finite() {
+            return Ar2Coefs::default();
+        }
+        let ridge = if self.count < 16 {
+            trace * 1e-3 + 1e-6
+        } else {
+            trace * 1e-6
+        };
+        let a11 = self.rg11 + ridge;
+        let a22 = self.rg22 + ridge;
+        let a12 = self.rg12;
+        let det = a11 * a22 - a12 * a12;
+        let (mut c1, mut c2) = if det.abs() > 1e-18 && det.is_finite() {
+            (
+                (a22 * self.rb1 - a12 * self.rb2) / det,
+                (a11 * self.rb2 - a12 * self.rb1) / det,
+            )
+        } else if a11 > 0.0 {
+            (self.rb1 / a11, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+        stabilize_ar2_f64(&mut c1, &mut c2);
+        let scale = (1u32 << shift) as f64;
+        let q1 = quantize_i32(c1 * scale);
+        let q2 = quantize_i32(c2 * scale);
+        sanitize_ar2(q1, q2, shift)
+    }
+}
+
+/// Complete-pair Gram accumulator for 1-tap AR(1) prediction `y[t] ≈ a1 * y[t-1]`
+/// (used for short axes `axis_len == 2` / `3` and explicit 1-lag startup/re-entry fitting).
+#[derive(Debug, Clone, Default)]
+pub struct Ar1Gram {
+    xx: f64,
+    xy: f64,
+    rxx: f64,
+    rxy: f64,
+    count: u64,
+}
+
+impl Ar1Gram {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn push(&mut self, y_t1: i64, y_t: i64) {
+        let x = y_t1 as f64;
+        let y = y_t as f64;
+        let x2 = x * x;
+        let y2 = y * y;
+        self.xx += x2;
+        self.xy += x * y;
+        let w = 1.0 / (1.0 + x2 + y2);
+        if w.is_finite() {
+            self.rxx += w * x2;
+            self.rxy += w * (x * y);
+        }
+        self.count += 1;
+    }
+
+    /// Accumulate all contiguous valid pairs `(vals[t-1], vals[t])` along a fiber.
+    pub fn push_fiber_all_pairs(&mut self, vals: &[i64], valid: &[bool]) {
+        for t in 1..vals.len() {
+            if valid[t - 1] && valid[t] {
+                self.push(vals[t - 1], vals[t]);
+            }
+        }
+    }
+
+    /// Accumulate strictly 1-lag transitions (`t == 1` or 2nd valid sample after an invalid gap).
+    pub fn push_fiber_1lag_only(&mut self, vals: &[i64], valid: &[bool]) {
+        let mut lags = 0u8;
+        let mut x1 = 0i64;
+        for t in 0..vals.len() {
+            if valid[t] {
+                if lags == 1 {
+                    self.push(x1, vals[t]);
+                }
+                x1 = vals[t];
+                lags = (lags + 1).min(2);
+            } else {
+                lags = 0;
+            }
+        }
+    }
+
+    /// Accumulate all contiguous valid delta pairs `(d[t-1], d[t])` along an undifferentiated fiber.
+    pub fn push_delta_fiber_all_pairs(&mut self, vals: &[i64], valid: &[bool], width: u32) {
+        let mut prev_d: Option<i64> = None;
+        let mut prev_v: Option<(usize, i64)> = None;
+        for i in 0..vals.len() {
+            if valid[i] {
+                if let Some((pi, pv)) = prev_v {
+                    if i == pi + 1 {
+                        let d = crate::subexp::wrap_sub(vals[i], pv, width);
+                        if let Some(d1) = prev_d {
+                            self.push(d1, d);
+                        }
+                        prev_d = Some(d);
+                    } else {
+                        prev_d = None;
+                    }
+                }
+                prev_v = Some((i, vals[i]));
+            }
+        }
+    }
+
+    /// Accumulate strictly 1-lag delta transitions (2nd delta after anchor or after `ZeroReset` gap).
+    pub fn push_delta_fiber_1lag_only(&mut self, vals: &[i64], valid: &[bool], width: u32) {
+        let first_t = valid.iter().position(|&v| v);
+        let Some(t0) = first_t else {
+            return;
+        };
+        let mut level = vals[t0];
+        let mut d1 = 0i64;
+        let mut delta_lags = 0u8;
+        let mut gap = false;
+        for i in (t0 + 1)..vals.len() {
+            if valid[i] {
+                if gap {
+                    level = vals[i];
+                    d1 = 0;
+                    delta_lags = 0;
+                    gap = false;
+                } else {
+                    let d = crate::subexp::wrap_sub(vals[i], level, width);
+                    if delta_lags == 1 {
+                        self.push(d1, d);
+                    }
+                    d1 = d;
+                    level = vals[i];
+                    delta_lags = (delta_lags + 1).min(2);
+                }
+            } else {
+                gap = true;
+                d1 = 0;
+                delta_lags = 0;
+            }
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn solve(&self, shift: u32, allow_unit_root: bool) -> i32 {
+        if self.count < 2 || !(self.xx > 0.0) || !self.xx.is_finite() {
+            return 0;
+        }
+        let d = 1i32 << shift;
+        let scale = d as f64;
+        let ridge = if self.count < 16 {
+            self.xx * 1e-3 + 1.0
+        } else {
+            self.xx * 1e-6
+        };
+        let a = self.xy / (self.xx + ridge);
+        let hi = if allow_unit_root { d } else { d - 1 };
+        quantize_i32(a * scale).clamp(-(d - 1), hi)
+    }
+
+    pub fn solve_robust(&self, shift: u32, allow_unit_root: bool) -> i32 {
+        if self.count < 2 || !(self.rxx > 0.0) || !self.rxx.is_finite() {
+            return 0;
+        }
+        let d = 1i32 << shift;
+        let scale = d as f64;
+        let ridge = if self.count < 16 {
+            self.rxx * 1e-3 + 1e-6
+        } else {
+            self.rxx * 1e-6
+        };
+        let a = self.rxy / (self.rxx + ridge);
+        let hi = if allow_unit_root { d } else { d - 1 };
+        quantize_i32(a * scale).clamp(-(d - 1), hi)
     }
 }
 

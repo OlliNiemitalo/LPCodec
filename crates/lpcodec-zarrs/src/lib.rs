@@ -2469,9 +2469,13 @@ pub fn store_subset_heteroscedastic<TStorage: ?Sized + ReadableWritableStorageTr
             .collect();
         let mut inner_grid = Vec::with_capacity(ndim);
         let mut index_shape_nz = Vec::with_capacity(ndim + 1);
-        for d in 0..ndim {
-            let sd = shard_shape_nz[d].get();
-            let id = sharding_cfg.chunk_shape[d].get();
+        for (&sd_nz, &id_nz) in shard_shape_nz
+            .iter()
+            .zip(&sharding_cfg.chunk_shape)
+            .take(ndim)
+        {
+            let sd = sd_nz.get();
+            let id = id_nz.get();
             if !sd.is_multiple_of(id) {
                 return Err(ArrayError::CodecError(CodecError::Other(
                     "shard extent is not a multiple of inner chunk extent".into(),

@@ -731,3 +731,96 @@ fn sign_split_centered_mag_and_rice_bit_exact_and_speckle_gain() {
     );
 }
 
+#[test]
+fn lp2_startup_luts_margin_shortgap_and_palette_roundtrip() {
+    use lpcodec_lab::StartupMode;
+
+    // 1. Smooth 3D field with short leading axis `3`, isolated 1-voxel gaps, and coastal block gaps.
+    let shape = [3, 16, 20];
+    let n: usize = shape.iter().product();
+    let mut raw = Vec::with_capacity(n * 2);
+    for z in 0..shape[0] {
+        for y in 0..shape[1] {
+            for x in 0..shape[2] {
+                let idx = (z * shape[1] + y) * shape[2] + x;
+                let v: i16 = if x >= 17 || idx % 29 == 0 {
+                    -9999
+                } else {
+                    (500 + (z as i32) * 40 + (y as i32) * 18 - (x as i32) * 11
+                        + ((x * y) as i32) / 3) as i16
+                };
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+
+    for startup_mode in [
+        StartupMode::RawC1,
+        StartupMode::StepDownStart,
+        StartupMode::StepDownAll1Lag,
+        StartupMode::Explicit1Lag,
+        StartupMode::StepDownLut31B,
+        StartupMode::StepDownLut16B,
+        StartupMode::StepDownReg8B,
+        StartupMode::StepDown2dQ3_128B,
+        StartupMode::StepDownDcClamp,
+    ] {
+        for warmup_margin_k in [false, true] {
+            for adaptive_short_gap in [false, true] {
+                let cfg = EncodeConfig {
+                    nodata: NodataValue::from_int(Dtype::I16, -9999),
+                    enable_rice: true,
+                    startup_mode,
+                    short_axis_ar1: true,
+                    robust_ols: true,
+                    warmup_margin_k,
+                    adaptive_short_gap,
+                    subchunk_target_elems: 240,
+                    ..EncodeConfig::default()
+                };
+                let (enc, _) = encode_array(&raw, Dtype::I16, &shape, &cfg).unwrap();
+                let dec = decode_array(&enc, n).unwrap();
+                assert_eq!(
+                    dec.data, raw,
+                    "roundtrip mismatch startup={startup_mode:?} margin={warmup_margin_k} asg={adaptive_short_gap}"
+                );
+            }
+        }
+    }
+
+    // 2. Nominal 6-class categorical raster with nodata: palette + Gray bitplane RLC beats LP.
+    let cat_shape = [16, 32];
+    let cat_n = 512usize;
+    let classes: [u8; 6] = [0, 2, 4, 8, 16, 64];
+    let mut cat_raw = Vec::with_capacity(cat_n);
+    for y in 0..16 {
+        for x in 0..32 {
+            let v = if x >= 28 {
+                255u8
+            } else {
+                classes[((y / 4) * 2 + (x / 6)) % 6]
+            };
+            cat_raw.push(v);
+        }
+    }
+    let cfg_lp = EncodeConfig {
+        nodata: NodataValue::from_int(Dtype::U8, 255),
+        enable_rice: true,
+        ..EncodeConfig::default()
+    };
+    let cfg_pal = EncodeConfig {
+        palette_subchunk: true,
+        ..cfg_lp.clone()
+    };
+    let (enc_lp, _) = encode_array(&cat_raw, Dtype::U8, &cat_shape, &cfg_lp).unwrap();
+    let (enc_pal, _) = encode_array(&cat_raw, Dtype::U8, &cat_shape, &cfg_pal).unwrap();
+    assert_eq!(decode_array(&enc_pal, cat_n).unwrap().data, cat_raw);
+    assert!(
+        enc_pal.len() < enc_lp.len(),
+        "expected palette ({}) < LP ({}) on categorical raster",
+        enc_pal.len(),
+        enc_lp.len()
+    );
+}
+
+

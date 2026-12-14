@@ -23,4 +23,4 @@ pub use nd::{
     encode_array, evaluate_entropy_coders, evaluate_pair_coders, evaluate_partition_coders,
 };
 pub use order::{DimPlan, OrderStrategy};
-pub use predictor::ShadowMode;
+pub use predictor::{ShadowMode, StartupMode, stepdown_ar2_for_mode, stepdown_ar2_to_ar1};
