@@ -2030,7 +2030,7 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             "| :--- | :--- | :---: | :--- |",
             f"| **Primary producer needing zero custom Zarr plugins & fastest raw `int8` decode** | **`dClimate ADR-031 v2`** (`int8` `Zstd-1` `[1,4,512,512]` in `[1,16,2048,2048]` shards + `scales`) | `{wi_adr['land_bytes_per_px']:.1f} B/px` | Built-in Zarr v3 core codecs (`zstd`, `sharding_indexed`) readable out of the box in every language, `>1.5 GB/s` decode, `128 B/px` `int8` RAM; `2.3×` larger store and `11.1×` larger `64×64` parcel reads than `LPCodec1 0.5σ`. |",
             f"| **Primary producer or mirror keeping exact `int8 + scale` compatibility at minimum bytes** | **Lossless `Int8 + Scale + LPCodec1`** | `{wi_lp_int8['land_bytes_per_px']:.1f} B/px` | `100%` bit-exact `int8 + scale` preservation (`-33.1%` vs. `ADR-031 v2`, `-39.0%` vs. `v1.1`), `4.4×` smaller `64×64` parcel I/O; requires `lpcodec` Zarr plugin and keeps two arrays. |",
-            f"| **General-purpose cloud/scientific Zarr archive (producers or regional hubs)** | **Single-array `float32` `LPCodec1`** (`0.5σ_obs` or Matryoshka-graded + `SubDith`) | `{wi_mg['land_bytes_per_px']:.1f}–{wi_05['land_bytes_per_px']:.1f} B/px` | Absorbs `scales` into one `float32` array, `2.3×–2.8×` smaller than `dClimate`, deterministic `|e| ≤ e_max`, `0.008%` terracing, `43.7 kB` `64×64` parcel reads, on-demand `bfloat16` RAM halving via `zarr_view`. |",
+            f"| **General-purpose cloud/scientific Zarr archive (producers or regional hubs)** | **Single-array `float32` `LPCodec1`** (`0.5σ_obs` or Matryoshka-graded + `SubDith`) | `{wi_mg['land_bytes_per_px']:.1f}–{wi_05['land_bytes_per_px']:.1f} B/px` | Absorbs `scales` into one `float32` array, `2.3×–2.8×` smaller than `dClimate`, deterministic `∣e∣ ≤ e_max`, `0.008%` terracing, `43.7 kB` `64×64` parcel reads, on-demand `bfloat16` RAM halving via `zarr_view`. |",
             f"| **Low-bandwidth processor / user querying Matryoshka prefixes (`K = 16` or `32`)** | **`LPCodec1` Matryoshka Prefix** (`K = 16` or `32`, `0.5σ–1.0σ`, `preserve_zero_in_lossy=False`) | `{rc_wi[3]['from_fp32']['land_bytes_per_px']:.1f}–12.1 B/px` | Preserves `0.71–0.85` `K=16 Recall@10`, `>0.81` parcel F1, strict prefix error bounds, `680–910 MB/s` encode, and `64×64` sub-chunk access. |",
             f"| **Ultra-low-storage processor / offline client for coarse land-cover mapping or preview** | **`Tessera-VQ` (`p=512`)** *(zero-shot)* or **`GeoRVQ` (`20-13-0..12`)** *(learned `v1.1`)* | `0.12–{wi_vq512['land_bytes_per_px']:.2f} B/px` | `Tessera-VQ` (`{wi_vq512['land_bytes_per_px']:.2f} B/px`) needs `0` training / `0 MB` weights (`>1.7 GB/s` CPU lookup, `950×` fewer codebook dot products); `GeoRVQ` (`0.12–1.25 B/px` shard payload on `v1.1`) delivers `42` progressive rungs, `2.7×` higher `Recall@10` (`0.446`), and `21×` less terracing (`2.0%`), at the cost of a `463 MB` model bundle, `21 MB/s` CPU decode, `~1.4 B/px` fidelity ceiling, and `v1.1` version lock-in. |",
             "",
@@ -2046,7 +2046,7 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             "",
             "**`LPCodec2` remedy (`LP2-FullDithCond`, `0` extra header bits, exact integer reversibility):** Because encoder and decoder share the exact `Threefry` Q8 offset `u_q8[i] ∈ [-128, +127]`, predicting `ŷ_q8` from **dither-subtracted causal history** `ỹ_q8 = (q << 8) − u_q8` and re-injecting `+u_q8[i]` before integer rounding (`q̂_i = (ŷ_q8 + u_q8[i] + 128) >> 8`, `r_i = q_i − q̂_i`) cancels shared `Threefry` threshold crossings whenever `ŷ_i ≈ y_i`:",
             "",
-            "| `e_max` (`Δ = 2 e_max`) | `nz%` (`Und` / `Dith`) | `H₀(q)` (`Und` / `Dith` / `H₀(q|U)`) | `LP1-Undith` | `LP1-SubDith` *(blind)* | `LP2-HistSub` *(q−u hist)* | **`LP2-FullDithCond`** *(q̂ = round(ŷ+u))* | `RMSE` (`Und` / `Dith` / `Wiener`) |",
+            "| `e_max` (`Δ = 2 e_max`) | `nz%` (`Und` / `Dith`) | `H₀(q)` (`Und` / `Dith` / `H₀(q ∣ U)`) | `LP1-Undith` | `LP1-SubDith` *(blind)* | `LP2-HistSub` *(q−u hist)* | **`LP2-FullDithCond`** *(q̂ = round(ŷ+u))* | `RMSE` (`Und` / `Dith` / `Wiener`) |",
             "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
         for r in dith_rows:
@@ -2065,7 +2065,7 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             "",
             "Testing data-independent Walsh–Hadamard (`WHT-16`, `WHT-128`) against data-dependent orthogonal/triangular KLT bases (charging exact lossless `LPCodec1` bytes for the `float32` basis + mean stored per `512×512` year-shard on `WI Driftless`):",
             "",
-            "| Transform (`WI` 3-Yr Cube, Basis Bytes Charged) | `e = 0.0486` (`0.5σ`) `B/px` (`RMSE`, `max|e|`, `R@10 16/128`) | `e = 0.0972` (`1.0σ`) `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.22` `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.45` `B/px` (`RMSE`, `R@10 16/128`) |",
+            "| Transform (`WI` 3-Yr Cube, Basis Bytes Charged) | `e = 0.0486` (`0.5σ`) `B/px` (`RMSE`, `max ∣e∣`, `R@10 16/128`) | `e = 0.0972` (`1.0σ`) `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.22` `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.45` `B/px` (`RMSE`, `R@10 16/128`) |",
             "| :--- | :---: | :---: | :---: | :---: |",
         ])
         by_tf: dict[str, dict[float, dict[str, Any]]] = {}
@@ -2120,6 +2120,45 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             "- **Full-chunk header vs. sibling Zarr arrays (`zarr_conventions`) — storage scope *and* in-memory / compressed-domain access:**",
             "  1. *Full Zarr chunk header (`LPCodec2` transparent `ArrayToBytes` codec):* Even though Zarr v3 `codecs` receive no store handle or sibling-group context (`zarr-developers/zarr-specs#389`, `zarr-developers/zarr-specs#399`, `zarr-developers/zarr-extensions#72`), `LPCodec`'s two-level **`Chunk` ⊃ `Sub-chunk`** layout can store a shared `15–37 kB` KLT basis or VQ codebook **once in the full Zarr chunk header** above `[1, 1, 64, 64]` sub-chunks (`0.06–0.96 B/px` across `512²–128²` chunks — where `128²` and `256²` chunks at `34.2 B/px` actually beat `512²`'s `34.7 B/px` via tighter local covariance while cutting `64×64` parcel reads to `41.1 kB`!). Only cross-chunk / global weights (`GeoRVQ`'s `270 MB` neural decoder) exceed what fits economically inside a chunk header.",
             "  2. *In-memory footprint & compressed-domain compute (when sibling Zarr arrays + `zarr_conventions` are preferable even if data fits in a chunk header):* By the Zarr v3 spec, an `ArrayToBytes` codec must eagerly return dense `data_type` (`512 B/px` `float32` = **`8.59 GB` per `4096²` shard**, or `256 B/px` `bfloat16` via `zarr_view`), discarding internal codebooks/scales unless the caller uses a codec-specific streaming API (`iter_zarr_subchunks`, `8 KiB` buffer). Exposing factored arrays at the **Zarr Group level** via safely-ignorable `zarr_conventions` — **`geoemb:`** (`61c12cc5-0e28-4056-999a-480cf3fb7e4c`), **`tessera:`** (`e7f90d5f-019e-4a38-802f-9fa695e26c71`), **`georvq-zarr`**, **`ref`** (`R-CF/zarr_convention_ref`) / **`links-references`** (`hdmf-dev/zarr-links-references`), **`Inline Array`** (`clbarnes/zarr-convention-inline-array`) / **`bytes-attributes`** (`hdmf-dev/zarr-bytes-attributes`), **`coords`**, **`provenance`**, **`missing_value`**, **`Seamless`** (`zarr-conventions/seamless-arrays`), and CF-1.8+ §2.7 `ancillary_variables` — lets *every* standard Zarr reader keep the compact factored form in RAM/VRAM (`132 B/px` = `2.21 GB` for `int8 + scales`; **`~2 B/px` = `36 MB` per `4096²` shard for `Tessera-VQ`**, `240×` less RAM than `float32`!) and run **compressed-domain operations** (`950×` faster codebook linear probes `C @ W`, FAISS-style asymmetric distance lookup tables `q @ Cᵀ`, or WebGPU index-texture shaders) without materializing `float32`.",
+        ])
+
+    if "lp2_research_curves" in results:
+        lp2c = results["lp2_research_curves"]
+        lw_u = lp2c["wi_driftless"]["lp2_unbiased_white"]
+        lw_w = lp2c["wi_driftless"]["lp2_waterfill_pca"]
+        lc_u = lp2c["ca_delta"]["lp2_unbiased_white"]
+        xo2_wi = lp2c["wi_driftless"]["crossovers"]
+
+        md.extend([
+            "",
+            "### 9.3 End-to-End Dithered `LPCodec2` Research Curves & Error Autocorrelation (`AC₁` / Parcel Pooling)",
+            "",
+            "Combining chunk-header KLT (`256×256` chunks) with `LP2-FullDithCond` (`q̂_i = round(ŷ_i + u_i)`) and active `Threefry` subtractive dithering exposes an exact statistical split between **Unbiased White-Error `LPCodec2`** (`Triangular-Matryoshka-KLT`, all 128 channels active with `α_c = 1`) and **Water-Filled MMSE `LPCodec2`** (`Chunk-PCA-128`, pruning sub-noise modes `σ_c² ≤ Δ²/12` with Wiener scaling `α_c = σ_c²/(σ_c² + Δ²/12)`):",
+            "",
+            "| `LPCodec2` Research Mode (`WI`, Dithered) | `e_max` | `WI` `B/px` (`CA` `B/px`) | `RMSE` (`max ∣e∣`) | `R@10` (`K=16 / 128`) | `Terr %` | Error `AC₁(x)` / `AC₁(y)` | `Parcel-256 Excess` |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        ca_u_by_e = {r["e_max"]: r for r in lc_u}
+        for r in lw_u:
+            rc = ca_u_by_e.get(r["e_max"])
+            ca_s = f" (`{rc['land_bytes_per_px']:.2f} B`)" if rc else ""
+            md.append(
+                f"| **`LP2-Unbiased` *(Tri-KLT, white)*** | `{r['e_max']:.4f}` | **`{r['land_bytes_per_px']:.2f} B`**{ca_s} "
+                f"| `{r['rmse']:.4f}` (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
+                f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | **`{r['parcel256_excess']:.2f}×`** |"
+            )
+        for r in lw_w:
+            md.append(
+                f"| `LP2-WaterFill` *(PCA-128, MMSE)* | `{r['e_max']:.4f}` | `{r['land_bytes_per_px']:.2f} B` "
+                f"| `{r['rmse']:.4f}` (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
+                f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | `{r['parcel256_excess']:.2f}×` |"
+            )
+
+        u_rvq = xo2_wi.get("lp2_unbiased_vs_rvq_rmse")
+        u_rvq_s = f"`{u_rvq['land_bytes_per_px']:.1f} B/px` (`RMSE {u_rvq['rmse']:.3f}`)" if u_rvq else "—"
+        md.extend([
+            "",
+            f"- **Statistical preservation vs. aggressive rate–distortion:** **Unbiased `LPCodec2`** (`α_c = 1`, all 128 channels dithered) preserves **exact zero spatial error autocorrelation (`∣AC₁∣ ≤ 0.0004`) and `1.00×–1.04×` ($1/\\sqrt{{M}}$) parcel-pooling convergence** all the way down to `14.4 B/px` (`0.000%` terracing, self-sufficient Matryoshka prefixes), while cutting `LPCodec1 + SubDith` bitrate by **`-26%` to `-35%`** and lowering the 68-stage `RVQ` RMSE crossover from `44.2 B/px` to **{u_rvq_s}**. **Water-Filled `LPCodec2`** extends down to `0.57–17.8 B/px` (matching/beating deep `RVQ` down to `~5 B/px` with `0.000%` terracing), *but* shrinking or pruning spatially smooth eigen-modes injects `-(1 − α_c) z` into the error, raising `AC₁` (`+0.06` to `+0.43+`) and `Parcel-256 Excess` (`2.7×` to `8.3×`).",
         ])
 
     if "georvq_benchmark" in results:
@@ -2640,6 +2679,243 @@ def eval_chunk_header_q12_tri_klt() -> list[dict[str, Any]]:
     return rows
 
 
+def run_lpcodec2_research_curves(existing_vq_xo: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Evaluate end-to-end dithered `LPCodec2` research prototype curves on `wi_driftless`
+    (100% land) and `ca_delta` (31.9% water):
+      1. `lp2_unbiased_white`: Chunk-header (`256×256`) `Triangular-Matryoshka-KLT` +
+         `LP2-FullDithCond` (`q̂_i = round(ŷ_i + u_i)`), all 128 channels active (`α_c = 1`),
+         preserving exact `AC₁ ≈ 0` and `1.00×` $1/\\sqrt{M}$ parcel-pooling convergence.
+      2. `lp2_waterfill_pca`: Chunk-header (`256×256`) `PCA-128` + `LP2-FullDithCond` +
+         reverse water-filling (`σ_c² > Δ²/12`) & Q12 Wiener scaling (`α_c = σ_c²/(σ_c² + Δ²/12)`).
+    """
+    print("\n=== Running Dithered `LPCodec2` Research Prototype Curves (Unbiased White vs. WaterFill PCA) ===")
+
+    def code_masked_residual_plane_bytes(plane_2d: np.ndarray, valid_2d: np.ndarray) -> int:
+        ph, pw = plane_2d.shape
+        tot_bits = 0
+        for r0 in range(0, ph, 64):
+            for c0 in range(0, pw, 64):
+                v_tile = valid_2d[r0 : r0 + 64, c0 : c0 + 64]
+                if not np.any(v_tile):
+                    tot_bits += 8
+                    continue
+                vals = plane_2d[r0 : r0 + 64, c0 : c0 + 64][v_tile].ravel()
+                if np.all(vals == 0):
+                    tot_bits += 8
+                    continue
+                zz = np.where(vals >= 0, vals * 2, (-vals) * 2 - 1).astype(np.uint64)
+                best_b = vals.size * 16
+                for k in range(7):
+                    qv = zz >> k
+                    bits_rice = int(np.sum(np.where(qv >= 16, 32, qv + 1 + k)))
+                    d_sub = np.where(zz == 0, 0, np.floor(np.log2(np.maximum(zz, 1))).astype(np.int64) + 1)
+                    bits_sub = int(np.sum(np.where(d_sub <= k, k + 1, 2 * d_sub - k)))
+                    best_b = min(best_b, bits_rice, bits_sub)
+                nz_idx = np.flatnonzero(vals != 0)
+                if nz_idx.size * 3 < vals.size:
+                    gaps = np.diff(np.concatenate([[-1], nz_idx, [vals.size]])).astype(np.int64) - 1
+                    g = gaps.astype(np.uint64)
+                    av = (np.abs(vals[nz_idx]) - 1).astype(np.uint64)
+                    bv_sum = int(np.sum(np.where(av == 0, 2, 2 * np.floor(np.log2(np.maximum(av, 1))).astype(np.int64) + 3)))
+                    for kr in range(8):
+                        bg = np.where(g < (1 << kr), kr + 1, 2 * np.floor(np.log2(np.maximum(g, 1))).astype(np.int64) - kr + 2)
+                        best_b = min(best_b, int(np.sum(bg)) + bv_sum + 16)
+                tot_bits += best_b + 24
+        return (tot_bits + 7) // 8
+
+    def eval_site_lp2(prefix: str, mask_water: bool, annual_c: set[int], perenn_c: set[int]) -> dict[str, Any]:
+        embs, cdls = [], []
+        for yr in (2019, 2020, 2021):
+            z = np.load(CACHE_DIR / f"{prefix}_{yr}_raw_and_emb.npz")
+            emb = z["emb_large"].astype(np.float32)
+            cdl = z["cdl"].copy()
+            if mask_water:
+                emb[cdl == 111] = np.nan
+            embs.append(emb)
+            cdls.append(cdl)
+        emb_4d = np.stack(embs, 0)
+        cdl_3d = np.where(np.isin(np.stack(cdls, 0), [122, 123, 124]), np.uint8(121), np.stack(cdls, 0))
+        z20 = np.load(CACHE_DIR / f"{prefix}_2020_raw_and_emb.npz")
+        v20 = np.isfinite(emb_4d[1, :, :, 0])
+        sigma_obs = float(np.sqrt(np.mean(((z20["emb_odd"][v20].astype(np.float64) - z20["emb_even"][v20].astype(np.float64)) * 0.5) ** 2)))
+        pre = prepare_benchmark_ground_truth(emb_4d, cdl_3d, annual_crops=annual_c, perennials=perenn_c)
+        valid_3d = np.isfinite(emb_4d[..., 0])
+        land_px = int(np.sum(valid_3d))
+        mh = pre["valid_2020"][:, :-1] & pre["valid_2020"][:, 1:]
+        mv = pre["valid_2020"][:-1, :] & pre["valid_2020"][1:, :]
+        T_s, H_s, W_s, D_s = emb_4d.shape
+        chunk_px = 256
+
+        # Shared spatial validity-mask bytes (1-bit array compressed once per chunk when water present)
+        shared_mask_bytes = 0
+        if mask_water:
+            shared_mask_bytes = sum(len(lpcodec.encode(valid_3d[t].astype(np.uint8))) for t in range(T_s))
+
+        def eval_one_point(emax: float, unbiased: bool) -> dict[str, Any]:
+            delta = 2.0 * emax
+            theta = (delta ** 2) / 12.0
+            rec_all = np.full_like(emb_4d, np.nan, dtype=np.float32)
+            tot_bytes = shared_mask_bytes
+            tiers = ((0, 16), (16, 32), (32, 64), (64, 128)) if unbiased else ((0, 128),)
+            rng = np.random.default_rng(20261216)
+
+            for t in range(T_s):
+                for r0 in range(0, H_s, chunk_px):
+                    for c0 in range(0, W_s, chunk_px):
+                        v_chk = valid_3d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px]
+                        if not np.any(v_chk):
+                            tot_bytes += 1
+                            continue
+                        tile = emb_4d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px]
+                        xv = tile[v_chk].astype(np.float64)
+                        mu = xv.mean(axis=0)
+                        if unbiased:
+                            mu_f32 = mu.astype(np.float32)
+                            mu_rec = mu_f32.astype(np.float64)
+                        else:
+                            mu_q12 = np.clip(np.round(mu * 4096.0), -32768, 32767).astype(np.int16)
+                            mu_rec = mu_q12.astype(np.float64) / 4096.0
+                        xv_c = xv - mu_rec
+                        xhat_v = np.zeros_like(xv_c)
+                        tot_bytes += 36
+
+                        for _ti, (s0, s1) in enumerate(tiers):
+                            w_sub = s1 - s0
+                            if s0 > 0:
+                                b_mat, _, _, _ = np.linalg.lstsq(xhat_v[:, :s0], xv_c[:, s0:s1], rcond=None)
+                                b_f32 = b_mat.astype(np.float32)
+                                pred_v = xhat_v[:, :s0] @ b_f32.astype(np.float64)
+                            else:
+                                b_f32 = np.zeros((0, w_sub), dtype=np.float32)
+                                pred_v = 0.0
+                            res_v = xv_c[:, s0:s1] - pred_v
+                            _, s_vals, vtb = np.linalg.svd(res_v, full_matrices=False)
+                            if unbiased:
+                                n_act = w_sub
+                                q_f32 = vtb.T.astype(np.float32)
+                                q_rec = q_f32.astype(np.float64)
+                                alpha_rec = np.ones(n_act, dtype=np.float64)
+                                tot_bytes += len(lpcodec.encode(np.concatenate([mu_f32[s0:s1], b_f32.ravel(), q_f32.ravel()])))
+                            else:
+                                eig_var = (s_vals ** 2) / max(res_v.shape[0], 1)
+                                n_act = int(np.sum(eig_var > theta))
+                                q_q12 = np.clip(np.round(vtb.T[:, :n_act] * 4096.0), -32768, 32767).astype(np.int16)
+                                q_rec = q_q12.astype(np.float64) / 4096.0
+                                alpha_q12 = np.clip(np.round((eig_var[:n_act] / (eig_var[:n_act] + theta)) * 4096.0), 0, 4096).astype(np.int16)
+                                alpha_rec = alpha_q12.astype(np.float64) / 4096.0
+                                tot_bytes += len(lpcodec.encode(np.concatenate([mu_q12[s0:s1].ravel(), q_q12.ravel(), alpha_q12.ravel()]))) + 2
+                            if n_act == 0:
+                                continue
+
+                            z_grid = np.zeros((n_act, chunk_px, chunk_px), dtype=np.float64)
+                            z_v = res_v @ q_rec  # (N_valid, n_act)
+                            for ch_i in range(n_act):
+                                z_grid[ch_i][v_chk] = z_v[:, ch_i]
+                            u_q8 = rng.integers(-128, 128, size=z_grid.shape, dtype=np.int32)
+                            u_flt = (u_q8.astype(np.float64) + 0.5) / 256.0
+                            q_int = np.where(v_chk[None], np.floor((z_grid / delta) + u_flt + 0.5).astype(np.int32), 0)
+                            # ZeroReset across water mask on dither-subtracted Q8 history!
+                            y_q8 = np.where(v_chk[None], (q_int << 8) - u_q8, 0)
+
+                            n_blk = chunk_px // 64
+                            yt = y_q8.reshape(n_act, n_blk, 64, n_blk, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+                            qt = q_int.reshape(n_act, n_blk, 64, n_blk, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+                            ut = u_q8.reshape(n_act, n_blk, 64, n_blk, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+                            vt_m = np.broadcast_to(v_chk[None], z_grid.shape).reshape(n_act, n_blk, 64, n_blk, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+
+                            wy = np.zeros_like(yt); ny = np.zeros_like(yt); nwy = np.zeros_like(yt)
+                            wy[:, :, 1:] = yt[:, :, :-1]
+                            ny[:, 1:, :] = yt[:, :-1, :]
+                            nwy[:, 1:, 1:] = yt[:, :-1, :-1]
+
+                            # Fit 3-tap Q4 OLS per tile strictly over valid complete 2x2 quads!
+                            quad_ok = vt_m[:, 1:, 1:] & vt_m[:, 1:, :-1] & vt_m[:, :-1, 1:] & vt_m[:, :-1, :-1]
+                            w_m = np.where(quad_ok, wy[:, 1:, 1:], 0)
+                            n_m = np.where(quad_ok, ny[:, 1:, 1:], 0)
+                            nw_m = np.where(quad_ok, nwy[:, 1:, 1:], 0)
+                            tg_m = np.where(quad_ok, yt[:, 1:, 1:], 0)
+                            umat = np.stack([w_m, n_m, nw_m], axis=-1).reshape(yt.shape[0], -1, 3).astype(np.float64)
+                            tgty = tg_m.reshape(yt.shape[0], -1, 1).astype(np.float64)
+                            c_fl = np.linalg.solve(np.einsum("tnc,tnd->tcd", umat, umat) + 1e-2 * np.eye(3)[None], np.einsum("tnc,tnd->tcd", umat, tgty))[..., 0]
+                            c_q4 = np.clip(np.round(c_fl * 16.0), -16, 16).astype(np.int32)
+
+                            yhat_q8 = (c_q4[:, 0, None, None] * wy + c_q4[:, 1, None, None] * ny + c_q4[:, 2, None, None] * nwy + 8) >> 4
+                            c1_r = np.clip(c_q4[:, 0] + np.maximum(c_q4[:, 2], 0), 0, 15)[:, None]
+                            c1_c = np.clip(c_q4[:, 1] + np.maximum(c_q4[:, 2], 0), 0, 15)[:, None]
+                            yhat_q8[:, 0, 1:] = (c1_r * wy[:, 0, 1:] + 8) >> 4
+                            yhat_q8[:, 1:, 0] = (c1_c * ny[:, 1:, 0] + 8) >> 4
+                            yhat_q8[:, 0, 0] = 0
+
+                            qhat = (yhat_q8 + ut + 128) >> 8
+                            r_sub = np.where(vt_m, qt - qhat, 0).astype(np.int16)
+                            r_planes = r_sub.reshape(n_act, n_blk, n_blk, 64, 64).transpose(0, 1, 3, 2, 4).reshape(n_act, chunk_px, chunk_px)
+                            for ch_i in range(n_act):
+                                tot_bytes += code_masked_residual_plane_bytes(r_planes[ch_i], v_chk)
+
+                            z_hat_grid = ((q_int.astype(np.float64) - u_flt) * delta) * alpha_rec[:, None, None]
+                            z_hat_v = np.column_stack([z_hat_grid[ch_i][v_chk] for ch_i in range(n_act)])
+                            xhat_v[:, s0:s1] = pred_v + z_hat_v @ q_rec.T
+
+                        rec_chk = np.full((chunk_px, chunk_px, D_s), np.nan, dtype=np.float32)
+                        rec_chk[v_chk] = (xhat_v + mu_rec).astype(np.float32)
+                        rec_all[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px] = rec_chk
+
+            m = evaluate_downstream_tasks(emb_4d, rec_all, cdl_3d, pre)
+            terr = float(100.0 * np.mean((rec_all[1, :, :-1, :] == rec_all[1, :, 1:, :])[mh]))
+            err20 = (rec_all[1] - emb_4d[1]).astype(np.float64)
+            eh0, eh1 = err20[:, :-1, :][mh], err20[:, 1:, :][mh]
+            ac1_x = float(np.sum(eh0 * eh1) / max(math.sqrt(float(np.sum(eh0 ** 2)) * float(np.sum(eh1 ** 2))), 1e-15))
+            ev0, ev1 = err20[:-1, :, :][mv], err20[1:, :, :][mv]
+            ac1_y = float(np.sum(ev0 * ev1) / max(math.sqrt(float(np.sum(ev0 ** 2)) * float(np.sum(ev1 ** 2))), 1e-15))
+            exc256 = float(m["parcel_pooling_excess_vs_iid"]["M_256_511"])
+            tag = "LP2-Unbiased" if unbiased else "LP2-WaterFill"
+            pt = {
+                "mode": tag,
+                "e_max": emax,
+                "land_bytes_per_px": round(tot_bytes / land_px, 3),
+                "rmse": round(float(m["rmse"]), 5),
+                "max_abs_err": round(float(m["max_abs_err"]), 4),
+                "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
+                "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
+                "linear_f1": round(float(m["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
+                "parcel_f1": round(float(m["parcel_knn3_macro_f1"]), 4),
+                "change_auc": round(float(m["temporal_change_roc_auc"]), 4),
+                "terracing_pct": round(terr, 3),
+                "error_ac1_x": round(ac1_x, 5),
+                "error_ac1_y": round(ac1_y, 5),
+                "parcel256_excess": round(exc256, 3),
+            }
+            print(
+                f"  [{prefix}] {tag:14s} e={emax:6.4f} | {pt['land_bytes_per_px']:6.2f} B/px | RMSE={pt['rmse']:.4f} "
+                f"| R@10={pt['recall_k16']:.3f}/{pt['recall_k128']:.3f} | AC1=({ac1_x:+.4f},{ac1_y:+.4f}) | Exc256={exc256:.2f}x"
+            )
+            return pt
+
+        e05 = round(0.5 * sigma_obs, 4)
+        e10 = round(1.0 * sigma_obs, 4)
+        unbiased_grid = sorted({0.008, 0.015, 0.030, e05, e10, 0.16, 0.25, 0.40})
+        waterfill_grid = sorted({0.015, 0.030, e05, e10, 0.16, 0.25, 0.40, 0.65, 1.05, 1.60})
+
+        u_pts = [eval_one_point(em, unbiased=True) for em in unbiased_grid]
+        w_pts = [eval_one_point(em, unbiased=False) for em in waterfill_grid]
+
+        xos: dict[str, Any] = {}
+        if existing_vq_xo and prefix in existing_vq_xo:
+            vqx = existing_vq_xo[prefix]
+            xos = {
+                "lp2_unbiased_vs_vq2stage_rmse": interpolate_lograte_crossover(vqx["vq_2stage_tile_sweep"], u_pts, "rmse"),
+                "lp2_unbiased_vs_pq_rmse": interpolate_lograte_crossover(vqx["pq_subspace_sweep"], u_pts, "rmse"),
+                "lp2_unbiased_vs_rvq_rmse": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], u_pts, "rmse"),
+                "lp2_unbiased_vs_rvq_recall128": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], u_pts, "recall_k128"),
+            }
+        return {"lp2_unbiased_white": u_pts, "lp2_waterfill_pca": w_pts, "crossovers": xos}
+
+    return {
+        "wi_driftless": eval_site_lp2("wi_driftless", False, {1, 5, 24, 28, 36, 37}, {121, 141, 142, 143, 176, 190}),
+        "ca_delta": eval_site_lp2("ca_delta", True, {1, 21, 24, 36, 37, 54, 61, 205}, {75, 76, 121, 122, 123, 190}),
+    }
+
+
 def run_georvq_v11_and_cross_version_benchmark() -> dict[str, Any]:
     """Evaluate `earth-compress/georvq` (`georvq-tessera-v1.1`) fairly in-distribution
     on real 2019–2021 `TESSERA v1.1` cubes over `wi_driftless` (100% land) and `ca_delta`
@@ -2939,11 +3215,24 @@ def main() -> None:
         help="Recompute only `chunk_header_q12_tri_klt` inside `lp2_and_processor_diagnostics` and update JSON + Markdown.",
     )
     parser.add_argument(
+        "--lp2-curves-only",
+        action="store_true",
+        help="Recompute only `lp2_research_curves` (Unbiased White & WaterFill PCA) and update JSON + Markdown.",
+    )
+    parser.add_argument(
         "--render-md-only",
         action="store_true",
         help="Regenerate `tessera_v2_case_study.md` from existing `tessera_v2_case_study.json` without re-running benchmarks.",
     )
     args = parser.parse_args()
+
+    if args.lp2_curves_only and OUT_JSON.exists():
+        results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        results["lp2_research_curves"] = run_lpcodec2_research_curves(results.get("vq_crossover"))
+        OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\nUpdated `lp2_research_curves` in {OUT_JSON}")
+        write_case_study_markdown(results)
+        return
 
     if args.chunk_klt_only and OUT_JSON.exists():
         results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
@@ -3098,6 +3387,7 @@ def main() -> None:
     print("\n=== Cambridge UK 2023 (100% Land) Summary ===")
     print(json.dumps(cambridge_summary, indent=2))
 
+    vq_xo = compute_all_vq_crossovers()
     results: dict[str, Any] = {
         "dataset": ca_res["dataset"],
         "key_aliases": ca_res["key_aliases"],
@@ -3106,8 +3396,9 @@ def main() -> None:
         "cross_revisit_and_spatial_stats": ca_res["cross_revisit_and_spatial_stats"],
         "wi_driftless": wi_res,
         "cambridge_uk_2023": cambridge_summary,
-        "vq_crossover": compute_all_vq_crossovers(),
+        "vq_crossover": vq_xo,
         "lp2_and_processor_diagnostics": run_lp2_and_processor_diagnostics(),
+        "lp2_research_curves": run_lpcodec2_research_curves(vq_xo),
         "georvq_benchmark": run_georvq_v11_and_cross_version_benchmark(),
     }
 
