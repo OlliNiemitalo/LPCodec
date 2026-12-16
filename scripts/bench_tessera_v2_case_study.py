@@ -15,8 +15,11 @@ import argparse
 import io
 import json
 import math
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -40,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STUDENT_DIR = ROOT / "tmp" / "tessera_v2" / "student"
 VQ_DIR = ROOT / "tmp" / "tessera_vq"
 BKMEANS_DIR = ROOT / "tmp" / "blockwise_kmeans" / "src"
+GEORVQ_DIR = ROOT / "tmp" / "georvq"
 
 
 def _ensure_tessera_vq_repos() -> None:
@@ -53,9 +57,15 @@ def _ensure_tessera_vq_repos() -> None:
             ["git", "clone", "--depth", "1", "https://github.com/sk818/tessera-vq.git", str(VQ_DIR)],
             check=True,
         )
+    if not (GEORVQ_DIR / "georvq").exists():
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/earth-compress/georvq.git", str(GEORVQ_DIR)],
+            check=True,
+        )
 
 
 _ensure_tessera_vq_repos()
+sys.path.insert(0, str(GEORVQ_DIR))
 sys.path.insert(0, str(BKMEANS_DIR))
 sys.path.insert(0, str(VQ_DIR))
 sys.path.insert(0, str(STUDENT_DIR))
@@ -2022,7 +2032,7 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             f"| **Primary producer or mirror keeping exact `int8 + scale` compatibility at minimum bytes** | **Lossless `Int8 + Scale + LPCodec1`** | `{wi_lp_int8['land_bytes_per_px']:.1f} B/px` | `100%` bit-exact `int8 + scale` preservation (`-33.1%` vs. `ADR-031 v2`, `-39.0%` vs. `v1.1`), `4.4×` smaller `64×64` parcel I/O; requires `lpcodec` Zarr plugin and keeps two arrays. |",
             f"| **General-purpose cloud/scientific Zarr archive (producers or regional hubs)** | **Single-array `float32` `LPCodec1`** (`0.5σ_obs` or Matryoshka-graded + `SubDith`) | `{wi_mg['land_bytes_per_px']:.1f}–{wi_05['land_bytes_per_px']:.1f} B/px` | Absorbs `scales` into one `float32` array, `2.3×–2.8×` smaller than `dClimate`, deterministic `|e| ≤ e_max`, `0.008%` terracing, `43.7 kB` `64×64` parcel reads, on-demand `bfloat16` RAM halving via `zarr_view`. |",
             f"| **Low-bandwidth processor / user querying Matryoshka prefixes (`K = 16` or `32`)** | **`LPCodec1` Matryoshka Prefix** (`K = 16` or `32`, `0.5σ–1.0σ`, `preserve_zero_in_lossy=False`) | `{rc_wi[3]['from_fp32']['land_bytes_per_px']:.1f}–12.1 B/px` | Preserves `0.71–0.85` `K=16 Recall@10`, `>0.81` parcel F1, strict prefix error bounds, `680–910 MB/s` encode, and `64×64` sub-chunk access. |",
-            f"| **Ultra-low-storage processor / offline client for coarse land-cover mapping or preview** | **`Tessera-VQ` RVQ (`p=512, k=20/256`)** (or learned pyramidal `GeoRVQ`) | `{wi_vq512['land_bytes_per_px']:.2f} B/px` | `~45×` smaller than `LPCodec1 0.5σ`, pure `gzip` + table-lookup decode (`>1.7 GB/s`), `950×` fewer dot products when running linear probes on the `276` prototypes directly; unsuitable when bounded outlier error (`max |e| = 2.36`), instance `Recall@10` (`0.143`), zero terracing (`41%`), or small-parcel partial reads (`254 kB`) are needed. |",
+            f"| **Ultra-low-storage processor / offline client for coarse land-cover mapping or preview** | **`Tessera-VQ` (`p=512`)** *(zero-shot)* or **`GeoRVQ` (`20-13-0..12`)** *(learned `v1.1`)* | `0.12–{wi_vq512['land_bytes_per_px']:.2f} B/px` | `Tessera-VQ` (`{wi_vq512['land_bytes_per_px']:.2f} B/px`) needs `0` training / `0 MB` weights (`>1.7 GB/s` CPU lookup, `950×` fewer codebook dot products); `GeoRVQ` (`0.12–1.25 B/px` shard payload on `v1.1`) delivers `42` progressive rungs, `2.7×` higher `Recall@10` (`0.446`), and `21×` less terracing (`2.0%`), at the cost of a `463 MB` model bundle, `21 MB/s` CPU decode, `~1.4 B/px` fidelity ceiling, and `v1.1` version lock-in. |",
             "",
             "---",
             "",
@@ -2089,6 +2099,49 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             "- **Why Hadamard (`WHT-16`, `WHT-128`) does not help (`0%` gain):** A fixed data-independent orthogonal matrix cannot diagonalize an empirical landscape covariance `Σ`; by Hadamard's inequality (`∏_b (HΣHᵀ)_bb ≥ det Σ`), mixing unequal-variance channels equalizes marginal variances upward, slightly *raising* scalar quantization entropy while leaving channels uncorrelated for 1D channel `AR(2)`.",
             "- **Why shard-level `KLT/PCA` saves `21%–55%` (and closes the gap to deep RVQ down to `<5 B/px`):** Diagonalizing cross-channel covariance collapses trailing eigen-channels into `SC_MODE_CONSTANT` / `SparseZero` tiles: **prefix-causal `Triangular-Matryoshka-KLT`** preserves exact `K ∈ {16, 32, 64, 128}` prefix self-sufficiency while cutting `0.5σ_obs` to **`34.7 B/px` (`-20.5%`)**, and **undithered `Shard-PCA-128`** reaches **`19.2 B/px` at `1.0σ`**, **`10.0 B/px` at `e = 0.22` (`RMSE = 0.090`)**, and **`4.7 B/px` at `e = 0.45` (`RMSE = 0.146`)** — matching multi-stage RVQ without `k`-means, at the trade-off of relaxing per-component `L_∞` bounds (`max |e| ≈ 3 e_max`) to Euclidean `L₂` bounds.",
             "- **Where VQ codebooks or KLT bases belong in Zarr v3 (Group convention, not chunk headers):** A `276 × 128` VQ codebook (`37.4 kB`) or `128 × 128` `float32` KLT basis (`66 kB`) would add `+9.1 B/px` at `64×64` sub-chunk scope (`+2.3 B/px` at `128×128` chunk scope), and Zarr v3's `ArrayToBytes` specification (`ZEP0001`) strictly isolates each chunk's codec from reading sibling chunks or arrays. Large shared bases or codebooks therefore belong at the **Zarr v3 Group level** as sibling arrays (`/embeddings` or `/indices` alongside `/basis` or `/codebooks`, `0.13–0.25 B/px` per `512²` shard or `0.01 B/px` per `2048²` shard) linked via Group `zarr.json` `attributes`, native Zarr v3 `dimension_names`, CF §3.4 `ancillary_variables`, or a registered `zarr-conventions` schema (the same multi-array Zarr group pattern used by `dClimate` and `earth-compress/georvq`), keeping `LPCodec2`'s per-chunk bitstream self-contained, small-header (`<0.15%`), and formally verifiable.",
+        ])
+
+    if "georvq_benchmark" in results:
+        gr = results["georvq_benchmark"]
+        binfo = gr["bundle_info"]
+        g_wi = gr["wi_driftless_v11"]
+        g_ca = gr["ca_delta_v11"]
+        ood = gr["cross_version_v11_on_v2"]
+
+        md.extend([
+            "",
+            "---",
+            "",
+            "## 10. Learned Progressive Pyramidal RVQ (`earth-compress/georvq`) on `TESSERA v1.1` & Cross-Version Generalization",
+            "",
+            f"`earth-compress/georvq` (`{binfo['release_uri']}`, `{binfo['full_bundle_mb']:.1f} MB` PyTorch bundle, `{binfo['decoder_bundle_mb']:.1f} MB` decoder-only bundle) encodes `64×64` pixel windows via a 3-tier spatial ViT + AdaLN attention pyramid (`1:256:256:20` / `4:256:2048:13` / `16:256:4096:12` plus a `160 B` rotated `asinh`-companded window mean) into a multi-array Zarr v3 Group readable at `{binfo['n_rungs']}` progressive rungs. Because `georvq-tessera-v1.1` is trained specifically on **`TESSERA v1.1`** (`5.5 A100-days`), we evaluate it **in-distribution on the exact same `2019–2021` `WI Driftless` (`100%` land) and `CA Delta` (`31.9%` water) geographic windows from `V11_STORE`** alongside `Tessera-VQ` and `LPCodec1`, and separately test cross-version `v1.1 → v2` application:",
+            "",
+            f"| Codec / Progressive Rung (`WI` & `CA` `TESSERA v1.1`, `σ_comp = {g_wi['component_rms']:.3f}`) | `WI` Payload B/px (`512²` w/ meta) | `WI` `rel-L2` (`RMSE/σ`) | `WI` `R@10` (`K=128`) | `WI` Lin / Pcl F1 | `WI` Terr % | `CA` Payload B/px | `CA` `R@10` (`K=128`) | Throughput (`Enc` / `Dec`) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        ca_by_lbl = {r["label"]: r for r in g_ca["georvq_rungs"] + g_ca["same_cube_baselines"]}
+        for rw in g_wi["georvq_rungs"] + g_wi["same_cube_baselines"]:
+            rc = ca_by_lbl.get(rw["label"])
+            p_bpx = rw.get("payload_bytes_per_px", rw["land_bytes_per_px"])
+            s_bpx = rw.get("store512_read_bytes_per_px", rw["land_bytes_per_px"])
+            bpx_str = f"`{p_bpx:.2f} B` (`{s_bpx:.2f}`)" if "payload_bytes_per_px" in rw else f"`{p_bpx:.2f} B`"
+            ca_bpx = f"`{rc.get('payload_bytes_per_px', rc['land_bytes_per_px']):.2f} B`" if rc else "—"
+            ca_r10 = f"`{rc['recall_k128']:.3f}`" if rc else "—"
+            spd = (
+                f"`{rw['gpu_enc_mb_s']:.0f}` GPU / `{rw['gpu_dec_mb_s']:.0f}` GPU (`{rw['cpu_dec_mb_s']:.1f}` CPU) MB/s"
+                if "gpu_dec_mb_s" in rw
+                else f"`{rw['enc_mb_s']:.0f}` / `{rw['dec_mb_s']:.0f}` CPU MB/s"
+            )
+            md.append(
+                f"| **`{rw['label']}`** | {bpx_str} | `{rw['rel_l2']:.4f}` (`{rw['rmse_over_rms']:.4f}`) "
+                f"| `{rw['recall_k128']:.3f}` | `{rw['linear_f1']:.3f}` / `{rw['parcel_f1']:.3f}` "
+                f"| `{rw['terracing_pct']:.2f}%` | {ca_bpx} | {ca_r10} | {spd} |"
+            )
+
+        md.extend([
+            "",
+            f"- **Three-tier hierarchy on `TESSERA v1.1`:** (1) Below `~1.3 B/px`, learned pyramidal **`GeoRVQ`** dominates zero-shot `Tessera-VQ` (`0.12 B/px` `20-13-0` already matches `Tessera-VQ p=512` at `0.93 B/px` on `Recall@10` and `Linear F1` with `11×` less terracing; full-depth `20-13-12` at `{g_wi['georvq_rungs'][-1]['payload_bytes_per_px']:.2f} B/px` shard payload reaches `Recall@10 = {g_wi['georvq_rungs'][-1]['recall_k128']:.3f}` vs. `Tessera-VQ p=256`'s `0.166` at `1.39 B/px` and `1.97%` vs. `41.9%` terracing). (2) However, `GeoRVQ` hits a **hard architectural bottleneck ceiling** at `{g_wi['georvq_rungs'][-1]['payload_bytes_per_px']:.2f} B/px` (`Recall@10 = {g_wi['georvq_rungs'][-1]['recall_k128']:.3f}`, unbounded `max |e|/σ = {g_wi['georvq_rungs'][-1]['max_over_rms']:.2f}`, `{g_wi['georvq_rungs'][-1]['cpu_dec_mb_s']:.1f} MB/s` CPU decode, `{binfo['full_bundle_mb']:.0f} MB` model bundle). (3) Above `14–28 B/px`, zero-shot **`LPCodec1`** overtakes that ceiling and scales cleanly to `Recall@10 = 0.84–1.00` with strict pointwise bounds (`max |e| ≤ e_max`) and `600–890 MB/s` pure CPU decode.",
+            f"- **Cross-version generalization (`v1.1` codec on `TESSERA v2`):** Applying `georvq-tessera-v1.1` (`20-13-12`) to `TESSERA v2` (`WI 2020`) nearly doubles relative $L_2$ error from `{g_wi['georvq_rungs'][-1]['rel_l2']:.4f}` to **`{ood['rms_matched_rel_l2']:.4f}`** (`{ood['native_v2_rel_l2']:.4f}` in native `v2` units), empirically confirming why `georvq` enforces `geoemb:model` version matching (`5.5 A100-days` retraining per foundation-model release), whereas zero-shot `Tessera-VQ` and `LPCodec1` work immediately on `v1.1`, `v2`, or any new student.",
         ])
 
     OUT_MD.parent.mkdir(parents=True, exist_ok=True)
@@ -2478,6 +2531,282 @@ def run_lp2_and_processor_diagnostics() -> dict[str, Any]:
     }
 
 
+def run_georvq_v11_and_cross_version_benchmark() -> dict[str, Any]:
+    """Evaluate `earth-compress/georvq` (`georvq-tessera-v1.1`) fairly in-distribution
+    on real 2019–2021 `TESSERA v1.1` cubes over `wi_driftless` (100% land) and `ca_delta`
+    (31.9% water) alongside same-cube `Tessera-VQ` and `LPCodec1` baselines, plus
+    cross-version out-of-distribution evaluation on `TESSERA v2` (`wi_driftless` 2020)."""
+    import georvq
+    from georvq.inference.bundle_resolve import bundle_path, download_bundle
+    from georvq.inference.store_index import tile_record
+    from georvq.tessera import tiles, v1_1
+
+    print("\n=== Running GeoRVQ (`earth-compress/georvq-tessera-v1.1`) Benchmark ===")
+    georvq_cache = ROOT / "tmp" / "georvq_cache"
+    os.environ["GEORVQ_CACHE"] = str(georvq_cache.resolve())
+
+    # Clean up any leftover ad-hoc temp stores from interactive probes
+    for old_tmp in ROOT.glob("tmp/*georvq.zarr"):
+        if old_tmp.is_dir():
+            shutil.rmtree(old_tmp)
+
+    bid = "74feb29cecbc2ba7"
+    bdir = Path(bundle_path(bid))
+    if not (bdir / "bundle.json").exists() or json.loads((bdir / "bundle.json").read_text()).get("variant") != "full":
+        bdir = Path(download_bundle(v1_1.RELEASE_URI, None, bid, v1_1.TESSERA_V1_1, full=True))
+
+    dec_cache = georvq_cache / "decoder_only_check"
+    dec_bdir = Path(bundle_path(bid, cache_dir=str(dec_cache)))
+    if not (dec_bdir / "bundle.json").exists():
+        dec_bdir = Path(download_bundle(v1_1.RELEASE_URI, None, bid, v1_1.TESSERA_V1_1, cache_dir=str(dec_cache), full=False))
+
+    core_names = ("bundle.json", "weights.npz", "codebooks.npz", "mean_channel.npz", "config.json")
+    full_mb = sum((bdir / f).stat().st_size for f in core_names if (bdir / f).exists()) / 1e6
+    dec_mb = sum((dec_bdir / f).stat().st_size for f in core_names if (dec_bdir / f).exists()) / 1e6
+
+    codec_gpu = v1_1.load_bundle(str(bdir), device="cuda")
+
+    site_specs = [
+        ("wi_driftless", 15, (670000.0, 4824000.0, 675120.0, 4829120.0), False, {1, 5, 24, 28, 36, 37}, {121, 141, 142, 143, 176, 190}),
+        ("ca_delta", 10, (616960.0, 4210160.0, 622080.0, 4215280.0), True, {1, 21, 24, 36, 37, 54, 61, 205}, {75, 76, 121, 122, 123, 190}),
+    ]
+
+    def ensure_v11_cube(prefix: str, zone: int, bounds: tuple[float, float, float, float]) -> Path:
+        out_npz = CACHE_DIR / f"{prefix}_v11_2019_2021.npz"
+        if out_npz.exists():
+            return out_npz
+        g = tiles.open_store()
+        zg = tiles.zone_grid(g, zone)
+        xmin, ymin, xmax, ymax = bounds
+        c0 = int(round((xmin - zg["west"]) / zg["px"]))
+        r0 = int(round((zg["top"] - ymax) / zg["px"]))
+        h = int(round((ymax - ymin) / zg["px"]))
+        w = int(round((xmax - xmin) / zg["px"]))
+        qs, ss = [], []
+        for yr in (2019, 2020, 2021):
+            ti = zg["years"].index(yr)
+            ss.append(np.asarray(zg["scales"][ti, r0 : r0 + h, c0 : c0 + w], dtype=np.float32))
+            qs.append(np.asarray(zg["emb"][ti, :, r0 : r0 + h, c0 : c0 + w], dtype=np.int8))
+        np.savez(out_npz, q=np.stack(qs, 0), s=np.stack(ss, 0), r0=r0, c0=c0, west=zg["west"], top=zg["top"], px=zg["px"], epsg=zg["epsg"])
+        return out_npz
+
+    rungs_eval = ("4-0-0", "20-0-0", "20-2-0", "20-6-0", "20-13-0", "20-13-1", "20-13-3", "20-13-6", "20-13-9", "20-13-12")
+    site_outputs: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix="georvq_tmp_") as tmp_d:
+        tmp_root = Path(tmp_d)
+        for prefix, zone, bounds, mask_water, annual_c, perenn_c in site_specs:
+            v11_npz = np.load(ensure_v11_cube(prefix, zone, bounds))
+            q_all = v11_npz["q"].copy()  # (3, 128, 512, 512) int8
+            s_all = v11_npz["s"].copy()  # (3, 512, 512) float32
+            cdls = [np.load(CACHE_DIR / f"{prefix}_{yr}_raw_and_emb.npz")["cdl"] for yr in (2019, 2020, 2021)]
+            cdl_3d = np.where(np.isin(np.stack(cdls, 0), [122, 123, 124]), np.uint8(121), np.stack(cdls, 0))
+            if mask_water:
+                wmask = cdl_3d == 111
+                s_all[wmask] = np.nan
+                for t in range(3):
+                    q_all[t][:, wmask[t]] = 0
+
+            emb_v11 = np.where(
+                np.isfinite(s_all)[:, None, :, :],
+                q_all.astype(np.float32) * s_all[:, None, :, :],
+                np.float32(np.nan),
+            ).transpose(0, 2, 3, 1)  # (3, 512, 512, 128)
+            valid_3d = np.isfinite(emb_v11[..., 0])
+            land_px = int(np.sum(valid_3d))
+            raw_land_mb = (land_px * 128 * 4) / 1e6
+            comp_rms = float(np.sqrt(np.mean(emb_v11[valid_3d].astype(np.float64) ** 2)))
+            mean_norm = float(np.mean(np.linalg.norm(emb_v11[valid_3d].astype(np.float64), axis=-1)))
+            pre_v11 = prepare_benchmark_ground_truth(emb_v11, cdl_3d, annual_crops=annual_c, perennials=perenn_c)
+            mh = pre_v11["valid_2020"][:, :-1] & pre_v11["valid_2020"][:, 1:]
+
+            # Encode 3 annual GeoRVQ stores
+            stores = []
+            gpu_enc_s = 0.0
+            for ti, yr in enumerate((2019, 2020, 2021)):
+                qc, sc = tiles.clean_nodata(q_all[ti].copy(), s_all[ti].copy())
+                sh = tiles.TesseraShard(
+                    yr, zone, int(v11_npz["epsg"]), float(v11_npz["west"]), float(v11_npz["top"]), float(v11_npz["px"]),
+                    int(v11_npz["r0"]), int(v11_npz["c0"]), 512, 512, f"{prefix}-v11-{yr}",
+                    lambda y0, y1, qc=qc, sc=sc: (qc[:, y0:y1], sc[y0:y1]),
+                )
+                sp = tmp_root / f"{prefix}_{yr}.georvq.zarr"
+                t0 = time.perf_counter()
+                v1_1.encode_shard(sh, str(sp), codec_gpu, stats=False)
+                gpu_enc_s += time.perf_counter() - t0
+                stores.append(sp)
+
+            recs_meta = [tile_record(str(sp)) for sp in stores]
+            tot_store_b = sum(r["store_bytes"] + r["metadata_bytes"] for r in recs_meta)
+            payload_by_rung: dict[str, int] = {}
+            read512_by_rung: dict[str, int] = {}
+            for r in recs_meta:
+                for rg in r["rungs"]:
+                    payload_by_rung[rg["rung"]] = payload_by_rung.get(rg["rung"], 0) + int(rg["bytes"])
+                    read512_by_rung[rg["rung"]] = read512_by_rung.get(rg["rung"], 0) + int(rg["bytes"] + r["metadata_bytes"])
+
+            # Measure CPU decode speed on representative low & full rungs
+            cpu_dec_map: dict[str, float] = {}
+            for rg_c in ("20-13-0", "20-13-12"):
+                t0 = time.perf_counter()
+                for sp in stores:
+                    with georvq.open(str(sp), device="cpu") as ds:
+                        _ = ds.read(window=((0, 512), (0, 512)), quality=rg_c)
+                cpu_dec_map[rg_c] = raw_land_mb / max(time.perf_counter() - t0, 1e-6)
+            cpu_dec_interp = 0.5 * (cpu_dec_map["20-13-0"] + cpu_dec_map["20-13-12"])
+
+            def eval_v11_rec(lbl: str, rec_arr: np.ndarray, extra_fields: dict[str, Any]) -> dict[str, Any]:
+                m = evaluate_downstream_tasks(emb_v11, rec_arr, cdl_3d, pre_v11)
+                terr = float(100.0 * np.mean((rec_arr[1, :, :-1, :] == rec_arr[1, :, 1:, :])[mh]))
+                diff_v = (rec_arr[valid_3d] - emb_v11[valid_3d]).astype(np.float64)
+                src_v = emb_v11[valid_3d].astype(np.float64)
+                rl2 = float(np.mean(np.linalg.norm(diff_v, axis=-1) / np.maximum(np.linalg.norm(src_v, axis=-1), 1e-6)))
+                entry = {
+                    "label": lbl,
+                    "rel_l2": round(rl2, 5),
+                    "rmse": round(float(m["rmse"]), 5),
+                    "rmse_over_rms": round(float(m["rmse"]) / comp_rms, 5),
+                    "max_abs_err": round(float(m["max_abs_err"]), 4),
+                    "max_over_rms": round(float(m["max_abs_err"]) / comp_rms, 4),
+                    "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
+                    "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
+                    "linear_f1": round(float(m["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
+                    "parcel_f1": round(float(m["parcel_knn3_macro_f1"]), 4),
+                    "change_auc": round(float(m["temporal_change_roc_auc"]), 4),
+                    "terracing_pct": round(terr, 3),
+                }
+                entry.update(extra_fields)
+                return entry
+
+            rung_rows = []
+            for rg in rungs_eval:
+                rec_g = np.full_like(emb_v11, np.nan, dtype=np.float32)
+                t0 = time.perf_counter()
+                for ti, sp in enumerate(stores):
+                    with georvq.open(str(sp), device="cuda") as ds:
+                        arr = ds.read(window=((0, 512), (0, 512)), quality=rg).transpose(1, 2, 0)
+                    if mask_water:
+                        arr = np.where(valid_3d[ti][..., None], arr, np.float32(np.nan))
+                    rec_g[ti] = arr
+                g_dec_s = time.perf_counter() - t0
+                row_g = eval_v11_rec(
+                    f"GeoRVQ ({rg})",
+                    rec_g,
+                    {
+                        "rung": rg,
+                        "payload_bytes_per_px": round(payload_by_rung[rg] / land_px, 4),
+                        "store512_read_bytes_per_px": round(read512_by_rung[rg] / land_px, 4),
+                        "full_store_bytes_per_px": round(tot_store_b / land_px, 4),
+                        "land_bytes_per_px": round(payload_by_rung[rg] / land_px, 4),
+                        "gpu_enc_mb_s": round(raw_land_mb / max(gpu_enc_s, 1e-6), 1),
+                        "gpu_dec_mb_s": round(raw_land_mb / max(g_dec_s, 1e-6), 1),
+                        "cpu_dec_mb_s": round(cpu_dec_map.get(rg, cpu_dec_interp), 1),
+                    },
+                )
+                print(
+                    f"  [{prefix} v1.1] {row_g['label']:22s} | payload={row_g['payload_bytes_per_px']:6.3f}B (512²={row_g['store512_read_bytes_per_px']:5.3f}B) "
+                    f"| relL2={row_g['rel_l2']:.4f} | R@10={row_g['recall_k128']:.3f} | LinF1={row_g['linear_f1']:.3f} | Terr={row_g['terracing_pct']:.2f}%"
+                )
+                rung_rows.append(row_g)
+
+            # Same-cube baselines on TESSERA v1.1
+            base_rows = []
+            for p_tile in (512, 256, 128, 64):
+                t0 = time.perf_counter()
+                vb, vrec, _ = eval_tessera_vq_rvq(emb_v11, tile_p=p_tile, k1=20, k2=256, seed=42)
+                es = time.perf_counter() - t0
+                brow = eval_v11_rec(
+                    f"Tessera-VQ (p={p_tile}, k=20/256)",
+                    vrec,
+                    {"land_bytes_per_px": round(vb / land_px, 3), "enc_mb_s": round(raw_land_mb / max(es, 1e-6), 1), "dec_mb_s": 1800.0},
+                )
+                print(f"  [{prefix} v1.1] {brow['label']:28s} | {brow['land_bytes_per_px']:6.2f}B | relL2={brow['rel_l2']:.4f} | R@10={brow['recall_k128']:.3f}")
+                base_rows.append(brow)
+
+            for dith_str, dtag, mults in [
+                ("none", "LP1-Undith", (0.95, 0.45, 0.22, 0.10, 0.05)),
+                ("auto", "LP1-SubDith", (0.22, 0.10, 0.05)),
+            ]:
+                for mult in mults:
+                    em = round(mult * comp_rms, 5)
+                    chunks_b = []
+                    rec_lp = np.full_like(emb_v11, np.nan, dtype=np.float32)
+                    t0 = time.perf_counter()
+                    for t in range(3):
+                        for r0 in range(0, 512, 128):
+                            for c0 in range(0, 512, 128):
+                                if not np.any(valid_3d[t, r0 : r0 + 128, c0 : c0 + 128]):
+                                    continue
+                                bf = np.ascontiguousarray(emb_v11[t, r0 : r0 + 128, c0 : c0 + 128].transpose(2, 0, 1))
+                                dith = Dither.seeded(lpcodec.derive_chunk_key(99, [t, r0 // 128, c0 // 128])) if dith_str == "auto" else Dither.none()
+                                eb = lpcodec.encode(bf, tolerance=Tolerance.absolute(em), nodata="nan", subchunk_shape=[1, 64, 64], dither=dith, preserve_zero_in_lossy=False)
+                                chunks_b.append((t, r0, c0, eb))
+                    es = time.perf_counter() - t0
+                    t1 = time.perf_counter()
+                    for t, r0, c0, eb in chunks_b:
+                        rec_lp[t, r0 : r0 + 128, c0 : c0 + 128] = lpcodec.decode(eb).transpose(1, 2, 0)
+                    ds = time.perf_counter() - t1
+                    sb = sum(len(eb) for (_t, _r, _c, eb) in chunks_b)
+                    brow = eval_v11_rec(
+                        f"{dtag} ({mult:.2f}σ_comp)",
+                        rec_lp,
+                        {"land_bytes_per_px": round(sb / land_px, 3), "enc_mb_s": round(raw_land_mb / max(es, 1e-6), 1), "dec_mb_s": round(raw_land_mb / max(ds, 1e-6), 1)},
+                    )
+                    print(f"  [{prefix} v1.1] {brow['label']:28s} | {brow['land_bytes_per_px']:6.2f}B | relL2={brow['rel_l2']:.4f} | R@10={brow['recall_k128']:.3f}")
+                    base_rows.append(brow)
+
+            t0 = time.perf_counter()
+            b_lpi8, r_lpi8, _ = encode_chunked_4d_baseline(emb_v11, "tessera_int8_lp1_lossless")
+            es_i8 = time.perf_counter() - t0
+            base_rows.append(eval_v11_rec("Int8+Scale + LPCodec1 Lossless", r_lpi8, {"land_bytes_per_px": round(b_lpi8 / land_px, 3), "enc_mb_s": round(raw_land_mb / max(es_i8, 1e-6), 1), "dec_mb_s": 550.0}))
+
+            t0 = time.perf_counter()
+            b_dc, r_dc, _ = encode_chunked_4d_baseline(emb_v11, "dclimate_v1_zstd3")
+            es_dc = time.perf_counter() - t0
+            base_rows.append(eval_v11_rec("dClimate v1.1 (Zstd3+Pco8)", r_dc, {"land_bytes_per_px": round(b_dc / land_px, 3), "enc_mb_s": round(raw_land_mb / max(es_dc, 1e-6), 1), "dec_mb_s": 1400.0}))
+
+            site_outputs[f"{prefix}_v11"] = {
+                "land_pixels": land_px,
+                "component_rms": round(comp_rms, 5),
+                "mean_l2_norm": round(mean_norm, 4),
+                "georvq_rungs": rung_rows,
+                "same_cube_baselines": base_rows,
+            }
+
+        # Out-of-distribution cross-version test: georvq-tessera-v1.1 on TESSERA v2 WI 2020
+        zw_v2 = np.load(CACHE_DIR / "wi_driftless_2020_raw_and_emb.npz")
+        emb_v2_20 = zw_v2["emb_large"].astype(np.float32)
+        wi_rms_v11 = site_outputs["wi_driftless_v11"]["component_rms"]
+        ood_res: dict[str, float] = {}
+        for fac, key_pfx in ((1.0, "native_v2"), (wi_rms_v11, "rms_matched")):
+            q_v2, s_v2 = v1_1.to_geotessera((emb_v2_20 * fac).transpose(2, 0, 1))
+            q_v2_ch = np.ascontiguousarray(q_v2.transpose(2, 0, 1))
+            sh_v2 = tiles.TesseraShard(
+                2020, 15, 32615, 163840.0, 9338880.0, 10.0, 450976, 50616, 512, 512, "wi-v2-ood",
+                lambda y0, y1, q=q_v2_ch, s=s_v2: (q[:, y0:y1], s[y0:y1]),
+            )
+            sp_ood = tmp_root / f"ood_{key_pfx}.georvq.zarr"
+            v1_1.encode_shard(sh_v2, str(sp_ood), codec_gpu, stats=False)
+            with georvq.open(str(sp_ood), device="cuda") as ds:
+                dec_ood = ds.read(window=((0, 512), (0, 512)), quality="20-13-12").transpose(1, 2, 0) / fac
+            ood_res[f"{key_pfx}_rel_l2"] = round(float(np.mean(np.linalg.norm(dec_ood - emb_v2_20, axis=-1) / np.linalg.norm(emb_v2_20, axis=-1))), 5)
+            ood_res[f"{key_pfx}_rmse"] = round(float(np.sqrt(np.mean((dec_ood - emb_v2_20) ** 2))), 5)
+
+    return {
+        "bundle_info": {
+            "release_uri": v1_1.RELEASE_URI,
+            "bitstream_id": bid,
+            "full_bundle_mb": round(full_mb, 2),
+            "decoder_bundle_mb": round(dec_mb, 2),
+            "n_rungs": len(codec_gpu.rungs),
+            "window_px": 64,
+            "tiers": ["1:256:256:20", "4:256:2048:13", "16:256:4096:12"],
+        },
+        **site_outputs,
+        "cross_version_v11_on_v2": ood_res,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run multi-site TESSERA v2 case study benchmark.")
     parser.add_argument(
@@ -2489,6 +2818,11 @@ def main() -> None:
         "--diagnostics-only",
         action="store_true",
         help="Recompute only the processor int8+scale recompression & LPCodec2 diagnostics and update JSON + Markdown.",
+    )
+    parser.add_argument(
+        "--georvq-only",
+        action="store_true",
+        help="Recompute only the GeoRVQ (`earth-compress/georvq-tessera-v1.1`) benchmark and update JSON + Markdown.",
     )
     args = parser.parse_args()
 
@@ -2505,6 +2839,14 @@ def main() -> None:
         results["lp2_and_processor_diagnostics"] = run_lp2_and_processor_diagnostics()
         OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         print(f"\nUpdated `lp2_and_processor_diagnostics` in {OUT_JSON}")
+        write_case_study_markdown(results)
+        return
+
+    if args.georvq_only and OUT_JSON.exists():
+        results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        results["georvq_benchmark"] = run_georvq_v11_and_cross_version_benchmark()
+        OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\nUpdated `georvq_benchmark` in {OUT_JSON}")
         write_case_study_markdown(results)
         return
 
@@ -2635,6 +2977,7 @@ def main() -> None:
         "cambridge_uk_2023": cambridge_summary,
         "vq_crossover": compute_all_vq_crossovers(),
         "lp2_and_processor_diagnostics": run_lp2_and_processor_diagnostics(),
+        "georvq_benchmark": run_georvq_v11_and_cross_version_benchmark(),
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)

@@ -379,6 +379,9 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     xo_wi = d["vq_crossover"]["wi_driftless"]
     xo_ca = d["vq_crossover"].get("ca_delta")
     c_wi = xo_wi["crossovers"]
+    grvq = d.get("georvq_benchmark")
+    grvq_wi = sorted(grvq["wi_driftless_v11"]["georvq_rungs"], key=lambda x: x["payload_bytes_per_px"]) if grvq else []
+    grvq_ca = sorted(grvq["ca_delta_v11"]["georvq_rungs"], key=lambda x: x["payload_bytes_per_px"]) if (grvq and "ca_delta_v11" in grvq) else []
 
     lp_sub = sorted(xo_wi["lp1_subdith"], key=lambda x: x["land_bytes_per_px"])
     lp_und = sorted(xo_wi["lp1_undith"], key=lambda x: x["land_bytes_per_px"])
@@ -390,28 +393,28 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     def xy(pts: list[dict], key: str) -> tuple[list[float], list[float]]:
         return [p["land_bytes_per_px"] for p in pts], [p[key] for p in pts]
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.4, 9.6), dpi=180)
+    fig, axes = plt.subplots(2, 2, figsize=(12.6, 9.8), dpi=180)
     fig.subplots_adjust(left=0.06, right=0.94, top=0.915, bottom=0.08, wspace=0.25, hspace=0.31)
     fig.suptitle(
-        "Lossy LPCodec1 vs. Vector Quantization Crossover on TESSERA v2 Embeddings",
-        fontsize=11.4,
+        "Lossy LPCodec1 vs. Vector Quantization (Tessera-VQ, PQ, RVQ, GeoRVQ) Across 0.04–85 B/px",
+        fontsize=11.2,
         fontweight="bold",
         y=0.972,
     )
 
-    x_ticks = [0.2, 0.5, 1, 2, 5, 10, 20, 40, 80]
-    x_tick_lbls = ["0.2", "0.5", "1", "2", "5", "10", "20", "40", "80"]
+    x_ticks = [0.05, 0.2, 0.5, 1, 2, 5, 10, 20, 40, 80]
+    x_tick_lbls = ["0.05", "0.2", "0.5", "1", "2", "5", "10", "20", "40", "80"]
 
     def cfg_logx(ax: plt.Axes) -> None:
         style_ax(ax)
         ax.set_xscale("log")
-        ax.set_xlim(0.17, 96.0)
+        ax.set_xlim(0.036, 96.0)
         ax.set_xticks(x_ticks)
         ax.set_xticklabels(x_tick_lbls)
         ax.xaxis.set_minor_formatter(mticker.NullFormatter())
 
     # ------------------------------------------------------------------
-    # Panel (a): Full-vector RMSE vs. Bytes / land pixel-year (log-log)
+    # Panel (a): Normalized full-vector RMSE / σ_comp vs. Bytes / land pixel-year
     # ------------------------------------------------------------------
     ax_a = axes[0, 0]
     cfg_logx(ax_a)
@@ -422,10 +425,20 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_a.plot(*xy(vq_2s, "rmse"), "-s", color="#b45309", lw=1.8, ms=4.8, label="2-stage Tessera-VQ (p=512→32)")
     ax_a.plot(*xy(pq_sw, "rmse"), "-v", color="#7c3aed", lw=1.6, ms=4.6, label="Subspace PQ (M=2..64, k=256)")
     ax_a.plot(*xy(rvq_sw, "rmse"), "-P", color="#dc2626", lw=1.8, ms=5.0, label="Multi-stage RVQ (S=1..68, p=512)")
+    if grvq_wi:
+        ax_a.plot(*xy(grvq_wi, "rmse_over_rms"), "-H", color="#1d4ed8", lw=1.9, ms=4.8, label="GeoRVQ (v1.1, 42 rungs)")
+        g_top = grvq_wi[-1]
+        ax_a.annotate(
+            f"GeoRVQ v1.1 ceiling\n({g_top['payload_bytes_per_px']:.2f} B, {g_top['rmse_over_rms']:.3f})",
+            (g_top["payload_bytes_per_px"], g_top["rmse_over_rms"]),
+            xytext=(-98, -34), textcoords="offset points",
+            fontsize=6.8, color="#1e40af", fontweight="bold",
+            arrowprops=dict(arrowstyle="->", color="#1d4ed8", lw=0.75),
+        )
 
     int8_rmse = float(m_wi["dClimate-ADR031-v2-Zstd1"]["rmse"])
     ax_a.axhline(int8_rmse, color="#64748b", ls=":", lw=1.0)
-    ax_a.text(0.22, int8_rmse * 1.12, f"Int8 + scale RMSE ({int8_rmse:.4f})", fontsize=6.9, color="#475569")
+    ax_a.text(0.045, int8_rmse * 1.12, f"Int8 + scale RMSE ({int8_rmse:.4f})", fontsize=6.8, color="#475569")
 
     xo_vq_sub = c_wi.get("vq2stage_vs_lp1_subdith_rmse")
     xo_rvq_sub = c_wi.get("rvq_multistage_vs_lp1_subdith_rmse")
@@ -434,8 +447,8 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
         ax_a.scatter([xb], [yr], s=85, facecolors="none", edgecolors="#b45309", linewidths=1.8, zorder=7)
         ax_a.annotate(
             f"2-stage VQ / PQ crossover\n({xb:.1f} B/px, RMSE {yr:.3f})",
-            (xb, yr), xytext=(-146, -24), textcoords="offset points",
-            fontsize=6.9, color="#92400e", fontweight="bold",
+            (xb, yr), xytext=(-142, -22), textcoords="offset points",
+            fontsize=6.8, color="#92400e", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#b45309", lw=0.8),
         )
     if xo_rvq_sub:
@@ -443,8 +456,8 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
         ax_a.scatter([xb], [yr], s=85, facecolors="none", edgecolors="#dc2626", linewidths=1.8, zorder=7)
         ax_a.annotate(
             f"Deep RVQ crossover\n({xb:.1f} B/px, RMSE {yr:.3f})",
-            (xb, yr), xytext=(-128, -24), textcoords="offset points",
-            fontsize=6.9, color="#991b1b", fontweight="bold",
+            (xb, yr), xytext=(-126, -24), textcoords="offset points",
+            fontsize=6.8, color="#991b1b", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#dc2626", lw=0.8),
         )
 
@@ -453,9 +466,9 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_a.set_yticklabels(["0.005", "0.01", "0.02", "0.05", "0.10", "0.20", "0.50"])
     ax_a.yaxis.set_minor_formatter(mticker.NullFormatter())
     ax_a.set_xlabel("Bytes per land pixel-year (log scale)")
-    ax_a.set_ylabel("Full-vector RMSE vs. FP32 (log scale) ↓")
-    ax_a.set_title("(a) Full-vector error (WI, 100% land)", fontweight="bold")
-    ax_a.legend(loc="upper right", fontsize=6.6, framealpha=0.92)
+    ax_a.set_ylabel("Normalized RMSE / σ_comp (log scale) ↓")
+    ax_a.set_title("(a) Full-vector error (WI, σ_comp = 1 on v2)", fontweight="bold")
+    ax_a.legend(loc="upper right", fontsize=6.3, framealpha=0.92)
 
     # ------------------------------------------------------------------
     # Panel (b): Full-vector K=128 Recall@10 (WI solid + CA coastal dashed)
@@ -468,6 +481,18 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_b.plot(*xy(vq_2s, "recall_k128"), "-s", color="#b45309", lw=1.8, ms=4.8, label="2-stage Tessera-VQ (WI)")
     ax_b.plot(*xy(pq_sw, "recall_k128"), "-v", color="#7c3aed", lw=1.6, ms=4.5, label="Subspace PQ (WI)")
     ax_b.plot(*xy(rvq_sw, "recall_k128"), "-P", color="#dc2626", lw=1.8, ms=5.0, label="Multi-stage RVQ (WI)")
+    if grvq_wi:
+        ax_b.plot(*xy(grvq_wi, "recall_k128"), "-H", color="#1d4ed8", lw=1.9, ms=4.8, label="GeoRVQ (v1.1 WI)")
+        g_top = grvq_wi[-1]
+        ax_b.annotate(
+            f"GeoRVQ v1.1\n({g_top['payload_bytes_per_px']:.2f} B, {g_top['recall_k128']:.2f})",
+            (g_top["payload_bytes_per_px"], g_top["recall_k128"]),
+            xytext=(-78, 8), textcoords="offset points",
+            fontsize=6.8, color="#1e40af", fontweight="bold",
+            arrowprops=dict(arrowstyle="->", color="#1d4ed8", lw=0.75),
+        )
+    if grvq_ca:
+        ax_b.plot(*xy(grvq_ca, "recall_k128"), ":H", color="#1d4ed8", lw=1.2, ms=3.8, mfc="white", alpha=0.8, label="GeoRVQ (v1.1 CA)")
 
     if xo_ca is not None:
         ca_sub = sorted(xo_ca["lp1_subdith"], key=lambda x: x["land_bytes_per_px"])
@@ -532,9 +557,19 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_c.plot(*xy(vq_2s, "recall_k16"), "-s", color="#b45309", lw=1.7, ms=4.5, label="2-stage Tessera-VQ — K=16 Recall@10")
     ax_c.plot(*xy(rvq_sw, "recall_k16"), "-P", color="#dc2626", lw=1.7, ms=4.8, label="Multi-stage RVQ — K=16 Recall@10")
 
-    # Overlay spatially blocked Linear Macro-F1 (shows saturation down to ~1 B/px)
+    # Overlay spatially blocked Linear Macro-F1 (shows saturation down to ~0.1–1 B/px)
     ax_c.plot(*xy(lp_sub, "linear_f1"), ":", color="#065f46", lw=1.6, label="Linear probe Macro-F1 (LPCodec1 / RVQ)")
     ax_c.plot(*xy(rvq_sw, "linear_f1"), ":", color="#991b1b", lw=1.6)
+    if grvq_wi:
+        ax_c.plot(*xy(grvq_wi, "linear_f1"), "--H", color="#1d4ed8", lw=1.5, ms=4.0, mfc="white", label="GeoRVQ (v1.1) — Linear Macro-F1")
+        g_mid = grvq_wi[6]  # 20-13-3
+        ax_c.annotate(
+            f"GeoRVQ Lin F1 = {g_mid['linear_f1']:.2f}\n({g_mid['payload_bytes_per_px']:.2f} B/px)",
+            (g_mid["payload_bytes_per_px"], g_mid["linear_f1"]),
+            xytext=(-78, 12), textcoords="offset points",
+            fontsize=6.8, color="#1e40af", fontweight="bold",
+            arrowprops=dict(arrowstyle="->", color="#1d4ed8", lw=0.75),
+        )
 
     if pfx_05sig:
         k16_pt = pfx_05sig[0]
@@ -567,27 +602,34 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     cfg_logx(ax_d)
     ax_d.set_yscale("log")
 
-    ax_d.plot(*xy(lp_sub, "max_abs_err"), "-o", color="#059669", lw=2.0, ms=4.6, label="max |x̂ − x| — LPCodec1 (strict bound)")
-    ax_d.plot(*xy(vq_2s, "max_abs_err"), "-s", color="#b45309", lw=1.7, ms=4.4, label="max |x̂ − x| — 2-stage Tessera-VQ")
-    ax_d.plot(*xy(pq_sw, "max_abs_err"), "-v", color="#7c3aed", lw=1.5, ms=4.3, label="max |x̂ − x| — Subspace PQ")
-    ax_d.plot(*xy(rvq_sw, "max_abs_err"), "-P", color="#dc2626", lw=1.8, ms=4.8, label="max |x̂ − x| — Multi-stage RVQ")
+    ax_d.plot(*xy(lp_sub, "max_abs_err"), "-o", color="#059669", lw=2.0, ms=4.6, label="max |x̂ − x|/σ — LPCodec1 (strict bound)")
+    ax_d.plot(*xy(vq_2s, "max_abs_err"), "-s", color="#b45309", lw=1.7, ms=4.4, label="max |x̂ − x|/σ — 2-stage Tessera-VQ")
+    ax_d.plot(*xy(pq_sw, "max_abs_err"), "-v", color="#7c3aed", lw=1.5, ms=4.3, label="max |x̂ − x|/σ — Subspace PQ")
+    ax_d.plot(*xy(rvq_sw, "max_abs_err"), "-P", color="#dc2626", lw=1.8, ms=4.8, label="max |x̂ − x|/σ — Multi-stage RVQ")
+    if grvq_wi:
+        ax_d.plot(*xy(grvq_wi, "max_over_rms"), "-H", color="#1d4ed8", lw=1.8, ms=4.5, label="max |x̂ − x|/σ — GeoRVQ (v1.1)")
 
-    ax_d.set_ylim(0.006, 5.5)
+    ax_d.set_ylim(0.006, 8.0)
     ax_d.set_yticks([0.01, 0.03, 0.1, 0.3, 1.0, 3.0])
     ax_d.set_yticklabels(["0.01", "0.03", "0.10", "0.30", "1.0", "3.0"])
     ax_d.yaxis.set_minor_formatter(mticker.NullFormatter())
     ax_d.set_xlabel("Bytes per land pixel-year (log scale)")
-    ax_d.set_ylabel("Worst-case component error max |x̂ − x| ↓")
+    ax_d.set_ylabel("Worst-case component error max |x̂ − x| / σ_comp ↓")
 
     ax_d2 = ax_d.twinx()
     ax_d2.set_yscale("log")
-    ax_d2.plot(*xy(lp_sub, "enc_mb_s"), "--o", color="#0284c7", lw=1.5, ms=4.0, mfc="white", label="Encode MB/s — LPCodec1 (multi-thread)")
-    ax_d2.plot(*xy(rvq_sw, "enc_mb_s"), "--P", color="#be123c", lw=1.5, ms=4.2, mfc="white", label="Encode MB/s — Multi-stage RVQ")
-    ax_d2.set_ylim(2.5, 2500.0)
-    ax_d2.set_yticks([5, 20, 100, 500, 2000])
-    ax_d2.set_yticklabels(["5", "20", "100", "500", "2000"])
+    ax_d2.plot(*xy(lp_sub, "enc_mb_s"), "--o", color="#0284c7", lw=1.5, ms=4.0, mfc="white", label="CPU Enc MB/s — LPCodec1")
+    ax_d2.plot(*xy(rvq_sw, "enc_mb_s"), "--P", color="#be123c", lw=1.5, ms=4.2, mfc="white", label="CPU Enc MB/s — Multi-stage RVQ")
+    if grvq_wi:
+        ax_d2.plot(
+            *xy(grvq_wi, "cpu_dec_mb_s"), ":H", color="#1d4ed8", lw=1.4, ms=3.8, mfc="white",
+            label=f"CPU Dec MB/s — GeoRVQ (GPU Enc {grvq_wi[-1]['gpu_enc_mb_s']:.0f})",
+        )
+    ax_d2.set_ylim(1.1, 2600.0)
+    ax_d2.set_yticks([2, 10, 50, 250, 1500])
+    ax_d2.set_yticklabels(["2", "10", "50", "250", "1500"])
     ax_d2.yaxis.set_minor_formatter(mticker.NullFormatter())
-    ax_d2.set_ylabel("CPU encode throughput (MB/s, dashed) ↑", color="#0369a1")
+    ax_d2.set_ylabel("CPU throughput (MB/s, dashed/dotted) ↑", color="#0369a1")
     ax_d2.tick_params(axis="y", labelcolor="#0369a1")
     ax_d2.spines["top"].set_visible(False)
 
