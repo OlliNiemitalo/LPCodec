@@ -38,6 +38,8 @@ To eliminate any confounding between coastal water-mask sparsity and pure-land c
 | **Holistic `LP1` `0.5σ_obs` (SubDith)** | **`43.7 B/px`** | **`48.4 B/px`** | **`47.9 B/px`** |
 | **`LP1/LP2` Matryoshka-Graded (SubDith)** | **`40.4 B/px`** | **`44.6 B/px`** | **`44.3 B/px`** |
 | **Holistic `LP1` `1.0σ_obs` (SubDith)** | **`33.6 B/px`** | **`36.7 B/px`** | **`37.2 B/px`** |
+| `Tessera-VQ` RVQ (`p=128, k1=20, k2=256`) | `3.19 B/px` | `3.58 B/px` | `4.10 B/px` |
+| `Tessera-VQ` RVQ (`p=512`, Keshav 2026) | `0.95 B/px` | `1.87 B/px` | `1.07 B/px` |
 
 ---
 
@@ -45,29 +47,32 @@ To eliminate any confounding between coastal water-mask sparsity and pure-land c
 
 | Storage Structure / Codec | Zarr Arrays | Store Size | Land B/px (vs `f32`) | `K=16` 1-Yr I/O | `64×64` `K=32` Box I/O | RMSE | Parcel 3-NN F1 | Spat.-Blk Lin F1 | `R@10` (`K=16 / 128`) | Cross-View `Prec@10` | Rot. Change AUC | Terrace % |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`FP32` Ground Truth** | 1 | **402.65 MB** | **512.0 B (`1.00×`)** | 16,777 KB | 524 KB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | 68.05% | 0.9648 | 0.000% |
-| `FP32` Lossless (`PCodec-8`) | 1 | 318.67 MB | 405.2 B (`1.26×`) | 12,879 KB | 1,618 KB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | — | 0.9648 | — |
-| `FP32` Lossless (`LPCodec1`) | 1 | 310.50 MB | 394.8 B (`1.30×`) | 12,560 KB | 386 KB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | — | 0.9648 | — |
-| `PreCast float16 + Blosc2-Shf` | 1 | 155.48 MB | 197.7 B (`2.59×`) | 6,213 KB | 778 KB | 0.0002 | 0.788 | 0.624 | 0.997 / 0.999 | 68.07% | 0.9648 | 0.145% |
-| `TESSERA Raw NPY (int8 + scale)` | 2 | 103.81 MB | 132.0 B (`3.88×`) | 103,809 KB | 2,163 KB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
-| `PreCast bfloat16 + Blosc2-Shf` | 1 | 124.06 MB | 157.8 B (`3.25×`) | 4,978 KB | 623 KB | 0.0016 | 0.788 | 0.624 | 0.986 / 0.991 | 68.06% | 0.9648 | 1.15% |
-| `dClimate v1.1 (int8 Zstd3 + scale Pco8)` | 2 | 87.50 MB | 111.3 B (`4.60×`) | 29,092 KB | 1,853 KB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
-| `dClimate ADR-031 v2 (sharded Zstd1 + scale)` | 2 | 79.85 MB | 101.5 B (`5.04×`) | 4,478 KB | 485 KB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
+| **`FP32` Ground Truth** | 1 | **402.65 MB** | **512.0 B (`1.00×`)** | 16,777 kB | 524 kB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | 68.05% | 0.9648 | 0.000% |
+| `FP32` Lossless (`PCodec-8`) | 1 | 318.67 MB | 405.2 B (`1.26×`) | 12,879 kB | 1,618 kB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | — | 0.9648 | — |
+| `FP32` Lossless (`LPCodec1`) | 1 | 310.50 MB | 394.8 B (`1.30×`) | 12,560 kB | 386 kB | 0.0000 | 0.788 | 0.624 | 1.000 / 1.000 | — | 0.9648 | — |
+| `PreCast float16 + Blosc2-Shf` | 1 | 155.48 MB | 197.7 B (`2.59×`) | 6,213 kB | 778 kB | 0.0002 | 0.788 | 0.624 | 0.997 / 0.999 | 68.07% | 0.9648 | 0.145% |
+| `TESSERA Raw NPY (int8 + scale)` | 2 | 103.81 MB | 132.0 B (`3.88×`) | 103,809 kB | 2,163 kB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
+| `PreCast bfloat16 + Blosc2-Shf` | 1 | 124.06 MB | 157.8 B (`3.25×`) | 4,978 kB | 623 kB | 0.0016 | 0.788 | 0.624 | 0.986 / 0.991 | 68.06% | 0.9648 | 1.15% |
+| `dClimate v1.1 (int8 Zstd3 + scale Pco8)` | 2 | 87.50 MB | 111.3 B (`4.60×`) | 29,092 kB | 1,853 kB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
+| `dClimate ADR-031 v2 (sharded Zstd1 + scale)` | 2 | 79.85 MB | 101.5 B (`5.04×`) | 4,478 kB | 485 kB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
 | `Lloyd-Max int8 + scale + Zstd3` | 2 | 77.62 MB | 98.7 B (`5.19×`) | — | — | 0.0086 | 0.788 | 0.623 | 0.945 / 0.965 | — | 0.9648 | — |
-| `dClimate ADR-031 v2 (Blosc2-Shf + scale)` | 2 | 74.03 MB | 94.1 B (`5.44×`) | 4,258 KB | 449 KB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
-| **`Int8 + Scale` + Lossless `LPCodec1`** | 2 | **53.41 MB** | **67.9 B (`7.54×`)** | 3,100 KB | 110 KB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
-| **Holistic `LP1` Matched-RMSE (`0.015`, SubDith)** | 1 | **52.31 MB** | **66.5 B (`7.70×`)** | 2,442 KB | 66.3 KB | 0.0086 | 0.792 | 0.624 | 0.947 / 0.964 | 68.08% | 0.9648 | 0.002% |
-| **Holistic `LP1` (`0.025`, SubDith)** | 1 | 43.94 MB | 55.9 B (`9.16×`) | 2,076 KB | 55.6 KB | 0.0144 | 0.788 | 0.623 | 0.916 / 0.945 | — | 0.9648 | — |
-| `LP1 0.5σ_obs` (`0.0486`, **Undithered**) | 1 | 32.57 MB | 41.4 B (`12.36×`) | 1,585 KB | 41.1 KB | 0.0280 | 0.788 | 0.627 | 0.847 / 0.901 | 68.01% | 0.9647 | **30.51%** |
-| **Holistic `LP1 0.5σ_obs` (`0.0486`, SubDith)** | 1 | **34.40 MB** | **43.7 B (`11.70×`)** | 1,646 KB | 43.6 KB | 0.0280 | 0.792 | 0.628 | 0.837 / 0.897 | 68.16% | 0.9648 | 0.007% |
-| ↳ *same store* via `zarr_view(out_dtype="bfloat16", stochastic)` | 1 | *34.40 MB* | *43.7 B (`192 MiB` RAM)* | 1,646 KB | 43.6 KB | 0.0280 | 0.792 | 0.627 | 0.837 / 0.896 | — | 0.9647 | 1.05% |
-| ↳ *same store* via `zarr_view(out_dtype="float16", stochastic)` | 1 | *34.40 MB* | *43.7 B (`192 MiB` RAM)* | 1,646 KB | 43.6 KB | 0.0280 | 0.792 | 0.627 | 0.837 / 0.897 | — | 0.9648 | — |
-| **Holistic `LP1 0.5σ_obs` 4D Temporal (`t_chunk=3`)** | 1 | 32.97 MB | 41.9 B (`12.21×`) | 4,687 KB | 124 KB | 0.0280 | 0.788 | 0.621 | 0.840 / 0.896 | — | 0.9647 | — |
-| **`LP1/LP2` Matryoshka-Graded (`[0.031..0.083]`, SubDith)** | 1 | **31.77 MB** | **40.4 B (`12.67×`)** | 1,929 KB | 48.0 KB | 0.0391 | 0.788 | 0.624 | 0.898 / 0.871 | 68.08% | 0.9647 | 0.009% |
-| `LP1 1.0σ_obs` (`0.0972`, **Undithered**) | 1 | 23.59 MB | 30.0 B (`17.07×`) | 1,171 KB | 29.7 KB | 0.0559 | 0.788 | 0.624 | 0.707 / 0.801 | 68.04% | 0.9645 | **50.09%** |
-| **Holistic `LP1 1.0σ_obs` (`0.0972`, SubDith)** | 1 | **26.40 MB** | **33.6 B (`15.25×`)** | 1,279 KB | 33.6 KB | 0.0559 | 0.792 | 0.623 | 0.710 / 0.799 | 68.03% | 0.9645 | 0.012% |
-| **Holistic `LP1 1.5σ_obs` (`0.1459`, SubDith)** | 1 | 23.34 MB | 29.7 B (`17.25×`) | 1,102 KB | 29.9 KB | 0.0839 | 0.788 | 0.620 | 0.583 / 0.708 | — | 0.9640 | — |
-| `LP2` Block-16 `WHT-16` (`0.5σ_obs`, SubDith) | 1 | 34.60 MB | 44.0 B (`11.64×`) | 1,649 KB | 44.0 KB | 0.0279 | 0.788 | 0.624 | 0.843 / 0.901 | — | 0.9647 | — |
+| `dClimate ADR-031 v2 (Blosc2-Shf + scale)` | 2 | 74.03 MB | 94.1 B (`5.44×`) | 4,258 kB | 449 kB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
+| `Tessera-VQ` RVQ (`p=128, k1=20, k2=256`, chunk-aligned) | 4 | 2.51 MB | 3.19 B (`160×`) | 396 kB | 28.4 kB | 0.1343 | 0.759 | 0.612 | 0.215 / 0.243 | 67.33% | 0.9560 | **36.33%** |
+| `Tessera-VQ` RVQ (`p=512, k1=20, k2=256`, Keshav 2026) | 4 | 0.75 MB | 0.95 B (`537×`) | 254 kB | 254 kB | 0.1704 | 0.762 | 0.611 | 0.124 / 0.143 | 66.10% | 0.9465 | **41.11%** |
+| **`Int8 + Scale` + Lossless `LPCodec1`** | 2 | **53.41 MB** | **67.9 B (`7.54×`)** | 3,100 kB | 110 kB | 0.0087 | 0.792 | 0.626 | 0.947 / 0.965 | 68.09% | 0.9648 | 0.270% |
+| **Holistic `LP1` Matched-RMSE (`0.015`, SubDith)** | 1 | **52.31 MB** | **66.5 B (`7.70×`)** | 2,442 kB | 66.3 kB | 0.0086 | 0.792 | 0.626 | 0.943 / 0.965 | 68.09% | 0.9648 | 0.003% |
+| **Holistic `LP1` (`0.025`, SubDith)** | 1 | 43.94 MB | 55.9 B (`9.16×`) | 2,076 kB | 55.6 kB | 0.0144 | 0.788 | 0.624 | 0.915 / 0.942 | — | 0.9648 | — |
+| `LP1 0.5σ_obs` (`0.0486`, **Undithered**) | 1 | 32.57 MB | 41.4 B (`12.36×`) | 1,585 kB | 41.1 kB | 0.0280 | 0.788 | 0.627 | 0.847 / 0.901 | 68.01% | 0.9647 | **30.51%** |
+| **Holistic `LP1 0.5σ_obs` (`0.0486`, SubDith)** | 1 | **34.40 MB** | **43.7 B (`11.70×`)** | 1,647 kB | 43.7 kB | 0.0279 | 0.792 | 0.623 | 0.844 / 0.897 | 67.95% | 0.9648 | 0.008% |
+| ↳ *same store* via `zarr_view(out_dtype="bfloat16", stochastic)` | 1 | *34.40 MB* | *43.7 B (`192 MiB` RAM)* | 1,647 kB | 43.7 kB | 0.0280 | 0.792 | 0.624 | 0.842 / 0.897 | — | 0.9648 | 1.05% |
+| ↳ *same store* via `zarr_view(out_dtype="float16", stochastic)` | 1 | *34.40 MB* | *43.7 B (`192 MiB` RAM)* | 1,647 kB | 43.7 kB | 0.0279 | 0.792 | 0.624 | 0.844 / 0.897 | — | 0.9648 | — |
+| **Holistic `LP1 0.5σ_obs` 4D Temporal (`t_chunk=3`)** | 1 | 32.96 MB | 41.9 B (`12.21×`) | 4,687 kB | 124 kB | 0.0280 | 0.788 | 0.624 | 0.840 / 0.898 | — | 0.9647 | — |
+| **`LP1/LP2` Matryoshka-Graded (`[0.031..0.083]`, SubDith)** | 1 | **31.77 MB** | **40.4 B (`12.67×`)** | 1,929 kB | 48.0 kB | 0.0391 | 0.788 | 0.624 | 0.898 / 0.871 | 68.08% | 0.9647 | 0.009% |
+| `LP1 1.0σ_obs` (`0.0972`, **Undithered**) | 1 | 23.59 MB | 30.0 B (`17.07×`) | 1,171 kB | 29.7 kB | 0.0559 | 0.788 | 0.624 | 0.707 / 0.801 | 68.04% | 0.9645 | **50.09%** |
+| **Holistic `LP1 1.0σ_obs` (`0.0972`, SubDith)** | 1 | **26.40 MB** | **33.6 B (`15.25×`)** | 1,279 kB | 33.5 kB | 0.0559 | 0.789 | 0.623 | 0.705 / 0.805 | 67.95% | 0.9645 | 0.012% |
+| **Holistic `LP1 1.5σ_obs` (`0.1459`, SubDith)** | 1 | 23.34 MB | 29.7 B (`17.25×`) | 1,102 kB | 29.9 kB | 0.0839 | 0.792 | 0.626 | 0.592 / 0.713 | — | 0.9641 | — |
+| `LP2` Block-16 `WHT-16` (`0.5σ_obs`, SubDith) | 1 | 34.59 MB | 44.0 B (`11.64×`) | 1,649 kB | 43.9 kB | 0.0279 | 0.792 | 0.623 | 0.845 / 0.898 | — | 0.9647 | — |
+| `LP2` Hybrid `Tessera-VQ + LPCodec1` (`0.5σ_obs`, SubDith) | 5 | 35.14 MB | 44.7 B (`11.46×`) | 1,970 kB | 297 kB | 0.0279 | 0.788 | 0.623 | 0.841 / 0.899 | — | 0.9647 | — |
 
 ---
 
@@ -75,35 +80,56 @@ To eliminate any confounding between coastal water-mask sparsity and pure-land c
 
 | Storage Structure / Codec | Zarr Arrays | Store Size | Land B/px (vs `f32`) | `K=16` 1-Yr I/O | `64×64` `K=32` Box I/O | RMSE | Parcel 3-NN F1 | Spat.-Blk Lin F1 | `R@10` (`K=16 / 128`) | Cross-View `Prec@10` | Rot. Change AUC | Terrace % |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`FP32` Ground Truth** | 1 | **402.65 MB** | **512.0 B (`1.00×`)** | 16,777 KB | 524 KB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | 37.85% | 0.9279 | 0.000% |
-| `FP32` Lossless (`PCodec-8`) | 1 | 226.04 MB | 422.1 B (`1.21×`) | 9,166 KB | 1,349 KB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | — | 0.9279 | — |
-| `FP32` Lossless (`LPCodec1`) | 1 | 212.48 MB | 396.8 B (`1.29×`) | 8,602 KB | 331 KB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | — | 0.9279 | — |
-| `PreCast float16 + Blosc2-Shf` | 1 | 109.90 MB | 205.2 B (`2.49×`) | 4,415 KB | 651 KB | 0.0002 | 0.518 | 0.368 | 0.999 / 1.000 | 37.84% | 0.9279 | 0.161% |
-| `TESSERA Raw NPY (int8 + scale)` | 2 | 103.81 MB | 193.8 B (`2.64×`) | 103,809 KB | 2,163 KB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
-| `PreCast bfloat16 + Blosc2-Shf` | 1 | 87.91 MB | 164.1 B (`3.12×`) | 3,525 KB | 519 KB | 0.0016 | 0.518 | 0.369 | 0.989 / 0.994 | 37.78% | 0.9279 | 1.28% |
-| `dClimate v1.1 (int8 Zstd3 + scale Pco8)` | 2 | 59.10 MB | 110.3 B (`4.64×`) | 19,674 KB | 1,381 KB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
-| `dClimate ADR-031 v2 (sharded Zstd1 + scale)` | 2 | 55.26 MB | 103.2 B (`4.96×`) | 3,132 KB | 389 KB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
+| **`FP32` Ground Truth** | 1 | **402.65 MB** | **751.9 B (`0.68×`)** | 16,777 kB | 524 kB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | 37.85% | 0.9279 | 0.000% |
+| `FP32` Lossless (`PCodec-8`) | 1 | 226.04 MB | 422.1 B (`1.21×`) | 9,166 kB | 1,349 kB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | — | 0.9279 | — |
+| `FP32` Lossless (`LPCodec1`) | 1 | 212.48 MB | 396.8 B (`1.29×`) | 8,602 kB | 331 kB | 0.0000 | 0.518 | 0.371 | 1.000 / 1.000 | — | 0.9279 | — |
+| `PreCast float16 + Blosc2-Shf` | 1 | 109.90 MB | 205.2 B (`2.49×`) | 4,415 kB | 651 kB | 0.0002 | 0.518 | 0.368 | 0.999 / 1.000 | 37.84% | 0.9279 | 0.161% |
+| `TESSERA Raw NPY (int8 + scale)` | 2 | 103.81 MB | 193.8 B (`2.64×`) | 103,809 kB | 2,163 kB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
+| `PreCast bfloat16 + Blosc2-Shf` | 1 | 87.91 MB | 164.1 B (`3.12×`) | 3,525 kB | 519 kB | 0.0016 | 0.518 | 0.369 | 0.989 / 0.994 | 37.78% | 0.9279 | 1.28% |
+| `dClimate v1.1 (int8 Zstd3 + scale Pco8)` | 2 | 59.10 MB | 110.3 B (`4.64×`) | 19,674 kB | 1,381 kB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
+| `dClimate ADR-031 v2 (sharded Zstd1 + scale)` | 2 | 55.26 MB | 103.2 B (`4.96×`) | 3,132 kB | 389 kB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
 | `Lloyd-Max int8 + scale + Zstd3` | 2 | 54.03 MB | 100.9 B (`5.08×`) | — | — | 0.0085 | 0.518 | 0.370 | 0.953 / 0.971 | — | 0.9279 | — |
-| `dClimate ADR-031 v2 (Blosc2-Shf + scale)` | 2 | 51.63 MB | 96.4 B (`5.31×`) | 2,998 KB | 373 KB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
-| **`Int8 + Scale` + Lossless `LPCodec1`** | 2 | **36.76 MB** | **68.6 B (`7.46×`)** | 2,128 KB | 93.8 KB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
-| **Holistic `LP1` Matched-RMSE (`0.015`, SubDith)** | 1 | **36.12 MB** | **67.4 B (`7.59×`)** | 1,675 KB | 61.8 KB | 0.0086 | 0.518 | 0.371 | 0.950 / 0.967 | 37.68% | 0.9279 | 0.003% |
-| **Holistic `LP1` (`0.025`, SubDith)** | 1 | 30.45 MB | 56.9 B (`9.00×`) | 1,429 KB | 52.8 KB | 0.0144 | 0.514 | 0.372 | 0.924 / 0.949 | — | 0.9279 | — |
-| `LP1 0.5σ_obs` (`0.0408`, **Undithered**) | 1 | 24.27 MB | 45.3 B (`11.30×`) | 1,164 KB | 43.0 KB | 0.0235 | 0.513 | 0.371 | 0.872 / 0.921 | 37.75% | 0.9279 | **28.85%** |
-| **Holistic `LP1 0.5σ_obs` (`0.0408`, SubDith)** | 1 | **25.64 MB** | **47.9 B (`10.69×`)** | 1,212 KB | 44.7 KB | 0.0235 | 0.512 | 0.374 | 0.877 / 0.924 | 37.83% | 0.9278 | 0.007% |
-| ↳ *same store* via `zarr_view(out_dtype="bfloat16", stochastic)` | 1 | *25.64 MB* | *47.9 B (`192 MiB` RAM)* | 1,212 KB | 44.7 KB | 0.0236 | 0.512 | 0.371 | 0.876 / 0.924 | — | 0.9278 | 1.15% |
-| ↳ *same store* via `zarr_view(out_dtype="float16", stochastic)` | 1 | *25.64 MB* | *47.9 B (`192 MiB` RAM)* | 1,212 KB | 44.7 KB | 0.0235 | 0.512 | 0.372 | 0.877 / 0.924 | — | 0.9278 | — |
-| **Holistic `LP1 0.5σ_obs` 4D Temporal (`t_chunk=3`)** | 1 | 24.22 MB | 45.2 B (`11.32×`) | 3,468 KB | 126 KB | 0.0235 | 0.510 | 0.369 | 0.873 / 0.922 | — | 0.9278 | — |
-| **`LP1/LP2` Matryoshka-Graded (`[0.026..0.069]`, SubDith)** | 1 | **23.71 MB** | **44.3 B (`11.57×`)** | 1,407 KB | 49.2 KB | 0.0328 | 0.517 | 0.369 | 0.919 / 0.902 | 37.82% | 0.9278 | 0.009% |
-| `LP1 1.0σ_obs` (`0.0816`, **Undithered**) | 1 | 17.87 MB | 33.4 B (`15.34×`) | 875 KB | 31.9 KB | 0.0469 | 0.514 | 0.368 | 0.767 / 0.850 | 37.75% | 0.9274 | **47.83%** |
-| **Holistic `LP1 1.0σ_obs` (`0.0816`, SubDith)** | 1 | **19.92 MB** | **37.2 B (`13.76×`)** | 953 KB | 35.0 KB | 0.0469 | 0.506 | 0.364 | 0.766 / 0.853 | 37.67% | 0.9275 | 0.012% |
-| **Holistic `LP1 1.5σ_obs` (`0.1224`, SubDith)** | 1 | 17.63 MB | 32.9 B (`15.55×`) | 825 KB | 30.6 KB | 0.0704 | 0.521 | 0.368 | 0.666 / 0.777 | — | 0.9264 | — |
-| `LP2` Block-16 `WHT-16` (`0.5σ_obs`, SubDith) | 1 | 25.71 MB | 48.0 B (`10.66×`) | 1,213 KB | 44.6 KB | 0.0235 | 0.512 | 0.374 | 0.880 / 0.920 | — | 0.9279 | — |
+| `dClimate ADR-031 v2 (Blosc2-Shf + scale)` | 2 | 51.63 MB | 96.4 B (`5.31×`) | 2,998 kB | 373 kB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
+| `Tessera-VQ` RVQ (`p=128, k1=20, k2=256`, chunk-aligned) | 4 | 2.19 MB | 4.10 B (`125×`) | 358 kB | 28.8 kB | 0.1282 | 0.489 | 0.369 | 0.266 / 0.303 | 37.42% | 0.9092 | **39.91%** |
+| `Tessera-VQ` RVQ (`p=512, k1=20, k2=256`, Keshav 2026) | 4 | 0.57 MB | 1.07 B (`478×`) | 188 kB | 188 kB | 0.1719 | 0.460 | 0.330 | 0.149 / 0.170 | 35.49% | 0.8749 | **44.24%** |
+| **`Int8 + Scale` + Lossless `LPCodec1`** | 2 | **36.76 MB** | **68.6 B (`7.46×`)** | 2,128 kB | 93.8 kB | 0.0086 | 0.520 | 0.371 | 0.952 / 0.970 | 37.74% | 0.9279 | 0.310% |
+| **Holistic `LP1` Matched-RMSE (`0.015`, SubDith)** | 1 | **36.12 MB** | **67.4 B (`7.59×`)** | 1,675 kB | 61.8 kB | 0.0086 | 0.512 | 0.372 | 0.949 / 0.966 | 37.75% | 0.9279 | 0.003% |
+| **Holistic `LP1` (`0.025`, SubDith)** | 1 | 30.45 MB | 56.9 B (`9.00×`) | 1,429 kB | 52.9 kB | 0.0144 | 0.514 | 0.372 | 0.923 / 0.953 | — | 0.9278 | — |
+| `LP1 0.5σ_obs` (`0.0408`, **Undithered**) | 1 | 24.27 MB | 45.3 B (`11.30×`) | 1,164 kB | 43.0 kB | 0.0235 | 0.513 | 0.371 | 0.872 / 0.921 | 37.75% | 0.9279 | **28.85%** |
+| **Holistic `LP1 0.5σ_obs` (`0.0408`, SubDith)** | 1 | **25.64 MB** | **47.9 B (`10.69×`)** | 1,212 kB | 44.6 kB | 0.0235 | 0.512 | 0.372 | 0.879 / 0.921 | 37.89% | 0.9278 | 0.007% |
+| ↳ *same store* via `zarr_view(out_dtype="bfloat16", stochastic)` | 1 | *25.64 MB* | *47.9 B (`192 MiB` RAM)* | 1,212 kB | 44.6 kB | 0.0236 | 0.512 | 0.372 | 0.878 / 0.921 | — | 0.9278 | 1.15% |
+| ↳ *same store* via `zarr_view(out_dtype="float16", stochastic)` | 1 | *25.64 MB* | *47.9 B (`192 MiB` RAM)* | 1,212 kB | 44.6 kB | 0.0235 | 0.512 | 0.372 | 0.879 / 0.921 | — | 0.9278 | — |
+| **Holistic `LP1 0.5σ_obs` 4D Temporal (`t_chunk=3`)** | 1 | 24.22 MB | 45.2 B (`11.32×`) | 3,468 kB | 126 kB | 0.0235 | 0.521 | 0.370 | 0.877 / 0.924 | — | 0.9278 | — |
+| **`LP1/LP2` Matryoshka-Graded (`[0.026..0.069]`, SubDith)** | 1 | **23.71 MB** | **44.3 B (`11.57×`)** | 1,407 kB | 49.2 kB | 0.0328 | 0.517 | 0.369 | 0.919 / 0.902 | 37.82% | 0.9278 | 0.009% |
+| `LP1 1.0σ_obs` (`0.0816`, **Undithered**) | 1 | 17.87 MB | 33.4 B (`15.34×`) | 875 kB | 31.9 kB | 0.0469 | 0.514 | 0.368 | 0.767 / 0.850 | 37.75% | 0.9274 | **47.83%** |
+| **Holistic `LP1 1.0σ_obs` (`0.0816`, SubDith)** | 1 | **19.92 MB** | **37.2 B (`13.76×`)** | 953 kB | 35.0 kB | 0.0469 | 0.510 | 0.369 | 0.766 / 0.853 | 37.62% | 0.9275 | 0.011% |
+| **Holistic `LP1 1.5σ_obs` (`0.1224`, SubDith)** | 1 | 17.63 MB | 32.9 B (`15.55×`) | 826 kB | 30.6 kB | 0.0704 | 0.515 | 0.365 | 0.669 / 0.780 | — | 0.9269 | — |
+| `LP2` Block-16 `WHT-16` (`0.5σ_obs`, SubDith) | 1 | 25.72 MB | 48.0 B (`10.66×`) | 1,212 kB | 44.7 kB | 0.0235 | 0.514 | 0.369 | 0.877 / 0.925 | — | 0.9279 | — |
+| `LP2` Hybrid `Tessera-VQ + LPCodec1` (`0.5σ_obs`, SubDith) | 5 | 26.98 MB | 50.4 B (`10.16×`) | 1,481 kB | 234 kB | 0.0235 | 0.510 | 0.369 | 0.878 / 0.918 | — | 0.9278 | — |
 
 ---
 
 ## 6. Key Findings Across Pure-Land & Coastal Archives
 
 1. **`LPCodec1`'s compression advantage holds identically on `100%` continental/maritime land (`0%` water):** Because `Zstd` already compresses zero-filled water blocks to near-zero overhead (`101.5 B/px` on `100%`-land `WI Driftless` and `98.7 B/px` on `100%`-land `Cambridge UK` vs. `103.2 B/land px` on coastal `CA Delta`), `LPCodec1` wins on pure land by the same large margin: **`66.5 B/px`** (`-34.5%` vs. `ADR-031 v2`) at matched `0.0086` RMSE, **`43.7 B/px`** (`2.54×` smaller than `dClimate v1.1`, `2.32×` smaller than `ADR-031 v2`) at `0.5σ_obs`, and **`40.4 B/px`** (`2.75×` smaller than `v1.1`) with Matryoshka-graded tolerances.
-2. **Subtractive dithering eliminates plateau terracing across both inland and coastal landscapes:** Undithered quantization at `0.5σ_obs–1.0σ_obs` locks **`30.5%–50.1%`** (`WI Driftless`) and **`28.9%–47.8%`** (`CA Delta`) of adjacent valid pixels onto identical plateaus; `Threefry-4x32-12` subtractive dithering cuts terracing to **`0.007%–0.012%`** while keeping cross-revisit retrieval flat with `FP32`.
-3. **Unconfounded `100%`-land partial-read I/O & `8 KiB` streaming:** Even with zero water-chunk elision (`WI Driftless`), single-array `float32` `LPCodec1` (`0.5σ_obs`) cuts 1-year `K=16` scene reads from `29,092 KB` (`v1.1`) and `4,478 KB` (`ADR-031 v2`) to **`1,646 KB`** (`17.7×` less I/O), cuts `64×64` `K=32` parcel reads from `1,853 KB` / `485 KB` to **`43.6 KB`** (`11.1×–42.5×` less I/O), and streams all `1024` (`WI`) / `960` (`CA`) non-empty `K=16` tiles inside an **`8,192 B` (`8 KiB`) peak buffer**.
-4. **`LPCodec2` candidates:** Matryoshka prefix-graded tolerances lift `K=16` `Recall@10` on both `WI Driftless` (`0.837 → 0.898`) and `CA Delta` (`0.877 → 0.919`) while cutting bytes another `6.5%–7.5%`; `LP2-SmoothKnot` on cloudy `Cambridge UK` saves `-3.5%` (`2.30×` smaller than `dClimate v1.1`) with a `66 B` sideband; and `LP2-WHT16` yields negligible bitrate change (`25.71 MB` vs. `25.64 MB`, channel kurtosis mean `3.22`).
+2. **Subtractive dithering eliminates plateau terracing across both inland and coastal landscapes:** Undithered quantization at `0.5σ_obs–1.0σ_obs` locks **`30.5%–50.1%`** (`WI Driftless`) and **`28.9%–47.8%`** (`CA Delta`) of adjacent valid pixels onto identical plateaus; `Threefry-4x32-12` subtractive dithering cuts terracing to **`0.008%–0.012%`** while keeping cross-revisit retrieval flat with `FP32`.
+3. **Unconfounded `100%`-land partial-read I/O & `8 KiB` streaming:** Even with zero water-chunk elision (`WI Driftless`), single-array `float32` `LPCodec1` (`0.5σ_obs`) cuts 1-year `K=16` scene reads from `29,092 kB` (`v1.1`) and `4,478 kB` (`ADR-031 v2`) to **`1,647 kB`** (`17.7×` less I/O), cuts `64×64` `K=32` parcel reads from `1,853 kB` / `485 kB` to **`43.7 kB`** (`11.1×–42.4×` less I/O), and streams all `1024` (`WI`) / `960` (`CA`) non-empty `K=16` tiles inside an **`8,192 B` (`8 KiB`) peak buffer**.
+4. **Complementary ultra-low-rate regime of `sk818/tessera-vq` (`Tessera-VQ`, Keshav 2026):** Per-tile two-stage Euclidean RVQ (`p=512, k1=20, k2=256`, `0.95 B/px` `.npz` / `1.33 B/px` `gzip(idx1)+raw(idx2)` on `WI Driftless`, $R^2 = 0.870$) achieves `537×` compression over `float32` while retaining coarse land-cover separability (`Lin F1 = 0.611` vs. `0.624` `FP32`; cross-view `Prec@10 = 66.1%` vs. `68.0%`), targeting lightweight preview/classification. Conversely, representing `262,144` pixels with `20 × 256 = 5,120` tile prototypes yields unbounded rare-feature errors (`RMSE = 0.1704`, `max |e| = 2.36`), collapses fine-grained non-local similarity search (`Recall@10 = 0.143` on `WI` and `0.170` on `CA` vs. `0.897–0.921` for `LPCodec1 0.5σ_obs`), creates `41.1%–44.2%` Voronoi plateau terracing and `8.1×` excess parcel-pooling error (`-0.062` norm bias), drops `CA Delta` crop-rotation AUC (`0.8749` vs. `0.9279`), and requires fetching the full `512×512` tile (`254 kB`, `5.8×` more than `LPCodec1 0.5σ_obs`) for a `64×64` parcel read (`p=128` cuts parcel I/O to `28.4 kB` at `3.19 B/px`).
+5. **`LPCodec2` candidates (`Matryoshka-Graded` & `LP2-SmoothKnot` help; `LP2-WHT16` & `LP2-RVQ+LP1` do not):** Matryoshka prefix-graded tolerances lift `K=16` `Recall@10` on both `WI Driftless` (`0.844 → 0.898`) and `CA Delta` (`0.879 → 0.919`) while cutting bytes another `7.5%–7.6%`; `LP2-SmoothKnot` on cloudy `Cambridge UK` saves `-3.5%` (`2.30×` smaller than `dClimate v1.1`) with a `66 B` sideband. Conversely, `LP2-WHT16` yields `0.0%` gain (`25.72 MB` vs. `25.64 MB`, channel kurtosis mean `3.22`), and pre-conditioning `LPCodec1` (`0.5σ_obs`) with `Tessera-VQ` prototypes (`LP2-RVQ+LP1`) *increases* size (`35.14 MB` vs. `34.40 MB`, `+2.1%` on `WI`) because 2D AR(2) already predicts smooth intra-field baselines continuously whereas VQ injects Voronoi cell-boundary jumps.
+
+---
+
+## 7. Rate–Distortion & Rate–Utility Crossover: Lossy `LPCodec1` vs. Vector Quantization
+
+![Lossy LPCodec1 vs. Vector Quantization Crossover](../images/tessera_vq_crossover.png)
+
+Sweeping both lossy `LPCodec1` (dithered `SubDith`, undithered `SparseZero` RLC down to `<1 B/px`, and Matryoshka leading-prefix truncation `K ∈ {16, 32, 64}`) and three ways of scaling Vector Quantization upward in bitrate — (i) native 2-stage `Tessera-VQ` (`sk818/tessera-vq`, shrinking tile size `p = 512 → 32` or enlarging `k = 64/1024`), (ii) subspace Product Quantization (`PQ`, `M = 2..64` subspaces of `128/M` dims, `k = 256`), and (iii) unbounded deep multi-stage `RVQ` (`S = 1..68` sequential `k = 256` residual stages on `p = 512`) — locates the exact crossover bitrates across metrics and landscapes:
+
+| VQ Scaling Family vs. Uniform 128-D `LPCodec1` | `WI` RMSE Crossover (`Undith` / `SubDith`) | `WI` `K=128` `Recall@10` Crossover (`Undith` / `SubDith`) | `CA` RMSE Crossover (`Undith` / `SubDith`) | `CA` `K=128` `Recall@10` Crossover (`Undith` / `SubDith`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **2-Stage `Tessera-VQ` (`p = 512 → 32`, `k = 20/256`)** | **`24.6 B/px`** (`0.089`) / **`29.7 B/px`** (`0.084`) | **`9.6 B/px`** (`0.333`) / **`25.2 B/px`** (`0.450`) | **`26.9 B/px`** (`0.082`) / **`32.4 B/px`** (`0.077`) | **`12.2 B/px`** (`0.406`) / **`27.8 B/px`** (`0.523`) |
+| **Subspace `PQ` (`M = 2..64`, `p = 512, k = 256`)** | **`22.8 B/px`** (`0.103`) / **`29.6 B/px`** (`0.085`) | **`19.6 B/px`** (`0.568`) / **`28.9 B/px`** (`0.671`) | **`25.3 B/px`** (`0.095`) / **`32.4 B/px`** (`0.077`) | **`22.6 B/px`** (`0.637`) / **`31.5 B/px`** (`0.720`) |
+| **Deep Multi-Stage `RVQ` (`S = 1..68`, `p = 512`)** | **`40.0 B/px`** (`0.030`) / **`44.2 B/px`** (`0.027`) | **`37.7 B/px`** (`0.878`) / **`44.2 B/px`** (`0.898`) | **`39.5 B/px`** (`0.033`) / **`45.0 B/px`** (`0.029`) | **`38.7 B/px`** (`0.885`) / **`43.9 B/px`** (`0.899`) |
+
+- **Why VQ wins below `~13–28 B/px` (2-stage VQ / PQ) and `~40 B/px` (deep RVQ), and why `LPCodec1` overtakes it above:** Within a `5.12 × 5.12 km` tile, stage-1 `Tessera-VQ` captures the low-rank (`~5`-dimensional) land-cover prototype manifold in `<1 B/px`. Once those coarse prototypes are subtracted, however, the residual is near-full-rank (`~83` effective dimensions) and spatially white: each additional 128-D `uint8` RVQ stage (`~0.9 B/px`) divides RMSE by only `~1.028×` (`~1.56×` per `+16 B/px`), whereas each `+16 B/px` (`+1 bit/dim`) in scalar predictive `LPCodec1` halves the quantization step (`2.00×` RMSE reduction per `+16 B/px`). Meanwhile, in native 2-stage `Tessera-VQ`, shrinking `p` explodes codebook bytes as `1/p²` (`37.3 B/px` at `p = 32`).
+- **Prefix retrieval & operational trade-offs at the crossover:** For `K=16` Matryoshka prefix queries on `WI`, encoding only the first 16 channels with `LPCodec1 + SubDith` reaches `Recall@10 = 0.711` at `4.87 B/px` and `0.845` at `6.26 B/px` (pushing the `K=16` crossover below `3 B/px`). Near the 128-D deep-RVQ crossover (`~40–44 B/px`), `RVQ-44stg` requires 44 sequential `k=256` fits (`4.3 MB/s` encode, `max |e| = 0.32`, full `512²` tile reads), whereas `LPCodec1 0.5σ_obs` encodes at `244 MB/s` (`764 MB/s` decode) with strict pointwise `max |e| ≤ 0.0486` and `64×64` Zarr sub-chunk access.
