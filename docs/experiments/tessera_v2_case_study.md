@@ -4,11 +4,17 @@
 
 ![TESSERA v2 Earth-Embedding Case Study](../images/tessera_v2_case_study.png)
 
-## 1. Motivation & Multi-Site Experimental Setup (100%-Land Inland + Coastal + Cloudy Maritime)
+## 1. Standalone Primer & Multi-Site Experimental Setup
 
-Global 10 m geospatial foundation-model embeddings — specifically **TESSERA** (`ucam-eo/tessera`, `geotessera`, and dClimate's global Icechunk/Zarr stores on AWS Open Data `s3://tessera-embeddings/`) — split each logical `(time, y, x, 128)` `float32` embedding cube into **two coupled arrays**:
-1. `embeddings`: symmetric per-pixel quantized `int8` codes (`round(emb / scale)`, clipped to `[-127, +127]`); and
-2. `scales`: companion `float32` per-pixel scale factors (`max_b |emb_b| / 127.0`), with open-water / unembedded pixels encoded via `0` `int8` codes + `NaN` `scales` (in both the published `v1.1` store and the `ADR-031` `v2` store layout of `16`-band shards / `4`-band `Zstd-1` chunks + `PCodec` `scales` currently backfilling `s3://tessera-embeddings/v2/dclimate.icechunk`).
+### 1.1 TESSERA v2 Matryoshka Embeddings, `LPCodec`, and Vector Quantization
+
+- **TESSERA v2 & the Matryoshka `{16, 32, 64, 128}` scheme:** TESSERA distills annual pixel-level Sentinel-2 L2A optical and Sentinel-1 RTC SAR time series into a `128`-dimensional representation per `10 m × 10 m` ground pixel. Whereas v1 treated all `128` channels with equal, unordered priority (stored band-last `[H, W, 128]`), **TESSERA v2** (`TESSERA-V-2.0-2B-L`, `43.83M` parameters) trains with **nested Matryoshka supervision** across leading prefixes `x[0:16]`, `x[0:32]`, `x[0:64]`, and `x[0:128]`, followed by a final non-affine `LayerNorm(128)` (`mean = 0`, `‖x‖₂ = √128 ≈ 11.31`, unit component RMS). Channels within a tier have no sequential autoregression order, *but* leading prefixes (`K = 16, 32, 64`) form self-sufficient lower-dimensional embeddings when stored along a band-chunked Zarr axis (`ADR-031 v2` `[1, 16, 2048, 2048]` shards). Public primary stores split each cube into **two coupled arrays**:
+  1. `embeddings`: symmetric per-pixel quantized `int8` codes (`round(emb / scale)`, clipped to `[-127, +127]`); and
+  2. `scales`: companion `float32` per-pixel scale factors (`max_b |emb_b| / 127.0`), with open-water / unembedded pixels encoded via `0` `int8` codes + `NaN` `scales` (`RMSE ≈ 0.0086–0.0087` vs. pre-quantization `float32` — `~10×` below satellite revisit noise).
+- **`LPCodec` (`LPCodec1`) in brief:** A table-free, FPU-free, Verus-verified array codec that partitions each Zarr chunk into independent byte-indexed L1 sub-chunks (e.g. `[1, 1, 64, 64]`), optionally quantizes each coordinate onto a uniform lattice with **`Threefry-4x32-12` subtractive RPDF dithering** (`q_i = round((x_i + u_i)/Δ)`, `x̂_i = q_i Δ − u_i`, guaranteeing strict deterministic `|x̂_i − x_i| ≤ e_max` while whitening quantization error), predicts across spatial/temporal axes via separable 1D Q4 `AR(2)` linear passes (`ZeroReset` across `NaN` masks), and entropy-codes residuals with a 1-bit `Subexp(k)` / `Rice(k)+Esc16` hybrid plus `SparseZero` run-length coding.
+- **Vector Quantization (`VQ` / `RVQ` / `PQ`) in brief:** Instead of quantizing each coordinate independently, VQ approximates each pixel's full `D`-dimensional vector from a discrete codebook of `k` prototype vectors (`x̂ = C[idx]`, costing `1 B/px` of index data when `k ≤ 256` plus amortized codebook storage). **Residual VQ (RVQ)** stacks `S` stages sequentially on the remaining vector residual (`x̂ = ∑_{s=1}^S C_s[idx_s]`), either fitted non-parametrically per tile via `k`-means (`sk818/tessera-vq`, `S = 2`) or learned globally via pyramidal encoder/decoder networks (`earth-compress/georvq`), while **Product Quantization (PQ)** splits `D` channels into `M` smaller `D/M`-dimensional subspaces quantized independently.
+
+### 1.2 Three Unconfounded Study Cubes (`100%`-Land Inland + Coastal + Cloudy Maritime)
 
 To eliminate any confounding between coastal water-mask sparsity and pure-land compression, `scripts/prepare_tessera_v2_case_study.py` runs **exact IEEE `float32` GPU inference** (`TF32` disabled; verified within `1.91e-6` of upstream `encode_tile`) with official **`geotessera/TESSERA-V-2.0-2B-L`** (`43.83M` global student) and **`TESSERA-V-2.0-2B-M`** (`21.03M` student) across **three distinct cubes (`800 MiB` / `838.9 MB` raw `float32`)**:
 1. **Continental-Interior 100%-Land 4D Cube (`wi_driftless`, `2019–2021`, `3 × 512 × 512 × 128` `float32` = `402.65 MB` / `384.0 MiB`):** Viroqua, WI (unglaciated Driftless Area, `EPSG:32615`, MGRS `T15TXJ`), **`100.00%` valid land (`0` open-water pixels across all `786,432` pixel-years)**, spanning `9` USDA CDL classes (deciduous/mixed forest ridges, dairy pastures, contour strip-cropped corn/soybeans/alfalfa/oats/hay, and Viroqua town/roads, with `162,507` crop-rotation pixel transitions).
@@ -133,3 +139,74 @@ Sweeping both lossy `LPCodec1` (dithered `SubDith`, undithered `SparseZero` RLC 
 
 - **Why VQ wins below `~13–28 B/px` (2-stage VQ / PQ) and `~40 B/px` (deep RVQ), and why `LPCodec1` overtakes it above:** Within a `5.12 × 5.12 km` tile, stage-1 `Tessera-VQ` captures the low-rank (`~5`-dimensional) land-cover prototype manifold in `<1 B/px`. Once those coarse prototypes are subtracted, however, the residual is near-full-rank (`~83` effective dimensions) and spatially white: each additional 128-D `uint8` RVQ stage (`~0.9 B/px`) divides RMSE by only `~1.028×` (`~1.56×` per `+16 B/px`), whereas each `+16 B/px` (`+1 bit/dim`) in scalar predictive `LPCodec1` halves the quantization step (`2.00×` RMSE reduction per `+16 B/px`). Meanwhile, in native 2-stage `Tessera-VQ`, shrinking `p` explodes codebook bytes as `1/p²` (`37.3 B/px` at `p = 32`).
 - **Prefix retrieval & operational trade-offs at the crossover:** For `K=16` Matryoshka prefix queries on `WI`, encoding only the first 16 channels with `LPCodec1 + SubDith` reaches `Recall@10 = 0.711` at `4.87 B/px` and `0.845` at `6.26 B/px` (pushing the `K=16` crossover below `3 B/px`). Near the 128-D deep-RVQ crossover (`~40–44 B/px`), `RVQ-44stg` requires 44 sequential `k=256` fits (`4.3 MB/s` encode, `max |e| = 0.32`, full `512²` tile reads), whereas `LPCodec1 0.5σ_obs` encodes at `244 MB/s` (`764 MB/s` decode) with strict pointwise `max |e| ≤ 0.0486` and `64×64` Zarr sub-chunk access.
+
+---
+
+## 8. Downstream Recompression from Published `int8 + scale` & Neutral Stakeholder Guidance
+
+### 8.1 Do Low-Storage Recompressors Need Upstream `float32` Primary Data?
+
+Because published TESSERA `int8 + scale` primary products already sit at `RMSE ≈ 0.0086–0.0087` (`~10×` below revisit noise `σ_obs`), downstream processors can unpack `x_q = q_int8 * scale` and recompress directly without access to upstream `float32` GPU inference outputs (all errors below are measured against true `float32` ground truth):
+
+| Secondary Codec & Operating Point | `WI` from `float32` (`B/px`, `RMSE`, `R@10`) | `WI` from `int8+scale` (`B/px`, `RMSE`, `R@10`) | `CA` from `float32` (`B/px`, `RMSE`, `R@10`) | `CA` from `int8+scale` (`B/px`, `RMSE`, `R@10`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`LPCodec1 0.5σ_obs + SubDith (preserve_zero=False)`** | `43.72 B` / `0.0279` / `0.895` | `43.84 B` / `0.0293` / `0.890` | `47.86 B` / `0.0235` / `0.922` | `47.96 B` / `0.0250` / `0.918` |
+| **`LPCodec1 0.5σ_obs + SubDith (preserve_zero=True)`** | `43.72 B` / `0.0279` / `0.895` | `46.38 B` / `0.0290` / `0.891` | `47.86 B` / `0.0235` / `0.922` | `171.02 B` / `0.0247` / `0.920` |
+| **`LPCodec1 1.0σ_obs + SubDith (preserve_zero=False)`** | `33.55 B` / `0.0559` / `0.803` | `33.62 B` / `0.0566` / `0.797` | `37.18 B` / `0.0469` / `0.855` | `37.22 B` / `0.0477` / `0.853` |
+| **`LPCodec1 Prefix K=16 0.5σ_obs (preserve_zero=False)`** | `6.26 B` / `0.8608` / `0.463` | `6.28 B` / `0.8608` / `0.465` | `6.87 B` / `0.9019` / `0.531` | `6.88 B` / `0.9019` / `0.532` |
+| **`Tessera-VQ RVQ (p=512, k=20/256)`** | `0.95 B` / `0.1704` / `0.143` | `0.95 B` / `0.1710` / `0.146` | `1.07 B` / `0.1719` / `0.170` | `1.06 B` / `0.1720` / `0.160` |
+
+- **Practical `preserve_zero_in_lossy=False` rule when recompressing unpacked `int8 + scale`:** Unpacking `q_int8 * scale` produces exact IEEE `+0.0f` (`0x00000000`) at every midpoint `q_int8 == 0` sample. On coastal tiles containing *both* `NaN` (`0x7FC00000`) water and `+0.0f` land samples (`CA Delta`), default `preserve_zero_in_lossy=True` places two distinct bit patterns into `SC_TAG_DITHERED`'s passthrough stream (`all_pt_same = false`), emitting raw 4-byte `pt_words` (`171.0 B/px`). Passing **`preserve_zero_in_lossy=False`** keeps `pt_default = NaN` only and restores **`47.96 B/px`** on `CA` and **`43.84 B/px`** on `WI` (matching direct-from-`float32` within `0.1 B/px` and `+0.001` RMSE, and motivating separating `nodata` from `pt_words` in `LPCodec2`).
+
+### 8.2 Neutral Method-Selection Guide Across Producers, Processors & Users
+
+| Stakeholder & Constraint | Recommended Format / Codec | Land B/px (`WI`) | Rationale & Trade-Offs |
+| :--- | :--- | :---: | :--- |
+| **Primary producer needing zero custom Zarr plugins & fastest raw `int8` decode** | **`dClimate ADR-031 v2`** (`int8` `Zstd-1` `[1,4,512,512]` in `[1,16,2048,2048]` shards + `scales`) | `101.5 B/px` | Built-in Zarr v3 core codecs (`zstd`, `sharding_indexed`) readable out of the box in every language, `>1.5 GB/s` decode, `128 B/px` `int8` RAM; `2.3×` larger store and `11.1×` larger `64×64` parcel reads than `LPCodec1 0.5σ`. |
+| **Primary producer or mirror keeping exact `int8 + scale` compatibility at minimum bytes** | **Lossless `Int8 + Scale + LPCodec1`** | `67.9 B/px` | `100%` bit-exact `int8 + scale` preservation (`-33.1%` vs. `ADR-031 v2`, `-39.0%` vs. `v1.1`), `4.4×` smaller `64×64` parcel I/O; requires `lpcodec` Zarr plugin and keeps two arrays. |
+| **General-purpose cloud/scientific Zarr archive (producers or regional hubs)** | **Single-array `float32` `LPCodec1`** (`0.5σ_obs` or Matryoshka-graded + `SubDith`) | `40.4–43.7 B/px` | Absorbs `scales` into one `float32` array, `2.3×–2.8×` smaller than `dClimate`, deterministic `|e| ≤ e_max`, `0.008%` terracing, `43.7 kB` `64×64` parcel reads, on-demand `bfloat16` RAM halving via `zarr_view`. |
+| **Low-bandwidth processor / user querying Matryoshka prefixes (`K = 16` or `32`)** | **`LPCodec1` Matryoshka Prefix** (`K = 16` or `32`, `0.5σ–1.0σ`, `preserve_zero_in_lossy=False`) | `6.3–12.1 B/px` | Preserves `0.71–0.85` `K=16 Recall@10`, `>0.81` parcel F1, strict prefix error bounds, `680–910 MB/s` encode, and `64×64` sub-chunk access. |
+| **Ultra-low-storage processor / offline client for coarse land-cover mapping or preview** | **`Tessera-VQ` RVQ (`p=512, k=20/256`)** (or learned pyramidal `GeoRVQ`) | `0.95 B/px` | `~45×` smaller than `LPCodec1 0.5σ`, pure `gzip` + table-lookup decode (`>1.7 GB/s`), `950×` fewer dot products when running linear probes on the `276` prototypes directly; unsuitable when bounded outlier error (`max |e| = 2.36`), instance `Recall@10` (`0.143`), zero terracing (`41%`), or small-parcel partial reads (`254 kB`) are needed. |
+
+---
+
+## 9. `LPCodec2` Architectural Findings from TESSERA (`lp2_and_processor_diagnostics`)
+
+### 9.1 Why Dithered vs. Undithered Diverged at Low Rates — and `LPCodec2` Dither-Conditioned Prediction
+
+In `LPCodec1`, `SC_TAG_DITHERED` (`0xA6`) wraps the lossless N-D predictor *from the outside*: it pre-quantizes `q_i = round((x_i + u_i)/Δ)` and runs 2D `AR(2)` on the **dithered integers `q_i`**, subtracting `u_i` only after decoding `q_i`. At coarse tolerances (`Δ ≳ 0.4`), two effects compound:
+1. **Loss of dead-zone zero plateaus + unconditioned dither flips:** Across smooth parcels with `|x_i| < Δ/2`, undithered rounding maps entire fields deterministically to `q = 0`, letting 2D `AR(2)` + `SparseZero` RLC compress `H₀(q)` by `3×–6.5×`. Adding i.i.d. `Threefry` `u_i` doubles noise variance inside the predictor state (`Var(q_i − y_i) = 2/12` vs. `Var(q_i − u_i − y_i) = 1/12`) and flips `q_i` to `±1` with probability `|x_i|/Δ` independently at every pixel, breaking `SparseZero` runs and pinning `Subexp(0)`/`Rice(0)` above `1 bit/symbol` (`16 B/px`).
+2. **Noise dominating signal (`Δ ≳ σ_x = 1.0`):** Unbiased `x̂_i = q_i Δ − u_i` always has error variance `Δ²/12` (`RMSE = 0.549` at `e = 0.95`), exceeding undithered dead-zone shrinkage (`RMSE = 0.450`) and MMSE Wiener scaling `α = σ_x² / (σ_x² + Δ²/12)` (`RMSE = 0.481`).
+
+**`LPCodec2` remedy (`LP2-FullDithCond`, `0` extra header bits, exact integer reversibility):** Because encoder and decoder share the exact `Threefry` Q8 offset `u_q8[i] ∈ [-128, +127]`, predicting `ŷ_q8` from **dither-subtracted causal history** `ỹ_q8 = (q << 8) − u_q8` and re-injecting `+u_q8[i]` before integer rounding (`q̂_i = (ŷ_q8 + u_q8[i] + 128) >> 8`, `r_i = q_i − q̂_i`) cancels shared `Threefry` threshold crossings whenever `ŷ_i ≈ y_i`:
+
+| `e_max` (`Δ = 2 e_max`) | `nz%` (`Und` / `Dith`) | `H₀(q)` (`Und` / `Dith` / `H₀(q|U)`) | `LP1-Undith` | `LP1-SubDith` *(blind)* | `LP2-HistSub` *(q−u hist)* | **`LP2-FullDithCond`** *(q̂ = round(ŷ+u))* | `RMSE` (`Und` / `Dith` / `Wiener`) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.0486` (`0.10`) | `92.3%` / `92.3%` | `81.3` / `81.3` / `80.8 B` | `41.49 B` | `43.83 B` | `41.84 B` | **`41.12 B`** | `0.0281` / `0.0281` / `0.0280` |
+| `0.0972` (`0.19`) | `84.7%` / `84.8%` | `65.4` / `65.5` / `65.0 B` | `30.17 B` | `33.69 B` | `31.21 B` | **`29.82 B`** | `0.0561` / `0.0561` / `0.0560` |
+| `0.2200` (`0.44`) | `66.7%` / `68.4%` | `47.0` / `47.6` / `47.1 B` | `20.46 B` | `27.03 B` | `25.39 B` | **`22.78 B`** | `0.1273` / `0.1270` / `0.1260` |
+| `0.3200` (`0.64`) | `54.5%` / `58.3%` | `38.8` / `39.9` / `39.5 B` | `15.12 B` | `24.57 B` | `23.87 B` | **`19.95 B`** | `0.1841` / `0.1847` / `0.1817` |
+| `0.4500` (`0.90`) | `42.2%` / `48.6%` | `31.4` / `33.5` / `33.2 B` | `10.38 B` | `22.05 B` | `22.39 B` | **`17.39 B`** | `0.2534` / `0.2598` / `0.2515` |
+| `0.6500` (`1.30`) | `29.5%` / `38.7%` | `23.6` / `27.3` / `27.2 B` | `6.21 B` | `19.37 B` | `20.25 B` | **`15.03 B`** | `0.3438` / `0.3753` / `0.3514` |
+| `0.9500` (`1.90`) | `19.3%` / `29.7%` | `16.6` / `21.5` / `22.0 B` | `3.23 B` | `16.98 B` | `17.66 B` | **`12.96 B`** | `0.4503` / `0.5485` / `0.4809` |
+| `1.3500` (`2.70`) | `12.6%` / `22.7%` | `10.9` / `16.9` / `17.8 B` | `1.64 B` | `14.92 B` | `14.99 B` | **`11.25 B`** | `0.5534` / `0.7795` / `0.6148` |
+
+- At `0.5σ_obs–1.0σ_obs`, **`LP2-FullDithCond` eliminates `100%` of the dither rate penalty** (`43.83 → 41.12 B/px` and `33.69 → 29.82 B/px`), and at coarse tolerances saves `-16%` to `-25%` (`16.98 → 12.96 B/px` at `e = 0.95`, crossing below `16 B/px`). Once `Δ ≳ σ_x`, disabling dither (`DitherMode::None`) remains preferable because dead-zone shrinkage achieves lower MSE than injecting uniform `Δ²/12` dither noise.
+
+### 9.2 Unordered Channel Transforms (`WHT-16`, `WHT-128` vs. Shard `KLT/PCA`) & Zarr v3 Group/Metadata Referencing
+
+Testing data-independent Walsh–Hadamard (`WHT-16`, `WHT-128`) against data-dependent orthogonal/triangular KLT bases (charging exact lossless `LPCodec1` bytes for the `float32` basis + mean stored per `512×512` year-shard on `WI Driftless`):
+
+| Transform (`WI` 3-Yr Cube, Basis Bytes Charged) | `e = 0.0486` (`0.5σ`) `B/px` (`RMSE`, `max|e|`, `R@10 16/128`) | `e = 0.0972` (`1.0σ`) `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.22` `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.45` `B/px` (`RMSE`, `R@10 16/128`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Identity (LP1-SubDith)`** | `43.83 B` (`0.0279`, `0.05`, `0.843/0.895`) | `33.70 B` (`0.0559`, `0.706/0.804`) | `27.00 B` (`0.1265`, `0.424/0.569`) | `22.00 B` (`0.2588`, `0.153/0.243`) |
+| **`WHT-16 (SubDith)`** | `44.08 B` (`0.0279`, `0.15`, `0.848/0.901`) | `33.89 B` (`0.0559`, `0.704/0.804`) | `27.19 B` (`0.1265`, `0.422/0.564`) | `22.10 B` (`0.2588`, `0.153/0.240`) |
+| **`WHT-128 (SubDith)`** | `44.31 B` (`0.0279`, `0.16`, `0.843/0.896`) | `34.08 B` (`0.0559`, `0.705/0.804`) | `27.37 B` (`0.1265`, `0.426/0.568`) | `22.81 B` (`0.2588`, `0.164/0.238`) |
+| **`Block-Matryoshka-KLT (SubDith)`** | `40.93 B` (`0.0279`, `0.15`, `0.843/0.898`) | `31.67 B` (`0.0559`, `0.709/0.804`) | `24.01 B` (`0.1265`, `0.430/0.569`) | `18.38 B` (`0.2588`, `0.159/0.246`) |
+| **`Triangular-Matryoshka-KLT (SubDith)`** | `34.74 B` (`0.0279`, `0.15`, `0.845/0.898`) | `27.81 B` (`0.0559`, `0.700/0.805`) | `21.67 B` (`0.1265`, `0.422/0.567`) | `16.95 B` (`0.2588`, `0.149/0.240`) |
+| **`Shard-PCA-128 (SubDith)`** | `34.32 B` (`0.0279`, `0.15`, `0.843/0.898`) | `26.22 B` (`0.0559`, `0.704/0.806`) | `18.90 B` (`0.1265`, `0.429/0.560`) | `13.96 B` (`0.2588`, `0.160/0.240`) |
+| **`Shard-PCA-128 (Undith)`** | `29.56 B` (`0.0261`, `0.15`, `0.860/0.897`) | `19.22 B` (`0.0478`, `0.742/0.807`) | `9.99 B` (`0.0903`, `0.524/0.592`) | `4.71 B` (`0.1456`, `0.269/0.313`) |
+
+- **Why Hadamard (`WHT-16`, `WHT-128`) does not help (`0%` gain):** A fixed data-independent orthogonal matrix cannot diagonalize an empirical landscape covariance `Σ`; by Hadamard's inequality (`∏_b (HΣHᵀ)_bb ≥ det Σ`), mixing unequal-variance channels equalizes marginal variances upward, slightly *raising* scalar quantization entropy while leaving channels uncorrelated for 1D channel `AR(2)`.
+- **Why shard-level `KLT/PCA` saves `21%–55%` (and closes the gap to deep RVQ down to `<5 B/px`):** Diagonalizing cross-channel covariance collapses trailing eigen-channels into `SC_MODE_CONSTANT` / `SparseZero` tiles: **prefix-causal `Triangular-Matryoshka-KLT`** preserves exact `K ∈ {16, 32, 64, 128}` prefix self-sufficiency while cutting `0.5σ_obs` to **`34.7 B/px` (`-20.5%`)**, and **undithered `Shard-PCA-128`** reaches **`19.2 B/px` at `1.0σ`**, **`10.0 B/px` at `e = 0.22` (`RMSE = 0.090`)**, and **`4.7 B/px` at `e = 0.45` (`RMSE = 0.146`)** — matching multi-stage RVQ without `k`-means, at the trade-off of relaxing per-component `L_∞` bounds (`max |e| ≈ 3 e_max`) to Euclidean `L₂` bounds.
+- **Where VQ codebooks or KLT bases belong in Zarr v3 (Group convention, not chunk headers):** A `276 × 128` VQ codebook (`37.4 kB`) or `128 × 128` `float32` KLT basis (`66 kB`) would add `+9.1 B/px` at `64×64` sub-chunk scope (`+2.3 B/px` at `128×128` chunk scope), and Zarr v3's `ArrayToBytes` specification (`ZEP0001`) strictly isolates each chunk's codec from reading sibling chunks or arrays. Large shared bases or codebooks therefore belong at the **Zarr v3 Group level** as sibling arrays (`/embeddings` or `/indices` alongside `/basis` or `/codebooks`, `0.13–0.25 B/px` per `512²` shard or `0.01 B/px` per `2048²` shard) linked via Group `zarr.json` `attributes`, native Zarr v3 `dimension_names`, CF §3.4 `ancillary_variables`, or a registered `zarr-conventions` schema (the same multi-array Zarr group pattern used by `dClimate` and `earth-compress/georvq`), keeping `LPCodec2`'s per-chunk bitstream self-contained, small-header (`<0.15%`), and formally verifiable.

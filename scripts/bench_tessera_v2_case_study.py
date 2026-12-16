@@ -1882,11 +1882,17 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
         "",
         "![TESSERA v2 Earth-Embedding Case Study](../images/tessera_v2_case_study.png)",
         "",
-        "## 1. Motivation & Multi-Site Experimental Setup (100%-Land Inland + Coastal + Cloudy Maritime)",
+        "## 1. Standalone Primer & Multi-Site Experimental Setup",
         "",
-        "Global 10 m geospatial foundation-model embeddings — specifically **TESSERA** (`ucam-eo/tessera`, `geotessera`, and dClimate's global Icechunk/Zarr stores on AWS Open Data `s3://tessera-embeddings/`) — split each logical `(time, y, x, 128)` `float32` embedding cube into **two coupled arrays**:",
-        "1. `embeddings`: symmetric per-pixel quantized `int8` codes (`round(emb / scale)`, clipped to `[-127, +127]`); and",
-        "2. `scales`: companion `float32` per-pixel scale factors (`max_b |emb_b| / 127.0`), with open-water / unembedded pixels encoded via `0` `int8` codes + `NaN` `scales` (in both the published `v1.1` store and the `ADR-031` `v2` store layout of `16`-band shards / `4`-band `Zstd-1` chunks + `PCodec` `scales` currently backfilling `s3://tessera-embeddings/v2/dclimate.icechunk`).",
+        "### 1.1 TESSERA v2 Matryoshka Embeddings, `LPCodec`, and Vector Quantization",
+        "",
+        "- **TESSERA v2 & the Matryoshka `{16, 32, 64, 128}` scheme:** TESSERA distills annual pixel-level Sentinel-2 L2A optical and Sentinel-1 RTC SAR time series into a `128`-dimensional representation per `10 m × 10 m` ground pixel. Whereas v1 treated all `128` channels with equal, unordered priority (stored band-last `[H, W, 128]`), **TESSERA v2** (`TESSERA-V-2.0-2B-L`, `43.83M` parameters) trains with **nested Matryoshka supervision** across leading prefixes `x[0:16]`, `x[0:32]`, `x[0:64]`, and `x[0:128]`, followed by a final non-affine `LayerNorm(128)` (`mean = 0`, `‖x‖₂ = √128 ≈ 11.31`, unit component RMS). Channels within a tier have no sequential autoregression order, *but* leading prefixes (`K = 16, 32, 64`) form self-sufficient lower-dimensional embeddings when stored along a band-chunked Zarr axis (`ADR-031 v2` `[1, 16, 2048, 2048]` shards). Public primary stores split each cube into **two coupled arrays**:",
+        "  1. `embeddings`: symmetric per-pixel quantized `int8` codes (`round(emb / scale)`, clipped to `[-127, +127]`); and",
+        "  2. `scales`: companion `float32` per-pixel scale factors (`max_b |emb_b| / 127.0`), with open-water / unembedded pixels encoded via `0` `int8` codes + `NaN` `scales` (`RMSE ≈ 0.0086–0.0087` vs. pre-quantization `float32` — `~10×` below satellite revisit noise).",
+        "- **`LPCodec` (`LPCodec1`) in brief:** A table-free, FPU-free, Verus-verified array codec that partitions each Zarr chunk into independent byte-indexed L1 sub-chunks (e.g. `[1, 1, 64, 64]`), optionally quantizes each coordinate onto a uniform lattice with **`Threefry-4x32-12` subtractive RPDF dithering** (`q_i = round((x_i + u_i)/Δ)`, `x̂_i = q_i Δ − u_i`, guaranteeing strict deterministic `|x̂_i − x_i| ≤ e_max` while whitening quantization error), predicts across spatial/temporal axes via separable 1D Q4 `AR(2)` linear passes (`ZeroReset` across `NaN` masks), and entropy-codes residuals with a 1-bit `Subexp(k)` / `Rice(k)+Esc16` hybrid plus `SparseZero` run-length coding.",
+        "- **Vector Quantization (`VQ` / `RVQ` / `PQ`) in brief:** Instead of quantizing each coordinate independently, VQ approximates each pixel's full `D`-dimensional vector from a discrete codebook of `k` prototype vectors (`x̂ = C[idx]`, costing `1 B/px` of index data when `k ≤ 256` plus amortized codebook storage). **Residual VQ (RVQ)** stacks `S` stages sequentially on the remaining vector residual (`x̂ = ∑_{s=1}^S C_s[idx_s]`), either fitted non-parametrically per tile via `k`-means (`sk818/tessera-vq`, `S = 2`) or learned globally via pyramidal encoder/decoder networks (`earth-compress/georvq`), while **Product Quantization (PQ)** splits `D` channels into `M` smaller `D/M`-dimensional subspaces quantized independently.",
+        "",
+        "### 1.2 Three Unconfounded Study Cubes (`100%`-Land Inland + Coastal + Cloudy Maritime)",
         "",
         "To eliminate any confounding between coastal water-mask sparsity and pure-land compression, `scripts/prepare_tessera_v2_case_study.py` runs **exact IEEE `float32` GPU inference** (`TF32` disabled; verified within `1.91e-6` of upstream `encode_tile`) with official **`geotessera/TESSERA-V-2.0-2B-L`** (`43.83M` global student) and **`TESSERA-V-2.0-2B-M`** (`21.03M` student) across **three distinct cubes (`800 MiB` / `838.9 MB` raw `float32`)**:",
         f"1. **Continental-Interior 100%-Land 4D Cube (`wi_driftless`, `2019–2021`, `{wi_ds['shape'][0]} × {wi_ds['shape'][1]} × {wi_ds['shape'][2]} × {wi_ds['shape'][3]}` `float32` = `{wi_ds['raw_bytes']/1e6:.2f} MB` / `{wi_ds['raw_bytes']/1024**2:.1f} MiB`):** Viroqua, WI (unglaciated Driftless Area, `EPSG:32615`, MGRS `T15TXJ`), **`{100*(1-wi_ds['water_fraction']):.2f}%` valid land (`0` open-water pixels across all `{wi_ds['land_pixels']:,}` pixel-years)**, spanning `{len(wi_ds['cdl_classes'])}` USDA CDL classes (deciduous/mixed forest ridges, dairy pastures, contour strip-cropped corn/soybeans/alfalfa/oats/hay, and Viroqua town/roads, with `{wi_ds['temporal_rotation_pixels']:,}` crop-rotation pixel transitions).",
@@ -1973,6 +1979,118 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
             f"- **Prefix retrieval & operational trade-offs at the crossover:** For `K=16` Matryoshka prefix queries on `WI`, encoding only the first 16 channels with `LPCodec1 + SubDith` reaches `Recall@10 = {xo_wi['lp1_matryoshka_prefix'][0]['recall_k16']:.3f}` at `{xo_wi['lp1_matryoshka_prefix'][0]['land_bytes_per_px']:.2f} B/px` and `{xo_wi['lp1_matryoshka_prefix'][1]['recall_k16']:.3f}` at `{xo_wi['lp1_matryoshka_prefix'][1]['land_bytes_per_px']:.2f} B/px` (pushing the `K=16` crossover below `3 B/px`). Near the 128-D deep-RVQ crossover (`~40–44 B/px`), `RVQ-44stg` requires 44 sequential `k=256` fits (`{xo_wi['rvq_multistage_sweep'][7]['enc_mb_s']:.1f} MB/s` encode, `max |e| = {xo_wi['rvq_multistage_sweep'][7]['max_abs_err']:.2f}`, full `512²` tile reads), whereas `LPCodec1 0.5σ_obs` encodes at `{xo_wi['lp1_subdith'][4]['enc_mb_s']:.0f} MB/s` (`{xo_wi['lp1_subdith'][4]['dec_mb_s']:.0f} MB/s` decode) with strict pointwise `max |e| ≤ {xo_wi['lp1_subdith'][4]['e_max']:.4f}` and `64×64` Zarr sub-chunk access.",
         ])
 
+    if "lp2_and_processor_diagnostics" in results:
+        diag = results["lp2_and_processor_diagnostics"]
+        rc_wi = diag["recompression_from_int8_scale"]["wi_driftless"]
+        rc_ca = diag["recompression_from_int8_scale"]["ca_delta"]
+        dith_rows = diag["dither_lowrate_mechanism"]["rows"]
+        ch_rows = diag["channel_transform_ablation"]["rows"]
+
+        md.extend([
+            "",
+            "---",
+            "",
+            "## 8. Downstream Recompression from Published `int8 + scale` & Neutral Stakeholder Guidance",
+            "",
+            "### 8.1 Do Low-Storage Recompressors Need Upstream `float32` Primary Data?",
+            "",
+            "Because published TESSERA `int8 + scale` primary products already sit at `RMSE ≈ 0.0086–0.0087` (`~10×` below revisit noise `σ_obs`), downstream processors can unpack `x_q = q_int8 * scale` and recompress directly without access to upstream `float32` GPU inference outputs (all errors below are measured against true `float32` ground truth):",
+            "",
+            "| Secondary Codec & Operating Point | `WI` from `float32` (`B/px`, `RMSE`, `R@10`) | `WI` from `int8+scale` (`B/px`, `RMSE`, `R@10`) | `CA` from `float32` (`B/px`, `RMSE`, `R@10`) | `CA` from `int8+scale` (`B/px`, `RMSE`, `R@10`) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ])
+        for row_w, row_c in zip(rc_wi, rc_ca):
+            md.append(
+                f"| **`{row_w['method']}`** | `{row_w['from_fp32']['land_bytes_per_px']:.2f} B` / `{row_w['from_fp32']['rmse']:.4f}` / `{row_w['from_fp32']['recall_k128']:.3f}` "
+                f"| `{row_w['from_int8_scale']['land_bytes_per_px']:.2f} B` / `{row_w['from_int8_scale']['rmse']:.4f}` / `{row_w['from_int8_scale']['recall_k128']:.3f}` "
+                f"| `{row_c['from_fp32']['land_bytes_per_px']:.2f} B` / `{row_c['from_fp32']['rmse']:.4f}` / `{row_c['from_fp32']['recall_k128']:.3f}` "
+                f"| `{row_c['from_int8_scale']['land_bytes_per_px']:.2f} B` / `{row_c['from_int8_scale']['rmse']:.4f}` / `{row_c['from_int8_scale']['recall_k128']:.3f}` |"
+            )
+
+        md.extend([
+            "",
+            f"- **Practical `preserve_zero_in_lossy=False` rule when recompressing unpacked `int8 + scale`:** Unpacking `q_int8 * scale` produces exact IEEE `+0.0f` (`0x00000000`) at every midpoint `q_int8 == 0` sample. On coastal tiles containing *both* `NaN` (`0x7FC00000`) water and `+0.0f` land samples (`CA Delta`), default `preserve_zero_in_lossy=True` places two distinct bit patterns into `SC_TAG_DITHERED`'s passthrough stream (`all_pt_same = false`), emitting raw 4-byte `pt_words` (`{rc_ca[1]['from_int8_scale']['land_bytes_per_px']:.1f} B/px`). Passing **`preserve_zero_in_lossy=False`** keeps `pt_default = NaN` only and restores **`{rc_ca[0]['from_int8_scale']['land_bytes_per_px']:.2f} B/px`** on `CA` and **`{rc_wi[0]['from_int8_scale']['land_bytes_per_px']:.2f} B/px`** on `WI` (matching direct-from-`float32` within `0.1 B/px` and `+0.001` RMSE, and motivating separating `nodata` from `pt_words` in `LPCodec2`).",
+        ])
+
+        md.extend([
+            "",
+            "### 8.2 Neutral Method-Selection Guide Across Producers, Processors & Users",
+            "",
+            "| Stakeholder & Constraint | Recommended Format / Codec | Land B/px (`WI`) | Rationale & Trade-Offs |",
+            "| :--- | :--- | :---: | :--- |",
+            f"| **Primary producer needing zero custom Zarr plugins & fastest raw `int8` decode** | **`dClimate ADR-031 v2`** (`int8` `Zstd-1` `[1,4,512,512]` in `[1,16,2048,2048]` shards + `scales`) | `{wi_adr['land_bytes_per_px']:.1f} B/px` | Built-in Zarr v3 core codecs (`zstd`, `sharding_indexed`) readable out of the box in every language, `>1.5 GB/s` decode, `128 B/px` `int8` RAM; `2.3×` larger store and `11.1×` larger `64×64` parcel reads than `LPCodec1 0.5σ`. |",
+            f"| **Primary producer or mirror keeping exact `int8 + scale` compatibility at minimum bytes** | **Lossless `Int8 + Scale + LPCodec1`** | `{wi_lp_int8['land_bytes_per_px']:.1f} B/px` | `100%` bit-exact `int8 + scale` preservation (`-33.1%` vs. `ADR-031 v2`, `-39.0%` vs. `v1.1`), `4.4×` smaller `64×64` parcel I/O; requires `lpcodec` Zarr plugin and keeps two arrays. |",
+            f"| **General-purpose cloud/scientific Zarr archive (producers or regional hubs)** | **Single-array `float32` `LPCodec1`** (`0.5σ_obs` or Matryoshka-graded + `SubDith`) | `{wi_mg['land_bytes_per_px']:.1f}–{wi_05['land_bytes_per_px']:.1f} B/px` | Absorbs `scales` into one `float32` array, `2.3×–2.8×` smaller than `dClimate`, deterministic `|e| ≤ e_max`, `0.008%` terracing, `43.7 kB` `64×64` parcel reads, on-demand `bfloat16` RAM halving via `zarr_view`. |",
+            f"| **Low-bandwidth processor / user querying Matryoshka prefixes (`K = 16` or `32`)** | **`LPCodec1` Matryoshka Prefix** (`K = 16` or `32`, `0.5σ–1.0σ`, `preserve_zero_in_lossy=False`) | `{rc_wi[3]['from_fp32']['land_bytes_per_px']:.1f}–12.1 B/px` | Preserves `0.71–0.85` `K=16 Recall@10`, `>0.81` parcel F1, strict prefix error bounds, `680–910 MB/s` encode, and `64×64` sub-chunk access. |",
+            f"| **Ultra-low-storage processor / offline client for coarse land-cover mapping or preview** | **`Tessera-VQ` RVQ (`p=512, k=20/256`)** (or learned pyramidal `GeoRVQ`) | `{wi_vq512['land_bytes_per_px']:.2f} B/px` | `~45×` smaller than `LPCodec1 0.5σ`, pure `gzip` + table-lookup decode (`>1.7 GB/s`), `950×` fewer dot products when running linear probes on the `276` prototypes directly; unsuitable when bounded outlier error (`max |e| = 2.36`), instance `Recall@10` (`0.143`), zero terracing (`41%`), or small-parcel partial reads (`254 kB`) are needed. |",
+            "",
+            "---",
+            "",
+            "## 9. `LPCodec2` Architectural Findings from TESSERA (`lp2_and_processor_diagnostics`)",
+            "",
+            "### 9.1 Why Dithered vs. Undithered Diverged at Low Rates — and `LPCodec2` Dither-Conditioned Prediction",
+            "",
+            "In `LPCodec1`, `SC_TAG_DITHERED` (`0xA6`) wraps the lossless N-D predictor *from the outside*: it pre-quantizes `q_i = round((x_i + u_i)/Δ)` and runs 2D `AR(2)` on the **dithered integers `q_i`**, subtracting `u_i` only after decoding `q_i`. At coarse tolerances (`Δ ≳ 0.4`), two effects compound:",
+            "1. **Loss of dead-zone zero plateaus + unconditioned dither flips:** Across smooth parcels with `|x_i| < Δ/2`, undithered rounding maps entire fields deterministically to `q = 0`, letting 2D `AR(2)` + `SparseZero` RLC compress `H₀(q)` by `3×–6.5×`. Adding i.i.d. `Threefry` `u_i` doubles noise variance inside the predictor state (`Var(q_i − y_i) = 2/12` vs. `Var(q_i − u_i − y_i) = 1/12`) and flips `q_i` to `±1` with probability `|x_i|/Δ` independently at every pixel, breaking `SparseZero` runs and pinning `Subexp(0)`/`Rice(0)` above `1 bit/symbol` (`16 B/px`).",
+            "2. **Noise dominating signal (`Δ ≳ σ_x = 1.0`):** Unbiased `x̂_i = q_i Δ − u_i` always has error variance `Δ²/12` (`RMSE = 0.549` at `e = 0.95`), exceeding undithered dead-zone shrinkage (`RMSE = 0.450`) and MMSE Wiener scaling `α = σ_x² / (σ_x² + Δ²/12)` (`RMSE = 0.481`).",
+            "",
+            "**`LPCodec2` remedy (`LP2-FullDithCond`, `0` extra header bits, exact integer reversibility):** Because encoder and decoder share the exact `Threefry` Q8 offset `u_q8[i] ∈ [-128, +127]`, predicting `ŷ_q8` from **dither-subtracted causal history** `ỹ_q8 = (q << 8) − u_q8` and re-injecting `+u_q8[i]` before integer rounding (`q̂_i = (ŷ_q8 + u_q8[i] + 128) >> 8`, `r_i = q_i − q̂_i`) cancels shared `Threefry` threshold crossings whenever `ŷ_i ≈ y_i`:",
+            "",
+            "| `e_max` (`Δ = 2 e_max`) | `nz%` (`Und` / `Dith`) | `H₀(q)` (`Und` / `Dith` / `H₀(q|U)`) | `LP1-Undith` | `LP1-SubDith` *(blind)* | `LP2-HistSub` *(q−u hist)* | **`LP2-FullDithCond`** *(q̂ = round(ŷ+u))* | `RMSE` (`Und` / `Dith` / `Wiener`) |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for r in dith_rows:
+            md.append(
+                f"| `{r['e_max']:.4f}` (`{r['delta']:.2f}`) | `{r['nz_pct_undith']:.1f}%` / `{r['nz_pct_dith']:.1f}%` "
+                f"| `{r['h0_undith_bpx']:.1f}` / `{r['h0_dith_bpx']:.1f}` / `{r['h0_cond_u_bpx']:.1f} B` "
+                f"| `{r['lp1_undith_bpx']:.2f} B` | `{r['lp1_subdith_blind_bpx']:.2f} B` | `{r['lp2_hist_sub_bpx']:.2f} B` "
+                f"| **`{r['lp2_full_dith_cond_bpx']:.2f} B`** | `{r['rmse_undith']:.4f}` / `{r['rmse_dith']:.4f}` / `{r['rmse_dith_wiener']:.4f}` |"
+            )
+
+        md.extend([
+            "",
+            "- At `0.5σ_obs–1.0σ_obs`, **`LP2-FullDithCond` eliminates `100%` of the dither rate penalty** (`43.83 → 41.12 B/px` and `33.69 → 29.82 B/px`), and at coarse tolerances saves `-16%` to `-25%` (`16.98 → 12.96 B/px` at `e = 0.95`, crossing below `16 B/px`). Once `Δ ≳ σ_x`, disabling dither (`DitherMode::None`) remains preferable because dead-zone shrinkage achieves lower MSE than injecting uniform `Δ²/12` dither noise.",
+            "",
+            "### 9.2 Unordered Channel Transforms (`WHT-16`, `WHT-128` vs. Shard `KLT/PCA`) & Zarr v3 Group/Metadata Referencing",
+            "",
+            "Testing data-independent Walsh–Hadamard (`WHT-16`, `WHT-128`) against data-dependent orthogonal/triangular KLT bases (charging exact lossless `LPCodec1` bytes for the `float32` basis + mean stored per `512×512` year-shard on `WI Driftless`):",
+            "",
+            "| Transform (`WI` 3-Yr Cube, Basis Bytes Charged) | `e = 0.0486` (`0.5σ`) `B/px` (`RMSE`, `max|e|`, `R@10 16/128`) | `e = 0.0972` (`1.0σ`) `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.22` `B/px` (`RMSE`, `R@10 16/128`) | `e = 0.45` `B/px` (`RMSE`, `R@10 16/128`) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ])
+        by_tf: dict[str, dict[float, dict[str, Any]]] = {}
+        for cr in ch_rows:
+            by_tf.setdefault(cr["transform"], {})[cr["e_max"]] = cr
+        for tf_name in [
+            "Identity (LP1-SubDith)",
+            "WHT-16 (SubDith)",
+            "WHT-128 (SubDith)",
+            "Block-Matryoshka-KLT (SubDith)",
+            "Triangular-Matryoshka-KLT (SubDith)",
+            "Shard-PCA-128 (SubDith)",
+            "Shard-PCA-128 (Undith)",
+        ]:
+            if tf_name not in by_tf:
+                continue
+            rmap = by_tf[tf_name]
+            r0 = rmap[0.0486]
+            r1 = rmap[0.0972]
+            r2 = rmap[0.22]
+            r3 = rmap[0.45]
+            md.append(
+                f"| **`{tf_name}`** | `{r0['land_bytes_per_px']:.2f} B` (`{r0['rmse']:.4f}`, `{r0['max_abs_err']:.2f}`, `{r0['recall_k16']:.3f}/{r0['recall_k128']:.3f}`) "
+                f"| `{r1['land_bytes_per_px']:.2f} B` (`{r1['rmse']:.4f}`, `{r1['recall_k16']:.3f}/{r1['recall_k128']:.3f}`) "
+                f"| `{r2['land_bytes_per_px']:.2f} B` (`{r2['rmse']:.4f}`, `{r2['recall_k16']:.3f}/{r2['recall_k128']:.3f}`) "
+                f"| `{r3['land_bytes_per_px']:.2f} B` (`{r3['rmse']:.4f}`, `{r3['recall_k16']:.3f}/{r3['recall_k128']:.3f}`) |"
+            )
+
+        md.extend([
+            "",
+            "- **Why Hadamard (`WHT-16`, `WHT-128`) does not help (`0%` gain):** A fixed data-independent orthogonal matrix cannot diagonalize an empirical landscape covariance `Σ`; by Hadamard's inequality (`∏_b (HΣHᵀ)_bb ≥ det Σ`), mixing unequal-variance channels equalizes marginal variances upward, slightly *raising* scalar quantization entropy while leaving channels uncorrelated for 1D channel `AR(2)`.",
+            "- **Why shard-level `KLT/PCA` saves `21%–55%` (and closes the gap to deep RVQ down to `<5 B/px`):** Diagonalizing cross-channel covariance collapses trailing eigen-channels into `SC_MODE_CONSTANT` / `SparseZero` tiles: **prefix-causal `Triangular-Matryoshka-KLT`** preserves exact `K ∈ {16, 32, 64, 128}` prefix self-sufficiency while cutting `0.5σ_obs` to **`34.7 B/px` (`-20.5%`)**, and **undithered `Shard-PCA-128`** reaches **`19.2 B/px` at `1.0σ`**, **`10.0 B/px` at `e = 0.22` (`RMSE = 0.090`)**, and **`4.7 B/px` at `e = 0.45` (`RMSE = 0.146`)** — matching multi-stage RVQ without `k`-means, at the trade-off of relaxing per-component `L_∞` bounds (`max |e| ≈ 3 e_max`) to Euclidean `L₂` bounds.",
+            "- **Where VQ codebooks or KLT bases belong in Zarr v3 (Group convention, not chunk headers):** A `276 × 128` VQ codebook (`37.4 kB`) or `128 × 128` `float32` KLT basis (`66 kB`) would add `+9.1 B/px` at `64×64` sub-chunk scope (`+2.3 B/px` at `128×128` chunk scope), and Zarr v3's `ArrayToBytes` specification (`ZEP0001`) strictly isolates each chunk's codec from reading sibling chunks or arrays. Large shared bases or codebooks therefore belong at the **Zarr v3 Group level** as sibling arrays (`/embeddings` or `/indices` alongside `/basis` or `/codebooks`, `0.13–0.25 B/px` per `512²` shard or `0.01 B/px` per `2048²` shard) linked via Group `zarr.json` `attributes`, native Zarr v3 `dimension_names`, CF §3.4 `ancillary_variables`, or a registered `zarr-conventions` schema (the same multi-array Zarr group pattern used by `dClimate` and `earth-compress/georvq`), keeping `LPCodec2`'s per-chunk bitstream self-contained, small-header (`<0.15%`), and formally verifiable.",
+        ])
+
     OUT_MD.parent.mkdir(parents=True, exist_ok=True)
     OUT_MD.write_text("\n".join(md) + "\n", encoding="utf-8")
     print(f"Saved auto-generated Markdown report to {OUT_MD}")
@@ -1994,12 +2112,383 @@ def compute_all_vq_crossovers() -> dict[str, Any]:
     return {"wi_driftless": wi_xo, "ca_delta": ca_xo}
 
 
+def run_lp2_and_processor_diagnostics() -> dict[str, Any]:
+    """Reproducible diagnostics for:
+    1. Downstream recompression starting from published `int8 + scale` vs. upstream `float32` (`wi_driftless` & `ca_delta`).
+    2. Low-rate dithered vs. undithered mechanism (`H0(q)`, `H0(q|U)`, Wiener MSE) & `LPCodec2` dither-subtracted /
+       target-dither-conditioned integer predictor (`LP2-HistSub` & `LP2-FullDithCond`).
+    3. Unordered channel transforms (`WHT-16`, `WHT-128` vs. `Block-Matryoshka-KLT`, `Triangular-Matryoshka-KLT`, `Shard-PCA-128`).
+    """
+    print("\n=== Running Reproducible Processor Recompression & LPCodec2 Diagnostics ===")
+
+    def load_site(prefix: str, mask_water: bool, annual_crops: set[int], perennials: set[int]):
+        embs, cdls = [], []
+        for yr in (2019, 2020, 2021):
+            z = np.load(CACHE_DIR / f"{prefix}_{yr}_raw_and_emb.npz")
+            emb = z["emb_large"].astype(np.float32)
+            cdl = z["cdl"].copy()
+            if mask_water:
+                emb[cdl == 111] = np.nan
+            embs.append(emb)
+            cdls.append(cdl)
+        emb_4d = np.stack(embs, axis=0)
+        cdl_3d = np.where(np.isin(np.stack(cdls, axis=0), [122, 123, 124]), np.uint8(121), np.stack(cdls, axis=0))
+        z20 = np.load(CACHE_DIR / f"{prefix}_2020_raw_and_emb.npz")
+        v20 = np.isfinite(emb_4d[1, :, :, 0])
+        sigma_obs = float(np.sqrt(np.mean(((z20["emb_odd"][v20].astype(np.float64) - z20["emb_even"][v20].astype(np.float64)) * 0.5) ** 2)))
+        pre = prepare_benchmark_ground_truth(emb_4d, cdl_3d, annual_crops=annual_crops, perennials=perennials)
+        return emb_4d, cdl_3d, pre, sigma_obs
+
+    wi_emb, wi_cdl, wi_pre, wi_sig = load_site("wi_driftless", False, {1, 5, 24, 28, 36, 37}, {121, 141, 142, 143, 176, 190})
+    ca_emb, ca_cdl, ca_pre, ca_sig = load_site("ca_delta", True, {1, 21, 24, 36, 37, 54, 61, 205}, {75, 76, 121, 122, 123, 190})
+
+    # 1. Downstream recompression from published int8 + scale vs. upstream float32
+    def encode_holistic_chunks_pz(src_arr: np.ndarray, em: float, keep_bands: int, preserve_zero: bool) -> tuple[int, np.ndarray]:
+        v3 = np.isfinite(src_arr[..., 0])
+        T_s, H_s, W_s, _ = src_arr.shape
+        sb = 0
+        rec = np.full_like(src_arr, np.nan, dtype=np.float32)
+        if keep_bands < 128:
+            rec[v3] = 0.0
+        for t in range(T_s):
+            for r0 in range(0, H_s, 128):
+                for c0 in range(0, W_s, 128):
+                    sv = v3[t, r0 : r0 + 128, c0 : c0 + 128]
+                    if not np.any(sv):
+                        continue
+                    bf = np.ascontiguousarray(src_arr[t, r0 : r0 + 128, c0 : c0 + 128, :keep_bands].transpose(2, 0, 1))
+                    eb = lpcodec.encode(
+                        bf,
+                        tolerance=Tolerance.absolute(em),
+                        nodata="nan",
+                        subchunk_shape=[1, 64, 64],
+                        dither=Dither.seeded(lpcodec.derive_chunk_key(20261213, [t, r0 // 128, c0 // 128])),
+                        preserve_zero_in_lossy=preserve_zero,
+                    )
+                    sb += len(eb)
+                    sl = lpcodec.decode(eb).transpose(1, 2, 0)
+                    if keep_bands == 128:
+                        rec[t, r0 : r0 + 128, c0 : c0 + 128] = sl
+                    else:
+                        tgt = rec[t, r0 : r0 + 128, c0 : c0 + 128, :keep_bands]
+                        tgt[sv] = sl[sv]
+        return sb, rec
+
+    def eval_recomp_site(emb_4d: np.ndarray, cdl_3d: np.ndarray, pre: dict[str, Any], sig: float) -> list[dict[str, Any]]:
+        valid = np.isfinite(emb_4d[..., 0])
+        land_px = int(np.sum(valid))
+        safe = np.where(valid[..., None], emb_4d, 0.0)
+        scale = np.maximum(np.max(np.abs(safe), axis=-1, keepdims=True) / 127.0, 1e-12).astype(np.float32)
+        q_i8 = np.clip(np.round(safe / scale), -127, 127).astype(np.int8)
+        from_i8 = np.where(valid[..., None], (q_i8.astype(np.float32) * scale), np.float32(np.nan)).astype(np.float32)
+
+        e05 = round(0.5 * sig, 4)
+        e10 = round(1.0 * sig, 4)
+        out_rows = []
+        specs = [
+            ("LPCodec1 0.5σ_obs + SubDith (preserve_zero=False)", "lp1_noz", e05, 128),
+            ("LPCodec1 0.5σ_obs + SubDith (preserve_zero=True)", "lp1_pz", e05, 128),
+            ("LPCodec1 1.0σ_obs + SubDith (preserve_zero=False)", "lp1_noz", e10, 128),
+            ("LPCodec1 Prefix K=16 0.5σ_obs (preserve_zero=False)", "lp1_noz", e05, 16),
+            ("Tessera-VQ RVQ (p=512, k=20/256)", "vq", 0.0, 128),
+        ]
+        for label, kind, em, k_keep in specs:
+            pair: dict[str, Any] = {"method": label}
+            for src_key, src_arr in (("from_fp32", emb_4d), ("from_int8_scale", from_i8)):
+                if kind == "lp1_noz":
+                    sb, rec = encode_holistic_chunks_pz(src_arr, em, k_keep, preserve_zero=False)
+                elif kind == "lp1_pz":
+                    sb, rec = encode_holistic_chunks_pz(src_arr, em, k_keep, preserve_zero=True)
+                else:
+                    sb, rec, _ = eval_tessera_vq_rvq(src_arr, tile_p=512, k1=20, k2=256, seed=42)
+                m = evaluate_downstream_tasks(emb_4d, rec, cdl_3d, pre)
+                pair[src_key] = {
+                    "land_bytes_per_px": round(sb / land_px, 3),
+                    "rmse": round(float(m["rmse"]), 5),
+                    "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
+                    "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
+                    "linear_f1": round(float(m["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
+                }
+            print(
+                f"  [recomp] {label:48s} | fp32: {pair['from_fp32']['land_bytes_per_px']:6.2f}B RMSE={pair['from_fp32']['rmse']:.4f} "
+                f"| int8+s: {pair['from_int8_scale']['land_bytes_per_px']:6.2f}B RMSE={pair['from_int8_scale']['rmse']:.4f}"
+            )
+            out_rows.append(pair)
+        return out_rows
+
+    recomp_res = {
+        "wi_driftless": eval_recomp_site(wi_emb, wi_cdl, wi_pre, wi_sig),
+        "ca_delta": eval_recomp_site(ca_emb, ca_cdl, ca_pre, ca_sig),
+    }
+
+    # 2. Low-rate dither mechanism & LPCodec2 dither-conditioned predictor on 2020 WI (512x512x128)
+    emb20 = wi_emb[1]
+    H, W, D = emb20.shape
+    n_px20 = H * W
+    bf20 = np.ascontiguousarray(emb20.transpose(2, 0, 1))
+    x_flat = emb20.ravel().astype(np.float64)
+    sig2 = float(np.mean(x_flat**2))
+
+    rng = np.random.default_rng(20261216)
+    u_q8 = rng.integers(-128, 128, size=(D, H, W), dtype=np.int32)
+    u_flt = (u_q8.astype(np.float64) + 0.5) / 256.0
+
+    def code_residual_tiles_bpx(res_3d: np.ndarray) -> float:
+        tot_bits = 0
+        for b_i in range(D):
+            plane = res_3d[b_i]
+            for r0 in range(0, H, 64):
+                for c0 in range(0, W, 64):
+                    tile = plane[r0 : r0 + 64, c0 : c0 + 64].ravel()
+                    if np.all(tile == 0):
+                        tot_bits += 8
+                        continue
+                    zz = np.where(tile >= 0, tile * 2, (-tile) * 2 - 1).astype(np.uint64)
+                    best_b = 4096 * 16
+                    for k in range(6):
+                        qv = zz >> k
+                        bits_r = int(np.sum(np.where(qv >= 16, 32, qv + 1 + k)))
+                        if bits_r < best_b:
+                            best_b = bits_r
+                    nz_idx = np.flatnonzero(tile != 0)
+                    gaps = np.diff(np.concatenate([[-1], nz_idx, [4096]])).astype(np.int64) - 1
+                    best_rlc = 10**9
+                    g = gaps.astype(np.uint64)
+                    av = (np.abs(tile[nz_idx]) - 1).astype(np.uint64)
+                    bv_sum = int(np.sum(np.where(av == 0, 2, 2 * np.floor(np.log2(np.maximum(av, 1))).astype(np.int64) + 3)))
+                    for kr in range(8):
+                        bg = np.where(g < (1 << kr), kr + 1, 2 * np.floor(np.log2(np.maximum(g, 1))).astype(np.int64) - kr + 2)
+                        tot_s = int(np.sum(bg)) + bv_sum + 16
+                        if tot_s < best_rlc:
+                            best_rlc = tot_s
+                    tot_bits += min(best_b, best_rlc) + 24
+        return tot_bits / (8.0 * n_px20)
+
+    def h0_bpx_1d(arr_int: np.ndarray) -> float:
+        _, cnt = np.unique(arr_int, return_counts=True)
+        p = cnt / cnt.sum()
+        return float(-np.sum(p * np.log2(p)) * 16.0)
+
+    dither_rows = []
+    sub_x = x_flat[::16]
+    u_bins = np.linspace(-0.5, 0.5, 65)
+    for emax in (0.0486, 0.0972, 0.22, 0.32, 0.45, 0.65, 0.95, 1.35):
+        delta = 2.0 * emax
+        b_und = len(lpcodec.encode(bf20, tolerance=Tolerance.absolute(emax), subchunk_shape=(1, 64, 64), dither=Dither.none())) / n_px20
+        b_sub = len(lpcodec.encode(bf20, tolerance=Tolerance.absolute(emax), subchunk_shape=(1, 64, 64), dither=Dither.seeded(42))) / n_px20
+
+        q_und_1d = np.round(x_flat / delta).astype(np.int64)
+        q_3d = np.floor((bf20.astype(np.float64) / delta) + u_flt + 0.5).astype(np.int32)
+        xhat_und = q_und_1d * delta
+        xhat_dith = (q_3d.astype(np.float64) - u_flt) * delta
+        alpha_w = sig2 / (sig2 + (delta**2) / 12.0)
+
+        h_cond = 0.0
+        for bi in range(64):
+            um = 0.5 * (u_bins[bi] + u_bins[bi + 1]) * delta
+            qb = np.round((sub_x + um) / delta).astype(np.int64)
+            _, cnt = np.unique(qb, return_counts=True)
+            pv = cnt / cnt.sum()
+            h_cond += float(-np.sum(pv * np.log2(pv))) / 64.0
+
+        y_q8 = (q_3d << 8) - u_q8
+        yt = y_q8.reshape(D, 8, 64, 8, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+        qt = q_3d.reshape(D, 8, 64, 8, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+        ut = u_q8.reshape(D, 8, 64, 8, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+
+        wy = np.zeros_like(yt); ny = np.zeros_like(yt); nwy = np.zeros_like(yt)
+        wy[:, :, 1:] = yt[:, :, :-1]
+        ny[:, 1:, :] = yt[:, :-1, :]
+        nwy[:, 1:, 1:] = yt[:, :-1, :-1]
+
+        umat = np.stack([wy[:, 1:, 1:], ny[:, 1:, 1:], nwy[:, 1:, 1:]], axis=-1).reshape(yt.shape[0], -1, 3).astype(np.float64)
+        tgty = yt[:, 1:, 1:].reshape(yt.shape[0], -1, 1).astype(np.float64)
+        c_fl = np.linalg.solve(np.einsum("tnc,tnd->tcd", umat, umat) + 1e-3 * np.eye(3)[None], np.einsum("tnc,tnd->tcd", umat, tgty))[..., 0]
+        c_q4 = np.clip(np.round(c_fl * 16.0), -16, 16).astype(np.int32)
+
+        yhat_q8 = (c_q4[:, 0, None, None] * wy + c_q4[:, 1, None, None] * ny + c_q4[:, 2, None, None] * nwy + 8) >> 4
+        c1_r = np.clip(c_q4[:, 0] + np.maximum(c_q4[:, 2], 0), 0, 15)[:, None]
+        c1_c = np.clip(c_q4[:, 1] + np.maximum(c_q4[:, 2], 0), 0, 15)[:, None]
+        yhat_q8[:, 0, 1:] = (c1_r * wy[:, 0, 1:] + 8) >> 4
+        yhat_q8[:, 1:, 0] = (c1_c * ny[:, 1:, 0] + 8) >> 4
+        yhat_q8[:, 0, 0] = 0
+
+        r_hist = (qt - ((yhat_q8 + 128) >> 8)).astype(np.int16)
+        qhat_full = (yhat_q8 + ut + 128) >> 8
+        r_full = (qt - qhat_full).astype(np.int16)
+        assert np.array_equal(qhat_full + r_full, qt)
+
+        b_hist = code_residual_tiles_bpx(r_hist.reshape(D, 8, 8, 64, 64).transpose(0, 1, 3, 2, 4).reshape(D, H, W))
+        b_full = code_residual_tiles_bpx(r_full.reshape(D, 8, 8, 64, 64).transpose(0, 1, 3, 2, 4).reshape(D, H, W))
+
+        row_d = {
+            "e_max": emax,
+            "delta": round(delta, 4),
+            "nz_pct_undith": round(float(100.0 * np.mean(q_und_1d != 0)), 2),
+            "nz_pct_dith": round(float(100.0 * np.mean(q_3d != 0)), 2),
+            "h0_undith_bpx": round(h0_bpx_1d(q_und_1d), 2),
+            "h0_dith_bpx": round(h0_bpx_1d(q_3d.ravel()), 2),
+            "h0_cond_u_bpx": round(h_cond * 16.0, 2),
+            "lp1_undith_bpx": round(b_und, 2),
+            "lp1_subdith_blind_bpx": round(b_sub, 2),
+            "lp2_hist_sub_bpx": round(b_hist, 2),
+            "lp2_full_dith_cond_bpx": round(b_full, 2),
+            "r_full_nonzero_pct": round(float(100.0 * np.mean(r_full != 0)), 2),
+            "rmse_undith": round(float(np.sqrt(np.mean((xhat_und - x_flat) ** 2))), 5),
+            "rmse_dith": round(float(np.sqrt(np.mean((xhat_dith - bf20) ** 2))), 5),
+            "rmse_dith_wiener": round(float(np.sqrt(np.mean((alpha_w * xhat_dith - bf20) ** 2))), 5),
+            "wiener_alpha": round(alpha_w, 4),
+        }
+        print(
+            f"  [dither-lp2] e={emax:.4f} | Undith={row_d['lp1_undith_bpx']:5.2f}B | LP1-SubDith={row_d['lp1_subdith_blind_bpx']:5.2f}B "
+            f"| LP2-HistSub={row_d['lp2_hist_sub_bpx']:5.2f}B | LP2-FullDithCond={row_d['lp2_full_dith_cond_bpx']:5.2f}B"
+        )
+        dither_rows.append(row_d)
+
+    # 3. Unordered channel transforms (WHT-16, WHT-128 vs. Block/Triangular Matryoshka KLT & Shard PCA-128) on 3-yr WI
+    def fwht_axis0(a: np.ndarray) -> np.ndarray:
+        h = a.astype(np.float64, copy=True)
+        n = h.shape[0]
+        step = 1
+        while step < n:
+            for i in range(0, n, step * 2):
+                u = h[i : i + step].copy()
+                v = h[i + step : i + 2 * step].copy()
+                h[i : i + step] = u + v
+                h[i + step : i + 2 * step] = u - v
+            step *= 2
+        return (h / math.sqrt(n)).astype(np.float32)
+
+    T_w, H_w, W_w, D_w = wi_emb.shape
+    land_px_w = T_w * H_w * W_w
+    ch_rows = []
+    for emax in (0.0486, 0.0972, 0.22, 0.45):
+        for tf_name, tf_kind, dith_str in [
+            ("Identity (LP1-SubDith)", "id", "auto"),
+            ("WHT-16 (SubDith)", "wht16", "auto"),
+            ("WHT-128 (SubDith)", "wht128", "auto"),
+            ("Block-Matryoshka-KLT (SubDith)", "block_klt", "auto"),
+            ("Triangular-Matryoshka-KLT (SubDith)", "tri_klt", "auto"),
+            ("Shard-PCA-128 (SubDith)", "pca128", "auto"),
+            ("Shard-PCA-128 (Undith)", "pca128", "none"),
+        ]:
+            rec_w = np.empty_like(wi_emb)
+            tot_b = 0
+            basis_b = 0
+            for t in range(T_w):
+                dith = Dither.seeded(300 + t) if dith_str == "auto" else Dither.none()
+                if tf_kind in ("id", "wht16", "wht128"):
+                    bf_t = np.ascontiguousarray(wi_emb[t].transpose(2, 0, 1))
+                    if tf_kind == "wht16":
+                        tr = bf_t.copy()
+                        for g in range(0, D_w, 16):
+                            tr[g : g + 16] = fwht_axis0(bf_t[g : g + 16])
+                    elif tf_kind == "wht128":
+                        tr = fwht_axis0(bf_t)
+                    else:
+                        tr = bf_t
+                    eb = lpcodec.encode(tr, tolerance=Tolerance.absolute(emax), subchunk_shape=(1, 64, 64), dither=dith)
+                    tot_b += len(eb)
+                    dec_t = lpcodec.decode(eb)
+                    if tf_kind == "wht16":
+                        for g in range(0, D_w, 16):
+                            dec_t[g : g + 16] = fwht_axis0(dec_t[g : g + 16])
+                    elif tf_kind == "wht128":
+                        dec_t = fwht_axis0(dec_t)
+                    rec_w[t] = dec_t.transpose(1, 2, 0)
+                elif tf_kind in ("pca128", "block_klt"):
+                    xc = wi_emb[t].reshape(-1, D_w).astype(np.float64)
+                    mu = xc.mean(axis=0)
+                    xc = xc - mu
+                    if tf_kind == "pca128":
+                        _, _, vt = np.linalg.svd(xc, full_matrices=False)
+                        q_mat = vt.T
+                    else:
+                        q_mat = np.zeros((D_w, D_w), dtype=np.float64)
+                        for s0, s1 in ((0, 16), (16, 32), (32, 64), (64, 128)):
+                            _, _, vtb = np.linalg.svd(xc[:, s0:s1], full_matrices=False)
+                            q_mat[s0:s1, s0:s1] = vtb.T
+                    hdr_enc = lpcodec.encode(np.vstack([mu[None, :], q_mat]).astype(np.float32))
+                    basis_b += len(hdr_enc)
+                    tot_b += len(hdr_enc)
+                    hdr_dec = lpcodec.decode(hdr_enc).astype(np.float64)
+                    mu_r, q_r = hdr_dec[0], hdr_dec[1:]
+                    z_t = np.ascontiguousarray((xc @ q_r).astype(np.float32).reshape(H_w, W_w, D_w).transpose(2, 0, 1))
+                    eb = lpcodec.encode(z_t, tolerance=Tolerance.absolute(emax), subchunk_shape=(1, 64, 64), dither=dith)
+                    tot_b += len(eb)
+                    z_hat = lpcodec.decode(eb).transpose(1, 2, 0).reshape(-1, D_w).astype(np.float64)
+                    rec_w[t] = (z_hat @ q_r.T + mu_r).astype(np.float32).reshape(H_w, W_w, D_w)
+                else:
+                    xc = wi_emb[t].reshape(-1, D_w).astype(np.float64)
+                    mu = xc.mean(axis=0)
+                    xc = xc - mu
+                    mu_enc = lpcodec.encode(mu.astype(np.float32))
+                    basis_b += len(mu_enc)
+                    tot_b += len(mu_enc)
+                    mu_r = lpcodec.decode(mu_enc).astype(np.float64)
+                    xhat_c = np.zeros_like(xc)
+                    for ti, (s0, s1) in enumerate(((0, 16), (16, 32), (32, 64), (64, 128))):
+                        if s0 > 0:
+                            b_mat, _, _, _ = np.linalg.lstsq(xhat_c[:, :s0], xc[:, s0:s1], rcond=None)
+                            b_enc = lpcodec.encode(b_mat.astype(np.float32))
+                            basis_b += len(b_enc)
+                            tot_b += len(b_enc)
+                            pred = xhat_c[:, :s0] @ lpcodec.decode(b_enc).astype(np.float64)
+                        else:
+                            pred = 0.0
+                        res_t = xc[:, s0:s1] - pred
+                        _, _, vtb = np.linalg.svd(res_t, full_matrices=False)
+                        q_enc = lpcodec.encode(vtb.T.astype(np.float32))
+                        basis_b += len(q_enc)
+                        tot_b += len(q_enc)
+                        q_b = lpcodec.decode(q_enc).astype(np.float64)
+                        zb = np.ascontiguousarray((res_t @ q_b).astype(np.float32).reshape(H_w, W_w, s1 - s0).transpose(2, 0, 1))
+                        eb = lpcodec.encode(
+                            zb,
+                            tolerance=Tolerance.absolute(emax),
+                            subchunk_shape=(1, 64, 64),
+                            dither=(Dither.seeded(400 + t * 10 + ti) if dith_str == "auto" else Dither.none()),
+                        )
+                        tot_b += len(eb)
+                        zb_hat = lpcodec.decode(eb).transpose(1, 2, 0).reshape(-1, s1 - s0).astype(np.float64)
+                        xhat_c[:, s0:s1] = pred + zb_hat @ q_b.T
+                    rec_w[t] = (xhat_c + mu_r).astype(np.float32).reshape(H_w, W_w, D_w)
+            mw = evaluate_downstream_tasks(wi_emb, rec_w, wi_cdl, wi_pre)
+            crow = {
+                "transform": tf_name,
+                "e_max": emax,
+                "land_bytes_per_px": round(tot_b / land_px_w, 3),
+                "basis_bytes_per_px": round(basis_b / land_px_w, 3),
+                "rmse": round(float(mw["rmse"]), 5),
+                "max_abs_err": round(float(mw["max_abs_err"]), 4),
+                "recall_k16": round(float(mw["prefixes"]["K16"]["recall_at_10"]), 4),
+                "recall_k128": round(float(mw["prefixes"]["K128"]["recall_at_10"]), 4),
+                "linear_f1": round(float(mw["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
+            }
+            print(
+                f"  [channel-tf] e={emax:.4f} {tf_name:36s} | {crow['land_bytes_per_px']:5.2f} B/px "
+                f"(basis={crow['basis_bytes_per_px']:.2f}B) | RMSE={crow['rmse']:.4f} | R@10={crow['recall_k16']:.3f}/{crow['recall_k128']:.3f}"
+            )
+            ch_rows.append(crow)
+
+    return {
+        "recompression_from_int8_scale": recomp_res,
+        "dither_lowrate_mechanism": {"site": "wi_driftless_2020", "rows": dither_rows},
+        "channel_transform_ablation": {"site": "wi_driftless_2019_2021", "rows": ch_rows},
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run multi-site TESSERA v2 case study benchmark.")
     parser.add_argument(
         "--crossover-only",
         action="store_true",
         help="Recompute only the LPCodec1 vs. VQ crossover sweeps and update existing JSON + Markdown.",
+    )
+    parser.add_argument(
+        "--diagnostics-only",
+        action="store_true",
+        help="Recompute only the processor int8+scale recompression & LPCodec2 diagnostics and update JSON + Markdown.",
     )
     args = parser.parse_args()
 
@@ -2008,6 +2497,14 @@ def main() -> None:
         results["vq_crossover"] = compute_all_vq_crossovers()
         OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         print(f"\nUpdated `vq_crossover` in {OUT_JSON}")
+        write_case_study_markdown(results)
+        return
+
+    if args.diagnostics_only and OUT_JSON.exists():
+        results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        results["lp2_and_processor_diagnostics"] = run_lp2_and_processor_diagnostics()
+        OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\nUpdated `lp2_and_processor_diagnostics` in {OUT_JSON}")
         write_case_study_markdown(results)
         return
 
@@ -2137,6 +2634,7 @@ def main() -> None:
         "wi_driftless": wi_res,
         "cambridge_uk_2023": cambridge_summary,
         "vq_crossover": compute_all_vq_crossovers(),
+        "lp2_and_processor_diagnostics": run_lp2_and_processor_diagnostics(),
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
