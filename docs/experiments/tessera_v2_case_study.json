@@ -7600,7 +7600,39 @@
           "linear_f1": 0.6026
         }
       ]
-    }
+    },
+    "chunk_header_q12_tri_klt": [
+      {
+        "chunk_px": 128,
+        "land_bytes_per_px": 34.255,
+        "header_bytes_per_px": 0.964,
+        "k16_1yr_kb": 1588.7,
+        "roi64_k32_kb": 41.07,
+        "rmse": 0.02795,
+        "recall_k16": 0.8425,
+        "recall_k128": 0.9015
+      },
+      {
+        "chunk_px": 256,
+        "land_bytes_per_px": 34.221,
+        "header_bytes_per_px": 0.241,
+        "k16_1yr_kb": 1593.35,
+        "roi64_k32_kb": 41.44,
+        "rmse": 0.02795,
+        "recall_k16": 0.8396,
+        "recall_k128": 0.8997
+      },
+      {
+        "chunk_px": 512,
+        "land_bytes_per_px": 34.654,
+        "header_bytes_per_px": 0.06,
+        "k16_1yr_kb": 1606.46,
+        "roi64_k32_kb": 42.16,
+        "rmse": 0.02795,
+        "recall_k16": 0.8433,
+        "recall_k128": 0.8968
+      }
+    ]
   },
   "georvq_benchmark": {
     "bundle_info": {

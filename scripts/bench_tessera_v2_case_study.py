@@ -2097,8 +2097,29 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
         md.extend([
             "",
             "- **Why Hadamard (`WHT-16`, `WHT-128`) does not help (`0%` gain):** A fixed data-independent orthogonal matrix cannot diagonalize an empirical landscape covariance `Σ`; by Hadamard's inequality (`∏_b (HΣHᵀ)_bb ≥ det Σ`), mixing unequal-variance channels equalizes marginal variances upward, slightly *raising* scalar quantization entropy while leaving channels uncorrelated for 1D channel `AR(2)`.",
-            "- **Why shard-level `KLT/PCA` saves `21%–55%` (and closes the gap to deep RVQ down to `<5 B/px`):** Diagonalizing cross-channel covariance collapses trailing eigen-channels into `SC_MODE_CONSTANT` / `SparseZero` tiles: **prefix-causal `Triangular-Matryoshka-KLT`** preserves exact `K ∈ {16, 32, 64, 128}` prefix self-sufficiency while cutting `0.5σ_obs` to **`34.7 B/px` (`-20.5%`)**, and **undithered `Shard-PCA-128`** reaches **`19.2 B/px` at `1.0σ`**, **`10.0 B/px` at `e = 0.22` (`RMSE = 0.090`)**, and **`4.7 B/px` at `e = 0.45` (`RMSE = 0.146`)** — matching multi-stage RVQ without `k`-means, at the trade-off of relaxing per-component `L_∞` bounds (`max |e| ≈ 3 e_max`) to Euclidean `L₂` bounds.",
-            "- **Where VQ codebooks or KLT bases belong in Zarr v3 (Group convention, not chunk headers):** A `276 × 128` VQ codebook (`37.4 kB`) or `128 × 128` `float32` KLT basis (`66 kB`) would add `+9.1 B/px` at `64×64` sub-chunk scope (`+2.3 B/px` at `128×128` chunk scope), and Zarr v3's `ArrayToBytes` specification (`ZEP0001`) strictly isolates each chunk's codec from reading sibling chunks or arrays. Large shared bases or codebooks therefore belong at the **Zarr v3 Group level** as sibling arrays (`/embeddings` or `/indices` alongside `/basis` or `/codebooks`, `0.13–0.25 B/px` per `512²` shard or `0.01 B/px` per `2048²` shard) linked via Group `zarr.json` `attributes`, native Zarr v3 `dimension_names`, CF §3.4 `ancillary_variables`, or a registered `zarr-conventions` schema (the same multi-array Zarr group pattern used by `dClimate` and `earth-compress/georvq`), keeping `LPCodec2`'s per-chunk bitstream self-contained, small-header (`<0.15%`), and formally verifiable.",
+            "- **Why chunk/shard-level `KLT/PCA` saves `21%–55%` (and closes the gap to deep RVQ down to `<5 B/px`):** Diagonalizing cross-channel covariance collapses trailing eigen-channels into `SC_MODE_CONSTANT` / `SparseZero` tiles: **prefix-causal `Triangular-Matryoshka-KLT`** preserves exact `K ∈ {16, 32, 64, 128}` prefix self-sufficiency while cutting `0.5σ_obs` to **`34.2–34.7 B/px` (`-21%` to `-22%`)**, and **undithered `Shard-PCA-128`** reaches **`19.2 B/px` at `1.0σ`**, **`10.0 B/px` at `e = 0.22` (`RMSE = 0.090`)**, and **`4.7 B/px` at `e = 0.45` (`RMSE = 0.146`)** — matching multi-stage RVQ without `k`-means, at the trade-off of relaxing per-component `L_∞` bounds (`max |e| ≈ 3 e_max`) to Euclidean `L₂` bounds.",
+        ])
+
+        if "chunk_header_q12_tri_klt" in diag:
+            ck_rows = diag["chunk_header_q12_tri_klt"]
+            md.extend([
+                "",
+                "**Full Zarr chunk-header `Q12` (`int16`) `Triangular-Matryoshka-KLT` (`LPCodec2`, single transparent `float32` Zarr array, `0` sibling arrays):** Storing the tier-partitioned `Q12` integer basis once in the full Zarr chunk header (`[1, 128, P_c, P_c]` with `[1, 64, 64]` sub-chunks, FPU-free integer decode):",
+                "",
+                "| Zarr Chunk Shape | Total `B/px` (`Header B/px`) | `1-Yr K=16` Scene I/O | `64×64 K=32` Parcel I/O | `RMSE` | `R@10` (`K=16 / 128`) |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            ])
+            for ck in ck_rows:
+                md.append(
+                    f"| **`[1, 128, {ck['chunk_px']}, {ck['chunk_px']}]`** | **`{ck['land_bytes_per_px']:.2f} B`** (`{ck['header_bytes_per_px']:.2f} B`) "
+                    f"| `{ck['k16_1yr_kb']:.1f} kB` | `{ck['roi64_k32_kb']:.1f} kB` | `{ck['rmse']:.4f}` | `{ck['recall_k16']:.3f} / {ck['recall_k128']:.3f}` |"
+                )
+
+        md.extend([
+            "",
+            "- **Full-chunk header vs. sibling Zarr arrays (`zarr_conventions`) — storage scope *and* in-memory / compressed-domain access:**",
+            "  1. *Full Zarr chunk header (`LPCodec2` transparent `ArrayToBytes` codec):* Even though Zarr v3 `codecs` receive no store handle or sibling-group context (`zarr-developers/zarr-specs#389`, `zarr-developers/zarr-specs#399`, `zarr-developers/zarr-extensions#72`), `LPCodec`'s two-level **`Chunk` ⊃ `Sub-chunk`** layout can store a shared `15–37 kB` KLT basis or VQ codebook **once in the full Zarr chunk header** above `[1, 1, 64, 64]` sub-chunks (`0.06–0.96 B/px` across `512²–128²` chunks — where `128²` and `256²` chunks at `34.2 B/px` actually beat `512²`'s `34.7 B/px` via tighter local covariance while cutting `64×64` parcel reads to `41.1 kB`!). Only cross-chunk / global weights (`GeoRVQ`'s `270 MB` neural decoder) exceed what fits economically inside a chunk header.",
+            "  2. *In-memory footprint & compressed-domain compute (when sibling Zarr arrays + `zarr_conventions` are preferable even if data fits in a chunk header):* By the Zarr v3 spec, an `ArrayToBytes` codec must eagerly return dense `data_type` (`512 B/px` `float32` = **`8.59 GB` per `4096²` shard**, or `256 B/px` `bfloat16` via `zarr_view`), discarding internal codebooks/scales unless the caller uses a codec-specific streaming API (`iter_zarr_subchunks`, `8 KiB` buffer). Exposing factored arrays at the **Zarr Group level** via safely-ignorable `zarr_conventions` — **`geoemb:`** (`61c12cc5-0e28-4056-999a-480cf3fb7e4c`), **`tessera:`** (`e7f90d5f-019e-4a38-802f-9fa695e26c71`), **`georvq-zarr`**, **`ref`** (`R-CF/zarr_convention_ref`) / **`links-references`** (`hdmf-dev/zarr-links-references`), **`Inline Array`** (`clbarnes/zarr-convention-inline-array`) / **`bytes-attributes`** (`hdmf-dev/zarr-bytes-attributes`), **`coords`**, **`provenance`**, **`missing_value`**, **`Seamless`** (`zarr-conventions/seamless-arrays`), and CF-1.8+ §2.7 `ancillary_variables` — lets *every* standard Zarr reader keep the compact factored form in RAM/VRAM (`132 B/px` = `2.21 GB` for `int8 + scales`; **`~2 B/px` = `36 MB` per `4096²` shard for `Tessera-VQ`**, `240×` less RAM than `float32`!) and run **compressed-domain operations** (`950×` faster codebook linear probes `C @ W`, FAISS-style asymmetric distance lookup tables `q @ Cᵀ`, or WebGPU index-texture shaders) without materializing `float32`.",
         ])
 
     if "georvq_benchmark" in results:
@@ -2528,7 +2549,95 @@ def run_lp2_and_processor_diagnostics() -> dict[str, Any]:
         "recompression_from_int8_scale": recomp_res,
         "dither_lowrate_mechanism": {"site": "wi_driftless_2020", "rows": dither_rows},
         "channel_transform_ablation": {"site": "wi_driftless_2019_2021", "rows": ch_rows},
+        "chunk_header_q12_tri_klt": eval_chunk_header_q12_tri_klt(),
     }
+
+
+def eval_chunk_header_q12_tri_klt() -> list[dict[str, Any]]:
+    """Measure storing a 100% FPU-free Q12 (`int16`) tier-partitioned `Triangular-Matryoshka-KLT`
+    directly inside each Zarr chunk header (`[1, 128, P_c, P_c]` with `[1, 64, 64]` sub-chunks)
+    across `P_c ∈ {128, 256, 512}` on `wi_driftless` (2019–2021)."""
+    embs, cdls = [], []
+    for yr in (2019, 2020, 2021):
+        z = np.load(CACHE_DIR / f"wi_driftless_{yr}_raw_and_emb.npz")
+        embs.append(z["emb_large"].astype(np.float32))
+        cdls.append(z["cdl"])
+    emb_4d = np.stack(embs, 0)
+    cdl_3d = np.where(np.isin(np.stack(cdls, 0), [122, 123, 124]), np.uint8(121), np.stack(cdls, 0))
+    pre = prepare_benchmark_ground_truth(emb_4d, cdl_3d, annual_crops={1, 5, 24, 28, 36, 37}, perennials={121, 141, 142, 143, 176, 190})
+    T, H, W, D = emb_4d.shape
+    land_px = T * H * W
+    tiers = ((0, 16), (16, 32), (32, 64), (64, 128))
+    rows = []
+    for p_c in (128, 256, 512):
+        rec_all = np.empty_like(emb_4d)
+        tot_b = 0
+        hdr_b = 0
+        k16_b = 0
+        roi_b = 0
+        for t in range(T):
+            for r0 in range(0, H, p_c):
+                for c0 in range(0, W, p_c):
+                    xc = emb_4d[t, r0 : r0 + p_c, c0 : c0 + p_c].reshape(-1, D).astype(np.float64)
+                    mu_q12 = np.clip(np.round(xc.mean(axis=0) * 4096.0), -32768, 32767).astype(np.int16)
+                    mu_rec = mu_q12.astype(np.float64) / 4096.0
+                    xc_c = xc - mu_rec
+                    xhat_c = np.zeros_like(xc_c)
+                    thdrs, tpays = [], []
+                    for ti, (s0, s1) in enumerate(tiers):
+                        if s0 > 0:
+                            b_mat, _, _, _ = np.linalg.lstsq(xhat_c[:, :s0], xc_c[:, s0:s1], rcond=None)
+                            b_q12 = np.clip(np.round(b_mat * 4096.0), -32768, 32767).astype(np.int16)
+                            pred = xhat_c[:, :s0] @ (b_q12.astype(np.float64) / 4096.0)
+                        else:
+                            b_q12 = np.zeros((0, s1 - s0), dtype=np.int16)
+                            pred = 0.0
+                        res_t = xc_c[:, s0:s1] - pred
+                        _, _, vtb = np.linalg.svd(res_t, full_matrices=False)
+                        q_q12 = np.clip(np.round(vtb.T * 4096.0), -32768, 32767).astype(np.int16)
+                        q_rec = q_q12.astype(np.float64) / 4096.0
+                        thdrs.append(lpcodec.encode(np.concatenate([mu_q12[s0:s1].ravel(), b_q12.ravel(), q_q12.ravel()])))
+                        zb = np.ascontiguousarray((res_t @ q_rec).astype(np.float32).reshape(p_c, p_c, s1 - s0).transpose(2, 0, 1))
+                        eb = lpcodec.encode(
+                            zb,
+                            tolerance=Tolerance.absolute(0.0486),
+                            subchunk_shape=(1, 64, 64),
+                            dither=Dither.seeded(500 + t * 100 + (r0 // p_c) * 10 + (c0 // p_c) * 2 + ti),
+                        )
+                        tpays.append(eb)
+                        zb_hat = lpcodec.decode(eb).transpose(1, 2, 0).reshape(-1, s1 - s0).astype(np.float64)
+                        xhat_c[:, s0:s1] = pred + zb_hat @ q_rec.T
+                    rec_all[t, r0 : r0 + p_c, c0 : c0 + p_c] = (xhat_c + mu_rec).astype(np.float32).reshape(p_c, p_c, D)
+                    ch_h = sum(len(x) for x in thdrs)
+                    hdr_b += ch_h
+                    tot_b += ch_h + sum(len(x) for x in tpays)
+                    if t == 1:
+                        k16_b += len(thdrs[0]) + len(tpays[0])
+                        if r0 <= 128 < r0 + p_c and c0 <= 128 < c0 + p_c:
+                            lr, lc = 128 - r0, 128 - c0
+                            rb = len(thdrs[0]) + len(thdrs[1])
+                            for ti_r in (0, 1):
+                                cdir = lpcodec.parse_chunk_directory(tpays[ti_r])
+                                plan = lpcodec.plan_box_partial_decode(cdir, [0, lr, lc], [16, 64, 64])
+                                rb += sum(ln for _, ln in plan.tile_byte_ranges) + 128
+                            roi_b += rb
+        m = evaluate_downstream_tasks(emb_4d, rec_all, cdl_3d, pre)
+        row = {
+            "chunk_px": p_c,
+            "land_bytes_per_px": round(tot_b / land_px, 3),
+            "header_bytes_per_px": round(hdr_b / land_px, 3),
+            "k16_1yr_kb": round(k16_b / 1000.0, 2),
+            "roi64_k32_kb": round(roi_b / 1000.0, 2),
+            "rmse": round(float(m["rmse"]), 5),
+            "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
+            "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
+        }
+        print(
+            f"  [chunk-hdr-klt] [1,128,{p_c},{p_c}] | {row['land_bytes_per_px']:.2f} B/px (hdr={row['header_bytes_per_px']:.2f}B) "
+            f"| K16={row['k16_1yr_kb']:.1f} kB | Parcel={row['roi64_k32_kb']:.1f} kB"
+        )
+        rows.append(row)
+    return rows
 
 
 def run_georvq_v11_and_cross_version_benchmark() -> dict[str, Any]:
@@ -2824,7 +2933,29 @@ def main() -> None:
         action="store_true",
         help="Recompute only the GeoRVQ (`earth-compress/georvq-tessera-v1.1`) benchmark and update JSON + Markdown.",
     )
+    parser.add_argument(
+        "--chunk-klt-only",
+        action="store_true",
+        help="Recompute only `chunk_header_q12_tri_klt` inside `lp2_and_processor_diagnostics` and update JSON + Markdown.",
+    )
+    parser.add_argument(
+        "--render-md-only",
+        action="store_true",
+        help="Regenerate `tessera_v2_case_study.md` from existing `tessera_v2_case_study.json` without re-running benchmarks.",
+    )
     args = parser.parse_args()
+
+    if args.chunk_klt_only and OUT_JSON.exists():
+        results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        results.setdefault("lp2_and_processor_diagnostics", {})["chunk_header_q12_tri_klt"] = eval_chunk_header_q12_tri_klt()
+        OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\nUpdated `chunk_header_q12_tri_klt` in {OUT_JSON}")
+        write_case_study_markdown(results)
+        return
+
+    if args.render_md_only and OUT_JSON.exists():
+        write_case_study_markdown(json.loads(OUT_JSON.read_text(encoding="utf-8")))
+        return
 
     if args.crossover_only and OUT_JSON.exists():
         results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
