@@ -206,26 +206,30 @@ def main() -> None:
             label="LPCodec1 + SubDith — CA (K=128)",
         )
     if "lp2_research_curves" in d:
-        lp2_wi_u = [p for p in sorted(d["lp2_research_curves"]["wi_driftless"]["lp2_unbiased_white"], key=lambda x: x["land_bytes_per_px"]) if p["recall_k128"] >= 0.64]
+        wi_rc_top = d["lp2_research_curves"]["wi_driftless"]
+        u_src = wi_rc_top.get("lp2_zf_white") or wi_rc_top["lp2_unbiased_white"]
+        lp2_wi_u = [p for p in sorted(u_src, key=lambda x: x["land_bytes_per_px"]) if p["recall_k128"] >= 0.64]
         ax_b.plot(
             [p["land_bytes_per_px"] for p in lp2_wi_u],
             [p["recall_k128"] for p in lp2_wi_u],
             "-d", color="#047857", lw=2.0, ms=5.0, alpha=0.5,
-            label="LPCodec2 research (unbiased SubDith) — WI",
+            label="LPCodec2 proto (ZF-White, AC₁=0) — WI",
         )
         if "ca_delta" in d["lp2_research_curves"]:
-            lp2_ca_u = [p for p in sorted(d["lp2_research_curves"]["ca_delta"]["lp2_unbiased_white"], key=lambda x: x["land_bytes_per_px"]) if p["recall_k128"] >= 0.64]
+            ca_rc_top = d["lp2_research_curves"]["ca_delta"]
+            ca_src = ca_rc_top.get("lp2_zf_white") or ca_rc_top["lp2_unbiased_white"]
+            lp2_ca_u = [p for p in sorted(ca_src, key=lambda x: x["land_bytes_per_px"]) if p["recall_k128"] >= 0.64]
             ax_b.plot(
                 [p["land_bytes_per_px"] for p in lp2_ca_u],
                 [p["recall_k128"] for p in lp2_ca_u],
                 "--d", color="#0f766e", lw=1.5, ms=4.5, mfc="white", alpha=0.5,
-                label="LPCodec2 research (unbiased SubDith) — CA",
+                label="LPCodec2 proto (ZF-White, AC₁=0) — CA",
             )
 
     baseline_specs = [
         ("Raw NPY", "TESSERA-NPY-Int8+Scale", "#475569", "D", (-12, -28)),
         ("PreCast F16+B2", "PreCast-F16+B2Shf", "#9333ea", "^", (-48, 10)),
-        ("PreCast BF16+B2", "PreCast-BF16+B2Shf", "#7c3aed", "v", (8, -20)),
+        ("PreCast BF16+B2", "PreCast-BF16+B2Shf", "#7c3aed", "v", (-36, -24)),
         ("dClimate v1.1", "dClimate-v1.1-Int8+Scale", "#dc2626", "P", (-44, -26)),
         ("ADR-031 v2", "dClimate-ADR031-v2-Zstd1", "#ea580c", "X", (-28, 13)),
         ("Int8+Scale + LP1", "TESSERA-Int8+Scale-LP1", "#0284c7", "p", (-54, 13)),
@@ -272,7 +276,7 @@ def main() -> None:
         arrowprops=dict(arrowstyle="-", color="#059669", lw=0.6, alpha=0.65),
     )
 
-    ax_b.set_xlim(14.0, 224.0)
+    ax_b.set_xlim(11.0, 224.0)
     ax_b.set_ylim(0.68, 1.045)
     ax_b.set_xlabel("Bytes per land pixel-year")
     ax_b.set_ylabel("Cosine k-NN Retrieval Recall@10 vs. Exact FP32")
@@ -399,8 +403,8 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     grvq_wi = sorted(grvq["wi_driftless_v11"]["georvq_rungs"], key=lambda x: x["payload_bytes_per_px"]) if grvq else []
     grvq_ca = sorted(grvq["ca_delta_v11"]["georvq_rungs"], key=lambda x: x["payload_bytes_per_px"]) if (grvq and "ca_delta_v11" in grvq) else []
     lp2_rc = d.get("lp2_research_curves", {}).get("wi_driftless", {})
-    lp2_u = sorted(lp2_rc.get("lp2_unbiased_white", []), key=lambda x: x["land_bytes_per_px"])
-    lp2_w = sorted(lp2_rc.get("lp2_waterfill_pca", []), key=lambda x: x["land_bytes_per_px"])
+    lp2_u = sorted(lp2_rc.get("lp2_zf_white") or lp2_rc.get("lp2_unbiased_white", []), key=lambda x: x["land_bytes_per_px"])
+    lp2_w = sorted(lp2_rc.get("lp2_parcel_wf") or lp2_rc.get("lp2_waterfill_pca", []), key=lambda x: x["land_bytes_per_px"])
 
     lp_sub = sorted(xo_wi["lp1_subdith"], key=lambda x: x["land_bytes_per_px"])
     lp_und = sorted(xo_wi["lp1_undith"], key=lambda x: x["land_bytes_per_px"])
@@ -442,9 +446,9 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_a.plot(*xy(lp_sub, "rmse"), "-o", color="#059669", lw=2.0, ms=4.8, label="LPCodec1 + SubDith (128-d)")
     ax_a.plot(*xy(lp_und, "rmse"), "--^", color="#0d9488", lw=1.6, ms=4.4, mfc="white", mew=1.1, label="LPCodec1, no dither (128-d)")
     if lp2_u:
-        ax_a.plot(*xy(lp2_u, "rmse"), "-d", color="#047857", lw=2.1, ms=5.0, alpha=0.5, label="LPCodec2 proto — Unbiased (white AC₁=0)")
+        ax_a.plot(*xy(lp2_u, "rmse"), "-d", color="#047857", lw=2.1, ms=5.0, alpha=0.5, label="LPCodec2 proto — ZF-White (AC₁=0, 1.00× parcel)")
     if lp2_w:
-        ax_a.plot(*xy(lp2_w, "rmse"), "--d", color="#0284c7", lw=2.0, ms=4.6, mfc="white", alpha=0.5, label="LPCodec2 proto — WaterFill (PCA MMSE)")
+        ax_a.plot(*xy(lp2_w, "rmse"), "--d", color="#0284c7", lw=2.0, ms=4.6, mfc="white", alpha=0.5, label="LPCodec2 proto — Parcel-WF (16×16 LP anchors)")
     ax_a.plot(*xy(vq_2s, "rmse"), "-s", color="#b45309", lw=1.8, ms=4.8, label="2-stage Tessera-VQ (p=512→32)")
     ax_a.plot(*xy(pq_sw, "rmse"), "-v", color="#7c3aed", lw=1.6, ms=4.6, label="Subspace PQ (M=2..64, k=256)")
     ax_a.plot(*xy(rvq_sw, "rmse"), "-P", color="#dc2626", lw=1.8, ms=5.0, label="Multi-stage RVQ (S=1..68, p=512)")
@@ -502,9 +506,9 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
     ax_b.plot(*xy(lp_sub, "recall_k128"), "-o", color="#059669", lw=2.0, ms=4.8, label="LPCodec1 + SubDith (WI)")
     ax_b.plot(*xy(lp_und, "recall_k128"), "--^", color="#0d9488", lw=1.5, ms=4.2, mfc="white", mew=1.1, label="LPCodec1, no dither (WI)")
     if lp2_u:
-        ax_b.plot(*xy(lp2_u, "recall_k128"), "-d", color="#047857", lw=2.1, ms=5.0, alpha=0.5, label="LPCodec2 proto — Unbiased (WI)")
+        ax_b.plot(*xy(lp2_u, "recall_k128"), "-d", color="#047857", lw=2.1, ms=5.0, alpha=0.5, label="LPCodec2 proto — ZF-White (WI)")
     if lp2_w:
-        ax_b.plot(*xy(lp2_w, "recall_k128"), "--d", color="#0284c7", lw=2.0, ms=4.6, mfc="white", alpha=0.5, label="LPCodec2 proto — WaterFill (WI)")
+        ax_b.plot(*xy(lp2_w, "recall_k128"), "--d", color="#0284c7", lw=2.0, ms=4.6, mfc="white", alpha=0.5, label="LPCodec2 proto — Parcel-WF (WI)")
     ax_b.plot(*xy(vq_2s, "recall_k128"), "-s", color="#b45309", lw=1.8, ms=4.8, label="2-stage Tessera-VQ (WI)")
     ax_b.plot(*xy(pq_sw, "recall_k128"), "-v", color="#7c3aed", lw=1.6, ms=4.5, label="Subspace PQ (WI)")
     ax_b.plot(*xy(rvq_sw, "recall_k128"), "-P", color="#dc2626", lw=1.8, ms=5.0, label="Multi-stage RVQ (WI)")
@@ -535,7 +539,7 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
         ax_b.scatter([xb], [yr], s=75, facecolors="none", edgecolors="#0d9488", linewidths=1.7, zorder=7)
         ax_b.annotate(
             f"Undith vs. 2-stg VQ\n({xb:.1f} B, {yr:.2f})",
-            (xb, yr), xytext=(-36, -38), textcoords="offset points",
+            (xb, yr), xytext=(-2, -40), textcoords="offset points",
             fontsize=6.9, color="#0f766e", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#0d9488", lw=0.75),
         )
@@ -572,9 +576,9 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
 
     ax_c.plot(*xy(lp_sub, "recall_k16"), "-o", color="#059669", lw=1.9, ms=4.5, label="LPCodec1 + SubDith — K=16 Recall@10")
     if lp2_u:
-        ax_c.plot(*xy(lp2_u, "recall_k16"), "-d", color="#047857", lw=2.0, ms=4.6, alpha=0.5, label="LPCodec2 proto — Unbiased K=16")
+        ax_c.plot(*xy(lp2_u, "recall_k16"), "-d", color="#047857", lw=2.0, ms=4.6, alpha=0.5, label="LPCodec2 proto — ZF-White K=16")
     if lp2_w:
-        ax_c.plot(*xy(lp2_w, "recall_k16"), "--d", color="#0284c7", lw=1.8, ms=4.3, mfc="white", alpha=0.5, label="LPCodec2 proto — WaterFill K=16")
+        ax_c.plot(*xy(lp2_w, "recall_k16"), "--d", color="#0284c7", lw=1.8, ms=4.3, mfc="white", alpha=0.5, label="LPCodec2 proto — Parcel-WF K=16")
     pfx_1sig = sorted([p for p in lp_pfx if "1.0sig" in p["label"]], key=lambda x: x["land_bytes_per_px"])
     pfx_05sig = sorted([p for p in lp_pfx if "0.5sig" in p["label"]], key=lambda x: x["land_bytes_per_px"])
     if pfx_05sig:
@@ -635,7 +639,7 @@ def render_crossover_figure(d: dict, m_wi: dict) -> None:
 
     ax_d.plot(*xy(lp_sub, "max_abs_err"), "-o", color="#059669", lw=2.0, ms=4.6, label="max |x̂ − x|/σ — LPCodec1 (strict bound)")
     if lp2_u:
-        ax_d.plot(*xy(lp2_u, "max_abs_err"), "-d", color="#047857", lw=1.9, ms=4.5, alpha=0.5, label="max |x̂ − x|/σ — LPCodec2 proto (Unbiased)")
+        ax_d.plot(*xy(lp2_u, "max_abs_err"), "-d", color="#047857", lw=1.9, ms=4.5, alpha=0.5, label="max |x̂ − x|/σ — LPCodec2 proto (ZF-White)")
     ax_d.plot(*xy(vq_2s, "max_abs_err"), "-s", color="#b45309", lw=1.7, ms=4.4, label="max |x̂ − x|/σ — 2-stage Tessera-VQ")
     ax_d.plot(*xy(pq_sw, "max_abs_err"), "-v", color="#7c3aed", lw=1.5, ms=4.3, label="max |x̂ − x|/σ — Subspace PQ")
     ax_d.plot(*xy(rvq_sw, "max_abs_err"), "-P", color="#dc2626", lw=1.8, ms=4.8, label="max |x̂ − x|/σ — Multi-stage RVQ")

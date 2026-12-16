@@ -222,32 +222,88 @@ Testing data-independent Walsh–Hadamard (`WHT-16`, `WHT-128`) against data-dep
   1. *Full Zarr chunk header (`LPCodec2` transparent `ArrayToBytes` codec):* Even though Zarr v3 `codecs` receive no store handle or sibling-group context (`zarr-developers/zarr-specs#389`, `zarr-developers/zarr-specs#399`, `zarr-developers/zarr-extensions#72`), `LPCodec`'s two-level **`Chunk` ⊃ `Sub-chunk`** layout can store a shared `15–37 kB` KLT basis or VQ codebook **once in the full Zarr chunk header** above `[1, 1, 64, 64]` sub-chunks (`0.06–0.96 B/px` across `512²–128²` chunks — where `128²` and `256²` chunks at `34.2 B/px` actually beat `512²`'s `34.7 B/px` via tighter local covariance while cutting `64×64` parcel reads to `41.1 kB`!). Only cross-chunk / global weights (`GeoRVQ`'s `270 MB` neural decoder) exceed what fits economically inside a chunk header.
   2. *In-memory footprint & compressed-domain compute (when sibling Zarr arrays + `zarr_conventions` are preferable even if data fits in a chunk header):* By the Zarr v3 spec, an `ArrayToBytes` codec must eagerly return dense `data_type` (`512 B/px` `float32` = **`8.59 GB` per `4096²` shard**, or `256 B/px` `bfloat16` via `zarr_view`), discarding internal codebooks/scales unless the caller uses a codec-specific streaming API (`iter_zarr_subchunks`, `8 KiB` buffer). Exposing factored arrays at the **Zarr Group level** via safely-ignorable `zarr_conventions` — **`geoemb:`** (`61c12cc5-0e28-4056-999a-480cf3fb7e4c`), **`tessera:`** (`e7f90d5f-019e-4a38-802f-9fa695e26c71`), **`georvq-zarr`**, **`ref`** (`R-CF/zarr_convention_ref`) / **`links-references`** (`hdmf-dev/zarr-links-references`), **`Inline Array`** (`clbarnes/zarr-convention-inline-array`) / **`bytes-attributes`** (`hdmf-dev/zarr-bytes-attributes`), **`coords`**, **`provenance`**, **`missing_value`**, **`Seamless`** (`zarr-conventions/seamless-arrays`), and CF-1.8+ §2.7 `ancillary_variables` — lets *every* standard Zarr reader keep the compact factored form in RAM/VRAM (`132 B/px` = `2.21 GB` for `int8 + scales`; **`~2 B/px` = `36 MB` per `4096²` shard for `Tessera-VQ`**, `240×` less RAM than `float32`!) and run **compressed-domain operations** (`950×` faster codebook linear probes `C @ W`, FAISS-style asymmetric distance lookup tables `q @ Cᵀ`, or WebGPU index-texture shaders) without materializing `float32`.
 
-### 9.3 End-to-End Dithered `LPCodec2` Research Curves & Error Autocorrelation (`AC₁` / Parcel Pooling)
+### 9.3 End-to-End Dithered `LPCodec2` Research Curves, Wiener LP Adjustment & White-Error vs. Parcel-Unbiased Low-Bitrate Coding
 
-Combining chunk-header KLT (`256×256` chunks) with `LP2-FullDithCond` (`q̂_i = round(ŷ_i + u_i)`) and active `Threefry` subtractive dithering exposes an exact statistical split between **Unbiased White-Error `LPCodec2`** (`Triangular-Matryoshka-KLT`, all 128 channels active with `α_c = 1`) and **Water-Filled MMSE `LPCodec2`** (`Chunk-PCA-128`, pruning sub-noise modes `σ_c² ≤ Δ²/12` with Wiener scaling `α_c = σ_c²/(σ_c² + Δ²/12)`):
+Staying strictly inside **`LPCodec`'s causal linear-prediction + scalar subtractive-dither paradigm** (zero spatial DCT/MDCT/wavelet block transforms), we evaluate four progressive `LPCodec2` operating modes on `256×256` chunks (`wi_driftless` and `ca_delta`):
+1. **`LP2-Unbiased` *(3-tap Wiener + table-free Subexp/RLC, uniform Δ)*:** 4-tier `Triangular-Matryoshka-KLT` + dither-subtracted `q̂_i = round(ŷ_i + u_i)` (`α_c = 1` across all 128 channels).
+2. **`LP2-ZF-White` *(14-tap Half-Plane Wiener/Kalman + Zamir–Feder Δ_m* + Known-Dither Cond., `AC₁ = 0`)*:** Replaces quadrant 3-tap FIR with an encoder-fitted **$180^\circ$ causal raster half-plane + 2D exponential Kalman/EMA Wiener predictor** (`12` local causal taps including North-East `(-1,+1)` plus `2` shift-add recursive EMA states regressed onto clean $y$, automatically attenuating for predictor quantization noise $\sigma_\eta^2 = \tfrac{1}{12}$), conditions the entropy coder on the known `Threefry` dither offset $u_i$, and allocates per-channel steps $\Delta_m^*$ along the **exact scalar Zamir–Feder entropy curve** $R_{\text{ZF}}(\sigma_m) = H(\mathrm{round}(\sigma_m Z + U) \mid U)$ ($\alpha_m \equiv 1$ on all 128 channels — **guaranteed exact `AC₁ = 0` and `1.00×` parcel pooling**).
+3. **`LP2-WaterFill` *(flat Chunk-PCA-128 + reverse water-filling)*:** Prunes sub-noise modes ($\sigma_c^2 \le \Delta^2/12$) with Wiener shrinkage $\alpha_c = \sigma_c^2/(\sigma_c^2 + \Delta^2/12)$ relative to the `256×256` chunk mean.
+4. **`LP2-Parcel-WF` *(All-128-Channel Unbiased `16×16` LP Anchor Means + Zero-Sum Innovation Water-Filling)*:** Encodes every channel's `16×16` block mean (`1/256 = 0.39%` of samples) with **100% unbiased subtractive dither (`α = 1`)**, predicts the fine grid via separable `[1, 3]/4` linear interpolation, and applies reverse water-filling + 14-tap Wiener LP *only* to the **exact zero-block-sum intra-parcel innovations** — preserving $1/\sqrt{M}$ parcel pooling down to `< 1 B/px`.
 
-| `LPCodec2` Research Mode (`WI`, Dithered) | `e_max` | `WI` `B/px` (`CA` `B/px`) | `RMSE` (`max ∣e∣`) | `R@10` (`K=16 / 128`) | `Terr %` | Error `AC₁(x)` / `AC₁(y)` | `Parcel-256 Excess` |
+| `LPCodec2` Pure-LP Mode (`WI`, Dithered) | Param / `e_max` | `WI` `B/px` (`CA` `B/px`) | `RMSE` (`max ∣e∣`) | `R@10` (`K=16 / 128`) | `Terr %` | Error `AC₁(x)` / `AC₁(y)` | `Parcel-256 Excess` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.0080` | **`62.23 B`** (`61.48 B`) | `0.0046` (`0.02`) | `0.970 / 0.980` | `0.000%` | `+0.0002` / `+0.0000` | **`1.01×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.0150` | **`49.77 B`** (`49.17 B`) | `0.0087` (`0.05`) | `0.947 / 0.965` | `0.000%` | `+0.0001` / `+0.0002` | **`1.02×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.0300` | **`38.03 B`** (`37.69 B`) | `0.0173` (`0.09`) | `0.905 / 0.935` | `0.000%` | `-0.0001` / `+0.0000` | **`1.02×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.0486` | **`31.66 B`** | `0.0281` (`0.15`) | `0.842 / 0.898` | `0.000%` | `+0.0001` / `+0.0000` | **`1.00×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.0972` | **`24.84 B`** | `0.0561` (`0.30`) | `0.700 / 0.802` | `0.000%` | `-0.0001` / `+0.0001` | **`1.04×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.1600` | **`20.88 B`** (`21.05 B`) | `0.0924` (`0.49`) | `0.546 / 0.678` | `0.000%` | `+0.0002` / `+0.0001` | **`1.01×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.2500` | **`17.61 B`** (`17.85 B`) | `0.1444` (`0.76`) | `0.374 / 0.515` | `0.000%` | `+0.0001` / `+0.0002` | **`1.01×`** |
-| **`LP2-Unbiased` *(Tri-KLT, white)*** | `0.4000` | **`14.36 B`** (`14.63 B`) | `0.2309` (`1.25`) | `0.188 / 0.289` | `0.000%` | `+0.0001` / `-0.0001` | **`1.02×`** |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.0150` | `49.12 B` | `0.0084` (`0.05`) | `0.949 / 0.963` | `0.000%` | `+0.0377` / `+0.0379` | `2.29×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.0300` | `36.39 B` | `0.0160` (`0.13`) | `0.909 / 0.933` | `0.000%` | `+0.0672` / `+0.0683` | `2.74×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.0486` | `28.20 B` | `0.0248` (`0.25`) | `0.858 / 0.897` | `0.000%` | `+0.1070` / `+0.1083` | `3.41×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.0972` | `17.81 B` | `0.0450` (`0.56`) | `0.758 / 0.806` | `0.000%` | `+0.1851` / `+0.1876` | `4.53×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.1600` | `12.13 B` | `0.0664` (`0.86`) | `0.632 / 0.697` | `0.000%` | `+0.2412` / `+0.2437` | `5.43×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.2500` | `7.98 B` | `0.0922` (`1.04`) | `0.483 / 0.552` | `0.000%` | `+0.3099` / `+0.3140` | `6.37×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.4000` | `4.85 B` | `0.1257` (`1.52`) | `0.312 / 0.362` | `0.000%` | `+0.3744` / `+0.3806` | `7.40×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `0.6500` | `2.57 B` | `0.1680` (`2.35`) | `0.145 / 0.170` | `0.000%` | `+0.4576` / `+0.4657` | `8.83×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `1.0500` | `1.16 B` | `0.2161` (`2.93`) | `0.045 / 0.050` | `0.000%` | `+0.5353` / `+0.5464` | `10.47×` |
-| `LP2-WaterFill` *(PCA-128, MMSE)* | `1.6000` | `0.57 B` | `0.2583` (`3.53`) | `0.017 / 0.017` | `0.000%` | `+0.5699` / `+0.5839` | `11.63×` |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.00018` | **`43.11 B`** (`42.49 B`) | **`0.0108`** (`0.06`) | `0.931 / 0.955` | `0.000%` | `+0.0000` / `-0.0002` | **`1.02×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.0005` | **`34.50 B`** (`34.04 B`) | **`0.0173`** (`0.09`) | `0.890 / 0.931` | `0.000%` | `+0.0001` / `-0.0001` | **`1.01×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.0012` | **`28.18 B`** (`27.82 B`) | **`0.0257`** (`0.14`) | `0.841 / 0.904` | `0.000%` | `-0.0001` / `+0.0002` | **`1.02×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.003` | **`22.58 B`** (`22.35 B`) | **`0.0384`** (`0.20`) | `0.765 / 0.859` | `0.000%` | `+0.0001` / `+0.0001` | **`1.03×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.0065` | **`18.63 B`** (`18.48 B`) | **`0.0534`** (`0.30`) | `0.679 / 0.803` | `0.000%` | `-0.0004` / `-0.0002` | **`1.04×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.018` | **`14.39 B`** (`14.35 B`) | **`0.0813`** (`0.42`) | `0.536 / 0.700` | `0.000%` | `-0.0002` / `-0.0001` | **`1.02×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.055` | **`10.77 B`** (`10.82 B`) | **`0.1277`** (`0.67`) | `0.356 / 0.544` | `0.000%` | `-0.0001` / `+0.0005` | **`1.03×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.18` | **`7.93 B`** (`8.02 B`) | **`0.2029`** (`1.07`) | `0.186 / 0.321` | `0.000%` | `+0.0004` / `-0.0001` | **`1.02×`** |
+| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\*, white)*** | `λ=0.5` | **`6.10 B`** (`6.20 B`) | **`0.2995`** (`1.59`) | `0.085 / 0.163` | `0.000%` | `-0.0001` / `-0.0000` | **`1.02×`** |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.0080` | `62.23 B` (`61.48 B`) | `0.0046` (`0.02`) | `0.970 / 0.980` | `0.000%` | `+0.0002` / `+0.0000` | `1.01×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.0150` | `49.77 B` (`49.17 B`) | `0.0087` (`0.05`) | `0.947 / 0.965` | `0.000%` | `+0.0001` / `+0.0002` | `1.02×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.0300` | `38.03 B` (`37.69 B`) | `0.0173` (`0.09`) | `0.905 / 0.935` | `0.000%` | `-0.0001` / `+0.0000` | `1.02×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.0486` | `31.66 B` | `0.0281` (`0.15`) | `0.842 / 0.898` | `0.000%` | `+0.0001` / `+0.0000` | `1.00×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.0972` | `24.84 B` | `0.0561` (`0.30`) | `0.700 / 0.802` | `0.000%` | `-0.0001` / `+0.0001` | `1.04×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.1600` | `20.88 B` (`21.05 B`) | `0.0924` (`0.49`) | `0.546 / 0.678` | `0.000%` | `+0.0002` / `+0.0001` | `1.01×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.2500` | `17.61 B` (`17.85 B`) | `0.1444` (`0.76`) | `0.374 / 0.515` | `0.000%` | `+0.0001` / `+0.0002` | `1.01×` |
+| `LP2-Unbiased` *(3-tap + table-free RLC)* | `0.4000` | `14.36 B` (`14.63 B`) | `0.2309` (`1.25`) | `0.188 / 0.289` | `0.000%` | `+0.0001` / `-0.0001` | `1.02×` |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.0220` | **`39.44 B`** (`38.80 B`) | **`0.0120`** (`0.08`) | `0.926 / 0.949` | `0.000%` | `+0.0483` / `+0.0486` | **`1.63×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.0486` | **`25.00 B`** | **`0.0246`** (`0.29`) | `0.862 / 0.896` | `0.000%` | `+0.1049` / `+0.1068` | **`2.17×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.0972` | **`14.72 B`** | **`0.0444`** (`0.52`) | `0.758 / 0.805` | `0.000%` | `+0.1788` / `+0.1812` | **`2.75×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.1600` | **`9.30 B`** (`9.31 B`) | **`0.0651`** (`0.72`) | `0.635 / 0.702` | `0.000%` | `+0.2363` / `+0.2401` | **`3.35×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.2500` | **`5.72 B`** (`5.74 B`) | **`0.0894`** (`1.07`) | `0.499 / 0.560` | `0.000%` | `+0.2967` / `+0.3018` | **`3.79×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.4000` | **`3.24 B`** (`3.23 B`) | **`0.1203`** (`1.72`) | `0.329 / 0.379` | `0.000%` | `+0.3645` / `+0.3735` | **`4.70×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `0.6500` | **`1.67 B`** (`1.81 B`) | **`0.1576`** (`2.34`) | `0.164 / 0.191` | `0.000%` | `+0.4463` / `+0.4608` | **`6.01×`** |
+| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `1.1000` | **`0.80 B`** (`0.95 B`) | **`0.2012`** (`2.90`) | `0.065 / 0.081` | `0.000%` | `+0.5275` / `+0.5470` | **`7.92×`** |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.0150` | `49.12 B` | `0.0084` (`0.05`) | `0.949 / 0.963` | `0.000%` | `+0.0377` / `+0.0379` | `2.29×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.0300` | `36.39 B` | `0.0160` (`0.13`) | `0.909 / 0.933` | `0.000%` | `+0.0672` / `+0.0683` | `2.74×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.0486` | `28.20 B` | `0.0248` (`0.25`) | `0.858 / 0.897` | `0.000%` | `+0.1070` / `+0.1083` | `3.41×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.0972` | `17.81 B` | `0.0450` (`0.56`) | `0.758 / 0.806` | `0.000%` | `+0.1851` / `+0.1876` | `4.53×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.1600` | `12.13 B` | `0.0664` (`0.86`) | `0.632 / 0.697` | `0.000%` | `+0.2412` / `+0.2437` | `5.43×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.2500` | `7.98 B` | `0.0922` (`1.04`) | `0.483 / 0.552` | `0.000%` | `+0.3099` / `+0.3140` | `6.37×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.4000` | `4.85 B` | `0.1257` (`1.52`) | `0.312 / 0.362` | `0.000%` | `+0.3744` / `+0.3806` | `7.40×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `0.6500` | `2.57 B` | `0.1680` (`2.35`) | `0.145 / 0.170` | `0.000%` | `+0.4576` / `+0.4657` | `8.83×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `1.0500` | `1.16 B` | `0.2161` (`2.93`) | `0.045 / 0.050` | `0.000%` | `+0.5353` / `+0.5464` | `10.47×` |
+| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `1.6000` | `0.57 B` | `0.2583` (`3.53`) | `0.017 / 0.017` | `0.000%` | `+0.5699` / `+0.5839` | `11.63×` |
 
-- **Statistical preservation vs. aggressive rate–distortion:** **Unbiased `LPCodec2`** (`α_c = 1`, all 128 channels dithered) preserves **exact zero spatial error autocorrelation (`∣AC₁∣ ≤ 0.0004`) and `1.00×–1.04×` ($1/\sqrt{M}$) parcel-pooling convergence** all the way down to `14.4 B/px` (`0.000%` terracing, self-sufficient Matryoshka prefixes), while cutting `LPCodec1 + SubDith` bitrate by **`-26%` to `-35%`** and lowering the 68-stage `RVQ` RMSE crossover from `44.2 B/px` to **`27.5 B/px` (`RMSE 0.044`)**. **Water-Filled `LPCodec2`** extends down to `0.57–17.8 B/px` (matching/beating deep `RVQ` down to `~5 B/px` with `0.000%` terracing), *but* shrinking or pruning spatially smooth eigen-modes injects `-(1 − α_c) z` into the error, raising `AC₁` (`+0.06` to `+0.43+`) and `Parcel-256 Excess` (`2.7×` to `8.3×`).
+#### 9.4 Encoder-Side Predictor Noise Adjustment (Wiener / Kalman) & 3D Shannon White-Error Bounds
+
+Testing whether LP coefficients need encoder-side adjustment for quantization noise $\sigma_\eta^2 = \tfrac{1}{12}$ in the dither-subtracted predictors $\tilde{y} = q - u = y + \eta$ (`wi_driftless` 2020, all exact `AC₁ = 0.0000`, `Parcel-256 Excess = 1.00×`):
+
+| `e_max` (`Δ`) | Causal Linear Predictor (`ỹ = q − u`) | Pred SD (`/Δ`) | Table-Free `Std-RLC` | Table-Free `DithGate-RLC` | Known-Dither `DithCond` |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| `0.0486` (`0.097`) | `P0` Forced-Delta (`sum(w)=1`) | `1.4590Δ` | `32.93 B/px` | `32.74 B/px` | **`28.40 B/px`** |
+| `0.0486` (`0.097`) | `P1` Clean-Data 3-tap OLS (`R_yy⁻¹ r_y`) | `1.2850Δ` | `32.15 B/px` | `31.97 B/px` | **`27.55 B/px`** |
+| `0.0486` (`0.097`) | `P2` Wiener Noise-Adj 3-tap (`(R_yy + I/12)⁻¹ r_y`) | `1.2810Δ` | `30.60 B/px` | `30.31 B/px` | **`26.44 B/px`** |
+| `0.0486` (`0.097`) | `P3` 14-tap Half-Plane Wiener + 2D Kalman EMA | `1.2325Δ` | `30.28 B/px` | `29.98 B/px` | **`26.10 B/px`** |
+| `0.0972` (`0.194`) | `P0` Forced-Delta (`sum(w)=1`) | `0.7513Δ` | `25.81 B/px` | `25.40 B/px` | **`19.81 B/px`** |
+| `0.0972` (`0.194`) | `P1` Clean-Data 3-tap OLS (`R_yy⁻¹ r_y`) | `0.6761Δ` | `25.41 B/px` | `25.00 B/px` | **`19.34 B/px`** |
+| `0.0972` (`0.194`) | `P2` Wiener Noise-Adj 3-tap (`(R_yy + I/12)⁻¹ r_y`) | `0.6593Δ` | `22.27 B/px` | `21.67 B/px` | **`17.22 B/px`** |
+| `0.0972` (`0.194`) | `P3` 14-tap Half-Plane Wiener + 2D Kalman EMA | `0.6332Δ` | `21.89 B/px` | `21.28 B/px` | **`16.87 B/px`** |
+| `0.2500` (`0.500`) | `P0` Forced-Delta (`sum(w)=1`) | `0.3490Δ` | `20.25 B/px` | `19.44 B/px` | **`12.82 B/px`** |
+| `0.2500` (`0.500`) | `P1` Clean-Data 3-tap OLS (`R_yy⁻¹ r_y`) | `0.3451Δ` | `20.57 B/px` | `19.84 B/px` | **`13.08 B/px`** |
+| `0.2500` (`0.500`) | `P2` Wiener Noise-Adj 3-tap (`(R_yy + I/12)⁻¹ r_y`) | `0.2863Δ` | `14.10 B/px` | `13.07 B/px` | **`8.96 B/px`** |
+| `0.2500` (`0.500`) | `P3` 14-tap Half-Plane Wiener + 2D Kalman EMA | `0.2714Δ` | `13.68 B/px` | `12.64 B/px` | **`8.60 B/px`** |
+| `0.4500` (`0.900`) | `P0` Forced-Delta (`sum(w)=1`) | `0.2593Δ` | `18.55 B/px` | `17.51 B/px` | **`10.72 B/px`** |
+| `0.4500` (`0.900`) | `P1` Clean-Data 3-tap OLS (`R_yy⁻¹ r_y`) | `0.2779Δ` | `19.31 B/px` | `18.43 B/px` | **`11.40 B/px`** |
+| `0.4500` (`0.900`) | `P2` Wiener Noise-Adj 3-tap (`(R_yy + I/12)⁻¹ r_y`) | `0.1795Δ` | `10.40 B/px` | `9.22 B/px` | **`5.87 B/px`** |
+| `0.4500` (`0.900`) | `P3` 14-tap Half-Plane Wiener + 2D Kalman EMA | `0.1670Δ` | `9.97 B/px` | `8.77 B/px` | **`5.55 B/px`** |
+
+Exact 3D Fourier Shannon rate–distortion bounds on `wi_driftless` (`512×512×128`), contrasting **unconstrained water-filling** ($D_{m,\boldsymbol{\omega}} = \min(S_m(\boldsymbol{\omega}), \theta)$) against the **strictly white-error Shannon bound** ($D_{m,\boldsymbol{\omega}} \equiv D_m \implies \mathrm{AC}_k \equiv 0$, `Parcel-256 Excess = 1.00×`):
+
+| Unconstrained Shannon `B/px` (`RMSE`, `AC₁`, `Exc256`) | Strictly White-Error Shannon `B/px` (`RMSE`, `AC₁`, `Exc256`) |
+| :--- | :--- |
+| `34.29 B/px` (`RMSE=0.0095`, `AC₁=+0.0283`, `1.05×`) | **`27.00 B/px`** (`RMSE=0.0161`, `AC₁=+0.0000`, `1.00×`) |
+| `21.96 B/px` (`RMSE=0.0178`, `AC₁=+0.0565`, `1.11×`) | **`18.03 B/px`** (`RMSE=0.0291`, `AC₁=+0.0000`, `1.00×`) |
+| `12.73 B/px` (`RMSE=0.0310`, `AC₁=+0.1003`, `1.21×`) | **`11.42 B/px`** (`RMSE=0.0507`, `AC₁=+0.0000`, `1.00×`) |
+| `6.86 B/px` (`RMSE=0.0488`, `AC₁=+0.1587`, `1.37×`) | **`7.57 B/px`** (`RMSE=0.0777`, `AC₁=+0.0000`, `1.00×`) |
+| `3.50 B/px` (`RMSE=0.0700`, `AC₁=+0.2313`, `1.58×`) | **`5.10 B/px`** (`RMSE=0.1122`, `AC₁=+0.0000`, `1.00×`) |
+| `1.76 B/px` (`RMSE=0.0926`, `AC₁=+0.3090`, `1.85×`) | **`3.35 B/px`** (`RMSE=0.1604`, `AC₁=+0.0000`, `1.00×`) |
+
+- **Why encoder-side Wiener/Kalman adjustment matters at low bitrates:** Fitting 3-tap OLS on unquantized $y$ (`Clean-Data OLS`) or locking unit DC gain (`Forced-Delta`, $\sum w_k \equiv 1$) amplifies independent predictor quantization noise by $\|\mathbf{w}\|_2^2 \sigma_\eta^2$, inflating bitrate by **`+46%` at `e=0.25`** and **`+86%` at `e=0.45`** vs. encoder-side Errors-in-Variables Wiener weights $(R_{yy} + \tfrac{1}{12}I)^{-1}\mathbf{r}_y$. Adding $180^\circ$ causal half-plane taps (including North-East `(-1,+1)`) plus two shift-add causal 2D Kalman/EMA registers averages predictor quantization noise across dozens of pixels at near-zero decoder cost.
+- **Fundamental white-error limit & irregular-polygon pooling:** 3D Fourier Shannon theory proves *even an infinite-block optimal MSE codec* cannot have `AC₁ = 0` at low bitrates (`AC₁ = +0.10..+0.31`), because high-frequency signal PSD falls below $\theta$ and turns optimal MSE error low-pass. Within the strictly white-error regime (`∣AC₁∣ ≤ 0.0005`, `1.00×–1.04×` pooling on **arbitrary irregular CDL crop polygons**), **`LP2-ZF-White`** matches or beats flat `LP2-WaterFill` down to `~18 B/px` (`1.0σ`) and lowers the 68-stage `RVQ` RMSE crossover from `44.2 B/px` (`LPCodec1`) and `27.5 B/px` (`RMSE 0.044`) (`LP2-Unbiased`) to **`16.8 B/px` (`RMSE 0.065`)**. Below `18 B/px`, **`LP2-Parcel-WF`** (`16×16` unbiased LP block means + zero-sum innovation water-filling) cuts bitrate by `-17%` to `-33%` vs. flat `LP2-WaterFill`, gives `1.01×–1.11×` pooling on grid-aligned `16×16` tiles, and cuts real irregular-polygon `Parcel-256 Excess` from `2.29×–11.63×` to **`1.63×–7.92×`** down to `0.80 B/px` (while irregular polygons straddling `16×16` boundaries still see residual intra-block correlation whenever `α_c < 1`).
 
 ---
 

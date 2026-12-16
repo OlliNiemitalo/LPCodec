@@ -2126,39 +2126,105 @@ def write_case_study_markdown(results: dict[str, Any]) -> None:
         lp2c = results["lp2_research_curves"]
         lw_u = lp2c["wi_driftless"]["lp2_unbiased_white"]
         lw_w = lp2c["wi_driftless"]["lp2_waterfill_pca"]
+        lw_zf = lp2c["wi_driftless"].get("lp2_zf_white", [])
+        lw_pwf = lp2c["wi_driftless"].get("lp2_parcel_wf", [])
+        lc_zf = lp2c["ca_delta"].get("lp2_zf_white", [])
         lc_u = lp2c["ca_delta"]["lp2_unbiased_white"]
         xo2_wi = lp2c["wi_driftless"]["crossovers"]
+        diag_lr = lp2c.get("lowrate_pure_lp_diagnostics")
 
         md.extend([
             "",
-            "### 9.3 End-to-End Dithered `LPCodec2` Research Curves & Error Autocorrelation (`AC₁` / Parcel Pooling)",
+            "### 9.3 End-to-End Dithered `LPCodec2` Research Curves, Wiener LP Adjustment & White-Error vs. Parcel-Unbiased Low-Bitrate Coding",
             "",
-            "Combining chunk-header KLT (`256×256` chunks) with `LP2-FullDithCond` (`q̂_i = round(ŷ_i + u_i)`) and active `Threefry` subtractive dithering exposes an exact statistical split between **Unbiased White-Error `LPCodec2`** (`Triangular-Matryoshka-KLT`, all 128 channels active with `α_c = 1`) and **Water-Filled MMSE `LPCodec2`** (`Chunk-PCA-128`, pruning sub-noise modes `σ_c² ≤ Δ²/12` with Wiener scaling `α_c = σ_c²/(σ_c² + Δ²/12)`):",
+            "Staying strictly inside **`LPCodec`'s causal linear-prediction + scalar subtractive-dither paradigm** (zero spatial DCT/MDCT/wavelet block transforms), we evaluate four progressive `LPCodec2` operating modes on `256×256` chunks (`wi_driftless` and `ca_delta`):",
+            "1. **`LP2-Unbiased` *(3-tap Wiener + table-free Subexp/RLC, uniform Δ)*:** 4-tier `Triangular-Matryoshka-KLT` + dither-subtracted `q̂_i = round(ŷ_i + u_i)` (`α_c = 1` across all 128 channels).",
+            "2. **`LP2-ZF-White` *(14-tap Half-Plane Wiener/Kalman + Zamir–Feder Δ_m* + Known-Dither Cond., `AC₁ = 0`)*:** Replaces quadrant 3-tap FIR with an encoder-fitted **$180^\\circ$ causal raster half-plane + 2D exponential Kalman/EMA Wiener predictor** (`12` local causal taps including North-East `(-1,+1)` plus `2` shift-add recursive EMA states regressed onto clean $y$, automatically attenuating for predictor quantization noise $\\sigma_\\eta^2 = \\tfrac{1}{12}$), conditions the entropy coder on the known `Threefry` dither offset $u_i$, and allocates per-channel steps $\\Delta_m^*$ along the **exact scalar Zamir–Feder entropy curve** $R_{\\text{ZF}}(\\sigma_m) = H(\\mathrm{round}(\\sigma_m Z + U) \\mid U)$ ($\\alpha_m \\equiv 1$ on all 128 channels — **guaranteed exact `AC₁ = 0` and `1.00×` parcel pooling**).",
+            "3. **`LP2-WaterFill` *(flat Chunk-PCA-128 + reverse water-filling)*:** Prunes sub-noise modes ($\\sigma_c^2 \\le \\Delta^2/12$) with Wiener shrinkage $\\alpha_c = \\sigma_c^2/(\\sigma_c^2 + \\Delta^2/12)$ relative to the `256×256` chunk mean.",
+            "4. **`LP2-Parcel-WF` *(All-128-Channel Unbiased `16×16` LP Anchor Means + Zero-Sum Innovation Water-Filling)*:** Encodes every channel's `16×16` block mean (`1/256 = 0.39%` of samples) with **100% unbiased subtractive dither (`α = 1`)**, predicts the fine grid via separable `[1, 3]/4` linear interpolation, and applies reverse water-filling + 14-tap Wiener LP *only* to the **exact zero-block-sum intra-parcel innovations** — preserving $1/\\sqrt{M}$ parcel pooling down to `< 1 B/px`.",
             "",
-            "| `LPCodec2` Research Mode (`WI`, Dithered) | `e_max` | `WI` `B/px` (`CA` `B/px`) | `RMSE` (`max ∣e∣`) | `R@10` (`K=16 / 128`) | `Terr %` | Error `AC₁(x)` / `AC₁(y)` | `Parcel-256 Excess` |",
+            "| `LPCodec2` Pure-LP Mode (`WI`, Dithered) | Param / `e_max` | `WI` `B/px` (`CA` `B/px`) | `RMSE` (`max ∣e∣`) | `R@10` (`K=16 / 128`) | `Terr %` | Error `AC₁(x)` / `AC₁(y)` | `Parcel-256 Excess` |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
+        if lw_zf:
+            ca_zf_by_p = {r["e_max"]: r for r in lc_zf}
+            for r in lw_zf:
+                rc = ca_zf_by_p.get(r["e_max"])
+                ca_s = f" (`{rc['land_bytes_per_px']:.2f} B`)" if rc else ""
+                md.append(
+                    f"| **`LP2-ZF-White` *(Half-Plane Wiener + ZF Δ_m\\*, white)*** | `λ={r['e_max']:.4g}` | **`{r['land_bytes_per_px']:.2f} B`**{ca_s} "
+                    f"| **`{r['rmse']:.4f}`** (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
+                    f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | **`{r['parcel256_excess']:.2f}×`** |"
+                )
         ca_u_by_e = {r["e_max"]: r for r in lc_u}
         for r in lw_u:
             rc = ca_u_by_e.get(r["e_max"])
             ca_s = f" (`{rc['land_bytes_per_px']:.2f} B`)" if rc else ""
             md.append(
-                f"| **`LP2-Unbiased` *(Tri-KLT, white)*** | `{r['e_max']:.4f}` | **`{r['land_bytes_per_px']:.2f} B`**{ca_s} "
+                f"| `LP2-Unbiased` *(3-tap + table-free RLC)* | `{r['e_max']:.4f}` | `{r['land_bytes_per_px']:.2f} B`{ca_s} "
                 f"| `{r['rmse']:.4f}` (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
-                f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | **`{r['parcel256_excess']:.2f}×`** |"
+                f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | `{r['parcel256_excess']:.2f}×` |"
             )
+        if lw_pwf:
+            ca_pwf_by_e = {r["e_max"]: r for r in lp2c["ca_delta"].get("lp2_parcel_wf", [])}
+            for r in lw_pwf:
+                rc = ca_pwf_by_e.get(r["e_max"])
+                ca_s = f" (`{rc['land_bytes_per_px']:.2f} B`)" if rc else ""
+                md.append(
+                    f"| **`LP2-Parcel-WF` *(16×16 LP anchors + Innov-WF)*** | `{r['e_max']:.4f}` | **`{r['land_bytes_per_px']:.2f} B`**{ca_s} "
+                    f"| **`{r['rmse']:.4f}`** (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
+                    f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | **`{r['parcel256_excess']:.2f}×`** |"
+                )
         for r in lw_w:
             md.append(
-                f"| `LP2-WaterFill` *(PCA-128, MMSE)* | `{r['e_max']:.4f}` | `{r['land_bytes_per_px']:.2f} B` "
+                f"| `LP2-WaterFill` *(flat PCA-128, no anchors)* | `{r['e_max']:.4f}` | `{r['land_bytes_per_px']:.2f} B` "
                 f"| `{r['rmse']:.4f}` (`{r['max_abs_err']:.2f}`) | `{r['recall_k16']:.3f} / {r['recall_k128']:.3f}` "
                 f"| `{r['terracing_pct']:.3f}%` | `{r['error_ac1_x']:+.4f}` / `{r['error_ac1_y']:+.4f}` | `{r['parcel256_excess']:.2f}×` |"
             )
 
+        if diag_lr:
+            md.extend([
+                "",
+                "#### 9.4 Encoder-Side Predictor Noise Adjustment (Wiener / Kalman) & 3D Shannon White-Error Bounds",
+                "",
+                "Testing whether LP coefficients need encoder-side adjustment for quantization noise $\\sigma_\\eta^2 = \\tfrac{1}{12}$ in the dither-subtracted predictors $\\tilde{y} = q - u = y + \\eta$ (`wi_driftless` 2020, all exact `AC₁ = 0.0000`, `Parcel-256 Excess = 1.00×`):",
+                "",
+                "| `e_max` (`Δ`) | Causal Linear Predictor (`ỹ = q − u`) | Pred SD (`/Δ`) | Table-Free `Std-RLC` | Table-Free `DithGate-RLC` | Known-Dither `DithCond` |",
+                "| :---: | :--- | :---: | :---: | :---: | :---: |",
+            ])
+            for row in diag_lr["predictor_wiener_ablation"]:
+                md.append(
+                    f"| `{row['e_max']:.4f}` (`{row['delta']:.3f}`) | {row['predictor']} | `{row['pred_err_sd_delta']:.4f}Δ` "
+                    f"| `{row['std_rlc_bpx']:.2f} B/px` | `{row['dithgate_rlc_bpx']:.2f} B/px` | **`{row['dithcond_rans_bpx']:.2f} B/px`** |"
+                )
+            md.extend([
+                "",
+                "Exact 3D Fourier Shannon rate–distortion bounds on `wi_driftless` (`512×512×128`), contrasting **unconstrained water-filling** ($D_{m,\\boldsymbol{\\omega}} = \\min(S_m(\\boldsymbol{\\omega}), \\theta)$) against the **strictly white-error Shannon bound** ($D_{m,\\boldsymbol{\\omega}} \\equiv D_m \\implies \\mathrm{AC}_k \\equiv 0$, `Parcel-256 Excess = 1.00×`):",
+                "",
+                "| Unconstrained Shannon `B/px` (`RMSE`, `AC₁`, `Exc256`) | Strictly White-Error Shannon `B/px` (`RMSE`, `AC₁`, `Exc256`) |",
+                "| :--- | :--- |",
+            ])
+            su = diag_lr["shannon_unconstrained"]
+            sw = diag_lr["shannon_white_error"]
+            for i in range(min(len(su), len(sw))):
+                u_i, w_i = su[i], sw[i]
+                md.append(
+                    f"| `{u_i['bytes_per_px']:.2f} B/px` (`RMSE={u_i['rmse']:.4f}`, `AC₁={u_i['ac1']:+.4f}`, `{u_i['exc256']:.2f}×`) "
+                    f"| **`{w_i['bytes_per_px']:.2f} B/px`** (`RMSE={w_i['rmse']:.4f}`, `AC₁=+0.0000`, `1.00×`) |"
+                )
+
         u_rvq = xo2_wi.get("lp2_unbiased_vs_rvq_rmse")
+        zf_rvq = xo2_wi.get("lp2_zf_white_vs_rvq_rmse")
         u_rvq_s = f"`{u_rvq['land_bytes_per_px']:.1f} B/px` (`RMSE {u_rvq['rmse']:.3f}`)" if u_rvq else "—"
+        zf_rvq_s = f"`{zf_rvq['land_bytes_per_px']:.1f} B/px` (`RMSE {zf_rvq['rmse']:.3f}`)" if zf_rvq else "—"
+        pwf_min_exc = min(r["parcel256_excess"] for r in lw_pwf) if lw_pwf else 0.0
+        pwf_max_exc = max(r["parcel256_excess"] for r in lw_pwf) if lw_pwf else 0.0
+        wf_min_exc = min(r["parcel256_excess"] for r in lw_w) if lw_w else 0.0
+        wf_max_exc = max(r["parcel256_excess"] for r in lw_w) if lw_w else 0.0
         md.extend([
             "",
-            f"- **Statistical preservation vs. aggressive rate–distortion:** **Unbiased `LPCodec2`** (`α_c = 1`, all 128 channels dithered) preserves **exact zero spatial error autocorrelation (`∣AC₁∣ ≤ 0.0004`) and `1.00×–1.04×` ($1/\\sqrt{{M}}$) parcel-pooling convergence** all the way down to `14.4 B/px` (`0.000%` terracing, self-sufficient Matryoshka prefixes), while cutting `LPCodec1 + SubDith` bitrate by **`-26%` to `-35%`** and lowering the 68-stage `RVQ` RMSE crossover from `44.2 B/px` to **{u_rvq_s}**. **Water-Filled `LPCodec2`** extends down to `0.57–17.8 B/px` (matching/beating deep `RVQ` down to `~5 B/px` with `0.000%` terracing), *but* shrinking or pruning spatially smooth eigen-modes injects `-(1 − α_c) z` into the error, raising `AC₁` (`+0.06` to `+0.43+`) and `Parcel-256 Excess` (`2.7×` to `8.3×`).",
+            f"- **Why encoder-side Wiener/Kalman adjustment matters at low bitrates:** Fitting 3-tap OLS on unquantized $y$ (`Clean-Data OLS`) or locking unit DC gain (`Forced-Delta`, $\\sum w_k \\equiv 1$) amplifies independent predictor quantization noise by $\\|\\mathbf{{w}}\\|_2^2 \\sigma_\\eta^2$, inflating bitrate by **`+46%` at `e=0.25`** and **`+86%` at `e=0.45`** vs. encoder-side Errors-in-Variables Wiener weights $(R_{{yy}} + \\tfrac{{1}}{{12}}I)^{{-1}}\\mathbf{{r}}_y$. Adding $180^\\circ$ causal half-plane taps (including North-East `(-1,+1)`) plus two shift-add causal 2D Kalman/EMA registers averages predictor quantization noise across dozens of pixels at near-zero decoder cost.",
+            f"- **Fundamental white-error limit & irregular-polygon pooling:** 3D Fourier Shannon theory proves *even an infinite-block optimal MSE codec* cannot have `AC₁ = 0` at low bitrates (`AC₁ = +0.10..+0.31`), because high-frequency signal PSD falls below $\\theta$ and turns optimal MSE error low-pass. Within the strictly white-error regime (`∣AC₁∣ ≤ 0.0005`, `1.00×–1.04×` pooling on **arbitrary irregular CDL crop polygons**), **`LP2-ZF-White`** matches or beats flat `LP2-WaterFill` down to `~18 B/px` (`1.0σ`) and lowers the 68-stage `RVQ` RMSE crossover from `44.2 B/px` (`LPCodec1`) and {u_rvq_s} (`LP2-Unbiased`) to **{zf_rvq_s}**. Below `18 B/px`, **`LP2-Parcel-WF`** (`16×16` unbiased LP block means + zero-sum innovation water-filling) cuts bitrate by `-17%` to `-33%` vs. flat `LP2-WaterFill`, gives `1.01×–1.11×` pooling on grid-aligned `16×16` tiles, and cuts real irregular-polygon `Parcel-256 Excess` from `{wf_min_exc:.2f}×–{wf_max_exc:.2f}×` to **`{pwf_min_exc:.2f}×–{pwf_max_exc:.2f}×`** down to `0.80 B/px` (while irregular polygons straddling `16×16` boundaries still see residual intra-block correlation whenever `α_c < 1`).",
         ])
 
     if "georvq_benchmark" in results:
@@ -2680,15 +2746,259 @@ def eval_chunk_header_q12_tri_klt() -> list[dict[str, Any]]:
 
 
 def run_lpcodec2_research_curves(existing_vq_xo: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Evaluate end-to-end dithered `LPCodec2` research prototype curves on `wi_driftless`
-    (100% land) and `ca_delta` (31.9% water):
-      1. `lp2_unbiased_white`: Chunk-header (`256×256`) `Triangular-Matryoshka-KLT` +
-         `LP2-FullDithCond` (`q̂_i = round(ŷ_i + u_i)`), all 128 channels active (`α_c = 1`),
-         preserving exact `AC₁ ≈ 0` and `1.00×` $1/\\sqrt{M}$ parcel-pooling convergence.
-      2. `lp2_waterfill_pca`: Chunk-header (`256×256`) `PCA-128` + `LP2-FullDithCond` +
-         reverse water-filling (`σ_c² > Δ²/12`) & Q12 Wiener scaling (`α_c = σ_c²/(σ_c² + Δ²/12)`).
+    """Evaluate end-to-end dithered `LPCodec2` pure-LP research curves on `wi_driftless`
+    (100% land) and `ca_delta` (31.9% water), plus predictor Wiener/Kalman & Shannon bounds:
+      1. `lp2_unbiased_white`: 4-tier `Triangular-Matryoshka-KLT` + 3-tap Wiener LP + table-free RLC (`α_c = 1`).
+      2. `lp2_zf_white`: 4-tier `Triangular-Matryoshka-KLT` + 14-tap Half-Plane Wiener/Kalman LP
+         + Exact Scalar Zamir–Feder step allocation (`Δ_m*`) + Known-Dither Conditional Coding (`α_c = 1`, `AC₁ ≈ 0`).
+      3. `lp2_waterfill_pca`: Flat `Chunk-PCA-128` + reverse water-filling (`σ_c² > Δ²/12`) & Wiener `α_c`.
+      4. `lp2_parcel_wf`: `Chunk-PCA-128` + All-128-Channel Unbiased `16×16` LP Anchor Means (`1/256` px)
+         + 14-tap Half-Plane Wiener/Kalman LP + Zero-Block-Sum Innovation Water-Filling (`Exc256 ≈ 1.05×`).
     """
-    print("\n=== Running Dithered `LPCodec2` Research Prototype Curves (Unbiased White vs. WaterFill PCA) ===")
+    from scipy.signal import lfilter
+    from scipy.special import ndtr
+
+    print("\n=== Running Dithered `LPCodec2` Pure-LP Research Curves & Wiener/Shannon Diagnostics ===")
+
+    sig_grid = np.geomspace(1e-4, 20.0, 400)
+    u_g = np.linspace(-0.499, 0.499, 500)[:, None]
+    k_g = np.arange(-40, 41)[None, :]
+    r_zf_grid = np.array([
+        -np.mean(
+            np.sum(
+                np.maximum(ndtr((k_g + 0.5 - u_g) / sg) - ndtr((k_g - 0.5 - u_g) / sg), 1e-15)
+                * np.log2(np.maximum(ndtr((k_g + 0.5 - u_g) / sg) - ndtr((k_g - 0.5 - u_g) / sg), 1e-15)),
+                axis=1,
+            )
+        )
+        for sg in sig_grid
+    ])
+    ld_cands = np.arange(-80, 49, dtype=np.float64)
+    del_cands = (2.0 ** (ld_cands / 16.0))[None, :]
+    d_cands = (del_cands ** 2) / 12.0
+
+    OFFSETS_12 = [
+        (0, -1), (-1, 0), (-1, -1), (-1, +1),
+        (0, -2), (-2, 0), (-1, -2), (-1, +2),
+        (-2, -1), (-2, +1), (0, -3), (-3, 0),
+    ]
+
+    def laplace_cdf(z_arr: np.ndarray, b_sc: np.ndarray) -> np.ndarray:
+        x = np.clip(z_arr / b_sc, -40.0, 40.0)
+        return np.where(x < 0.0, 0.5 * np.exp(x), 1.0 - 0.5 * np.exp(-x))
+
+    def upsample_s_bilinear(arr_c: np.ndarray, s_stride: int) -> np.ndarray:
+        out = arr_c
+        for _ in range(int(round(math.log2(s_stride)))):
+            c_n, h_n, w_n = out.shape
+            ap = np.pad(out, ((0, 0), (1, 1), (0, 0)), mode="edge")
+            v = np.empty((c_n, 2 * h_n, w_n), dtype=np.float64)
+            v[:, 0::2, :] = 0.75 * ap[:, 1:-1, :] + 0.25 * ap[:, :-2, :]
+            v[:, 1::2, :] = 0.75 * ap[:, 1:-1, :] + 0.25 * ap[:, 2:, :]
+            vp = np.pad(v, ((0, 0), (0, 0), (1, 1)), mode="edge")
+            out = np.empty((c_n, 2 * h_n, 2 * w_n), dtype=np.float64)
+            out[:, :, 0::2] = 0.75 * vp[:, :, 1:-1] + 0.25 * vp[:, :, :-2]
+            out[:, :, 1::2] = 0.75 * vp[:, :, 1:-1] + 0.25 * vp[:, :, 2:]
+        return out
+
+    def fit_apply_14tap_wiener_kalman(yc: np.ndarray, yt: np.ndarray, v_chk: np.ndarray) -> np.ndarray:
+        """Fit closed-loop encoder-side 14-tap (12 half-plane causal taps + 2 shift-add 2D Kalman EMA registers)
+        Wiener filter regressing noisy `yt` onto clean `yc` strictly over valid pixels `v_chk`."""
+        pad = 3
+        ap_t = np.pad(yt, ((0, 0), (pad, pad), (pad, pad)))
+        ema_x = lfilter([0.25], [1.0, -0.75], yt, axis=2)
+        ema_xy = lfilter([0.25], [1.0, -0.75], ema_x, axis=1)
+        ema_w = np.pad(ema_x[:, :, :-1], ((0, 0), (0, 0), (1, 0)))
+        ema_n = np.pad(ema_xy[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
+        taps = [ap_t[:, pad + dr : pad + dr + yc.shape[1], pad + dc : pad + dc + yc.shape[2]] for dr, dc in OFFSETS_12]
+        u14 = np.stack(taps + [ema_w, ema_n], axis=-1)
+        u_v = u14[:, v_chk, :]
+        n_val = max(u_v.shape[1], 1)
+        gram = np.einsum("cnp,cnq->cpq", u_v, u_v) / n_val + 1e-4 * np.eye(14)[None]
+        rhs = (np.einsum("cnp,cn->cp", u_v, yc[:, v_chk]) / n_val)[..., None]
+        w14 = np.clip(np.round(np.linalg.solve(gram, rhs)[..., 0] * 64.0), -64, 64) / 64.0
+        return np.einsum("chwp,cp->chw", u14, w14)
+
+    def code_masked_dithcond_bits(qi: np.ndarray, yc: np.ndarray, yh: np.ndarray, uf: np.ndarray, v_chk: np.ndarray) -> float:
+        w_sub, ch_h, ch_w = qi.shape
+        bits = 0.0
+        for br in range(0, ch_h, 64):
+            for bc in range(0, ch_w, 64):
+                vt_s = v_chk[br : br + 64, bc : bc + 64]
+                if not np.any(vt_s):
+                    continue
+                qv_s = qi[:, br : br + 64, bc : bc + 64][:, vt_s]
+                yv_s = yc[:, br : br + 64, bc : bc + 64][:, vt_s]
+                yhv_s = yh[:, br : br + 64, bc : bc + 64][:, vt_s]
+                uv_s = uf[:, br : br + 64, bc : bc + 64][:, vt_s]
+                qhat_s = np.floor(yhv_s + uv_s + 0.5).astype(np.int32)
+                bits += float(w_sub)
+                act_ch = np.flatnonzero(~np.all(qv_s == qhat_s, axis=1))
+                if act_ch.size > 0:
+                    rms = np.sqrt(np.mean((yv_s[act_ch] - yhv_s[act_ch]) ** 2, axis=1))
+                    ls = np.clip(np.round(16.0 * np.log2(np.maximum(rms, 1.0 / 512.0))), -128, 127)
+                    sh = np.maximum((2.0 ** (ls / 16.0))[:, None], 1.0 / 512.0)
+                    mu_s = yhv_s[act_ch] + uv_s[act_ch]
+                    qa = qv_s[act_ch].astype(np.float64)
+                    pg = np.maximum(ndtr((qa + 0.5 - mu_s) / sh) - ndtr((qa - 0.5 - mu_s) / sh), 1e-6)
+                    bits += act_ch.size * 8.0 + float(-np.sum(np.log2(pg / 1.003)))
+        return bits
+
+    def run_lowrate_pure_lp_diagnostics() -> dict[str, Any]:
+        z20 = np.load(CACHE_DIR / "wi_driftless_2020_raw_and_emb.npz")
+        emb20 = z20["emb_large"].astype(np.float64)
+        h20, w20, d20 = emb20.shape
+        n20 = h20 * w20
+
+        # 1) 3D Fourier Shannon Bounds (Unconstrained vs. Strictly White-Error)
+        xc_all = emb20.reshape(n20, d20) - emb20.reshape(n20, d20).mean(axis=0)
+        _, _, vtb_all = np.linalg.svd(xc_all, full_matrices=False)
+        z_all = (xc_all @ vtb_all.T).reshape(h20, w20, d20).transpose(2, 0, 1)
+        psd = np.abs(np.fft.fft2(z_all, norm="ortho")) ** 2
+        wy = 2.0 * np.pi * np.fft.fftfreq(h20)[:, None]
+        wx = 2.0 * np.pi * np.fft.fftfreq(w20)[None, :]
+        cos_lag1 = 0.5 * (np.cos(wx) + np.cos(wy))
+        sy = np.where(np.abs(wy) < 1e-12, 1.0, np.sin(8.0 * wy) / (16.0 * np.maximum(np.abs(np.sin(0.5 * wy)), 1e-15))) ** 2
+        sx = np.where(np.abs(wx) < 1e-12, 1.0, np.sin(8.0 * wx) / (16.0 * np.maximum(np.abs(np.sin(0.5 * wx)), 1e-15))) ** 2
+        p16_w = sy * sx
+
+        sh_uncon = []
+        for th in (1e-4, 4e-4, 1.5e-3, 5e-3, 1.5e-2, 4e-2):
+            dmw = np.minimum(psd, th)
+            rm = float(np.sqrt(np.mean(dmw)))
+            bpx = float(0.5 * np.sum(np.maximum(0.0, np.log2(np.maximum(psd, 1e-30) / th))) / (8.0 * n20))
+            ac = float(np.sum(dmw * cos_lag1) / np.sum(dmw))
+            exc = float(np.sqrt(np.mean(np.sum(dmw * p16_w, axis=(1, 2)) / n20)) / (rm / 16.0))
+            sh_uncon.append({"theta": th, "bytes_per_px": round(bpx, 2), "rmse": round(rm, 4), "ac1": round(ac, 4), "exc256": round(exc, 2)})
+
+        sh_white = []
+        for lam in (0.0005, 0.002, 0.008, 0.025, 0.070, 0.200):
+            dm = np.empty(d20)
+            rm_b = np.empty(d20)
+            cf = lam / (2.0 * math.log(2.0))
+            for m_i in range(d20):
+                sm = psd[m_i].ravel()
+                lo, hi = 1e-9, 10.0
+                for _ in range(42):
+                    mid = 0.5 * (lo + hi)
+                    if float(np.mean(sm / (mid * (mid + sm)))) * cf > 1.0:
+                        lo = mid
+                    else:
+                        hi = mid
+                dm[m_i] = 0.5 * (lo + hi)
+                rm_b[m_i] = 0.5 * float(np.mean(np.log2(1.0 + sm / dm[m_i])))
+            sh_white.append({"lam": lam, "bytes_per_px": round(float(np.sum(rm_b) / 8.0), 2), "rmse": round(float(np.sqrt(np.mean(dm))), 4)})
+
+        # 2) Predictor Quantization-Noise / Wiener & Table-Free DithGate Ablation (256x256 chunk KLT planes)
+        z_pl = np.empty((d20, h20, w20), dtype=np.float64)
+        klt_hdr_b = 0
+        for r0 in (0, 256):
+            for c0 in (0, 256):
+                xc = emb20[r0 : r0 + 256, c0 : c0 + 256].reshape(-1, d20)
+                xc_c = xc - xc.mean(axis=0)
+                _, _, vtb = np.linalg.svd(xc_c, full_matrices=False)
+                q12 = np.clip(np.round(vtb.T * 4096.0), -32768, 32767).astype(np.int16)
+                qo, _ = np.linalg.qr(q12.astype(np.float64) / 4096.0)
+                qo = qo * np.where(np.sum(qo * vtb.T, axis=0) >= 0, 1.0, -1.0)[None, :]
+                z_pl[:, r0 : r0 + 256, c0 : c0 + 256] = (xc_c @ qo).reshape(256, 256, d20).transpose(2, 0, 1)
+                klt_hdr_b += 512 + len(lpcodec.encode(q12.ravel()))
+        hdr_bpx = klt_hdr_b / n20
+        rng_d = np.random.default_rng(20261216)
+        u_base = (rng_d.integers(-128, 128, size=z_pl.shape, dtype=np.int32).astype(np.float64) + 0.5) / 256.0
+        v_all = np.ones((h20, w20), dtype=bool)
+
+        def std_rlc_bpx(r_3d: np.ndarray) -> float:
+            return sum(code_masked_residual_plane_bytes(r_3d[c_i], v_all) for c_i in range(d20)) / n20 + hdr_bpx
+
+        def dithgate_rlc_bpx(yh_f: np.ndarray, q_i: np.ndarray) -> float:
+            qhat = np.floor(yh_f + u_base + 0.5).astype(np.int32)
+            r_all = q_i - qhat
+            frac = (yh_f + u_base) - qhat.astype(np.float64)
+            dist_q8 = np.clip(np.floor((0.5 - np.abs(frac)) * 256.0).astype(np.int32), 0, 128)
+            t_bits = 0
+            for c_i in range(d20):
+                for r0 in range(0, h20, 64):
+                    for c0 in range(0, w20, 64):
+                        rt = r_all[c_i, r0 : r0 + 64, c0 : c0 + 64].ravel()
+                        if np.all(rt == 0):
+                            t_bits += 8
+                            continue
+                        dt = dist_q8[c_i, r0 : r0 + 64, c0 : c0 + 64].ravel()
+                        tau = int(np.max(dt[rt != 0]))
+                        elig = np.flatnonzero(dt <= tau)
+                        sub = rt[elig[np.argsort(dt[elig], kind="mergesort")]]
+                        zz = np.where(sub >= 0, sub * 2, (-sub) * 2 - 1).astype(np.uint64)
+                        best_b = sub.size * 16
+                        for k in range(6):
+                            qv = zz >> k
+                            best_b = min(best_b, int(np.sum(np.where(qv >= 16, 32, qv + 1 + k))))
+                        nz = np.flatnonzero(sub != 0)
+                        gaps = (np.diff(np.concatenate([[-1], nz, [sub.size]])).astype(np.int64) - 1).astype(np.uint64)
+                        av = (np.abs(sub[nz]) - 1).astype(np.uint64)
+                        bv_s = int(np.sum(np.where(av == 0, 2, 2 * np.floor(np.log2(np.maximum(av, 1))).astype(np.int64) + 3)))
+                        for kr in range(8):
+                            bg = np.where(gaps < (1 << kr), kr + 1, 2 * np.floor(np.log2(np.maximum(gaps, 1))).astype(np.int64) - kr + 2)
+                            best_b = min(best_b, int(np.sum(bg)) + bv_s + 16)
+                        t_bits += best_b + 32
+            return t_bits / (8.0 * n20) + hdr_bpx
+
+        ab_rows = []
+        for em in (0.0486, 0.0972, 0.25, 0.45):
+            dl = 2.0 * em
+            yc = z_pl / dl
+            qi = np.floor(yc + u_base + 0.5).astype(np.int32)
+            yt = qi.astype(np.float64) - u_base
+            yc_t = yc.reshape(d20, 8, 64, 8, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+            yt_t = yt.reshape(d20, 8, 64, 8, 64).transpose(0, 1, 3, 2, 4).reshape(-1, 64, 64)
+            wc = np.zeros_like(yc_t); nc = np.zeros_like(yc_t); nwc = np.zeros_like(yc_t)
+            wc[:, :, 1:] = yc_t[:, :, :-1]; nc[:, 1:, :] = yc_t[:, :-1, :]; nwc[:, 1:, 1:] = yc_t[:, :-1, :-1]
+            wt = np.zeros_like(yt_t); nt = np.zeros_like(yt_t); nwt = np.zeros_like(yt_t)
+            wt[:, :, 1:] = yt_t[:, :, :-1]; nt[:, 1:, :] = yt_t[:, :-1, :]; nwt[:, 1:, 1:] = yt_t[:, :-1, :-1]
+            uc_m = np.stack([wc[:, 1:, 1:], nc[:, 1:, 1:], nwc[:, 1:, 1:]], axis=-1).reshape(yc_t.shape[0], -1, 3)
+            tc_m = yc_t[:, 1:, 1:].reshape(yc_t.shape[0], -1, 1)
+            ryy = np.einsum("tnc,tnd->tcd", uc_m, uc_m) / uc_m.shape[1]
+            ry = np.einsum("tnc,tnd->tcd", uc_m, tc_m) / uc_m.shape[1]
+
+            yh_p0 = 0.5 * (wt + nt); yh_p0[:, 0, 1:] = wt[:, 0, 1:]; yh_p0[:, 1:, 0] = nt[:, 1:, 0]; yh_p0[:, 0, 0] = 0.0
+            wc_q4 = np.clip(np.round(np.linalg.solve(ryy + 1e-6 * np.eye(3)[None], ry)[..., 0] * 16.0), -16, 16) / 16.0
+            yh_p1 = wc_q4[:, 0, None, None] * wt + wc_q4[:, 1, None, None] * nt + wc_q4[:, 2, None, None] * nwt
+            ww_q4 = np.clip(np.round(np.linalg.solve(ryy + (1.0 / 12.0) * np.eye(3)[None], ry)[..., 0] * 16.0), -16, 16) / 16.0
+            yh_p2 = ww_q4[:, 0, None, None] * wt + ww_q4[:, 1, None, None] * nt + ww_q4[:, 2, None, None] * nwt
+            vy = np.mean(yc_t ** 2, axis=(1, 2))
+            yh_p2[:, 0, 1:] = (np.clip(np.round((np.mean(yc_t[:, 0, 1:] * yc_t[:, 0, :-1], axis=1) / (vy + 1.0 / 12.0)) * 16.0), 0, 15) / 16.0)[:, None] * wt[:, 0, 1:]
+            yh_p2[:, 1:, 0] = (np.clip(np.round((np.mean(yc_t[:, 1:, 0] * yc_t[:, :-1, 0], axis=1) / (vy + 1.0 / 12.0)) * 16.0), 0, 15) / 16.0)[:, None] * nt[:, 1:, 0]
+
+            def unt(a_t: np.ndarray) -> np.ndarray:
+                return a_t.reshape(d20, 8, 8, 64, 64).transpose(0, 1, 3, 2, 4).reshape(d20, h20, w20)
+
+            yh_p3_full = np.empty_like(yc)
+            for r0 in (0, 256):
+                for c0 in (0, 256):
+                    yh_p3_full[:, r0 : r0 + 256, c0 : c0 + 256] = fit_apply_14tap_wiener_kalman(
+                        yc[:, r0 : r0 + 256, c0 : c0 + 256], yt[:, r0 : r0 + 256, c0 : c0 + 256], np.ones((256, 256), dtype=bool)
+                    )
+
+            for pname, yh_f in [
+                ("`P0` Forced-Delta (`sum(w)=1`)", unt(yh_p0)),
+                ("`P1` Clean-Data 3-tap OLS (`R_yy⁻¹ r_y`)", unt(yh_p1)),
+                ("`P2` Wiener Noise-Adj 3-tap (`(R_yy + I/12)⁻¹ r_y`)", unt(yh_p2)),
+                ("`P3` 14-tap Half-Plane Wiener + 2D Kalman EMA", yh_p3_full),
+            ]:
+                qh = np.floor(yh_f + u_base + 0.5).astype(np.int32)
+                psd_d = float(np.sqrt(np.mean((yc - yh_f) ** 2)))
+                b_std = std_rlc_bpx((qi - qh).astype(np.int16))
+                b_gate = dithgate_rlc_bpx(yh_f, qi)
+                b_dc = code_masked_dithcond_bits(qi, yc, yh_f, u_base, v_all) / (8.0 * n20) + hdr_bpx + (d20 * 4 * 14) / n20
+                ab_rows.append({
+                    "e_max": em,
+                    "delta": round(dl, 4),
+                    "predictor": pname,
+                    "pred_err_sd_delta": round(psd_d, 4),
+                    "std_rlc_bpx": round(b_std, 2),
+                    "dithgate_rlc_bpx": round(b_gate, 2),
+                    "dithcond_rans_bpx": round(b_dc, 2),
+                })
+        return {"shannon_unconstrained": sh_uncon, "shannon_white_error": sh_white, "predictor_wiener_ablation": ab_rows}
 
     def code_masked_residual_plane_bytes(plane_2d: np.ndarray, valid_2d: np.ndarray) -> int:
         ph, pw = plane_2d.shape
@@ -2746,10 +3056,38 @@ def run_lpcodec2_research_curves(existing_vq_xo: dict[str, Any] | None = None) -
         T_s, H_s, W_s, D_s = emb_4d.shape
         chunk_px = 256
 
-        # Shared spatial validity-mask bytes (1-bit array compressed once per chunk when water present)
-        shared_mask_bytes = 0
-        if mask_water:
-            shared_mask_bytes = sum(len(lpcodec.encode(valid_3d[t].astype(np.uint8))) for t in range(T_s))
+        shared_mask_bytes = sum(len(lpcodec.encode(valid_3d[t].astype(np.uint8))) for t in range(T_s)) if mask_water else 0
+
+        def summarize_rec(rec_all: np.ndarray, tot_bytes: float, tag: str, param_v: float) -> dict[str, Any]:
+            m = evaluate_downstream_tasks(emb_4d, rec_all, cdl_3d, pre)
+            terr = float(100.0 * np.mean((rec_all[1, :, :-1, :] == rec_all[1, :, 1:, :])[mh]))
+            err20 = (rec_all[1] - emb_4d[1]).astype(np.float64)
+            eh0, eh1 = err20[:, :-1, :][mh], err20[:, 1:, :][mh]
+            ac1_x = float(np.sum(eh0 * eh1) / max(math.sqrt(float(np.sum(eh0 ** 2)) * float(np.sum(eh1 ** 2))), 1e-15))
+            ev0, ev1 = err20[:-1, :, :][mv], err20[1:, :, :][mv]
+            ac1_y = float(np.sum(ev0 * ev1) / max(math.sqrt(float(np.sum(ev0 ** 2)) * float(np.sum(ev1 ** 2))), 1e-15))
+            exc256 = float(m["parcel_pooling_excess_vs_iid"]["M_256_511"])
+            pt = {
+                "mode": tag,
+                "e_max": param_v,
+                "land_bytes_per_px": round(tot_bytes / land_px, 3),
+                "rmse": round(float(m["rmse"]), 5),
+                "max_abs_err": round(float(m["max_abs_err"]), 4),
+                "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
+                "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
+                "linear_f1": round(float(m["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
+                "parcel_f1": round(float(m["parcel_knn3_macro_f1"]), 4),
+                "change_auc": round(float(m["temporal_change_roc_auc"]), 4),
+                "terracing_pct": round(terr, 3),
+                "error_ac1_x": round(ac1_x, 5),
+                "error_ac1_y": round(ac1_y, 5),
+                "parcel256_excess": round(exc256, 3),
+            }
+            print(
+                f"  [{prefix}] {tag:15s} p={param_v:6.4g} | {pt['land_bytes_per_px']:6.2f} B/px | RMSE={pt['rmse']:.4f} "
+                f"| R@10={pt['recall_k16']:.3f}/{pt['recall_k128']:.3f} | AC1=({ac1_x:+.4f},{ac1_y:+.4f}) | Exc256={exc256:.2f}x"
+            )
+            return pt
 
         def eval_one_point(emax: float, unbiased: bool) -> dict[str, Any]:
             delta = 2.0 * emax
@@ -2860,44 +3198,181 @@ def run_lpcodec2_research_curves(existing_vq_xo: dict[str, Any] | None = None) -
                         rec_chk[v_chk] = (xhat_v + mu_rec).astype(np.float32)
                         rec_all[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px] = rec_chk
 
-            m = evaluate_downstream_tasks(emb_4d, rec_all, cdl_3d, pre)
-            terr = float(100.0 * np.mean((rec_all[1, :, :-1, :] == rec_all[1, :, 1:, :])[mh]))
-            err20 = (rec_all[1] - emb_4d[1]).astype(np.float64)
-            eh0, eh1 = err20[:, :-1, :][mh], err20[:, 1:, :][mh]
-            ac1_x = float(np.sum(eh0 * eh1) / max(math.sqrt(float(np.sum(eh0 ** 2)) * float(np.sum(eh1 ** 2))), 1e-15))
-            ev0, ev1 = err20[:-1, :, :][mv], err20[1:, :, :][mv]
-            ac1_y = float(np.sum(ev0 * ev1) / max(math.sqrt(float(np.sum(ev0 ** 2)) * float(np.sum(ev1 ** 2))), 1e-15))
-            exc256 = float(m["parcel_pooling_excess_vs_iid"]["M_256_511"])
             tag = "LP2-Unbiased" if unbiased else "LP2-WaterFill"
-            pt = {
-                "mode": tag,
-                "e_max": emax,
-                "land_bytes_per_px": round(tot_bytes / land_px, 3),
-                "rmse": round(float(m["rmse"]), 5),
-                "max_abs_err": round(float(m["max_abs_err"]), 4),
-                "recall_k16": round(float(m["prefixes"]["K16"]["recall_at_10"]), 4),
-                "recall_k128": round(float(m["prefixes"]["K128"]["recall_at_10"]), 4),
-                "linear_f1": round(float(m["prefixes"]["K128"]["cdl_linear_macro_f1"]), 4),
-                "parcel_f1": round(float(m["parcel_knn3_macro_f1"]), 4),
-                "change_auc": round(float(m["temporal_change_roc_auc"]), 4),
-                "terracing_pct": round(terr, 3),
-                "error_ac1_x": round(ac1_x, 5),
-                "error_ac1_y": round(ac1_y, 5),
-                "parcel256_excess": round(exc256, 3),
-            }
-            print(
-                f"  [{prefix}] {tag:14s} e={emax:6.4f} | {pt['land_bytes_per_px']:6.2f} B/px | RMSE={pt['rmse']:.4f} "
-                f"| R@10={pt['recall_k16']:.3f}/{pt['recall_k128']:.3f} | AC1=({ac1_x:+.4f},{ac1_y:+.4f}) | Exc256={exc256:.2f}x"
-            )
-            return pt
+            return summarize_rec(rec_all, float(tot_bytes), tag, emax)
+
+        def eval_zf_white_point(p_zf: float) -> dict[str, Any]:
+            rec_all = np.full_like(emb_4d, np.nan, dtype=np.float32)
+            tot_bits = float(shared_mask_bytes * 8)
+            tiers = ((0, 16), (16, 32), (32, 64), (64, 128))
+            rng = np.random.default_rng(20261216)
+
+            for t in range(T_s):
+                for r0 in range(0, H_s, chunk_px):
+                    for c0 in range(0, W_s, chunk_px):
+                        v_chk = valid_3d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px]
+                        if not np.any(v_chk):
+                            tot_bits += 8.0
+                            continue
+                        xv = emb_4d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px][v_chk].astype(np.float64)
+                        mu_f32 = xv.mean(axis=0).astype(np.float32)
+                        mu_rec = mu_f32.astype(np.float64)
+                        xv_c = xv - mu_rec
+                        xhat_v = np.zeros_like(xv_c)
+                        tot_bits += 36.0 * 8.0
+
+                        for s0, s1 in tiers:
+                            w_sub = s1 - s0
+                            if s0 > 0:
+                                b_mat, _, _, _ = np.linalg.lstsq(xhat_v[:, :s0], xv_c[:, s0:s1], rcond=None)
+                                b_q12 = np.clip(np.round(b_mat * 4096.0), -32768, 32767).astype(np.int16)
+                                pred_v = xhat_v[:, :s0] @ (b_q12.astype(np.float64) / 4096.0)
+                            else:
+                                b_q12 = np.zeros((0, w_sub), dtype=np.int16)
+                                pred_v = 0.0
+                            res_v = xv_c[:, s0:s1] - pred_v
+                            _, _, vtb = np.linalg.svd(res_v, full_matrices=False)
+                            q_q12 = np.clip(np.round(vtb.T * 4096.0), -32768, 32767).astype(np.int16)
+                            q_rec, _ = np.linalg.qr(q_q12.astype(np.float64) / 4096.0)
+                            q_rec = q_rec * np.where(np.sum(q_rec * vtb.T, axis=0) >= 0, 1.0, -1.0)[None, :]
+                            tot_bits += (w_sub * 4 + len(lpcodec.encode(np.concatenate([b_q12.ravel(), q_q12.ravel()])))) * 8.0
+
+                            z_grid = np.zeros((w_sub, chunk_px, chunk_px), dtype=np.float64)
+                            z_v = res_v @ q_rec
+                            for ch_i in range(w_sub):
+                                z_grid[ch_i][v_chk] = z_v[:, ch_i]
+                            eig_var = np.mean(z_v ** 2, axis=0)
+                            mh_c = v_chk[:, :-1] & v_chk[:, 1:]
+                            mv_c = v_chk[:-1, :] & v_chk[1:, :]
+                            dz_w = (z_grid[:, :, 1:] - z_grid[:, :, :-1])[:, mh_c] if np.any(mh_c) else z_v.T
+                            dz_n = (z_grid[:, 1:, :] - z_grid[:, :-1, :])[:, mv_c] if np.any(mv_c) else z_v.T
+                            v_grad = 0.25 * (np.mean(dz_w ** 2, axis=1) + np.mean(dz_n ** 2, axis=1))
+                            v_cands = np.minimum(eig_var[:, None], v_grad[:, None] + 0.5 * np.sqrt(v_grad[:, None] * d_cands))
+                            r_cands = np.interp(np.sqrt(v_cands) / del_cands, sig_grid, r_zf_grid)
+                            delta_m = del_cands[0, np.argmin(d_cands + p_zf * r_cands, axis=1)]
+                            tot_bits += w_sub * 8.0
+
+                            u_flt = (rng.integers(-128, 128, size=z_grid.shape, dtype=np.int32).astype(np.float64) + 0.5) / 256.0
+                            yc = np.where(v_chk[None], z_grid / delta_m[:, None, None], 0.0)
+                            qi = np.where(v_chk[None], np.floor(yc + u_flt + 0.5).astype(np.int32), 0)
+                            yt = np.where(v_chk[None], qi.astype(np.float64) - u_flt, 0.0)
+                            yh = fit_apply_14tap_wiener_kalman(yc, yt, v_chk)
+                            tot_bits += w_sub * 112.0 + code_masked_dithcond_bits(qi, yc, yh, u_flt, v_chk)
+
+                            z_hat_v = np.column_stack([(yt[ch_i][v_chk] * delta_m[ch_i]) for ch_i in range(w_sub)])
+                            xhat_v[:, s0:s1] = pred_v + z_hat_v @ q_rec.T
+
+                        rec_chk = np.full((chunk_px, chunk_px, D_s), np.nan, dtype=np.float32)
+                        rec_chk[v_chk] = (xhat_v + mu_rec).astype(np.float32)
+                        rec_all[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px] = rec_chk
+
+            return summarize_rec(rec_all, tot_bits / 8.0, "LP2-ZF-White", p_zf)
+
+        def eval_parcel_wf_point(emax: float) -> dict[str, Any]:
+            delta = 2.0 * emax
+            theta = (delta ** 2) / 12.0
+            s_anc = 16
+            ha = chunk_px // s_anc
+            rec_all = np.full_like(emb_4d, np.nan, dtype=np.float32)
+            tot_bits = float(shared_mask_bytes * 8)
+            rng = np.random.default_rng(20261216)
+
+            for t in range(T_s):
+                for r0 in range(0, H_s, chunk_px):
+                    for c0 in range(0, W_s, chunk_px):
+                        v_chk = valid_3d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px]
+                        if not np.any(v_chk):
+                            tot_bits += 8.0
+                            continue
+                        xv = emb_4d[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px][v_chk].astype(np.float64)
+                        mu_q12 = np.clip(np.round(xv.mean(axis=0) * 4096.0), -32768, 32767).astype(np.int16)
+                        mu_rec = mu_q12.astype(np.float64) / 4096.0
+                        xv_c = xv - mu_rec
+                        _, s_vals, vtb = np.linalg.svd(xv_c, full_matrices=False)
+                        q_q12 = np.clip(np.round(vtb.T * 4096.0), -32768, 32767).astype(np.int16)
+                        q_rec, _ = np.linalg.qr(q_q12.astype(np.float64) / 4096.0)
+                        q_rec = q_rec * np.where(np.sum(q_rec * vtb.T, axis=0) >= 0, 1.0, -1.0)[None, :]
+                        tot_bits += (len(lpcodec.encode(np.concatenate([mu_q12.ravel(), q_q12.ravel()]))) + 36) * 8.0
+
+                        z0 = np.zeros((D_s, chunk_px, chunk_px), dtype=np.float64)
+                        z_v = xv_c @ q_rec
+                        for ch_i in range(D_s):
+                            z0[ch_i][v_chk] = z_v[:, ch_i]
+
+                        # Masked 16x16 block averages across ALL 128 channels, coded 100% unbiasedly (alpha=1)!
+                        v_blk = v_chk.reshape(ha, s_anc, ha, s_anc)
+                        cnt_blk = np.sum(v_blk, axis=(1, 3))  # (16, 16)
+                        has_blk = cnt_blk > 0
+                        z_anc = np.zeros((D_s, ha, ha), dtype=np.float64)
+                        z_sum = z0.reshape(D_s, ha, s_anc, ha, s_anc).sum(axis=(2, 4))
+                        z_anc[:, has_blk] = z_sum[:, has_blk] / cnt_blk[has_blk][None, :]
+
+                        eig_var = (s_vals ** 2) / max(xv_c.shape[0], 1)
+                        exp_rmse = math.sqrt(float(np.mean(np.minimum(eig_var, theta))))
+                        delta_anc = max(math.sqrt(12.0) * (exp_rmse / float(s_anc)) * 0.90, 1e-4)
+
+                        u_a = (rng.integers(-128, 128, size=z_anc.shape, dtype=np.int32).astype(np.float64) + 0.5) / 256.0
+                        ya = np.where(has_blk[None], z_anc / delta_anc, 0.0)
+                        qa = np.where(has_blk[None], np.floor(ya + u_a + 0.5).astype(np.int32), 0)
+                        yt_a = np.where(has_blk[None], qa.astype(np.float64) - u_a, 0.0)
+
+                        wca = np.zeros_like(ya); nca = np.zeros_like(ya); nwca = np.zeros_like(ya)
+                        wca[:, :, 1:] = ya[:, :, :-1]; nca[:, 1:, :] = ya[:, :-1, :]; nwca[:, 1:, 1:] = ya[:, :-1, :-1]
+                        wta = np.zeros_like(yt_a); nta = np.zeros_like(yt_a); nwta = np.zeros_like(yt_a)
+                        wta[:, :, 1:] = yt_a[:, :, :-1]; nta[:, 1:, :] = yt_a[:, :-1, :]; nwta[:, 1:, 1:] = yt_a[:, :-1, :-1]
+                        ua_m = np.stack([wca[:, 1:, 1:], nca[:, 1:, 1:], nwca[:, 1:, 1:]], axis=-1).reshape(D_s, -1, 3)
+                        ta_m = ya[:, 1:, 1:].reshape(D_s, -1, 1)
+                        wa_q4 = np.clip(np.round(np.linalg.solve(np.einsum("tnc,tnd->tcd", ua_m, ua_m) / max(ua_m.shape[1], 1) + (1.0 / 12.0) * np.eye(3)[None], np.einsum("tnc,tnd->tcd", ua_m, ta_m) / max(ua_m.shape[1], 1))[..., 0] * 16.0), -16, 16) / 16.0
+                        yhat_a = wa_q4[:, 0, None, None] * wta + wa_q4[:, 1, None, None] * nta + wa_q4[:, 2, None, None] * nwta
+                        tot_bits += D_s * 12.0 + code_masked_dithcond_bits(qa, ya, yhat_a, u_a, has_blk)
+
+                        z_anc_hat = yt_a * delta_anc
+                        p0 = upsample_s_bilinear(z_anc_hat, s_anc)
+                        # Enforce exact valid-pixel block mean == z_anc_hat on every non-empty 16x16 block!
+                        p0_v = np.where(v_chk[None], p0, 0.0)
+                        p0_bm = np.zeros((D_s, ha, ha), dtype=np.float64)
+                        p0_bm[:, has_blk] = p0_v.reshape(D_s, ha, s_anc, ha, s_anc).sum(axis=(2, 4))[:, has_blk] / cnt_blk[has_blk][None, :]
+                        p0 = np.where(v_chk[None], p0 + np.repeat(np.repeat(z_anc_hat - p0_bm, s_anc, axis=1), s_anc, axis=2), 0.0)
+                        d0 = np.where(v_chk[None], z0 - p0, 0.0)
+
+                        var_d = np.sum(d0 ** 2, axis=(1, 2)) / max(int(np.sum(v_chk)), 1)
+                        act_c = np.flatnonzero(var_d > theta)
+                        tot_bits += float(D_s + act_c.size * 12)
+                        d0_hat = np.zeros_like(d0)
+                        if act_c.size > 0:
+                            alpha_c = np.clip(np.round((var_d[act_c] / (var_d[act_c] + theta)) * 4096.0), 0, 4096) / 4096.0
+                            da = d0[act_c]
+                            u_f = (rng.integers(-128, 128, size=da.shape, dtype=np.int32).astype(np.float64) + 0.5) / 256.0
+                            yf = np.where(v_chk[None], da / delta, 0.0)
+                            qf = np.where(v_chk[None], np.floor(yf + u_f + 0.5).astype(np.int32), 0)
+                            yt_f = np.where(v_chk[None], qf.astype(np.float64) - u_f, 0.0)
+                            yh_f = fit_apply_14tap_wiener_kalman(yf, yt_f, v_chk)
+                            tot_bits += act_c.size * 112.0 + code_masked_dithcond_bits(qf, yf, yh_f, u_f, v_chk)
+
+                            d_raw = np.where(v_chk[None], (yt_f * delta) * alpha_c[:, None, None], 0.0)
+                            d_bm = np.zeros((act_c.size, ha, ha), dtype=np.float64)
+                            d_bm[:, has_blk] = d_raw.reshape(act_c.size, ha, s_anc, ha, s_anc).sum(axis=(2, 4))[:, has_blk] / cnt_blk[has_blk][None, :]
+                            d0_hat[act_c] = np.where(v_chk[None], d_raw - np.repeat(np.repeat(d_bm, s_anc, axis=1), s_anc, axis=2), 0.0)
+
+                        z0_hat = p0 + d0_hat
+                        z0_v = np.column_stack([z0_hat[ch_i][v_chk] for ch_i in range(D_s)])
+                        rec_chk = np.full((chunk_px, chunk_px, D_s), np.nan, dtype=np.float32)
+                        rec_chk[v_chk] = (z0_v @ q_rec.T + mu_rec).astype(np.float32)
+                        rec_all[t, r0 : r0 + chunk_px, c0 : c0 + chunk_px] = rec_chk
+
+            return summarize_rec(rec_all, tot_bits / 8.0, "LP2-Parcel-WF", emax)
 
         e05 = round(0.5 * sigma_obs, 4)
         e10 = round(1.0 * sigma_obs, 4)
         unbiased_grid = sorted({0.008, 0.015, 0.030, e05, e10, 0.16, 0.25, 0.40})
+        zf_white_grid = [0.00018, 0.00050, 0.0012, 0.0030, 0.0065, 0.018, 0.055, 0.18, 0.50]
         waterfill_grid = sorted({0.015, 0.030, e05, e10, 0.16, 0.25, 0.40, 0.65, 1.05, 1.60})
+        parcel_wf_grid = sorted({0.022, e05, e10, 0.16, 0.25, 0.40, 0.65, 1.10})
 
         u_pts = [eval_one_point(em, unbiased=True) for em in unbiased_grid]
+        zf_pts = [eval_zf_white_point(pz) for pz in zf_white_grid]
         w_pts = [eval_one_point(em, unbiased=False) for em in waterfill_grid]
+        pwf_pts = [eval_parcel_wf_point(em) for em in parcel_wf_grid]
 
         xos: dict[str, Any] = {}
         if existing_vq_xo and prefix in existing_vq_xo:
@@ -2907,10 +3382,21 @@ def run_lpcodec2_research_curves(existing_vq_xo: dict[str, Any] | None = None) -
                 "lp2_unbiased_vs_pq_rmse": interpolate_lograte_crossover(vqx["pq_subspace_sweep"], u_pts, "rmse"),
                 "lp2_unbiased_vs_rvq_rmse": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], u_pts, "rmse"),
                 "lp2_unbiased_vs_rvq_recall128": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], u_pts, "recall_k128"),
+                "lp2_zf_white_vs_vq2stage_rmse": interpolate_lograte_crossover(vqx["vq_2stage_tile_sweep"], zf_pts, "rmse"),
+                "lp2_zf_white_vs_pq_rmse": interpolate_lograte_crossover(vqx["pq_subspace_sweep"], zf_pts, "rmse"),
+                "lp2_zf_white_vs_rvq_rmse": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], zf_pts, "rmse"),
+                "lp2_zf_white_vs_rvq_recall128": interpolate_lograte_crossover(vqx["rvq_multistage_sweep"], zf_pts, "recall_k128"),
             }
-        return {"lp2_unbiased_white": u_pts, "lp2_waterfill_pca": w_pts, "crossovers": xos}
+        return {
+            "lp2_unbiased_white": u_pts,
+            "lp2_zf_white": zf_pts,
+            "lp2_waterfill_pca": w_pts,
+            "lp2_parcel_wf": pwf_pts,
+            "crossovers": xos,
+        }
 
     return {
+        "lowrate_pure_lp_diagnostics": run_lowrate_pure_lp_diagnostics(),
         "wi_driftless": eval_site_lp2("wi_driftless", False, {1, 5, 24, 28, 36, 37}, {121, 141, 142, 143, 176, 190}),
         "ca_delta": eval_site_lp2("ca_delta", True, {1, 21, 24, 36, 37, 54, 61, 205}, {75, 76, 121, 122, 123, 190}),
     }
