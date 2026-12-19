@@ -4,12 +4,18 @@ This document synthesizes the design principles, mathematical derivations, candi
 
 ---
 
-## 1. Development Conventions, Terminology & Workflow
+## 1. Development Conventions, Branch Plan & Terminology
 
+- **Repository branch, crate & CI lifecycle (`main` vs. dedicated `lpcodec2` branch):**
+  - **`main` branch (frozen `LPCodec1` production line):** Continues to ship frozen `b"LPCodec1"` (`v0.5.x`), gated by full deductive Verus verification (`3,243 verified, 0 errors` in `.github/workflows/ci.yml`), live GitHub Pages API docs (`.github/workflows/docs.yml`, triggered on `main`), `v0.x` releases (`.github/workflows/release.yml`), and the `LPCodec1` paper (`aixiv.261209.000004`). Zero breaking wire changes happen on `main`.
+  - **`lpcodec2` branch — Phase 1 (non-frozen `b"LPCodecD"` research, blank-page docs & fast CI):**
+    1. *Crate separation & `LPCodec1` benchmark anchor:* Develop the non-frozen `b"LPCodecD"` prototype in Rust while keeping frozen `LPCodec1` available as a pinned baseline in `lpcodec-bench` (either keeping `crates/lpcodec` on `LPCodec1` during Track A–E exploration while prototyping `b"LPCodecD"` in a dedicated workspace crate / `lpcodec-lab`, or pulling published `lpcodec = "0.5"` as a dev/bench dependency once `crates/lpcodec` transitions to v2) so every experiment measures exact byte and `MB/s` deltas against `LPCodec1`.
+    2. *CI & release guardrails while fluid:* During Phase 1, run fast stable-Rust round-trip, untrusted-input fuzz, and error-bound property tests in branch CI **without** blocking wire iteration on Verus proofs. Do **not** push `v*` git tags from the `lpcodec2` branch (`release.yml` publishes `v*` tags to crates.io, PyPI, and npm; `docs.yml` already deploys Pages strictly from `main`).
+    3. *Interactive blank-page `README.md` & `paper/` co-authoring:* Reset `README.md` and `paper/` (`paper/main.tex`, `paper/CHANGELOG.md`) on the `lpcodec2` branch and **draft them interactively section-by-section with the human author** rather than patching v1 text or dumping autonomous agent-written prose walls. The `LPCodec2` manuscript is a **new standalone paper** — never submit or overwrite against `LPCodec1`'s `aixiv.261209.000004` identifier.
+  - **`lpcodec2` branch — Phase 2 (`b"LPCodec2"` freeze, Verus verification & `lpcodec_heldout_v2`):**
+    Once Tracks A–E converge on the minimal winning design, freeze `docs/lpcodec2_spec.md`, switch magic `b"LPCodecD"` $\to$ `b"LPCodec2"`, complete zero-loophole deductive Verus proofs in `crates/lpcodec` alongside ecosystem adapters (`lpcodec-zarrs`, `lpcodec-py`, `lpcodec-wasm`, `lpcodec-cli`, `lpcodec-capi`, `lpcodec-micro`, deciding explicitly whether adapters retain a `b"LPCodec1"` decode dispatch path), restore the full Verus + golden-fixture CI gate, and run the single one-shot evaluation on `lpcodec_heldout_v2` before merging to `main` (`v2.0.0`).
 - **Development magic identifier (`b"LPCodecD"`):**
   All non-frozen development bitstreams use the 8-byte aligned ASCII magic **`b"LPCodecD"`** (`D` = Development; already guaranteed rejected by `LPCodec1` decoders). No numbered prototype magics are needed while the wire format is fluid. The final magic **`b"LPCodec2"`** stays strictly reserved until the research phase concludes and the chosen format freezes and passes full deductive Verus verification. When registering a development codec alongside v1 in Zarr v3 or Python, use `"lpcodec-dev"` so `"lpcodec"` continues to refer unambiguously to frozen `LPCodec1`.
-- **Co-written README & paper from a blank page:**
-  On the `LPCodec2` branch, `README.md` and `paper/main.tex` should be written interactively from scratch with the human author rather than incrementally patched onto v1's text, keeping the narrative, equations, and practitioner guidance clear and self-contained.
 - **Held-out anti-overfitting boundary:**
   Because `LPCodec1`'s 16-array held-out benchmark ([heldout_evaluation.md](./experiments/heldout_evaluation.md)) has now been inspected in detail, treat `lpcodec_heldout_v1` strictly as historical diagnostic context. Conduct all `LPCodec2` research and tuning exclusively on the 40-array development corpus ([sample_datasets.md](./sample_datasets.md)), cached auxiliary uncertainty/embedding testbeds, and synthetic unit generators, and evaluate frozen `LPCodec2` once on a **new, untouched held-out benchmark (`lpcodec_heldout_v2`)**.
 - **Fixed-point (`Qn`) & predictor terminology (spell out on first use in docs/papers):**
@@ -74,7 +80,7 @@ Consequently, the encoder does **not** need a $P \times M$ 2D histogram: the exi
 
 ### 3.2 Non-Leaking Regular-Grid Cascade & Fractional-Escape Coding
 
-Suppose a sub-chunk's regular precision step is $2^P \delta$ (`bottom P bits == 0`), while a minority of picky pixels require finer steps $2^{s_i + 1}\delta$ ($0 \le s_i < P$):
+Suppose a sub-chunk's regular precision step is $2^P \delta$ (`bottom P bits == 0`), while a minority of picky pixels require finer steps $2^{s_i}\delta$ ($0 \le s_i < P$):
 
 1. **Regular-grid-aligned prediction (zero neighbor contagion, zero drift):**
    In every pass of the N-D cascade, round the integer prediction to an exact multiple of $2^P$ before subtracting/adding (`round_to_2P(pred)` on residual passes; `round_to_2P(level + pred_delta)` on delta passes). Because predictions depend only on decoded causal history and are multiples of $2^P$, every coordinate across an arbitrary 1D–15D cascade satisfies:
@@ -105,7 +111,7 @@ In `LPCodec1`, wrapping lossless LP around dithered integers $q_i$ from the outs
 
 1. **Pass-0 / anchor dither conditioning vs. single-rounding N-D product stencil:**
    - *Multi-pass cascade option:* When decoding runs passes in reverse (`m - 1` down to `0`), Passes `1 .. m - 1` decode *before* $\tilde{X}$ is reconstructed, so dither subtraction ($\tilde{y}_{t-1} = \tilde{X}_{t-1} - U_{t-1}$) and $+U_t$ re-injection execute in Pass 0 and `cur_undiff` anchor passes.
-   - *Important nonlinearity pitfall & single-rounding alternative (`Research Track B`):* Because `round(· + u_i)` is nonlinear, rounding to integers after 1D Pass 0 discards fractional `Q8` state before Pass 1 runs, costing **`+2.7%` (`0.5σ`) to `+11.3%` (`e = 0.45`)** on 2D fields vs. combining spatial neighbors in `Q8` *before* rounding with $+u_i$ once. Benchmark **Single-Pass Lexicographic N-D Product Stencil** — transmitting the same $2m$ BIBO-stable `Q4` axis parameters `(c1[d], c2[d])`, evaluating $1 - \prod_{d=0}^{m-1}(1 - A_d(z_d^{-1}))$ in `Q8` in a single raster pass over $\tilde{y}_{\text{Q8}}$, and rounding with $+u_{\text{Q8}}$ **once** per element (`1` buffer pass on decode instead of `m`, and naturally compatible with `NE = (-1,+1)` and shift-add `EMA` poles).
+   - *Important nonlinearity pitfall & single-rounding alternative (`Research Track B`):* Because `round(· + u_i)` is nonlinear, rounding to integers after 1D Pass 0 discards fractional `Q8` state before Pass 1 runs, costing **`+2.7%` (`0.5σ`) to `+11.3%` (`e = 0.45`)** on 2D fields vs. combining spatial neighbors in `Q8` *before* rounding with $+u_i$ once. Benchmark **Single-Pass Lexicographic N-D Product Stencil** — transmitting the same $2m$ BIBO-stable `Q4` axis parameters `(c1[d], c2[d])`, evaluating $1 - \prod_{d=0}^{m-1}(1 - A_d(z_d^{-1}))$ in `Q8` in a single raster pass over $\tilde{y}_{\text{Q8}}$, and rounding with $+u_{\text{Q8}}$ **once** per element (`1` buffer pass on decode instead of `m`, and naturally compatible with `NE = (-1,+1)` and shift-add `EMA` poles) — while explicitly measuring Rust decode `MB/s` against the multi-pass 1D cascade, since a 1-pass lexicographic stencil introduces a sequential lag-1 dependency along the innermost row axis (requiring cross-slice/channel SIMD or diagonal wavefronts rather than horizontal within-row SIMD).
 2. **No pre-decode circularity on mixed-precision pixels:**
    Before reading $R_i$, both encoder and decoder compute `pred_aligned_i` using the **regular** dither offset $U_i^{\text{reg}}(\text{r64}[i])$ rounded to a multiple of $2^P$:
    ```math
@@ -155,7 +161,7 @@ Dissecting `LPCodec1`'s remaining gaps against specialized baselines ([heldout_e
 
 ## 7. Guidance for Conducting the `LPCodec2` Research Phase
 
-Before freezing `b"LPCodec2"` or investing Verus proof effort into complex wire extensions, run a structured research phase in `lpcodec-lab` / `b"LPCodecD"` following four rules:
+Before freezing `b"LPCodec2"` or investing Verus proof effort into complex wire extensions, run a structured Phase-1 research cycle on the `lpcodec2` branch (`b"LPCodecD"`, keeping frozen `LPCodec1` as a pinned baseline in `lpcodec-bench`) following four rules:
 
 1. **Derive information-theoretic & algebraic bounds first:**
    Check exact Shannon / Zamir–Feder bounds on representative arrays before designing heuristics (e.g., 3D Fourier Unconstrained vs. White-Error Shannon bounds prove *no* codec can achieve `AC₁ = 0` below $R_{\text{white}}(D)$, and `DualEntropyHist` shift equivariance proves 2D histograms are unnecessary).

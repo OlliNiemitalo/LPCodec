@@ -275,7 +275,7 @@ Keeping reproducible experiments alongside a fast, formally verified production 
 - `crates/lpcodec-cli` & `crates/lpcodec-capi`: Zero-`unsafe`, zero-dependency standalone `lpcodec` CLI and panic-safe C99/C++11 C-ABI (`liblpcodec` + `include/lpcodec.h`) backed by the verified Rust core.
 - `docs/experiments/`: Checked-in Markdown/JSON summaries of key ablation runs tagged with git SHA and [scripts/sample_checksums.json](./scripts/sample_checksums.json) hashes for permanent reproducibility.
 
-See the [development benchmark snapshot](./README.md#development-corpus-snapshot-40-arrays-228-mib-including-bounded-error--complex) for current throughput and byte-for-byte comparisons across efforts and thread counts.
+See the [development benchmark snapshot](./README.md#development-corpus-snapshot-40-arrays-228-mib-including-bounded-error--complex) for current throughput and byte-for-byte comparisons across efforts and thread counts, and [docs/lpcodec2_guidance.md](./docs/lpcodec2_guidance.md) §1 for the `main` (`LPCodec1`) vs. dedicated `lpcodec2` (`b"LPCodecD"` $\to$ `b"LPCodec2"`) branch, CI, and blank-page documentation plan.
 
 ### 7.2 CI & GitHub Releases
 
@@ -414,13 +414,8 @@ Evaluated 7 entropy coders and information-theoretic bounds on the **exact** res
 
 ## 9. Final Held-Out Evaluation Protocol (Strict Anti-Overfitting Rule)
 
-At report-writing time (after `LPCodec1` is frozen), the final evaluation will compare `LPCodec` against:
-- **Zstd**
-- **Blosc Zstd** (with byte/bit shuffle)
-- **PCodec**
-- **FLAC**
-- **CCSDS 123.0-B-2 Hybrid Entropy Coder**
+The frozen `LPCodec1` held-out evaluation ([docs/experiments/heldout_evaluation.md](./docs/experiments/heldout_evaluation.md), `lpcodec_heldout_v1`) compared `LPCodec1` against **Zstd**, **Blosc2-Zstd** (byte/bit shuffle), **PCodec**, **ZFP**, **FLAC**, **CCSDS 123.0-B-2 Hybrid Entropy Coder**, and **PNG** on 16 unseen datasets drawn from publications and repositories for those codecs.
 
-using **example datasets drawn from publications and repositories for those codecs**.
-
-**Strict development rule for all agents:** **Do NOT fetch, inspect, benchmark, tune, or optimize `LPCodec` for those held-out publication/repository datasets during research and development.** All development tuning must stay strictly on the curated development corpus in [scripts/download_samples.py](./scripts/download_samples.py) so the final report comparison remains an unbiased held-out evaluation.
+**Strict development rule for all agents (`LPCodec1` maintenance & `LPCodec2` research):**
+- **For `LPCodec1` (`main`):** Never tune `LPCodec1` encoder heuristics against `lpcodec_heldout_v1`; keep all benchmarking and profiling strictly on the 40-array development corpus ([scripts/download_samples.py](./scripts/download_samples.py)).
+- **For `LPCodec2` (dedicated `lpcodec2` branch — see [docs/lpcodec2_guidance.md](./docs/lpcodec2_guidance.md)):** Because `lpcodec_heldout_v1` has now been inspected, treat `lpcodec_heldout_v1` strictly as historical v1 diagnostic context and **never** fetch, inspect, benchmark, or tune `b"LPCodecD"` / `LPCodec2` against either `lpcodec_heldout_v1` or any candidate datasets for the new **`lpcodec_heldout_v2`** suite prior to freezing `b"LPCodec2"`.
