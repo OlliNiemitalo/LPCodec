@@ -2,6 +2,8 @@
 
 Zero-`unsafe` Python, NumPy, `numcodecs`, and Zarr v3 bindings for **`LPCodec1`** — a formally verified, FPU-free multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data.
 
+> **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+
 ## Highlights
 
 - **Reader-side `out_dtype` rounding & bounded-memory sub-chunk streaming:** Decode stored `float64`/`float32`/`int16` chunks directly into `float32`/`float16`/`bfloat16` (including `bfloat16_as_uint16=True` for zero-copy PyTorch `torch.bfloat16` views without `ml-dtypes`) using FPU-free `nearest_even`, `truncate`, or `Threefry-4x32-12` `stochastic` rounding, `saturate_overflow`, and `nodata_to_nan=True` inside L1/L3 sub-chunk scratch — via `lpcodec.decode`, `lpcodec.zarr_view` (supporting unsharded and `ShardingCodec` Zarr v3 arrays), `lpcodec.iter_subchunks`, and `lpcodec.iter_zarr_subchunks`.

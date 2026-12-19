@@ -1,5 +1,7 @@
 # `LPCodec1` Bitstream Specification (Frozen v1)
 
+> **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+>
 > **Status: Frozen (v1).** `LPCodec1` is the frozen, formally verified v1 bitstream format implemented by [crates/lpcodec](../crates/lpcodec). Every decoder rule below corresponds 1-to-1 to the pure, total, FPU-free Verus specification (`spec_decode_array` / `spec_decode_one_subchunk_seq` in `crates/lpcodec/src/`). Backward-incompatible wire changes require a new magic identifier (`LPCodec2`, etc.).
 
 `LPCodec1` is a self-describing, bit-exact, FPU-free multi-dimensional array chunk format supporting lossless compression and decoder-agnostic bounded-error compression (including pseudorandom subtractive dithering). All multi-bit fields in bitstreams are packed **LSB-first** into bytes (with mandatory zero-padding in unused MSBs at byte alignment).

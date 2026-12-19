@@ -2,6 +2,8 @@
 
 Zarr v3 ([`zarrs`](https://crates.io/crates/zarrs)) `ArrayToBytes` and sub-chunk partial-decode codec adapter for the formally verified **`LPCodec1`** array codec ([`lpcodec`](https://crates.io/crates/lpcodec)).
 
+> **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+
 ## Features
 
 - **Automatic `zarrs` plugin registration:** Registers `"lpcodec"` (and URI alias `"https://github.com/OlliNiemitalo/LPCodec#lpcodec-v1"`) via `inventory`, so `Array::open` automatically resolves `LPCodec1`-encoded Zarr v3 arrays — fully interoperable with the Python `lpcodec` Zarr v3 codec.

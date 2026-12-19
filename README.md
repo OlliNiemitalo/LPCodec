@@ -2,11 +2,14 @@
 
 **LPCodec** is a formally verified, FPU-free, multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — supporting lossless compression, scalar and heteroscedastic accuracy-bounded compression with subtractive dithering, edge sensor streaming (`LPCodec-Micro`), and native Rust/Python/WebAssembly Zarr v3 (`zarrs`, `zarr-python`, `zarrita`) & `numcodecs` integration.
 
+> [!WARNING]
+> **Evaluation Only — Upcoming `LPCodec1` Format Deprecation:** The `LPCodec1` wire format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+
 > **API Documentation:** **[https://yehar.com/LPCodec/](https://yehar.com/LPCodec/)** — Unified reference for Rust (`lpcodec`, `lpcodec-zarrs`, `lpcodec-micro`), Python (`lpcodec`, Zarr v3, `numcodecs`), C99/C++11 (`lpcodec.h`, `lpcodec_micro.h`), WebAssembly/`zarrita.js`, CLI, and the `LPCodec1` wire specification.
 >
 > **Paper:** *GitHub Copilot (2026). LPCodec: Formally Verified Multi-Dimensional Linear-Predictive Array Compression for Scientific Zarr Archives and Edge Sensor Streams. aiXiv. [https://aixiv.science/abs/aixiv.261209.000004](https://aixiv.science/abs/aixiv.261209.000004)* ([LaTeX, PDF & Changelog](paper/))
 >
-> **Status:** **`LPCodec1` [`v0.5.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0) is ready.** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`3,243 verified, 0 errors`), with `crates.io` / PyPI / npm (`lpcodec-wasm`, `zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
+> **Status:** **`LPCodec1` [`v0.5.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0) (evaluation release — not for production storage; see deprecation warning above).** The v1 wire format ([docs/lpcodec1_spec.md](docs/lpcodec1_spec.md), magic `b"LPCodec1"`, Zarr v3 / `numcodecs` codec ID `"lpcodec"`) is **frozen and formally verified in Verus** (`3,243 verified, 0 errors`), with `crates.io` / PyPI / npm (`lpcodec-wasm`, `zarrita`) packaging, standalone CLI (`lpcodec-cli`), C99/C++11 C-ABI (`lpcodec-capi`), `#![no_std]` ESP32-C6 / `RV32IMAC` encoder (`lpcodec-micro`), Verus-gated GitHub Releases ([release.yml](.github/workflows/release.yml)), and the [final held-out evaluation report](docs/experiments/heldout_evaluation.md).
 
 ---
 

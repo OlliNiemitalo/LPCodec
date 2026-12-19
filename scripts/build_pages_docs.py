@@ -1056,6 +1056,12 @@ def build_portal_index(out_dir: Path, version: str) -> None:
     <p>Unified multi-language API reference and wire-format documentation for <strong>LPCodec v{html.escape(version)}</strong>
        (<code>LPCodec1</code>) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
        scientific computing, browsers, and embedded sensors.</p>
+    <div style="margin:0.9rem 0 1.1rem;padding:0.8rem 1rem;border-radius:8px;border:1px solid #d4a72c;background:rgba(212,167,44,0.12);font-size:0.93rem;">
+      <strong>Warning — Evaluation Only (Upcoming Format Deprecation):</strong>
+      The <code>LPCodec1</code> format (<code>b&quot;LPCodec1&quot;</code>) will be deprecated in a future implementation
+      version due to projected significant lossy-mode improvements in a near-term <strong>LPCodec2</strong> format.
+      <code>LPCodec1</code> can be used in evaluation and benchmarking, but <strong>should not be used in production</strong>.
+    </div>
     <div class="pill-row">
       <span class="badge badge-ok">3,243 Verus Verified Items · 0 Errors</span>
       <span class="badge">0D–15D Arrays · Int8–Int64, F16, BF16, F32, F64, Complex64/128</span>

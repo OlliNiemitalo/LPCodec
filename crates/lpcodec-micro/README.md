@@ -2,6 +2,8 @@
 
 `lpcodec-micro` is a `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, **zero-FPU** encoder (with a companion single-header C99 implementation in [`include/lpcodec_micro.h`](include/lpcodec_micro.h) for ESP-IDF / Arduino) that emits **100% standard `LPCodec1` sub-chunks and chunks**.
 
+> **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+
 ## Target Hardware & Properties
 
 - **Designed for 32-bit RISC-V MCUs without hardware FPU** (such as **Espressif ESP32-C6**, `riscv32imac-unknown-none-elf`, including its 20 MHz LP RISC-V core with 16 KB LP SRAM):
