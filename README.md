@@ -1,46 +1,55 @@
 # LPCodec (`lpcodec2` Development Branch)
 
-**LPCodec** is a multi-dimensional linear-predictive array chunk codec for scientific, remote-sensing, medical, and astronomical data — targeting lossless compression, evidence-grade accuracy-bounded compression with subtractive dithering, edge sensor streaming, and native Rust/Python/WebAssembly/C99 Zarr v3 integration backed by a floating-point-unit-free (FPU-free), deductively verified decoder.
+**LPCodec** is a compressor and decompressor (codec) for multi-dimensional numerical arrays — from 1D sensor time series and 2D images up to 3D, 4D, and 5D scientific data cubes stored in chunked formats such as [Zarr v3](https://zarr.dev/) or NumPy. It is designed for multidisciplinary scientific and engineering data across Earth observation, weather and climate modeling, oceanography, astronomy, medical and biological imaging, audio/telemetry streams, and machine-learning representations.
+
+LPCodec supports both **exact lossless compression** (recovering every bit of the original integers or IEEE 754 floating-point numbers) and **error-bounded lossy compression**, where every reconstructed value is guaranteed to stay within a user-specified accuracy tolerance while the compression error behaves like clean, independent measurement noise rather than artificial smoothing or blocky artifacts.
 
 > [!IMPORTANT]
-> **Active Development Format (`"LPCodecD"`):**
-> - This branch (`lpcodec2`) develops the living pre-freeze format identified on the wire as **`"LPCodecD"`** (`b"LPCodecD"`, Zarr v3 / Python development codec ID `"lpcodec-dev"`).
-> - The next frozen format identifier is **strictly reserved** and will **not** be used in bitstreams or APIs until the specification freezes and passes full deductive Verus verification.
-> - At format freeze, **`LPCodec1` (`b"LPCodec1"`) format support will be deprecated and removed** from the implementation. For an evaluation-only implementation supporting `LPCodec1` (not for production storage), see the final `LPCodec1` commit [`7d9fe95fb8fd2be2cdaf255e55f33503fce1348f`](https://github.com/OlliNiemitalo/LPCodec/commit/7d9fe95fb8fd2be2cdaf255e55f33503fce1348f) on `main` (release tag [`v0.5.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0)).
+> **Active Development Status (`"LPCodecD"`):**
+> - This branch (`lpcodec2`) develops the living, in-development wire format identified by the 8-byte header **`"LPCodecD"`** (`b"LPCodecD"`, experimental Zarr v3 / Python codec name `"lpcodec-dev"`).
+> - The final next-generation format name is **reserved** and will **not** be used in files or APIs until the format specification is frozen and its implementation is mathematically verified.
+> - At format freeze, support for the earlier **`LPCodec1` (`b"LPCodec1"`)** format will be deprecated and removed. If you need an implementation of `LPCodec1` for evaluation or benchmarking (not recommended for production storage), use the final `LPCodec1` commit [`7d9fe95fb8fd2be2cdaf255e55f33503fce1348f`](https://github.com/OlliNiemitalo/LPCodec/commit/7d9fe95fb8fd2be2cdaf255e55f33503fce1348f) on `main` (release [`v0.5.0`](https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0)).
 
 ---
 
-## Core Design Goals & Statistical Guarantees
+## Core Design Principles
 
-1. **Multi-dimensional predictive compression (`0D`–`15D`):**
-   Byte-aligned L1-sized N-D sub-chunks indexed by a compact byte-length directory, correlation-aware sub-chunk shaping and axis ordering, differentiate-at-most-once stabilized `Q4` `AR(2)` cascades with division-free 1-lag Levinson–Durbin boundary startup, inter-band reference prediction, adaptive `NaN` / `±Inf` / `nodata` and background masks, binary-`GCD` integer scaling, nominal `Palette` / causal neighbor-match coding, and single-pass `Subexp(k)` / `Rice(k)+Esc16` entropy coding (`DualEntropyHist`).
-2. **Evidence-grade lossy error integrity (input-independent white error):**
-   Under accuracy-bounded compression with chunk-global **`Threefry-4x32-12` subtractive rectangular-dither quantization (`ECDQ`)** and closed-loop dither-conditioned prediction:
-   - **Deterministic worst-case bound:** $|\hat{x}_i - x_i| \le e_{\max,i}$ holds on every valid finite sample across all PRNG draws.
-   - **Zero signal correlation & zero bias:** $\mathbb{E}[g(\mathbf{X})\,(\hat{X}_i - X_i)] = 0$ for every linear or nonlinear function $g(\mathbf{X})$ of the source (avoiding the systematic peak damping and low-SNR shrinkage of centroid/Wiener/VQ codecs).
-   - **Zero spatial/temporal autocorrelation & $1/\sqrt{M}$ regional averaging:** Reconstruction errors are mutually uncorrelated across space, time, and channels, eliminating plateau terracing and sub-chunk boundary gradient seams while preserving $1/\sqrt{M}$ noise reduction under parcel, basin, and temporal pooling.
-3. **Asymmetric FPU policy & deductive formal verification (Verus):**
-   The wire specification (`spec_decode`), decoder, recursive predictor state, and accuracy-bound checks are **100% integer-only** (immune to host FPU control-register state, `libm` ULP drift, and `NaN` payload non-determinism, and directly verifiable in Verus/Z3 with zero `unsafe`, `assume`, or `admit`), while workstation/cloud encoder heuristics freely use hardware `f64` SIMD behind verified integer sanitizers.
-4. **Random-access partial reads, bounded-memory streaming & reader-side `out_dtype` casts:**
-   Byte-addressed sub-chunks support HTTP `Range` box/coordinate reads, `O(batch_tiles)` streaming visitors, chunk-global zero-drift re-tiling across arbitrary `subchunk_shape` and `dim_order`, and FPU-free reader-side narrowing/promotion (`NearestEven`, `Truncate`, and `Threefry` `Stochastic` rounding).
+![LPCodec 1D lossless and closed-loop subtractively dithered lossy signal flow](docs/images/lpcodec_signal_flow.png)
+
+1. **Multi-dimensional prediction with fast partial reads (`0D`–`15D`):**
+   Cloud storage chunks are often megabytes in size, which is convenient for object storage but too coarse when a user only needs a small geographic region, time window, or subset of wavelengths. LPCodec divides each chunk into small, independently addressable multi-dimensional tiles (*sub-chunks*, typically a few kilobytes each) listed in a compact byte-length directory. Within each tile, values are predicted from nearby neighbors along space, time, and spectral bands—taking differences at most once along each path so random measurement noise is not amplified—and only the small remaining prediction errors are stored using compact variable-length bit codes. Missing values (`NaN` or fill values), constant backgrounds, unordered categorical labels (such as land-cover class maps), and integer columns scaled by a constant factor (such as millisecond timestamps stored as nanoseconds) are handled directly without external lookup tables.
+
+2. **Honest, unbiased errors in lossy mode (subtractive dithering):**
+   Scientific arrays are rarely just viewed as pictures: downstream workflows take spatial or temporal derivatives (for example, computing ocean currents from sea-surface height), average over fields, river basins, or multi-year stacks to extract faint signals (relying on independent errors shrinking as $1/\sqrt{M}$ across $M$ samples), and search for subtle anomalies. Many lossy compressors minimize average squared error by smoothing noisy regions toward a model or snapping groups of values to a fixed table of patterns; that damps real peaks, correlates errors with the signal and across neighboring pixels, and creates step artifacts at tile boundaries.
+   LPCodec instead uses **subtractive dithering**: before rounding each value to a coarser step, the encoder adds a tiny, reproducible pseudorandom offset between minus half a step and plus half a step, and the decoder subtracts that exact same offset back out. Because both encoder and decoder know the offset sequence, prediction and bit coding take it into account so no storage space is wasted on artificial noise, while Reconstruction satisfies four simultaneous guarantees:
+   - **Strict per-sample bound:** Every valid finite sample satisfies $|\hat{x}_i - x_i| \le e_{\max,i}$ deterministically.
+   - **Zero bias and zero correlation with the signal:** Faint features and sharp peaks are neither damped nor distorted on average.
+   - **Uncorrelated ("white") error across space, time, and channels:** Errors at neighboring points are statistically independent, eliminating flat stair-step plateaus (*terracing*) and preserving $1/\sqrt{M}$ error reduction when averaging over any region.
+   - **Seamless tile boundaries:** Indexing the random offsets by global position within the chunk eliminates noise jumps at tile edges and allows compressed chunks to be re-tiled later without adding further lossy error.
+
+3. **Bit-identical decoding everywhere & machine-checked correctness proofs:**
+   Hardware floating-point instructions can round slightly differently depending on CPU settings, operating-system math libraries, or calling threads, and small low-power sensor microcontrollers often lack floating-point hardware altogether. LPCodec's file format, predictor, and decoder therefore use **only exact integer arithmetic**, guaranteeing bit-for-bit identical output across servers, laptops, web browsers, and embedded devices. At format freeze, the core Rust crate is proved correct for **all possible inputs** (not merely tested on sample files) using [Verus](https://github.com/verus-lang/verus), an automated mathematical verification tool that checks memory safety, absence of crashes or integer overflows on corrupted files, lossless round-trip exactness, and lossy error bounds. Meanwhile, workstation and cloud encoders remain free to use fast hardware floating-point calculations when choosing compression settings, because every setting is checked by verified integer bounds before data is written.
+
+4. **Streaming and on-the-fly number-format conversion:**
+   Readers can fetch and decode only the tiles overlapping a query (for example, via HTTP byte-range requests from object storage), process tiles one by one in a few kilobytes of memory, and optionally convert values during decoding into smaller number formats (such as 16-bit floating-point numbers for machine-learning accelerators, with optional unbiased randomized rounding) without storing duplicate copies of an archive.
 
 ---
 
-## Development Corpus (`56` Arrays, `471.7 MB` / `449.9 MiB`, 8 Domains)
+## Development Dataset Corpus (`56` Arrays, `471.7 MB`, 8 Domains)
 
-All `LPCodecD` empirical research, ablation benchmarking, and profiling on `lpcodec2` run over the checksum-verified **56-array (`32`-group, 1D–5D) development corpus** in [scripts/download_samples.py](scripts/download_samples.py) ([docs/sample_datasets.md](docs/sample_datasets.md)) — uniting the 40-array v1 development suite with all 16 primary arrays from `LPCodec1`'s former holdout set (`hsi_indian_pines_3d`, `hsi_salinas_3d`, `hsi_paviau_3d`, `silesia_mr_3d`, `silesia_xray_2d`, `era5_mslp_3d`, `era5_u10_wind_3d`, `era5_precip_6hr_3d`, `era5_sst_3d`, `pco_airq_*_1d`, `xiph_ed_audio_*`, and `esa_worldcover_2d`). A separate, strictly untouched held-out benchmark will be assembled only for post-freeze evaluation.
+All algorithm design, tuning, and speed benchmarking on `lpcodec2` use an open, checksum-verified **56-array development corpus** (`471.7 MB` / `449.9 MiB` across 1D–5D integer, real floating-point, and complex floating-point arrays) managed by [scripts/download_samples.py](scripts/download_samples.py) and documented in [docs/sample_datasets.md](docs/sample_datasets.md). This corpus combines the 40 datasets used during v1 development with all 16 datasets from `LPCodec1`'s former held-out evaluation. A brand-new, unseen held-out dataset suite will be kept strictly separate for final evaluation after the format is frozen.
 
-| Domain (`--domain`) | Arrays | Uncompressed Size | Representative Modalities & Dtypes |
+| Domain (`--domain` flag) | Arrays | Uncompressed Size | Plain-Language Overview of Included Data |
 | :--- | ---: | ---: | :--- |
-| `eo` | 27 | `277.8 MB` | 1D–5D altimetry, Cloudnet lidar/radar, GOES-18 ABI, AVIRIS/ROSIS/CrIS HSI, TROPOMI, CMIP6, ERA5, WeatherBench2, Umbra SAR SLC (`c64`), ESA WorldCover (`u8`) |
-| `medical` | 6 | `65.0 MB` | OpenNeuro 3D T1w & 4D fMRI (`i16`), Silesia 3D MRI & 2D X-ray (`u16`), 3D breast k-space (`c128`) & 7T T2\*w (`c64`) |
-| `astrophysics` | 7 | `47.4 MB` | LIGO `GW150914` (`f64`), WMAP HEALPix (`f32`), CHIME/FRB (`f64`), JWST NIRCam & MIRI IFU (`f32`), SDO/HMI (`f32`), ALMA MSv4 (`c64`) |
-| `sits` | 6 | `32.0 MB` | 4D Sentinel-2 L2A (`u16`), NASA HLS S30 ARD/SITS (`i16`) & Fmask (`u8`), Sentinel-1 RTC SAR (`f32`) |
-| `audio` | 2 | `17.3 MB` | Xiph.org *Elephants Dream* 48 kHz 16-bit stereo (`2D`) & mono (`1D`) PCM (`i16`) |
-| `tabular` | 4 | `16.5 MB` | 1D Plantower PMS5003 / Kafka Parquet timestamps (`i64`, `GCD = 10³ / 10⁶`) & particulate counts (`i16`) |
-| `embeddings` | 2 | `9.7 MB` | 4D TESSERA 9-year 128-D Earth embeddings (`i8`) & 3D pixel scales (`f32`) |
-| `microscopy` | 2 | `6.0 MB` | 3D Janelia FIB-SEM volume EM (`u8`) & 4D Allen Cell 2-channel confocal (`u16`) |
-| **Total (`52` scalar + `4` complex)** | **56** | **`471.7 MB` (`449.9 MiB`)** | **`i8`, `u8`, `i16`, `u16`, `i32`, `i64`, `f32`, `f64`, `complex64`, `complex128`** |
+| **Earth Observation** (`eo`) | 27 | `277.8 MB` | Satellite and ground-based measurements: radar altimetry, vertical cloud radar and laser (*lidar*) profiles, global weather/climate grids, hundreds-of-wavelength (*hyperspectral*) imagery, complex-valued radar images, and categorical land-cover maps |
+| **Medical Imaging** (`medical`) | 6 | `65.0 MB` | 3D structural and 4D functional brain magnetic resonance (*MRI*) scans, 2D medical X-rays, and raw complex-valued scanner measurements |
+| **Astrophysics** (`astrophysics`) | 7 | `47.4 MB` | Gravitational-wave detector time series, cosmic microwave background sky maps, radio-burst spectra with interference gaps, space-telescope images and 3D spectral cubes, solar magnetic fields, and radio-interferometer visibilities |
+| **Satellite Time Series** (`sits`) | 6 | `32.0 MB` | Multi-season optical and radar satellite image stacks tracking land surfaces through cloud cover and swath edges |
+| **Audio** (`audio`) | 2 | `17.3 MB` | 48 kHz 16-bit stereo (`2D`) and mono (`1D`) digital audio waveforms |
+| **Tabular Sensor Logs** (`tabular`) | 4 | `16.5 MB` | Long 1D air-quality sensor columns: event and server timestamps (`64`-bit integers) and particle-count series (`16`-bit integers) |
+| **Learned Embeddings** (`embeddings`) | 2 | `9.7 MB` | Multi-year 128-channel Earth foundation-model feature maps (`8`-bit integers) and per-pixel scale factors (`32`-bit floats) |
+| **Microscopy** (`microscopy`) | 2 | `6.0 MB` | 3D electron microscopy (`8`-bit) and 4D two-channel fluorescence cell microscopy (`16`-bit) volumes |
+| **Total (`52` real + `4` complex)** | **56** | **`471.7 MB` (`449.9 MiB`)** | **Signed/unsigned `8`–`64`-bit integers, `32`/`64`-bit floats, and `64`/`128`-bit complex numbers** |
 
 ```sh
 # List all 32 dataset groups, download into ./tmp/sample_data/, and verify SHA-256 checksums
@@ -51,34 +60,34 @@ python3 scripts/download_samples.py --verify
 
 ---
 
-## Workspace Layout & Development Commands
+## Repository Structure & Development Commands
 
-During Phase-1 exploration on `lpcodec2`, **`crates/lpcodec-lab`** implements the living **`LPCodecD`** (`b"LPCodecD"`) engine, while **`crates/lpcodec`** temporarily retains the verified `LPCodec1` baseline as a byte- and throughput-exact reference anchor for `lpcodec-bench` until `LPCodecD` converges and moves into `crates/lpcodec`.
+During active exploration on `lpcodec2`, **[crates/lpcodec-lab](crates/lpcodec-lab)** implements the evolving **`LPCodecD`** (`b"LPCodecD"`) engine, while **[crates/lpcodec](crates/lpcodec)** temporarily keeps the verified `LPCodec1` implementation so **[crates/lpcodec-bench](crates/lpcodec-bench)** can measure exact compression-ratio and speed changes side by side until `LPCodecD` is ready to replace it.
 
-| Path | Role on `lpcodec2` |
+| Path | Purpose |
 | :--- | :--- |
-| [crates/lpcodec-lab](crates/lpcodec-lab) | Living **`LPCodecD`** (`b"LPCodecD"`) development & ablation engine (`publish = false`). |
-| [crates/lpcodec-bench](crates/lpcodec-bench) | Benchmark & ablation CLI across the 56-array development corpus (`LPCodecD` vs. `LPCodec1` & external baselines). |
-| [crates/lpcodec](crates/lpcodec) | Core zero-dependency crate (temporarily holding the `LPCodec1` baseline; target for verified v2 at freeze). |
-| [crates/lpcodec-zarrs](crates/lpcodec-zarrs) | Rust `zarrs` Zarr v3 `ArrayToBytes` & sub-chunk partial-decode adapter. |
-| [crates/lpcodec-py](crates/lpcodec-py) | Zero-`unsafe` PyO3 (`abi3-py311`) bindings for NumPy, `numcodecs`, and Zarr-Python v3. |
-| [crates/lpcodec-wasm](crates/lpcodec-wasm) | Zero-dependency `wasm32-unknown-unknown` package & `zarrita.js` Zarr v3 browser adapter. |
-| [crates/lpcodec-cli](crates/lpcodec-cli) & [crates/lpcodec-capi](crates/lpcodec-capi) | Standalone `lpcodec` CLI & panic-safe C99/C++11 FFI (`liblpcodec` + `include/lpcodec.h`). |
-| [crates/lpcodec-micro](crates/lpcodec-micro) | `#![no_std]`, zero-FPU, zero-heap Rust & single-header C99 encoder for 32-bit `RV32IMAC` sensor nodes. |
-| [docs/](docs) | Architectural guidance ([lpcodec2_guidance.md](docs/lpcodec2_guidance.md)), pipeline overview ([design.md](docs/design.md)), 56-array corpus tour ([sample_datasets.md](docs/sample_datasets.md)), and experiment archives. |
-| [paper/](paper) | Standalone from-scratch technical paper draft ([main.tex](paper/main.tex), [main.pdf](paper/main.pdf), [metadata.json](paper/metadata.json), [CHANGELOG.md](paper/CHANGELOG.md)). |
-| [AGENTS.md](AGENTS.md) | Mathematical invariants, naming rules, verification architecture, and research guardrails for contributors and agents. |
+| [crates/lpcodec-lab](crates/lpcodec-lab) | Living **`LPCodecD`** (`b"LPCodecD"`) research and prototype engine. |
+| [crates/lpcodec-bench](crates/lpcodec-bench) | Command-line benchmark runner comparing `LPCodecD`, `LPCodec1`, and external codecs across the 56-array corpus. |
+| [crates/lpcodec](crates/lpcodec) | Zero-dependency core Rust crate (currently holding the `LPCodec1` baseline; target for verified v2 at format freeze). |
+| [crates/lpcodec-zarrs](crates/lpcodec-zarrs) | Plugin for the Rust `zarrs` Zarr v3 library, including partial tile reads. |
+| [crates/lpcodec-py](crates/lpcodec-py) | Python bindings for NumPy, Zarr v3, and `numcodecs`. |
+| [crates/lpcodec-wasm](crates/lpcodec-wasm) | WebAssembly package and JavaScript/TypeScript `zarrita.js` Zarr v3 browser plugin. |
+| [crates/lpcodec-cli](crates/lpcodec-cli) & [crates/lpcodec-capi](crates/lpcodec-capi) | Standalone `lpcodec` command-line tool and C99/C++11 shared/static library (`include/lpcodec.h`). |
+| [crates/lpcodec-micro](crates/lpcodec-micro) | Small, zero-allocation Rust and single-header C99 encoder for low-power 32-bit microcontrollers without floating-point hardware. |
+| [docs/](docs) | Design overview ([design.md](docs/design.md)), research roadmap ([lpcodec2_guidance.md](docs/lpcodec2_guidance.md)), 56-dataset visual guide ([sample_datasets.md](docs/sample_datasets.md)), and experiment reports. |
+| [paper/](paper) | Standalone technical paper draft ([main.tex](paper/main.tex), [main.pdf](paper/main.pdf), [metadata.json](paper/metadata.json), [CHANGELOG.md](paper/CHANGELOG.md)), written from scratch for a multidisciplinary audience. |
+| [AGENTS.md](AGENTS.md) | Contributor and AI-agent guide covering naming rules, plain-language documentation standards, mathematical invariants, and verification workflow. |
 
 ```sh
-# Run workspace tests & version checks
+# Run version checks and the full Rust test suite
 python3 scripts/check_release_versions.py
 cargo test --workspace --locked
 
-# Run LPCodecD vs. LPCodec1 & external baselines on the 56-array development corpus
+# Benchmark LPCodecD against LPCodec1 and external baselines on the 56-array corpus
 cargo run --release -p lpcodec-bench -- --mode prod
 cargo run --release -p lpcodec-bench -- --mode lp2
 
-# Compile and audit the standalone paper draft
+# Build and check the standalone paper PDF
 ./scripts/build-paper
 python3 scripts/check-paper
 ```
@@ -87,15 +96,15 @@ python3 scripts/check-paper
 
 ## Documentation & Standalone Paper
 
-- **Architectural & Research Guidance:** [docs/lpcodec2_guidance.md](docs/lpcodec2_guidance.md)
-- **Pipeline & Mathematical Overview:** [docs/design.md](docs/design.md)
-- **56-Array Development Corpus Reference:** [docs/sample_datasets.md](docs/sample_datasets.md)
-- **Standalone Paper Draft:** [paper/main.tex](paper/main.tex) ([paper/CHANGELOG.md](paper/CHANGELOG.md)) — authored from scratch on `lpcodec2` as a self-contained work with zero exposition dependencies on the earlier `LPCodec1` paper (`aixiv.261209.000004 v1.7`).
+- **How LPCodec Works (Accessible Overview):** [docs/design.md](docs/design.md)
+- **Research Roadmap & Design Trade-Offs:** [docs/lpcodec2_guidance.md](docs/lpcodec2_guidance.md)
+- **56-Dataset Corpus Guide & Visual Tour:** [docs/sample_datasets.md](docs/sample_datasets.md)
+- **Standalone Technical Paper Draft:** [paper/main.tex](paper/main.tex) ([paper/CHANGELOG.md](paper/CHANGELOG.md)) — written from scratch on `lpcodec2` for a broad scientific and engineering readership, with zero exposition dependencies on the earlier `LPCodec1` report (`aixiv.261209.000004 v1.7`).
 
 ---
 
 ## Provenance & License
 
-- Derived from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac); bounded signed subexponential coding follows P. G. Howard and J. S. Vitter, *Proc. IS&T/SPIE Vol. 2186* (1994); counter-based subtractive dithering uses `Threefry-4x32-12` (J. K. Salmon et al., *SC '11*, 2011).
-- Benchmark dataset provenance and third-party license attributions are documented in [docs/sample_datasets.md](docs/sample_datasets.md).
-- Repository code, proofs, and documentation are dedicated to the public domain under **CC0 1.0 Universal** ([LICENSE](LICENSE)).
+- Evolved from the lossless mode of [MLAC](https://github.com/OlliNiemitalo/mlac); variable-length subexponential bit coding builds on P. G. Howard and J. S. Vitter, *Proc. IS&T/SPIE Vol. 2186* (1994); reproducible counter-based random offsets use `Threefry-4x32-12` (J. K. Salmon et al., *SC '11*, 2011).
+- Dataset sources and third-party data licenses are credited in [docs/sample_datasets.md](docs/sample_datasets.md).
+- All repository code, formal proofs, and documentation are dedicated to the public domain under **CC0 1.0 Universal** ([LICENSE](LICENSE)).

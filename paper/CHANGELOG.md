@@ -8,7 +8,7 @@ On the `lpcodec2` branch, `paper/main.tex` and `paper/main.pdf` are written **fr
 
 ## Unreleased (`v2.0` Working Draft — `LPCodecD` Pre-Freeze Phase)
 
-- **Clean-slate standalone manuscript initialization (`paper/main.tex`, `paper/metadata.json`):**
-  - Reset `paper/` from scratch on the `lpcodec2` branch with `\paperdrafttrue` active (preventing premature submission via `scripts/submit-aixiv`), removing legacy v1 figure assets and establishing a self-contained outline with zero exposition dependencies on `aixiv.261209.000004 v1.7`.
-  - Standardized on `"LPCodecD"` (`b"LPCodecD"`) as the living in-development format identifier throughout active research, reserving the frozen format identifier strictly until specification freeze.
-  - Documented the expanded 56-array (`471.7 MB` / `449.9 MiB`, 8-domain) development corpus (incorporating the 16 primary datasets from `LPCodec1`'s former holdout set) and the post-freeze unseen held-out evaluation protocol.
+- **Clean-slate, multidisciplinary mathematical exposition (`paper/main.tex`, `paper/metadata.json`, `scripts/render_exposition_diagrams.py`):**
+  - Authored `paper/main.tex` from scratch on the `lpcodec2` branch with `\paperdrafttrue` active (preventing premature submission via `scripts/submit-aixiv`) and zero exposition dependencies on `aixiv.261209.000004 v1.7`.
+  - Written for a **multidisciplinary scientific and engineering readership** without unexplained compression, signal-processing, verification, or domain jargon/abbreviations.
+  - Built a self-contained mathematical exposition starting from explicit definitions, encoder/decoder signal-flow diagrams (`paper/fig_signal_flow.pdf`, `paper/fig_2d_cascade.pdf`), and worked numerical examples in **1D** and **2D** before generalizing to $n$ dimensions — covering wrapping integer prediction, why differences are taken at most once, closed-loop subtractive dithering with uniform white error, single-pass variable-length bit coding, integer-only floating-point mappings, machine-checked Verus verification, and the 56-array (`471.7 MB`, 8-domain) development corpus under the living `"LPCodecD"` (`b"LPCodecD"`) format identifier.

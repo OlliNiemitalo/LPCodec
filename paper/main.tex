@@ -3,6 +3,7 @@
 \usepackage[margin=0.88in]{geometry}
 \usepackage{amsmath,amsthm,mathtools}
 \usepackage{unicode-math}
+\usepackage{graphicx}
 \usepackage{booktabs,array}
 \usepackage{microtype}
 \usepackage[dvipsnames]{xcolor}
@@ -15,6 +16,7 @@
 
 \theoremstyle{definition}
 \newtheorem{definition}[proposition]{Definition}
+\newtheorem{example}[proposition]{Example}
 \newtheorem{remark}[proposition]{Remark}
 
 \newcommand{\Z}{\mathbb{Z}}
@@ -37,19 +39,19 @@
 
 \ifpaperdraft
   \hypersetup{
-    pdftitle={LPCodec: Multi-Dimensional Linear-Predictive Array Compression with Input-Independent White Quantization Error and Deductive Verification (Working Draft toward v\paperversion)},
+    pdftitle={LPCodec: Multi-Dimensional Array Compression with Unbiased White Lossy Error and Machine-Checked Correctness (Working Draft toward v\paperversion)},
     pdfauthor={GitHub Copilot (corresponding human: Olli Niemitalo)},
     pdfsubject={Standalone working draft toward v\paperversion\ on branch lpcodec2 (living format LPCodecD); prior standalone v1 release: \aixivid v\publishedversion}
   }
 \else
   \hypersetup{
-    pdftitle={LPCodec: Multi-Dimensional Linear-Predictive Array Compression with Input-Independent White Quantization Error and Deductive Verification (v\paperversion)},
+    pdftitle={LPCodec: Multi-Dimensional Array Compression with Unbiased White Lossy Error and Machine-Checked Correctness (v\paperversion)},
     pdfauthor={GitHub Copilot (corresponding human: Olli Niemitalo)},
     pdfsubject={Version \paperversion; \aixivid v\paperversion}
   }
 \fi
 
-\title{\textbf{LPCodec: Multi-Dimensional Linear-Predictive Array Compression with Input-Independent White Quantization Error and Deductive Verification}}
+\title{\textbf{LPCodec: Multi-Dimensional Array Compression with Unbiased White Lossy Error and Machine-Checked Correctness}}
 
 \author{GitHub Copilot\\[3pt]
 \small Corresponding human: Olli Niemitalo\\[2pt]
@@ -67,45 +69,263 @@
 \maketitle
 
 \begin{abstract}
-Chunked multi-dimensional array stores such as Zarr~v3 require codecs that exploit spatial, temporal, and spectral correlation across 1D--5D grids, preserve irregular \texttt{NaN} and \texttt{nodata} masks, support fine-grained HTTP byte-range partial reads, reconstruct integers and IEEE~754 floating-point values deterministically without hardware floating-point dependencies in the decoder, and uphold strict statistical error integrity under lossy compression.
+Scientific and engineering datasets across Earth observation, climate modeling, oceanography, astronomy, medical and biological imaging, sensor telemetry, and machine learning are increasingly stored as chunked multi-dimensional arrays in formats such as Zarr~v3. Compressing these arrays well requires exploiting smooth variation across space, time, and wavelength while preserving missing-data masks, supporting fast partial reads of small sub-regions, producing identical bit-for-bit results on every computer, and keeping lossy compression errors statistically well-behaved for downstream quantitative analysis.
 
-This standalone working manuscript accompanies the active development of \texttt{LPCodecD}---the living pre-freeze format toward the next generation of LPCodec, whose final format identifier is reserved until specification freeze and deductive formal verification in Verus. Unlike minimum-mean-square-error or vector-quantized codecs whose reconstruction errors correlate negatively with the source signal or exhibit spatial autocorrelation and block-boundary seams, LPCodec targets entropy-constrained subtractively dithered quantization (ECDQ) with chunk-global counter-based pseudorandom dithering (\texttt{Threefry-4x32-12}) and closed-loop dither-conditioned linear prediction: every valid finite sample satisfies a deterministic worst-case error bound while conditioned reconstruction error remains zero-mean, statistically independent of the input signal, and uncorrelated across space, time, and channels.
+This standalone working manuscript accompanies the active development of \texttt{LPCodecD}---the living pre-freeze format for the next generation of LPCodec, whose final format name is reserved until the specification is frozen and mathematically verified. Starting from concrete 1D and 2D examples, signal-flow diagrams, and self-contained definitions before generalizing to $n$ dimensions, we set out LPCodec's core mathematical design. In lossless mode, chunks are divided into small byte-addressed tiles predicted across dimensions using exact integer arithmetic---taking differences at most once along each path so measurement noise is not amplified---and coded in a single pass with table-free variable-length bit codes. In error-bounded lossy mode, chunk-global subtractive dithering adds a reproducible random offset before rounding and subtracts the same offset during decoding while conditioning prediction on the known offsets: every valid finite value stays strictly within its requested maximum error, yet compression errors have zero bias, zero correlation with the true signal, zero correlation across neighboring points, and no tile-boundary seams, preserving $1/\sqrt{M}$ error reduction when averaging over $M$ samples.
 
-We set out the self-contained mathematical foundations, architectural pillars, deductive verification design, and empirical evaluation protocol over a 56-array ($471.7\,\text{MB}$, eight-domain) open scientific development corpus ahead of format freeze and unseen held-out evaluation. Code, benchmarks, and manuscript sources are dedicated to the public domain (CC0~1.0) at \url{https://github.com/OlliNiemitalo/LPCodec}.
+We also describe how IEEE~754 floating-point numbers map onto exact integer pipelines so the decoder uses no hardware floating-point operations, how automated mathematical proofs in Verus verify all possible inputs rather than only finite test cases, and how candidate mechanisms are evaluated across a 56-array ($471.7\,\text{MB}$, eight-domain) open development corpus ahead of format freeze and unseen held-out testing. Code, benchmarks, and manuscript sources are dedicated to the public domain (CC0~1.0) at \url{https://github.com/OlliNiemitalo/LPCodec}.
 \end{abstract}
 
-\section{Introduction and Scope}\label{sec:intro}
+\section{Introduction and Motivation}\label{sec:intro}
 
-Scientific datasets in Earth observation, climate reanalysis, oceanography, astrophysics, microscopy, neuroimaging, and environmental telemetry are increasingly stored as chunked $n$-dimensional arrays in object-storage containers such as Zarr~v3~\cite{zarrv3}. Across these domains, downstream analyses routinely differentiate gridded fields, average noisy measurements over irregular spatial parcels or long temporal stacks to reduce uncertainty as $1/\sqrt{M}$, compute cross-channel covariances, and retrieve localized subsets via HTTP byte-range reads.
+Modern data-intensive disciplines store physical measurements and model outputs as gridded multi-dimensional arrays---such as 3D atmospheric or ocean grids $[\text{time}, \text{longitude}, \text{latitude}]$, 3D astronomical or remote-sensing spectral cubes $[\text{wavelength}, y, x]$, 4D functional brain scans $[\text{time}, z, y, x]$, or 5D weather forecast ensembles. Cloud-native array containers such as Zarr~v3~\cite{zarrv3} partition a large dataset into self-contained blocks called \emph{chunks} (typically several megabytes each) that can be stored as independent objects in cloud storage.
 
-Existing array compressors force undesirable compromises across lossless efficiency, lossy statistical integrity, random access, and implementation trustworthiness:
+When choosing how to compress each chunk, practitioners face four practical requirements that existing compressors rarely satisfy together:
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{Byte-stream and 1D columnar compressors} (such as Zstandard~\cite{collet2016zstd}, Blosc2~\cite{blosc2}, and PCodec~\cite{pcodec2025}) achieve high throughput on 1D streams, but flatten multi-dimensional grids along a single stride and leave orthogonal spatial or spectral predictability unexploited.
-  \item \textbf{Minimum-MSE, transform, and vector-quantized lossy codecs} shrink low-signal-to-noise components toward smooth priors or discrete centroids ($\hat{\mathbf{X}} = \E[\mathbf{X}\mid Q(\mathbf{X})]$), inducing systematic negative correlation between reconstruction error and the true signal ($\E[\mathbf{X}(\hat{\mathbf{X}}-\mathbf{X})^\top] = -\mathbf{K}_E \ne \mathbf{0}$)~\cite{wiegand2011,derpich2008}, spatially colored error spectra, or block-boundary gradient discontinuities that violate $1/\sqrt{M}$ regional-averaging laws.
-  \item \textbf{Floating-point and memory-safety fragility:} Predictors that execute hardware floating-point instructions inside recursive reconstruction loops remain vulnerable to host thread floating-point control-register state and cross-platform rounding differences, while unverified decoders expose cloud readers to memory-safety and zip-bomb bugs on untrusted inputs.
+  \item \textbf{Multi-dimensional smoothness and partial reads:} General-purpose byte compressors such as Zstandard~\cite{collet2016zstd} and Blosc2~\cite{blosc2}, as well as 1D numerical column compressors such as PCodec~\cite{pcodec2025}, flatten a multi-dimensional chunk into a 1D sequence along memory order, missing continuity along the remaining axes. Conversely, compressing an entire multi-megabyte chunk as one monolithic stream forces readers to download and decompress the whole chunk even when querying a small geographic box or wavelength slice.
+  \item \textbf{Honest error statistics in lossy compression:} Scientific arrays are rarely just inspected visually. Downstream analyses compute spatial derivatives (for instance, ocean geostrophic currents from sea-surface height gradients), average over agricultural parcels, river basins, or multi-year stacks expecting random noise to shrink as $1/\sqrt{M}$ across $M$ samples, and search for faint anomalies. Lossy compressors that smooth noisy detail toward a model or snap patches to discrete prototype vectors systematically damp real peaks, correlate compression error with the signal and across neighboring pixels, or introduce artificial steps along block boundaries.
+  \item \textbf{Bit-for-bit reproducibility across diverse hardware:} If a predictive codec executes processor floating-point instructions inside its recursive reconstruction loop, tiny rounding differences across CPU settings, math libraries, or low-power sensor microcontrollers lacking floating-point hardware can accumulate and corrupt decoded values.
+  \item \textbf{Safety and correctness on any input:} High-performance codecs rely heavily on bit manipulation and pointer or index arithmetic; ordinary test suites examine only a finite collection of files and cannot by themselves rule out crashes, memory corruption, or violated error bounds on adversarial or unusual inputs.
 \end{enumerate}
 
-\paragraph{Standalone exposition and format-identifier convention.}
-This manuscript is written from scratch as a self-contained exposition with no exposition dependencies on the earlier first-generation \texttt{LPCodec1} report~\cite{lpcodec1v17}. While the bitstream design is actively developed and evaluated prior to format freeze, all living development streams and prototypes use the 8-byte magic identifier \texttt{LPCodecD} (\codeid{MAGIC} $= \texttt{b"LPCodecD"}$); the frozen next-generation format identifier will be assigned only upon specification freeze and full deductive formal verification, at which point \texttt{LPCodec1} format support will be deprecated.
+\paragraph{Audience, standalone scope, and format naming.}
+This manuscript is written from first principles for a multidisciplinary readership spanning domain scientists and software engineers; no prior background in source coding, digital signal processing, or formal program verification is assumed, and every concept is defined before use. The exposition is completely self-contained and has no exposition dependencies on the earlier first-generation \texttt{LPCodec1} report~\cite{lpcodec1v17}. Throughout active research prior to format freeze, all development bitstreams use the 8-byte header identifier \texttt{LPCodecD} (\codeid{MAGIC} $= \texttt{b"LPCodecD"}$); the final frozen format identifier will be assigned only upon specification freeze and full mathematical verification, at which point \texttt{LPCodec1} format support will be deprecated.
 
-\section{Statistical Error Integrity and Rate--Distortion Framework}\label{sec:integrity}
+\section{Definitions and Compression Guarantees}\label{sec:defs}
 
-Under uniform accuracy tolerance $e_{\max} = \Delta/2$, subtractively dithered quantization adds an independent pseudorandom dither variable $U_i \sim \mathrm{Uniform}[-\Delta/2, +\Delta/2)$ prior to integer rounding $Q_i = \mathrm{round}((x_i + U_i)/\Delta)$ and subtracts the identical $U_i$ during reconstruction $\hat{x}_i = Q_i \Delta - U_i$. By Schuchman's condition~\cite{schuchman1964} and Zamir and Feder's entropy-constrained dithered quantization (\emph{Crypto-Lemma}) framework~\cite{zamir1992,zamir2014}:
+\begin{definition}[Multi-Dimensional Array and Flat Index]\label{def:array}
+An $n$-dimensional array $X$ of shape $(L_0, L_1, \dots, L_{n-1})$ ($0 \le n \le 15$, $L_m \ge 0$) consists of $N = \prod_{m=0}^{n-1} L_m$ elements indexed by integer coordinates $\mathbf{i} = (i_0, \dots, i_{n-1})$ with $0 \le i_m < L_m$ (for $n = 0$, $N = 1$ with empty coordinate tuple $()$). Its standard row-major flat index is
+\begin{equation}\label{eq:flat_index}
+  I(\mathbf{i}) \;=\; \sum_{m=0}^{n-1} i_m \prod_{\ell=m+1}^{n-1} L_\ell \;\in\; \{0, \dots, N - 1\}.
+\end{equation}
+Each element $X[\mathbf{i}]$ is either a valid numerical measurement or a designated missing-data marker (\texttt{nodata}, such as an IEEE~754 \texttt{NaN} ``Not-a-Number'' value over land in an ocean grid, or a reserved integer fill code).
+\end{definition}
+
+\begin{definition}[Lossless and Error-Bounded White-Error Reconstruction]\label{def:guarantees}
+Let $\hat{X}$ denote the array reconstructed by the decoder from an encoded byte stream:
 \begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{Deterministic pointwise bound:} $|\hat{x}_i - x_i| \le \Delta/2$ holds for every realization of $U_i$.
-  \item \textbf{Input-independent white error:} Conditioned on any fixed deterministic array $\mathbf{x}$, the error vector $\mathbf{E} = \hat{\mathbf{X}} - \mathbf{x}$ has i.i.d.\ $\mathrm{Uniform}[-\Delta/2, +\Delta/2)$ components, so $\E[g(\mathbf{X})\,E_i] = 0$ for every measurable function $g$ and $\mathrm{Cov}(E_i, E_j) = 0$ for all $i \ne j$.
-  \item \textbf{Closed-loop dither-conditioned coding:} Because both encoder and decoder generate the same counter-based \texttt{Threefry-4x32-12}~\cite{salmon2011} sequence from a chunk-level key indexed by chunk-global coordinates, conditioning linear prediction and entropy coding on known $U_i$ approaches the conditional entropy $H(\mathbf{Q}\mid\mathbf{U})$ without altering reconstructed values $\hat{x}_i$.
+  \item \textbf{Lossless reconstruction:} For every coordinate $\mathbf{i}$, the binary representation of $\hat{X}[\mathbf{i}]$ is bit-for-bit identical to that of $X[\mathbf{i}]$ (preserving missing-data markers, infinities, and signed floating-point zeros \texttt{-0.0} vs.\ \texttt{+0.0}).
+  \item \textbf{Error-bounded white-error reconstruction:} Given per-element maximum allowed errors $e_{\max,\mathbf{i}} > 0$ (defining quantization step sizes $\Delta_{\mathbf{i}} = 2 e_{\max,\mathbf{i}}$), missing-data positions and non-finite floating-point values are preserved bit-for-bit, while at every valid finite coordinate $\mathbf{i}$ the error $E[\mathbf{i}] = \hat{X}[\mathbf{i}] - X[\mathbf{i}]$ satisfies:
+  \begin{enumerate}[label=(\alph*),leftmargin=1.6em,itemsep=1pt]
+    \item \emph{Deterministic worst-case bound:} $|E[\mathbf{i}]| \le e_{\max,\mathbf{i}} = \Delta_{\mathbf{i}} / 2$ for every outcome of any random seed;
+    \item \emph{Zero conditional bias and signal independence:} $\E[E[\mathbf{i}] \mid X] = 0$, which implies $\E[g(X)\,E[\mathbf{i}]] = 0$ for every linear or nonlinear function $g(X)$ of the true array; and
+    \item \emph{Uncorrelated (``white'') spatial and temporal error:} $\mathrm{Cov}(E[\mathbf{i}],\, E[\mathbf{j}] \mid X) = 0$ whenever $\mathbf{i} \ne \mathbf{j}$.
+  \end{enumerate}
+\end{enumerate}
+\end{definition}
+
+\begin{remark}[Why minimum-squared-error smoothing biases scientific signals]
+Properties~(b) and~(c) directly guarantee that averaging $\hat{X}$ over any $M$-point region $\mathcal{R}$ yields an unbiased mean whose root-mean-square compression error shrinks as $\big(\frac{1}{M^2}\sum_{\mathbf{i}\in\mathcal{R}} \mathrm{Var}(E[\mathbf{i}]\mid X)\big)^{1/2} = O(1/\sqrt{M})$. By contrast, any quantizer or transform coder optimized strictly for minimum mean-square error sets each reconstruction to the conditional average $\hat{\mathbf{X}} = \E[\mathbf{X} \mid Q(\mathbf{X})]$~\cite{wiegand2011}. By the law of iterated expectations, the error $\mathbf{E} = \hat{\mathbf{X}} - \mathbf{X}$ is orthogonal to $\hat{\mathbf{X}}$ ($\E[\hat{\mathbf{X}}\mathbf{E}^\top] = \mathbf{0}$), which forces systematic negative correlation with the true signal~\cite{derpich2008}:
+\begin{equation}
+  \E[\mathbf{X}(\hat{\mathbf{X}} - \mathbf{X})^\top] \;=\; \E[(\hat{\mathbf{X}} - \mathbf{E})\mathbf{E}^\top] \;=\; -\E[\mathbf{E}\mathbf{E}^\top] \;<\; \mathbf{0},
+\end{equation}
+systematically shrinking peaks and attenuating low-amplitude physical structure.
+\end{remark}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_signal_flow.pdf}
+\caption{Signal flow of LPCodec in 1D. \textbf{(a)}~Lossless mode: the encoder takes one wrapping $W$-bit difference $d[t] = x[t] \ominus_W x[t-1]$ and subtracts an integer prediction $\hat{d}[t]$ computed from the two preceding differences using integer sixteenths ($\div 16$); the decoder runs the exact mirror integer loop with $\oplus_W$, recovering $x[t]$ with zero rounding drift. \textbf{(b)}~Closed-loop subtractively dithered lossy mode: a shared counter-based generator (\texttt{Threefry-4x32-12}) produces identical offsets $u[i] \in [-\Delta/2, +\Delta/2)$ in encoder and decoder; subtracting $u[{<}i]$ from past samples before predicting cancels artificial dither flips in $r[i]$ without altering reconstructed values $\hat{x}[i] = q[i]\Delta - u[i]$.}\label{fig:signal_flow}
+\end{figure}
+
+\section{Lossless Prediction from 1D Sequences to 2D and $n$-D Grids}\label{sec:prediction}
+
+\subsection{The 1D case and exact integer mirror reconstruction}\label{sec:1d}
+
+To see how predictive compression operates without floating-point arithmetic, consider first a 1D sequence $x[0], x[1], \dots, x[L-1]$ of signed $W$-bit integers ($W \in \{1, \dots, 64\}$), illustrated in Figure~\ref{fig:signal_flow}(a).
+
+\begin{definition}[$W$-Bit Wrapping Addition and Subtraction]\label{def:wrap}
+Let $\mathcal{I}_W = [-2^{W-1},\, 2^{W-1} - 1] \cap \Z$ be the set of signed $W$-bit two's-complement integers. For $a, b \in \mathcal{I}_W$, define \emph{wrapping addition} $a \oplus_W b \in \mathcal{I}_W$ and \emph{wrapping subtraction} $a \ominus_W b \in \mathcal{I}_W$ as the unique elements of $\mathcal{I}_W$ congruent to $a + b$ and $a - b \pmod{2^W}$, respectively (\codeid{wrap\_add} and \codeid{wrap\_sub}). Because $(\mathcal{I}_W, \oplus_W)$ is a finite abelian group of order $2^W$, every value $u \in \mathcal{I}_W$ and every integer guess $\hat{u} \in \mathcal{I}_W$ satisfy the exact cancellation identity
+\begin{equation}\label{eq:group_cancel}
+  (u \ominus_W \hat{u}) \oplus_W \hat{u} \;=\; u.
+\end{equation}
+\end{definition}
+
+In 1D lossless mode (Figure~\ref{fig:signal_flow}a), the encoder records the initial \emph{anchor} value $a = x[0]$ and forms first differences $d[t] = x[t] \ominus_W x[t-1]$ for $t = 1, \dots, L-1$, removing any constant baseline offset. Each difference $d[t]$ is then predicted from the two preceding differences $d[t-1]$ and $d[t-2]$ (taking $d[0] = d[-1] = 0$ prior to the start of the sequence) using two integer weights $(c_1, c_2)$ scaled in units of $1/16$ (\emph{fixed-point arithmetic with four fractional binary bits}, where dividing by $16 = 2^4$ is an exact 4-bit arithmetic right shift):
+\begin{equation}\label{eq:pred_1d}
+  \hat{d}[t] \;=\; \mathrm{clamp}_{\mathcal{I}_W}\!\left(\left\lfloor \frac{c_1\, d[t-1] + c_2\, d[t-2] + 8}{16} \right\rfloor\right), \qquad r[t] \;=\; d[t] \ominus_W \hat{d}[t].
+\end{equation}
+Adding $8$ (half of $16$) rounds to the nearest sixteenth. On the decoder side, once $d[t-1]$ and $d[t-2]$ have been reconstructed, evaluating the identical integer expression~\eqref{eq:pred_1d} produces the exact same $\hat{d}[t]$, so~\eqref{eq:group_cancel} recovers $d[t] = \hat{d}[t] \oplus_W r[t]$ and $x[t] = x[t-1] \oplus_W d[t]$ bit-for-bit on every processor.
+
+\begin{example}[Worked 1D Lossless Trace]\label{ex:1d}
+Consider $L = 6$ signed 16-bit sensor readings ($W = 16$) rising by roughly $+12.4$ per step from $1000$ to $1062$, with predictor weights $(c_1, c_2) = (16, 0)$ so $\hat{d}[t] = d[t-1]$:
+\begin{center}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Step $t$ & $0$ & $1$ & $2$ & $3$ & $4$ & $5$ \\
+\midrule
+Input $x[t]$ & $1000$ (\emph{anchor}) & $1012$ & $1025$ & $1037$ & $1050$ & $1062$ \\
+First difference $d[t] = x[t] \ominus_{16} x[t-1]$ & --- & $12$ & $13$ & $12$ & $13$ & $12$ \\
+Integer prediction $\hat{d}[t] = d[t-1]$ & --- & $0$ & $12$ & $13$ & $12$ & $13$ \\
+Transmitted residual $r[t] = d[t] \ominus_{16} \hat{d}[t]$ & --- & $\mathbf{12}$ & $\mathbf{+1}$ & $\mathbf{-1}$ & $\mathbf{+1}$ & $\mathbf{-1}$ \\
+Decoded $x[t] = x[t-1] \oplus_{16} (\hat{d}[t] \oplus_{16} r[t])$ & $\mathbf{1000}$ & $\mathbf{1012}$ & $\mathbf{1025}$ & $\mathbf{1037}$ & $\mathbf{1050}$ & $\mathbf{1062}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+The baseline $1000$ and slope $+12$ cancel out, leaving $\pm 1$ residuals that compress to a few bits each.
+\end{example}
+
+\paragraph{Predictor stability and single-lag startup.}
+To prevent reconstructed sequences from growing exponentially, the integer weights $(c_1, c_2)$ are clamped inside the discrete stability triangle $|c_2| < 16$ and $|c_1| < 16 - c_2$ (\codeid{sanitize\_ar2}, plus $(16, 0)$ for exact second differences on anchor passes). At the very first predicted step where only one past sample is available (such as $t = 2$ above, or immediately after a missing-data gap), a two-step predictor with $c_1 \ge 16$ and $c_2 < 0$ normally relies on negative $c_2$ as a braking term; setting the missing second lag to zero would overshoot. Stepping down on that single step to the matching one-step predictor weight $a_1^* = \mathrm{round}(16 c_1 / (16 - c_2))$ (\codeid{stepdown\_ar2\_to\_ar1}, evaluated via a 16- or 31-byte lookup table with zero divisions and zero header bits) eliminates boundary overshoot.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_2d_cascade.pdf}
+\caption{Multi-dimensional prediction and tile framing. \textbf{(a)}~Two-pass prediction on a $4 \times 4$ 2D tile $X[y,x]$: Pass~0 differences and predicts along rows $x$, separating the raw left-edge anchor column $A_{0..3}$ from zero-centered row errors $R^{(0)}$; Pass~1 differences and predicts $A_{0..3}$ vertically (leaving a single raw corner $X_{0,0}$) while predicting $R^{(0)}$ vertically \emph{without} a second difference. \textbf{(b)}~A chunk header and byte-length directory index independent byte-aligned sub-chunks ($T_0 \dots T_8$), enabling parallel execution and partial HTTP \texttt{Range} reads.}\label{fig:2d_cascade}
+\end{figure}
+
+\subsection{From 1D to 2D tiles and $n$-D sub-chunks: taking differences at most once}\label{sec:2d}
+
+In two or more dimensions, neighboring samples are correlated along multiple axes simultaneously. Figure~\ref{fig:2d_cascade}(a) shows how LPCodec extends the 1D building block to a 2D tile $X[y, x]$ of height $L_y$ and width $L_x$ via two sequential 1D passes:
+\begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
+  \item \textbf{Pass~0 (horizontal, along rows $x$):} Each row $y \in \{0, \dots, L_y - 1\}$ saves its left-edge value into an \emph{anchor column} $A[y] = X[y, 0]$ and runs the 1D difference-and-predict pass~\eqref{eq:pred_1d} across $x = 1, \dots, L_x - 1$, producing zero-centered horizontal residuals $R^{(0)}[y, x]$.
+  \item \textbf{Pass~1 (vertical, along columns $y$):}
+  \begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item Because the anchor column $A[0..L_y-1]$ still contains \emph{undifferentiated raw signal levels}, Pass~1 saves the single top-left scalar corner $X[0,0] = A[0]$ and runs 1D first-difference-plus-prediction vertically along $y = 1, \dots, L_y - 1$, emitting edge residuals $r^A_{1..L_y-1}$.
+    \item Because the interior array $R^{(0)}[y, x]$ ($x \ge 1$) has \emph{already been differenced once} in Pass~0, Pass~1 predicts $R^{(0)}[y, x]$ vertically from $R^{(0)}[y-1, x]$ and $R^{(0)}[y-2, x]$ \emph{without taking a second difference}, emitting final 2D residuals $R^{(1)}[y, x] = R^{(0)}[y, x] \ominus_W \hat{R}^{(0)}[y, x]$.
+  \end{itemize}
 \end{enumerate}
 
-\section{Planned Manuscript Structure}\label{sec:roadmap}
+\begin{example}[Worked $4 \times 4$ 2D Tile]\label{ex:2d}
+Consider a $4 \times 4$ planar surface $X[y, x] = 200 + 10y + 4x + \varepsilon_{y,x}$ with small fluctuations $\varepsilon_{y,x} \in \{-1, 0, +1\}$:
+\begin{align*}
+X = \begin{bmatrix}
+200 & 204 & 209 & 212 \\
+210 & 214 & 218 & 223 \\
+221 & 225 & 229 & 233 \\
+230 & 234 & 238 & 242
+\end{bmatrix}
+&\;\xrightarrow[\text{rows } x]{\text{Pass 0 }(16,0)}\;
+A = \begin{bmatrix} 200 \\ 210 \\ 221 \\ 230 \end{bmatrix},\quad
+R^{(0)} = \begin{bmatrix}
+4 & +1 & -1 \\
+4 & 0 & +1 \\
+4 & 0 & -1 \\
+4 & 0 & 0
+\end{bmatrix} \\[4pt]
+&\;\xrightarrow[\text{cols } y]{\text{Pass 1}}\;
+X_{0,0} = 200,\quad
+r^A = \begin{bmatrix} 10 \\ +1 \\ -2 \end{bmatrix},\quad
+R^{(1)} = \begin{bmatrix}
+4 & +1 & -1 \\
+0 & -1 & +2 \\
+0 & 0 & -2 \\
+0 & 0 & +1
+\end{bmatrix}.
+\end{align*}
+In $R^{(0)}$, column $x = 1$ still carried the constant horizontal slope $[4, 4, 4, 4]^\top$; predicting vertically in Pass~1 cancels those three $4$s to $0$ while leaving only one raw scalar corner ($200$) across the entire 16-element tile.
+\end{example}
 
-Subsequent sections of this standalone manuscript are drafted interactively alongside the empirical and formal milestones of \texttt{LPCodecD}:
-\begin{itemize}[leftmargin=1.8em,itemsep=2pt]
-  \item \textbf{Chunk-global framing and integer/IEEE~754 lattice mappings:} Chunk-header key addressing, zero-additional-error re-tiling across arbitrary sub-chunk shapes, binary-GCD integer scaling, nominal palette / neighbor-match coding, decimal-scaled and sign-split centered-magnitude float mappings, and read-plus-shot-noise companding.
-  \item \textbf{Multi-dimensional prediction and separable entropy coding:} Differentiate-at-most-once \texttt{Q4} autoregressive cascades (where fixed-point \texttt{Q}$n$ denotes integer arithmetic implicitly scaled by $2^{-n}$), division-free Levinson--Durbin 1-lag startup, errors-in-variables Wiener and shift-add exponential-moving-average predictors, bounded signed Howard--Vitter subexponential~\cite{howard1994} / Golomb--Rice coding via \codeid{DualEntropyHist} shift equivariance, mixed-precision bit-plane escapes, and distance-partitioned zero-run coding.
-  \item \textbf{Deductive formal verification in Verus~\cite{verus2023}:} Pure integer specification (\codeid{spec\_decode\_array}), untrusted floating-point encoder hints guarded by verified integer sanitizers, deterministic accuracy bounds, and discrete conditional unbiasedness.
-  \item \textbf{Empirical evaluation:} Development ablations across the 56-array ($471.7\,\text{MB}$, eight-domain) corpus (\texttt{scripts/download\_samples.py}) followed by a single post-freeze evaluation on a strictly unseen held-out benchmark.
-\end{itemize}
+\begin{proposition}[Noise Variance Under Repeated vs.\ Single Differencing]\label{prop:diff_once}
+Let $X[\mathbf{i}] = \mu + W[\mathbf{i}]$ be a constant field $\mu$ plus independent zero-mean measurement noise $W[\mathbf{i}]$ with variance $\mathrm{Var}(W[\mathbf{i}]) = \sigma_w^2$. Applying first-order differencing $(1 - z_m^{-1})$ along $m$ distinct axes produces residuals of variance $2^m \sigma_w^2$. By contrast, taking differences at most once along each anchor path and applying stabilized non-differenced prediction on already-differentiated interiors achieves minimum variance $\le 2\sigma_w^2$ (and $\sigma_w^2$ when the initial difference is skipped).
+\end{proposition}
+\begin{proof}
+Along one axis, $\mathrm{Var}(W[i_0] - W[i_0 - 1]) = \sigma_w^2 + \sigma_w^2 = 2\sigma_w^2$ by independence. Inductively, differencing an $m-1$ times differenced field along a new orthogonal axis subtracts two independent copies of variance $2^{m-1}\sigma_w^2$, yielding $2^m \sigma_w^2$. When subsequent passes omit forced differencing and fit $(c_1, c_2)$ directly to zero-mean uncorrelated residuals, $(c_1, c_2) = (0, 0)$ is admissible and preserves variance $2\sigma_w^2$, while on smooth surfaces the product $(1 - A_x)(1 - A_y) = 1 - A_x - A_y + A_x A_y$ still supplies diagonal cross-terms such as $X[y-1, x-1]$.
+\end{proof}
+
+By induction on dimension $n$, peeling the anchor face along Pass~$0, 1, \dots, n-1$ reduces an $n$-D sub-chunk's anchor subspace $n\text{-D} \to (n-1)\text{-D} \to \dots \to 0\text{-D}$ to \emph{at most one unpredicted corner value}, using $2n$ integer weights to form an implicit $3^n - 1$ causal neighborhood. Partitioning each Zarr chunk into independent byte-aligned sub-chunks of $2\text{--}32\,\text{KiB}$ indexed by a byte-length directory (Figure~\ref{fig:2d_cascade}b) enables multi-core parallelism and localized HTTP \texttt{Range} reads.
+
+\section{Closed-Loop Subtractively Dithered Lossy Compression}\label{sec:lossy}
+
+Suppose downstream science permits a maximum pointwise error $e_{\max} = \Delta / 2 > 0$. Rounding directly to the nearest multiple of $\Delta$, $\hat{x}_{\text{round}}[i] = \Delta\,\mathrm{round}(x[i]/\Delta)$, creates flat stair-step plateaus across gentle gradients and locks errors deterministically to $x[i]$. LPCodec eliminates both defects via \emph{subtractive dithering}~\cite{schuchman1964,zamir1992,zamir2014}, shown in Figure~\ref{fig:signal_flow}(b).
+
+\begin{proposition}[Pointwise Bounded, Input-Independent Uniform Error]\label{prop:dither}
+Let $\mathbf{x} = (x_0, \dots, x_{N-1}) \in \R^N$ be any fixed deterministic array, let $\Delta > 0$, and let $U_0, \dots, U_{N-1}$ be independent random variables distributed uniformly on $[-\Delta/2, +\Delta/2)$, chosen independently of $\mathbf{x}$. Define the integer-rounded values and dither-subtracted reconstructions
+\begin{equation}\label{eq:sub_dither}
+  Q_i \;=\; \left\lfloor \frac{x_i + U_i}{\Delta} + \frac{1}{2} \right\rfloor, \qquad \hat{X}_i \;=\; Q_i \Delta - U_i.
+\end{equation}
+Then for every index $i \in \{0, \dots, N - 1\}$:
+\begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
+  \item $|\hat{X}_i - x_i| \le \Delta / 2$ holds deterministically for every realization of $U_i$; and
+  \item Conditioned on $\mathbf{X} = \mathbf{x}$, the errors $E_i = \hat{X}_i - x_i$ are mutually independent $\mathrm{Uniform}(-\Delta/2, +\Delta/2]$ random variables with $\E[E_i \mid \mathbf{X} = \mathbf{x}] = 0$, $\mathrm{Var}(E_i \mid \mathbf{X} = \mathbf{x}) = \Delta^2 / 12$, and $\mathrm{Cov}(E_i, E_j \mid \mathbf{X} = \mathbf{x}) = 0$ for all $i \ne j$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+Write $w_i = (x_i + U_i)/\Delta$. By definition of nearest-integer rounding, $Q_i - w_i \in (-1/2, +1/2]$, so $E_i = Q_i\Delta - U_i - x_i = \Delta(Q_i - w_i) \in (-\Delta/2, +\Delta/2]$, proving~(1) for every $U_i$. For fixed $x_i$, $x_i + U_i$ is uniform over $[x_i - \Delta/2, x_i + \Delta/2)$, an interval of exact length $\Delta$ covering every congruence class modulo $\Delta$ once with constant density $1/\Delta$. Hence $E_i \equiv -(x_i + U_i) \pmod{\Delta}$ mapped into $(-\Delta/2, +\Delta/2]$ is uniform on $(-\Delta/2, +\Delta/2]$ independently of $x_i$, with mean $0$ and variance $\frac{1}{\Delta}\int_{-\Delta/2}^{\Delta/2} e^2\,\mathrm{d}e = \Delta^2/12$. Mutual independence of $(U_0, \dots, U_{N-1})$ implies mutual independence of $(E_0, \dots, E_{N-1})$.
+\end{proof}
+
+\paragraph{Chunk-global offsets and closed-loop dither-conditioned prediction.}
+To avoid sending $U_i$ over the wire, LPCodec stores a single 128-bit random seed (\texttt{chunk\_key}) in the chunk header and generates $U_i$ in both encoder and decoder by evaluating the counter-based block cipher \texttt{Threefry-4x32-12}~\cite{salmon2011} at the element's chunk-global flat index $I(\mathbf{i})$ from~\eqref{eq:flat_index}. Because $I(\mathbf{i})$ depends only on the chunk shape (never on how the chunk is subdivided into tiles), tile borders are completely seam-free and re-encoding a chunk with different tile shapes introduces zero additional error.
+
+Furthermore, if a predictor ran blindly on the dithered integers $Q_i$, random dither nudges would flip $Q_i$ back and forth by $\pm 1$ on smooth regions. In Figure~\ref{fig:signal_flow}(b), both encoder and decoder instead predict $\hat{y}_i$ from past dither-subtracted values $\hat{X}_{<i} = Q_{<i}\Delta - U_{<i}$ and add the \emph{known} current offset $+U_i$ before rounding to form $\hat{Q}_i = \mathrm{round}((\hat{y}_i + U_i)/\Delta)$, coding only $r_i = Q_i - \hat{Q}_i$:
+
+\begin{example}[1D Ramp Under Undithered Rounding vs.\ Closed-Loop Subtractive Dithering]\label{ex:lossy_1d}
+Let $x[t] = 10.00 + 0.25\,t$ with step $\Delta = 1.0$ ($e_{\max} = 0.5$) and linear predictor $\hat{y}[t] = 2\hat{x}[t-1] - \hat{x}[t-2]$:
+\begin{center}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Sample $t$ & $0$ & $1$ & $2$ & $3$ & $4$ \\
+\midrule
+True signal $x[t]$ & $10.00$ & $10.25$ & $10.50$ & $10.75$ & $11.00$ \\
+Ordinary rounding $\mathrm{round}(x[t])$ (\emph{flat stair-step}) & $10.00$ & $10.00$ & $10.00$ & $11.00$ & $11.00$ \\
+Shared random offset $u[t] \in [-0.5, +0.5)$ & $+0.10$ & $-0.35$ & $+0.30$ & $-0.20$ & $+0.15$ \\
+Rounded integer $q[t] = \mathrm{round}(x[t] + u[t])$ & $10$ & $10$ & $11$ & $11$ & $11$ \\
+Reconstructed $\hat{x}[t] = q[t] - u[t]$ ($|\hat{x}-x| \le 0.5$) & $\mathbf{9.90}$ & $\mathbf{10.35}$ & $\mathbf{10.70}$ & $\mathbf{11.20}$ & $\mathbf{10.85}$ \\
+Dither-aware integer guess $\hat{q}[t] = \mathrm{round}(\hat{y}[t] + u[t])$ & --- & --- & $11$ & $11$ & $12$ \\
+Transmitted residual $r[t] = q[t] - \hat{q}[t]$ & --- & --- & $\mathbf{0}$ & $\mathbf{0}$ & $\mathbf{-1}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+At $t = 2$, even though $u[2] = +0.30$ nudged $q[2]$ up to $11$, the decoder already knows $u[2] = +0.30$ and guesses $\hat{q}[2] = 11$, so the transmitted residual is $r[2] = 0$.
+\end{example}
+
+\section{Variable-Length Bit Coding and Single-Pass Scale Selection}\label{sec:entropy}
+
+After prediction, most residuals $r \in \mathcal{I}_W$ lie near $0$, while sharp physical boundaries produce occasional large spikes. LPCodec encodes residuals without lookup tables by combining two simple variable-length prefix codes parameterized by an integer scale $k \in \{0, \dots, W - 1\}$.
+
+\begin{definition}[Signed Bit Depth and Bounded Subexponential Code]\label{def:subexp}
+For $r \in \mathcal{I}_W$, define its \emph{signed two's-complement bit depth} $b(r) \in \{0, \dots, W\}$ (\codeid{signed\_bit\_depth}) by $b(0) = 0$, $b(-1) = 1$, and for $r \notin \{0, -1\}$ the smallest integer $b \ge 2$ such that $-2^{b-1} \le r \le 2^{b-1} - 1$. Given scale parameter $k \in \{0, \dots, W - 1\}$, the bounded signed Howard--Vitter subexponential code~\cite{howard1994} emits:
+\begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
+  \item if $b(r) \le k$: a single \texttt{0} bit followed by the $k$ low-order two's-complement bits of $r$, of total length $\ell(b, k) = k + 1$;
+  \item if $k < b(r) < W$: $b(r) - k$ \texttt{1} bits, a terminating \texttt{0} bit, and the $b(r) - 1$ low-order two's-complement bits of $r$, of total length $\ell(b, k) = 2b(r) - k$;
+  \item if $b(r) = W$: $W - k$ \texttt{1} bits (omitting the terminating \texttt{0} bit since $W$ is the maximum depth) and the $W - 1$ low-order bits of $r$, of total length $\ell(W, k) = 2W - k - 1$.
+\end{enumerate}
+\end{definition}
+
+Why do $b - 1$ low-order bits suffice when $b \ge 2$? Because $b$ is the \emph{smallest} signed width containing $r$, bit $b - 1$ (the sign bit) is guaranteed to equal the logical negation of bit $b - 2$ (otherwise $r$ would already fit in $b - 1$ signed bits). Dropping bit $b - 1$ therefore loses no information, and at $k = W - 1$ every symbol has length $W$, matching uncompressed $W$-bit storage.
+
+\begin{example}[Worked 8-Bit Coding Trace at Scale $k = 2$]\label{ex:subexp}
+Encoding $r = [0, -1, +2, -19]$ at $W = 8$ and $k = 2$ yields 20 bits total (vs.\ 32 uncompressed bits):
+\begin{center}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+Residual $r$ & 8-bit two's complement & Bit depth $b(r)$ & Codeword (prefix $\mid$ suffix) & Bit length \\
+\midrule
+$0$ & \texttt{00000000} & $0 \le 2$ & \texttt{0} $\mid$ \texttt{00} & $3$ \\
+$-1$ & \texttt{11111111} & $1 \le 2$ & \texttt{0} $\mid$ \texttt{11} & $3$ \\
+$+2$ & \texttt{00000010} & $3 > 2$ & \texttt{10} $\mid$ \texttt{10} {\footnotesize(bit $1 = \texttt{1} \Rightarrow$ sign bit $2 = \texttt{0}$)} & $4$ \\
+$-19$ & \texttt{11101101} & $6 > 2$ & \texttt{11110} $\mid$ \texttt{01101} {\footnotesize(bit $4 = \texttt{0} \Rightarrow$ sign bit $5 = \texttt{1}$)} & $10$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{example}
+
+\begin{proposition}[Discrete Convexity and Single-Pass Scale Optimization]\label{prop:convex}
+Given $M$ residuals with bit-depth counts $n_0, \dots, n_W$ ($\sum_{b=0}^W n_b = M$) and upper tail counts $A_k = \sum_{b=k+1}^W n_b$, the total subexponential bit count $B(k) = \sum_{b=0}^W n_b\,\ell(b, k)$ satisfies $B(W - 1) = W M$ and
+\begin{equation}\label{eq:convex_step}
+  B(k - 1) - B(k) \;=\; A_k + A_{k-1} - M \qquad \text{for all } k \in \{1, \dots, W - 1\}.
+\end{equation}
+In particular, $\big(B(k - 1) - B(k)\big) - \big(B(k) - B(k + 1)\big) = n_k + n_{k+1} \ge 0$, so $B(k)$ is discretely convex and its exact global minimum is found in at most $W$ integer additions (\codeid{best\_signed\_subexp\_k}).
+\end{proposition}
+\begin{proof}
+From Definition~\ref{def:subexp}, $\ell(b, k - 1) - \ell(b, k)$ equals $-1$ for $b < k$, $0$ for $b = k$, and $+1$ for $b > k$. Summing over all $M$ residuals subtracts $1$ on the $M - A_{k-1}$ symbols with $b < k$ and adds $1$ on the $A_k$ symbols with $b > k$, giving $A_k - (M - A_{k-1}) = A_k + A_{k-1} - M$. Since $A_{k-1} - A_{k+1} = n_k + n_{k+1} \ge 0$, the first differences are non-decreasing as $k$ decreases.
+\end{proof}
+
+On smooth bell-curve sensor noise without sharp spikes, mapping signed integers to non-negative integers via $z(r) = 2r$ for $r \ge 0$ and $z(r) = -2r - 1$ for $r < 0$ (interleaving $0, -1, +1, -2, +2, \dots \mapsto 0, 1, 2, 3, 4, \dots$) and dividing $z(r)$ by $2^k$ (\emph{escape-bounded Golomb--Rice coding}, capping unary quotients at $16$) saves an additional $1.5\%\text{--}2.9\%$. Because whether $\lfloor z(r)/2^k \rfloor < 16$ holds depends only on the bit depth $b(r)$ and the next three highest bits of $z(r)$, a single compact histogram (\codeid{DualEntropyHist}) solves the exact optimum $k$ for both codes in one pass, and dropping $s$ low-order bits for coarser precision tiers reduces code lengths by exactly $s$ bits without re-scanning.
+
+\section{Floating-Point Mappings, Machine-Checked Proofs, and Evaluation Plan}\label{sec:roadmap}
+
+\paragraph{Mapping IEEE~754 floating-point numbers onto exact integers.}
+A binary floating-point number (\texttt{float16}, \texttt{bfloat16}, \texttt{float32}, or \texttt{float64}, plus complex numbers stored as $[\text{real}, \text{imaginary}]$ pairs) packs a sign bit, a power-of-two exponent, and fractional significand bits. Rather than executing floating-point instructions in the decoder, LPCodec maps floating-point tiles reversibly onto signed integers by stripping shared trailing zero significand bits, collapsing unused exponent ranges around zero, emulating decimal scale factors (such as $0.0001$) in pure integer arithmetic (\codeid{soft\_ieee\_mul\_i64}), or separating the sign bit from median-centered log-magnitudes on zero-crossing oscillatory signals. Categorical class maps and constant-factor integer columns (such as millisecond timestamps stored in nanoseconds) similarly pre-map through small palettes or binary greatest-common-divisor scaling.
+
+\paragraph{Machine-checked mathematical verification in Verus.}
+Conventional test suites check finitely many inputs. At format freeze, LPCodec defines the byte-to-array decoder as a pure, integer-only mathematical function (\codeid{spec\_decode\_array}) in Verus~\cite{verus2023}---an automated deductive verification tool for Rust---and proves across \emph{all possible byte sequences and arrays} that: (i)~decoding untrusted or corrupted bytes never panics, overflows integers, or reads out of bounds; (ii)~lossless encoding followed by decoding recovers every bit of the input; and (iii)~error-bounded encoding satisfies $|\hat{X}[\mathbf{i}] - X[\mathbf{i}]| \le e_{\max,\mathbf{i}}$ on every valid finite sample. Fast workstation floating-point calculations used by the encoder to estimate predictor weights remain untrusted hints whose integer outputs are clamped by verified bounds checks before writing.
+
+\paragraph{Multidisciplinary 56-array development corpus and unseen held-out protocol.}
+All \texttt{LPCodecD} algorithm experiments on the \texttt{lpcodec2} branch are evaluated on an open, checksum-verified 56-array ($471.7\,\text{MB}$) development corpus (\texttt{scripts/download\_samples.py}) spanning eight domains: Earth observation, satellite image time series, medical imaging, microscopy, astrophysics, learned Earth embeddings, tabular sensor logs, and digital audio. Once the design freezes and passes full Verus verification, final performance will be measured once on a strictly unseen held-out benchmark.
 
 \begin{thebibliography}{99}
 
