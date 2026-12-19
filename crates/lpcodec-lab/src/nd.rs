@@ -1,13 +1,18 @@
 use crate::bitstream::{BitReader, BitWriter};
+use crate::dither::{DitherMode, fill_subchunk_global_r64};
 use crate::dtype::{
     Dtype, NodataValue, checked_num_elements, int_raw_to_signed, int_signed_to_raw,
-    read_raw_element, write_raw_element,
+    raw_float_is_finite, read_raw_element, write_raw_element,
 };
 use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals, PartitionTotals};
 use crate::error::LpcodecError;
 use crate::float_map::{
-    FloatEncodingKind, FloatMode, FloatTransformMeta, SignMagGate, canonical_nan_bits,
-    float_forward, float_forward_sign_mag, float_inverse, screen_sign_mag_gate,
+    FloatEncodingKind, FloatMode, FloatTransformMeta, SignMagGate, bitround_raw,
+    canonical_nan_bits, float_forward, float_forward_sign_mag, float_inverse, read_nan_payloads,
+    screen_sign_mag_gate, write_nan_payloads,
+};
+use crate::lossy_subchunk::{
+    decode_lossy_subchunk, extract_subchunk_max_err_perm, try_encode_lossy_subchunk,
 };
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
 use crate::ols::{Ar1Gram, Ar2Gram, fit_arma2_fibers, fit_cross_gain};
@@ -19,6 +24,11 @@ use crate::predictor::{
     Ar2Coefs, Ar2State, DeltaAr2State, Ma2Coefs, ShadowMode, StartupMode, predict_gain,
     sanitize_ar1_1lag, sanitize_ar2, sanitize_ma2, stepdown_ar2_for_mode, stepdown_ar2_to_ar1,
 };
+use crate::pretransform::{
+    decode_palette_subchunk, detect_int_gcd_scale, find_sub50_float_zero_bg, invert_int_gcd_scale,
+    try_encode_palette_subchunk,
+};
+use crate::quant::{InvalidMapEntryPolicy, Tolerance, canonicalize_float_zero_raw};
 use crate::subexp::{
     DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
     sign_extend, signed_bit_depth, wrap_add, wrap_sub, write_rice_esc, write_signed_subexp,
@@ -143,8 +153,22 @@ pub struct EncodeConfig {
     pub warmup_margin_k: bool,
     /// Per-subchunk 1-bit adaptive toggle between `shadow_mode` (`ZeroReset`) and `ShortGapKalman` when `has_nodata`.
     pub adaptive_short_gap: bool,
-    /// Low-cardinality (`<= 16` symbols) frequency-sorted palette + Gray bitplane `MaskCoding` sub-chunk mode.
+    /// Low-cardinality (`<= 32` symbols) frequency-sorted palette (`Gray` vs causal `copy-left`/`copy-above`) sub-chunk mode.
     pub palette_subchunk: bool,
+    /// Shift-only Stein binary-GCD integer factor scaling (`IntMult`: `x = base + q * mult`).
+    pub int_gcd_scale: bool,
+    /// Sub-50% exact `+0.0` float background pre-masking when separating `0.0` unlocks a large `E_min` exponent squeeze.
+    pub sub50_float_zero_bg: bool,
+    /// Pointwise lossless / bounded-error accuracy specification.
+    pub tolerance: Tolerance,
+    /// Chunk-global `Threefry-4x32-12` subtractive dithering policy in bounded-error modes.
+    pub dither_mode: DitherMode,
+    /// Enable closed-loop `Q8` N-D tensor-product dither-conditioned prediction on dithered sub-chunks.
+    pub dither_cond: bool,
+    /// Preserve exact `0` / `+0.0` values losslessly via the decoupled background mask in bounded-error modes.
+    pub preserve_zero_in_lossy: bool,
+    /// Number of worker threads (`1` = single-threaded; `> 1` = deterministic scoped thread pool, byte-identical to `1`).
+    pub num_threads: usize,
 }
 
 impl Default for EncodeConfig {
@@ -175,6 +199,43 @@ impl Default for EncodeConfig {
             warmup_margin_k: false,
             adaptive_short_gap: false,
             palette_subchunk: false,
+            int_gcd_scale: false,
+            sub50_float_zero_bg: false,
+            tolerance: Tolerance::Lossless,
+            dither_mode: DitherMode::Auto,
+            dither_cond: true,
+            preserve_zero_in_lossy: false,
+            num_threads: 1,
+        }
+    }
+}
+
+impl EncodeConfig {
+    /// Recommended Phase-1A `LPCodecD` preset enabling all verified framing, startup, short-gap,
+    /// `DualEntropyHist` Rice/Subexp hybrid, `AdaptiveSignMagFast`, `IntMult` binary-GCD, sub-50%
+    /// `+0.0f` exponent-squeeze, neighbor-match `Palette`, and closed-loop dither-conditioned defaults.
+    pub fn lpcodecd_default() -> Self {
+        Self {
+            float_mode: FloatMode::AdaptiveSignMagFast,
+            enable_rice: true,
+            mag_corr_probe: true,
+            startup_mode: StartupMode::StepDownLut31B,
+            short_axis_ar1: true,
+            robust_ols: true,
+            adaptive_short_gap: true,
+            palette_subchunk: true,
+            int_gcd_scale: true,
+            sub50_float_zero_bg: true,
+            dither_mode: DitherMode::Auto,
+            dither_cond: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn lpcodecd_with_threads(num_threads: usize) -> Self {
+        Self {
+            num_threads: num_threads.max(1),
+            ..Self::lpcodecd_default()
         }
     }
 }
@@ -237,10 +298,14 @@ pub struct EncodeStats {
     pub chosen_plan: DimPlan,
     pub subchunk_shape: Vec<usize>,
     pub num_subchunks: usize,
+    pub chunk_raw_bypass: bool,
+    pub dither_chunk_key: Option<[u32; 4]>,
     pub mode_all_nodata: usize,
     pub mode_constant: usize,
+    pub mode_palette: usize,
     pub mode_raw: usize,
     pub mode_lp: usize,
+    pub mode_lossy: usize,
     pub mode_sign_mag: usize,
     pub bits: BitBreakdown,
 }
@@ -369,22 +434,14 @@ fn probe_axis_correlations(
         if nodata.is_nodata_raw(dtype, raw) {
             return None;
         }
-        match dtype {
-            Dtype::F32 => {
-                let f = f32::from_bits(raw as u32) as f64;
-                if !f.is_finite() {
-                    return None;
-                }
-                Some((f, (raw & mag_mask) as f64))
+        if dtype.is_float() {
+            let f = crate::dtype::raw_float_to_f64(dtype, raw);
+            if !f.is_finite() {
+                return None;
             }
-            Dtype::F64 => {
-                let f = f64::from_bits(raw);
-                if !f.is_finite() {
-                    return None;
-                }
-                Some((f, (raw & mag_mask) as f64))
-            }
-            _ => Some((int_raw_to_signed(dtype, raw) as f64, 0.0)),
+            Some((f, (raw & mag_mask) as f64))
+        } else {
+            Some((int_raw_to_signed(dtype, raw) as f64, 0.0))
         }
     };
 
@@ -1643,10 +1700,7 @@ fn encode_subchunk_lp_body(
         bd.float_meta_bits += writer.bit_len() - bf;
         if has_nan_nodata && !fmeta.all_nans_canonical {
             let br = writer.bit_len();
-            let w = dtype.bit_width();
-            for &bits in nan_payloads {
-                writer.write_bits(bits, w);
-            }
+            write_nan_payloads(writer, nan_payloads, dtype.bit_width());
             bd.residual_bits += writer.bit_len() - br;
         }
         if fmeta.kind == FloatEncodingKind::DecimalScale && !fmeta.all_ulp_zero {
@@ -1682,6 +1736,89 @@ fn encode_subchunk_lp_body(
         }
     }
 
+    let mut active_vals = vals;
+    let mut active_eff_width = eff_width;
+    if config.int_gcd_scale && !dtype.is_float() {
+        if let Some((base, mult, q_vals, q_width)) =
+            detect_int_gcd_scale(&active_vals, &eff_valid, eff_width)
+        {
+            // Compete `IntMult + LP` against plain `LP` so `IntMult` never expands small blocks.
+            let mut w_plain = BitWriter::new();
+            let mut bd_plain = BitBreakdown::default();
+            w_plain.write_bit(false);
+            bd_plain.bg_meta_bits += 1;
+            encode_subchunk_lp_shadow_and_cascade(
+                &mut w_plain,
+                active_vals.clone(),
+                eff_valid.clone(),
+                eff_shape,
+                eff_width,
+                has_nodata,
+                config,
+                &mut bd_plain,
+                None,
+            );
+
+            let mut w_gcd = BitWriter::new();
+            let mut bd_gcd = BitBreakdown::default();
+            let b0_g = w_gcd.bit_len();
+            w_gcd.write_bit(true);
+            w_gcd.write_bits((base as u64) & dtype.width_mask(), eff_width);
+            w_gcd.write_bits((q_width - 2) as u64, 6);
+            write_signed_subexp(&mut w_gcd, (mult - 2) as i64, 4, 64);
+            bd_gcd.bg_meta_bits += w_gcd.bit_len() - b0_g;
+            let mut ent_gcd = entropy_acc.as_deref().map(EvalAcc::empty_like);
+            encode_subchunk_lp_shadow_and_cascade(
+                &mut w_gcd,
+                q_vals,
+                eff_valid.clone(),
+                eff_shape,
+                q_width,
+                has_nodata,
+                config,
+                &mut bd_gcd,
+                ent_gcd.as_mut(),
+            );
+            if w_gcd.bit_len() < w_plain.bit_len() {
+                bd.add_assign(&bd_gcd);
+                if let (Some(acc), Some(ref e)) = (entropy_acc, ent_gcd) {
+                    acc.add_assign(e);
+                }
+                copy_bitwriter(writer, w_gcd);
+                return;
+            }
+            // Fall through with `has_gcd = false` so `entropy_acc` records exact plain stream if requested.
+        }
+        writer.write_bit(false);
+        bd.bg_meta_bits += 1;
+    }
+
+    let _ = (&mut active_vals, &mut active_eff_width);
+    encode_subchunk_lp_shadow_and_cascade(
+        writer,
+        active_vals,
+        eff_valid,
+        eff_shape,
+        active_eff_width,
+        has_nodata,
+        config,
+        bd,
+        entropy_acc,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_subchunk_lp_shadow_and_cascade(
+    writer: &mut BitWriter,
+    vals: Vec<i64>,
+    eff_valid: Vec<bool>,
+    eff_shape: &[usize],
+    eff_width: u32,
+    has_nodata: bool,
+    config: &EncodeConfig,
+    bd: &mut BitBreakdown,
+    entropy_acc: Option<&mut EvalAcc>,
+) {
     let has_any_invalid = eff_valid.iter().any(|&v| !v);
     if config.adaptive_short_gap && has_nodata {
         if has_any_invalid && config.shadow_mode != ShadowMode::ShortGapKalman {
@@ -2725,8 +2862,8 @@ fn decode_subchunk_lp_body(
     allow_rice: bool,
     allow_warmup_margin_k: bool,
     allow_adaptive_short_gap: bool,
+    allow_int_gcd_scale: bool,
 ) -> Result<Vec<u64>, LpcodecError> {
-    let m = eff_shape.len();
     let has_nodata = reader.read_bit()?;
     let nodata_valid = if has_nodata {
         decode_mask(reader, n, eff_shape)?
@@ -2749,17 +2886,13 @@ fn decode_subchunk_lp_body(
         (None, nodata_valid.clone())
     };
 
-    let (eff_width, float_meta, nan_payloads, ulp_errs, float_signs) = if dtype.is_float() {
+    let (orig_eff_width, float_meta, nan_payloads, ulp_errs, float_signs) = if dtype.is_float() {
         let has_nan_nodata = has_nodata && matches!(nodata, NodataValue::FloatNaN);
         let fmeta = FloatTransformMeta::read(reader, dtype, has_nan_nodata)?;
         let mut payloads = Vec::new();
         if has_nan_nodata && !fmeta.all_nans_canonical {
             let n_invalid = nodata_valid.iter().filter(|&&v| !v).count();
-            let w = dtype.bit_width();
-            payloads.reserve(n_invalid);
-            for _ in 0..n_invalid {
-                payloads.push(reader.read_bits(w)?);
-            }
+            payloads = read_nan_payloads(reader, n_invalid, dtype.bit_width())?;
         }
         let mut uerrs = Vec::new();
         if fmeta.kind == FloatEncodingKind::DecimalScale && !fmeta.all_ulp_zero {
@@ -2792,6 +2925,26 @@ fn decode_subchunk_lp_body(
         (dtype.bit_width(), None, Vec::new(), Vec::new(), Vec::new())
     };
 
+    let gcd_meta = if allow_int_gcd_scale && !dtype.is_float() && reader.read_bit()? {
+        let base_raw = reader.read_bits(orig_eff_width)?;
+        let base = sign_extend(base_raw, orig_eff_width);
+        let q_width = (reader.read_bits(6)? as u32) + 2;
+        if q_width > orig_eff_width {
+            return Err(LpcodecError::InvalidHeader("gcd q_width exceeds eff_width"));
+        }
+        let mult_off = read_signed_subexp(reader, 4, 64)?;
+        if mult_off < 0 {
+            return Err(LpcodecError::InvalidHeader("negative gcd multiplier"));
+        }
+        let mult = (mult_off as u64)
+            .checked_add(2)
+            .ok_or(LpcodecError::InvalidHeader("gcd multiplier overflow"))?;
+        Some((base, mult, q_width))
+    } else {
+        None
+    };
+
+    let eff_width = gcd_meta.map_or(orig_eff_width, |(_, _, qw)| qw);
     let eff_shadow = if allow_adaptive_short_gap && has_nodata {
         if reader.read_bit()? {
             ShadowMode::ShortGapKalman
@@ -2802,12 +2955,120 @@ fn decode_subchunk_lp_body(
         shadow
     };
 
+    let mut reconstructed_vals = decode_subchunk_lp_cascade_tail(
+        reader,
+        eff_shape,
+        n,
+        &valid,
+        eff_width,
+        shift,
+        k_min,
+        eff_shadow,
+        startup,
+        ma_order,
+        allow_per_slice_k,
+        allow_sparse_zero,
+        allow_rice,
+        allow_warmup_margin_k,
+    )?;
+    if let Some((base, mult, _)) = gcd_meta {
+        reconstructed_vals =
+            invert_int_gcd_scale(&reconstructed_vals, &valid, base, mult, orig_eff_width);
+    }
+
+    let mut out = if let Some(fmeta) = float_meta {
+        if bg_raw.is_some() {
+            let fg_vals = float_inverse(
+                &reconstructed_vals,
+                &valid,
+                dtype,
+                NodataValue::None,
+                fmeta,
+                &[],
+                &ulp_errs,
+                &float_signs,
+            )?;
+            let canonical = canonical_nan_bits(dtype);
+            let default_nd = match nodata {
+                NodataValue::Bits(b) => b,
+                NodataValue::FloatNaN => canonical,
+                NodataValue::None => 0,
+            };
+            let bg = bg_raw.unwrap();
+            let mut full = Vec::with_capacity(n);
+            let mut ni = 0usize;
+            for i in 0..n {
+                if !nodata_valid[i] {
+                    if matches!(nodata, NodataValue::FloatNaN) && !fmeta.all_nans_canonical {
+                        full.push(*nan_payloads.get(ni).ok_or(LpcodecError::TruncatedInput)?);
+                        ni += 1;
+                    } else {
+                        full.push(default_nd);
+                    }
+                } else if !valid[i] {
+                    full.push(bg);
+                } else {
+                    full.push(fg_vals[i]);
+                }
+            }
+            full
+        } else {
+            float_inverse(
+                &reconstructed_vals,
+                &valid,
+                dtype,
+                nodata,
+                fmeta,
+                &nan_payloads,
+                &ulp_errs,
+                &float_signs,
+            )?
+        }
+    } else {
+        let nodata_bits = match nodata {
+            NodataValue::Bits(b) => b,
+            _ => 0,
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if !nodata_valid[i] {
+                out.push(nodata_bits);
+            } else if !valid[i] {
+                out.push(bg_raw.unwrap_or(nodata_bits));
+            } else {
+                out.push(int_signed_to_raw(dtype, reconstructed_vals[i]));
+            }
+        }
+        out
+    };
+    let _ = &mut out;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_subchunk_lp_cascade_tail(
+    reader: &mut BitReader<'_>,
+    eff_shape: &[usize],
+    n: usize,
+    valid: &[bool],
+    eff_width: u32,
+    shift: u32,
+    k_min: u32,
+    eff_shadow: ShadowMode,
+    startup: StartupMode,
+    ma_order: usize,
+    allow_per_slice_k: bool,
+    allow_sparse_zero: bool,
+    allow_rice: bool,
+    allow_warmup_margin_k: bool,
+) -> Result<Vec<i64>, LpcodecError> {
+    let m = eff_shape.len();
     let k_min_eff = k_min.min(eff_width - 1);
     let k_hdr_bits = k_header_bits(eff_width, k_min_eff);
 
     // 1. Read pass headers and reconstruct deterministic layer validity masks.
     let mut headers = Vec::with_capacity(m);
-    let mut cur_undiff_valid: Option<Vec<bool>> = Some(valid.clone());
+    let mut cur_undiff_valid: Option<Vec<bool>> = Some(valid.to_vec());
     let mut saved_undiff_valids: Vec<Option<Vec<bool>>> = Vec::with_capacity(m);
     let mut diff_layers: Vec<Layer> = Vec::new();
 
@@ -3247,75 +3508,7 @@ fn decode_subchunk_lp_body(
     let reconstructed = undiff
         .ok_or(LpcodecError::InvalidHeader("no output layer reconstructed"))?;
     debug_assert_eq!(reconstructed.vals.len(), n);
-
-    let mut out = if let Some(fmeta) = float_meta {
-        if bg_raw.is_some() {
-            // Reconstruct foreground float values (nodata handled below using nodata_valid & nan_payloads).
-            let fg_vals = float_inverse(
-                &reconstructed.vals,
-                &valid,
-                dtype,
-                NodataValue::None,
-                fmeta,
-                &[],
-                &ulp_errs,
-                &float_signs,
-            )?;
-            let canonical = canonical_nan_bits(dtype);
-            let default_nd = match nodata {
-                NodataValue::Bits(b) => b,
-                NodataValue::FloatNaN => canonical,
-                NodataValue::None => 0,
-            };
-            let bg = bg_raw.unwrap();
-            let mut full = Vec::with_capacity(n);
-            let mut ni = 0usize;
-            for i in 0..n {
-                if !nodata_valid[i] {
-                    if matches!(nodata, NodataValue::FloatNaN) && !fmeta.all_nans_canonical {
-                        full.push(*nan_payloads.get(ni).ok_or(LpcodecError::TruncatedInput)?);
-                        ni += 1;
-                    } else {
-                        full.push(default_nd);
-                    }
-                } else if !valid[i] {
-                    full.push(bg);
-                } else {
-                    full.push(fg_vals[i]);
-                }
-            }
-            full
-        } else {
-            float_inverse(
-                &reconstructed.vals,
-                &valid,
-                dtype,
-                nodata,
-                fmeta,
-                &nan_payloads,
-                &ulp_errs,
-                &float_signs,
-            )?
-        }
-    } else {
-        let nodata_bits = match nodata {
-            NodataValue::Bits(b) => b,
-            _ => 0,
-        };
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            if !nodata_valid[i] {
-                out.push(nodata_bits);
-            } else if !valid[i] {
-                out.push(bg_raw.unwrap_or(nodata_bits));
-            } else {
-                out.push(int_signed_to_raw(dtype, reconstructed.vals[i]));
-            }
-        }
-        out
-    };
-    let _ = &mut out;
-    Ok(out)
+    Ok(reconstructed.vals)
 }
 
 /// Extract a sub-chunk's raw elements from the full array into a C-contiguous Vec<u64>.
@@ -3393,9 +3586,7 @@ struct SubchunkGrid<'a> {
     full_shape: &'a [usize],
     sc_shape: Vec<usize>,
     grid: Vec<usize>,
-    gcoord: Vec<usize>,
     total_tiles: usize,
-    emitted: usize,
 }
 
 impl<'a> SubchunkGrid<'a> {
@@ -3406,9 +3597,7 @@ impl<'a> SubchunkGrid<'a> {
                 full_shape,
                 sc_shape: Vec::new(),
                 grid: Vec::new(),
-                gcoord: Vec::new(),
                 total_tiles: 1,
-                emitted: 0,
             });
         }
         let mut clamped_sc = Vec::with_capacity(ndim);
@@ -3421,9 +3610,7 @@ impl<'a> SubchunkGrid<'a> {
                     full_shape,
                     sc_shape: vec![0; ndim],
                     grid: vec![0; ndim],
-                    gcoord: vec![0; ndim],
                     total_tiles: 0,
-                    emitted: 0,
                 });
             }
             let s = sc_shape[d].max(1).min(f);
@@ -3438,9 +3625,7 @@ impl<'a> SubchunkGrid<'a> {
             full_shape,
             sc_shape: clamped_sc,
             grid,
-            gcoord: vec![0usize; ndim],
             total_tiles,
-            emitted: 0,
         })
     }
 
@@ -3461,29 +3646,6 @@ impl<'a> SubchunkGrid<'a> {
             clipped[d] = (self.full_shape[d] - o).min(self.sc_shape[d]);
         }
         (origin, clipped)
-    }
-
-    fn next_tile(&mut self, origin: &mut [usize], clipped: &mut [usize]) -> bool {
-        if self.emitted >= self.total_tiles {
-            return false;
-        }
-        let ndim = self.full_shape.len();
-        for d in 0..ndim {
-            let o = self.gcoord[d] * self.sc_shape[d];
-            origin[d] = o;
-            clipped[d] = (self.full_shape[d] - o).min(self.sc_shape[d]);
-        }
-        self.emitted += 1;
-        if self.emitted < self.total_tiles {
-            for d in (0..ndim).rev() {
-                self.gcoord[d] += 1;
-                if self.gcoord[d] < self.grid[d] {
-                    break;
-                }
-                self.gcoord[d] = 0;
-            }
-        }
-        true
     }
 }
 
@@ -3561,7 +3723,7 @@ fn map_subchunk_for_order_probe(
                         acc
                     }
                 });
-            let m = if dtype == Dtype::F32 { 23 } else { 52 };
+            let m = dtype.mantissa_bits();
             let tz = if or_mag == 0 {
                 m
             } else {
@@ -3574,28 +3736,107 @@ fn map_subchunk_for_order_probe(
     (vals, valid, eff_w)
 }
 
-/// Encode one sub-chunk under `plan` into `writer`, returning `(mode, used_sign_mag)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubchunkModeStat {
+    AllNodata,
+    Constant,
+    Palette,
+    Raw,
+    LpLossless,
+    LpLossy,
+}
+
+#[derive(Clone, Copy)]
+struct ErrorMapSpec<'a> {
+    le_bytes: &'a [u8],
+    shape: &'a [usize],
+    scale: f64,
+}
+
+/// Encode one sub-chunk into its own byte-aligned `BitWriter`, returning `(sc_bytes, mode_stat, used_sign_mag, bd)`.
 #[allow(clippy::too_many_arguments)]
 fn encode_one_subchunk(
-    writer: &mut BitWriter,
     raw_orig: &[u64],
+    origin: &[usize],
     sc_shape: &[usize],
+    full_shape: &[usize],
+    full_strides: &[usize],
     plan: &DimPlan,
     dtype: Dtype,
     config: &EncodeConfig,
-    bd: &mut BitBreakdown,
-    entropy_acc: Option<&mut EvalAcc>,
-) -> (u64, bool) {
+    chunk_key: Option<[u32; 4]>,
+    lossy_enabled: bool,
+    err_map: Option<ErrorMapSpec<'_>>,
+    mut entropy_acc: Option<&mut EvalAcc>,
+) -> (Vec<u8>, SubchunkModeStat, bool, BitBreakdown) {
+    let mut writer = BitWriter::with_capacity_bytes(raw_orig.len() * dtype.byte_width() + 32);
+    let mut bd = BitBreakdown::default();
     let n = raw_orig.len();
     let eff_shape = plan.effective_shape(sc_shape);
-    let raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
+    let mut raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
+
+    // Canonicalize `-0.0` -> `+0.0` and/or pre-apply deterministic `BitRound` when undithered `Relative*` is requested.
+    if dtype.is_float() {
+        match config.tolerance {
+            Tolerance::LosslessUnsignedZero => {
+                for r in &mut raw_perm {
+                    if !config.nodata.is_nodata_raw(dtype, *r) {
+                        *r = canonicalize_float_zero_raw(dtype, *r);
+                    }
+                }
+            }
+            Tolerance::Relative { keepbits } | Tolerance::RelativeUnsignedZero { keepbits }
+                if chunk_key.is_none() && err_map.is_none() =>
+            {
+                let uz = matches!(config.tolerance, Tolerance::RelativeUnsignedZero { .. });
+                for r in &mut raw_perm {
+                    if !config.nodata.is_nodata_raw(dtype, *r) {
+                        let rc = if uz {
+                            canonicalize_float_zero_raw(dtype, *r)
+                        } else {
+                            *r & dtype.width_mask()
+                        };
+                        *r = bitround_raw(dtype, rc, keepbits);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     let (vals, valid, eff_width, float_meta, nan_payloads, ulp_errs, float_signs) =
         map_subchunk_values(&raw_perm, dtype, config.nodata, config.float_mode);
 
     let num_valid = valid.iter().filter(|&&v| v).count();
     let has_nodata = num_valid < n;
-    let raw_bits_cost = 2 + 7 + (n * dtype.byte_width() * 8);
+    let raw_bytes_cost = 1 + n * dtype.byte_width();
+    let raw_bits_cost = raw_bytes_cost * 8;
+
+    let emit_raw_fallback = |raw_o: &[u64]| -> (Vec<u8>, SubchunkModeStat, bool, BitBreakdown) {
+        let mut rw = BitWriter::with_capacity_bytes(raw_bytes_cost);
+        rw.write_bits(SC_MODE_RAW, 2);
+        let bw = dtype.byte_width();
+        let mut raw_bytes = vec![0u8; n * bw];
+        for (i, &r) in raw_o.iter().enumerate() {
+            let rc = if dtype.is_float()
+                && matches!(
+                    config.tolerance,
+                    Tolerance::LosslessUnsignedZero | Tolerance::RelativeUnsignedZero { .. }
+                )
+                && !config.nodata.is_nodata_raw(dtype, r)
+            {
+                canonicalize_float_zero_raw(dtype, r)
+            } else {
+                r
+            };
+            write_raw_element(&mut raw_bytes, dtype, i, rc);
+        }
+        rw.write_aligned_bytes(&raw_bytes);
+        let bytes = rw.finish();
+        let mut rbd = BitBreakdown::default();
+        rbd.raw_bits = bytes.len() * 8;
+        (bytes, SubchunkModeStat::Raw, false, rbd)
+    };
 
     // 1. ALL_NODATA mode.
     if num_valid == 0 {
@@ -3605,32 +3846,16 @@ fn encode_one_subchunk(
             let all_canon = nan_payloads.is_empty();
             trial.write_bit(all_canon);
             if !all_canon {
-                let w = dtype.bit_width();
-                for &b in &nan_payloads {
-                    trial.write_bits(b, w);
-                }
+                write_nan_payloads(&mut trial, &nan_payloads, dtype.bit_width());
             }
         }
-        if trial.bit_len() <= raw_bits_cost {
-            let b0 = writer.bit_len();
-            writer.write_bits(SC_MODE_ALL_NODATA, 2);
-            if matches!(config.nodata, NodataValue::FloatNaN) && dtype.is_float() {
-                let all_canon = nan_payloads.is_empty();
-                writer.write_bit(all_canon);
-                if !all_canon {
-                    let w = dtype.bit_width();
-                    for &b in &nan_payloads {
-                        writer.write_bits(b, w);
-                    }
-                }
-            }
-            bd.sc_mode_bits += writer.bit_len() - b0;
-            return (SC_MODE_ALL_NODATA, false);
+        if trial.byte_len() <= raw_bytes_cost {
+            bd.sc_mode_bits = trial.bit_len();
+            return (trial.finish(), SubchunkModeStat::AllNodata, false, bd);
         }
     }
 
-    // 2. CONSTANT mode (for bit-exact modes, check raw_perm directly so +x/-x in SignSplitCenteredMag
-    // is never conflated; for bounded-error BitRound/UniformQuant, check post-mapped vals).
+    // 2. CONSTANT mode (only when lossless or when exact constant raw already has 0 error!).
     if num_valid > 0 {
         let first_idx = valid.iter().position(|&v| v).unwrap();
         let is_const = if dtype.is_float() && !config.float_mode.is_bit_exact() {
@@ -3639,16 +3864,16 @@ fn encode_one_subchunk(
                 .zip(valid.iter())
                 .all(|(&v, &ok)| !ok || v == first_val)
         } else {
-            let first_raw = raw_perm[first_idx];
+            let first_raw = raw_perm[first_idx] & dtype.width_mask();
             raw_perm
                 .iter()
                 .zip(valid.iter())
-                .all(|(&r, &ok)| !ok || r == first_raw)
+                .all(|(&r, &ok)| !ok || (r & dtype.width_mask()) == first_raw)
         };
         if is_const {
             let const_raw = if let Some(fmeta) = float_meta {
                 if config.float_mode.is_bit_exact() {
-                    raw_perm[first_idx]
+                    raw_perm[first_idx] & dtype.width_mask()
                 } else {
                     float_inverse(
                         &[vals[first_idx]],
@@ -3661,67 +3886,107 @@ fn encode_one_subchunk(
                         &[false],
                     )
                     .map(|v| v[0])
-                    .unwrap_or(raw_perm[first_idx])
+                    .unwrap_or(raw_perm[first_idx] & dtype.width_mask())
                 }
             } else {
-                raw_perm[first_idx]
+                raw_perm[first_idx] & dtype.width_mask()
             };
             let mut trial = BitWriter::new();
             trial.write_bits(SC_MODE_CONSTANT, 2);
             if config.palette_subchunk {
                 trial.write_bit(false);
+                bd.sc_mode_bits += 1;
             }
             trial.write_bit(has_nodata);
+            bd.sc_mode_bits += 3;
             if has_nodata {
+                let bm = trial.bit_len();
                 encode_mask(&mut trial, &valid, &eff_shape, config.mask_coding);
+                bd.mask_bits += trial.bit_len() - bm;
             }
             if dtype.is_float() && has_nodata && matches!(config.nodata, NodataValue::FloatNaN) {
                 let all_canon = nan_payloads.is_empty();
                 trial.write_bit(all_canon);
+                bd.float_meta_bits += 1;
                 if !all_canon {
-                    let w = dtype.bit_width();
-                    for &b in &nan_payloads {
-                        trial.write_bits(b, w);
-                    }
+                    let bn = trial.bit_len();
+                    write_nan_payloads(&mut trial, &nan_payloads, dtype.bit_width());
+                    bd.residual_bits += trial.bit_len() - bn;
                 }
             }
             trial.write_bits(const_raw, dtype.bit_width());
-            if trial.bit_len() <= raw_bits_cost {
-                writer.write_bits(SC_MODE_CONSTANT, 2);
-                if config.palette_subchunk {
-                    writer.write_bit(false);
-                    bd.sc_mode_bits += 1;
-                }
-                writer.write_bit(has_nodata);
-                bd.sc_mode_bits += 3;
-                if has_nodata {
-                    let bm = writer.bit_len();
-                    encode_mask(writer, &valid, &eff_shape, config.mask_coding);
-                    bd.mask_bits += writer.bit_len() - bm;
-                }
-                if dtype.is_float()
-                    && has_nodata
-                    && matches!(config.nodata, NodataValue::FloatNaN)
-                {
-                    let all_canon = nan_payloads.is_empty();
-                    writer.write_bit(all_canon);
-                    bd.float_meta_bits += 1;
-                    if !all_canon {
-                        let w = dtype.bit_width();
-                        for &b in &nan_payloads {
-                            writer.write_bits(b, w);
-                        }
-                        bd.residual_bits += nan_payloads.len() * (w as usize);
-                    }
-                }
-                writer.write_bits(const_raw, dtype.bit_width());
-                bd.corner_bits += dtype.bit_width() as usize;
-                return (SC_MODE_CONSTANT, false);
+            bd.corner_bits += dtype.bit_width() as usize;
+            if trial.byte_len() <= raw_bytes_cost {
+                return (trial.finish(), SubchunkModeStat::Constant, false, bd);
+            }
+            bd = BitBreakdown::default();
+        }
+    }
+
+    // 3. Bounded-error Lossy Sub-Chunk Mode (`lossy_enabled == true`).
+    if lossy_enabled {
+        let r64_perm = chunk_key.map(|ck| {
+            let r64_orig = fill_subchunk_global_r64(ck, full_strides, origin, sc_shape);
+            permute_slice(&r64_orig, sc_shape, &plan.perm)
+        });
+        let err_perm = err_map.map(|em| {
+            extract_subchunk_max_err_perm(
+                em.le_bytes,
+                em.shape,
+                em.scale,
+                full_shape,
+                origin,
+                sc_shape,
+                &plan.perm,
+            )
+        });
+        let cascade_fn = |w_q: &mut BitWriter, q_vals: &[i64], q_valid: &[bool], q_width: u32| {
+            let mut tmp_bd = BitBreakdown::default();
+            let q_has_invalid = q_valid.iter().any(|&v| !v);
+            encode_subchunk_lp_shadow_and_cascade(
+                w_q,
+                q_vals.to_vec(),
+                q_valid.to_vec(),
+                &eff_shape,
+                q_width,
+                q_has_invalid,
+                config,
+                &mut tmp_bd,
+                None,
+            );
+        };
+        if let Some(lossy_body) = try_encode_lossy_subchunk(
+            &raw_perm,
+            &valid,
+            &nan_payloads,
+            r64_perm.as_deref(),
+            &eff_shape,
+            dtype,
+            config.nodata,
+            config.tolerance,
+            err_perm.as_deref(),
+            config.mask_coding,
+            config.dominant_bg,
+            config.preserve_zero_in_lossy,
+            config.dither_cond,
+            &cascade_fn,
+        ) {
+            let mut lw = BitWriter::with_capacity_bytes(lossy_body.byte_len() + 4);
+            lw.write_bits(SC_MODE_LP, 2);
+            lw.write_bit(true); // is_lossy_subchunk = 1
+            lw.append_bitwriter(&lossy_body);
+            if lw.byte_len() <= raw_bytes_cost {
+                bd.sc_mode_bits = 3;
+                bd.residual_bits = lossy_body.bit_len();
+                return (lw.finish(), SubchunkModeStat::LpLossy, false, bd);
+            } else {
+                return emit_raw_fallback(raw_orig);
             }
         }
     }
 
-    // 3. LP mode (plus optional SignSplitCenteredMag comparison & dominant-background LP) vs RAW fallback.
+    // 4. Lossless LP mode (plus AdaptiveSignMag, >50% dominant_bg, sub-50% `+0.0f` bg, and Palette).
+    let lp_prefix_bits = if lossy_enabled { 3usize } else { 2usize };
     let mut best_lp = BitWriter::with_capacity_bytes(n * dtype.byte_width() + 32);
     let mut best_bd = BitBreakdown::default();
     let mut best_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
@@ -3746,7 +4011,6 @@ fn encode_one_subchunk(
         best_ent.as_mut(),
     );
 
-    // Per-subchunk adaptive SignSplitCenteredMag trial when primary candidate was TotalOrderTzSqueeze.
     let try_sign_mag = dtype.is_float()
         && float_meta.is_some_and(|m| m.kind == FloatEncodingKind::TotalOrderTzSqueeze)
         && match config.float_mode {
@@ -3789,14 +4053,26 @@ fn encode_one_subchunk(
         }
     }
 
-    if config.dominant_bg
-        && (config.float_mode.is_bit_exact() || !dtype.is_float())
-        && let Some((bg_raw, _bg_cnt)) = find_dominant_background(&raw_perm, &valid)
+    let bg_candidate = if config.dominant_bg && (config.float_mode.is_bit_exact() || !dtype.is_float())
     {
+        find_dominant_background(&raw_perm, &valid)
+            .map(|(bg, _)| bg)
+            .or_else(|| {
+                if config.sub50_float_zero_bg {
+                    find_sub50_float_zero_bg(&raw_perm, &valid, dtype)
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    if let Some(bg_raw) = bg_candidate {
         let fg_valid: Vec<bool> = raw_perm
             .iter()
             .zip(valid.iter())
-            .map(|(&r, &ok)| ok && r != bg_raw)
+            .map(|(&r, &ok)| ok && (r & dtype.width_mask()) != (bg_raw & dtype.width_mask()))
             .collect();
         let (fg_vals, fg_eff_w, fg_fmeta, fg_ulps, fg_signs) = if dtype.is_float() {
             let (mut fm, fv, _, fu, fs) =
@@ -3841,7 +4117,6 @@ fn encode_one_subchunk(
                 fg_fmeta.is_some_and(|m| m.kind == FloatEncodingKind::SignSplitCenteredMag);
         }
 
-        // Also allow AdaptiveSignMag on foreground elements if primary fg was TotalOrderTzSqueeze.
         let try_fg_sm = dtype.is_float()
             && fg_fmeta.is_some_and(|m| m.kind == FloatEncodingKind::TotalOrderTzSqueeze)
             && match config.float_mode {
@@ -3885,106 +4160,50 @@ fn encode_one_subchunk(
         }
     }
 
-    // Optional low-cardinality (`2..=16` distinct valid raw symbols) palette + Gray bitplane RLC mode.
-    if config.palette_subchunk && num_valid >= 32 && (!dtype.is_float() || config.float_mode.is_bit_exact()) {
-        let mut pal: Vec<(u64, usize)> = Vec::with_capacity(17);
-        let mut ok_pal = true;
-        for (&r, &ok) in raw_perm.iter().zip(valid.iter()) {
-            if !ok {
-                continue;
-            }
-            if let Some(entry) = pal.iter_mut().find(|e| e.0 == r) {
-                entry.1 += 1;
-            } else if pal.len() < 16 {
-                pal.push((r, 1));
-            } else {
-                ok_pal = false;
-                break;
-            }
-        }
-        if ok_pal && pal.len() >= 2 {
-            // Sort descending by frequency so index `0` (Gray `0`) is the dominant class.
-            pal.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let k_sym = pal.len();
-            let bits_idx = (usize::BITS - (k_sym - 1).leading_zeros()) as usize; // 1..=4
-            let mut pal_trial = BitWriter::new();
-            let mut pal_bd = BitBreakdown::default();
-            pal_trial.write_bits(SC_MODE_CONSTANT, 2);
-            pal_trial.write_bit(true); // is_palette = true
-            pal_trial.write_bit(has_nodata);
-            pal_bd.sc_mode_bits += 4;
-            if has_nodata {
-                let bm = pal_trial.bit_len();
-                encode_mask(&mut pal_trial, &valid, &eff_shape, config.mask_coding);
-                pal_bd.mask_bits += pal_trial.bit_len() - bm;
-            }
-            if dtype.is_float() && has_nodata && matches!(config.nodata, NodataValue::FloatNaN) {
-                let all_canon = nan_payloads.is_empty();
-                pal_trial.write_bit(all_canon);
-                pal_bd.float_meta_bits += 1;
-                if !all_canon {
-                    let w = dtype.bit_width();
-                    for &b in &nan_payloads {
-                        pal_trial.write_bits(b, w);
-                    }
-                    pal_bd.residual_bits += nan_payloads.len() * (w as usize);
-                }
-            }
-            let bh = pal_trial.bit_len();
-            pal_trial.write_bits((k_sym - 2) as u64, 4);
-            let w = dtype.bit_width();
-            for &(sym, _) in &pal {
-                pal_trial.write_bits(sym, w);
-            }
-            pal_bd.corner_bits += pal_trial.bit_len() - bh;
-
-            let mut plane = vec![false; n];
-            let bp0 = pal_trial.bit_len();
-            for bp in 0..bits_idx {
-                for i in 0..n {
-                    let g = if valid[i] {
-                        let idx = pal.iter().position(|e| e.0 == raw_perm[i]).unwrap_or(0);
-                        idx ^ (idx >> 1)
-                    } else {
-                        0
-                    };
-                    plane[i] = ((g >> bp) & 1) != 0;
-                }
-                encode_mask(&mut pal_trial, &plane, &eff_shape, config.mask_coding);
-            }
-            pal_bd.mask_bits += pal_trial.bit_len() - bp0;
-
-            let lp_bits_cur = 2 + best_lp.bit_len();
-            if pal_trial.bit_len() < lp_bits_cur && pal_trial.bit_len() <= raw_bits_cost {
-                bd.add_assign(&pal_bd);
-                copy_bitwriter(writer, pal_trial);
-                return (SC_MODE_CONSTANT, false);
-            }
+    // 5. Low-cardinality (`2..=32` distinct valid raw symbols) `Palette` mode (Gray vs causal neighbor-match).
+    if config.palette_subchunk
+        && (!dtype.is_float() || config.float_mode.is_bit_exact())
+        && let Some((pal_w, pal_sc_b, pal_m_b, pal_f_b, pal_c_b)) = try_encode_palette_subchunk(
+            &raw_perm,
+            &valid,
+            &eff_shape,
+            dtype,
+            config.nodata,
+            has_nodata,
+            &nan_payloads,
+            config.mask_coding,
+            SC_MODE_CONSTANT,
+        )
+    {
+        let lp_bits_cur = lp_prefix_bits + best_lp.bit_len();
+        if pal_w.bit_len() < lp_bits_cur && pal_w.byte_len() <= raw_bytes_cost {
+            bd.sc_mode_bits += pal_sc_b;
+            bd.mask_bits += pal_m_b;
+            bd.float_meta_bits += pal_f_b;
+            bd.corner_bits += pal_c_b;
+            return (pal_w.finish(), SubchunkModeStat::Palette, false, bd);
         }
     }
 
-    let lp_bits = 2 + best_lp.bit_len();
+    let lp_bits = lp_prefix_bits + best_lp.bit_len();
     if lp_bits <= raw_bits_cost {
         writer.write_bits(SC_MODE_LP, 2);
-        bd.sc_mode_bits += 2;
+        if lossy_enabled {
+            writer.write_bit(false); // is_lossy_subchunk = 0 (lossless LP fallback)
+        }
+        bd.sc_mode_bits += lp_prefix_bits;
         bd.add_assign(&best_bd);
-        if let (Some(acc), Some(ref ent)) = (entropy_acc, best_ent) {
+        if let (Some(acc), Some(ref ent)) = (entropy_acc.as_deref_mut(), best_ent) {
             acc.add_assign(ent);
         }
-        copy_bitwriter(writer, best_lp);
-        (SC_MODE_LP, best_is_sign_mag)
-    } else {
-        let b0 = writer.bit_len();
-        writer.write_bits(SC_MODE_RAW, 2);
-        let bw = dtype.byte_width();
-        let mut raw_bytes = vec![0u8; n * bw];
-        for (i, &r) in raw_orig.iter().enumerate() {
-            write_raw_element(&mut raw_bytes, dtype, i, r);
+        writer.append_bitwriter(&best_lp);
+        let out_bytes = writer.finish();
+        if out_bytes.len() <= raw_bytes_cost {
+            return (out_bytes, SubchunkModeStat::LpLossless, best_is_sign_mag, bd);
         }
-        writer.write_aligned_bytes(&raw_bytes);
-        bd.raw_bits += writer.bit_len() - b0;
-        (SC_MODE_RAW, false)
     }
+
+    emit_raw_fallback(raw_orig)
 }
 
 /// Select representative sub-chunk indices evenly spaced across `tiles`.
@@ -4265,18 +4484,43 @@ fn select_order_greedy_forward(
                 perm: p2,
                 groups: vec![1; ndim],
             };
-            let mut bits1 = 0usize;
-            let mut bits2 = 0usize;
+            let mut bytes1 = 0usize;
+            let mut bytes2 = 0usize;
             for (raw, sc_shape) in raw_samples {
-                let mut w1 = BitWriter::new();
-                let mut tmp = BitBreakdown::default();
-                encode_one_subchunk(&mut w1, raw, sc_shape, &plan1, dtype, config, &mut tmp, None);
-                bits1 += w1.bit_len();
-                let mut w2 = BitWriter::new();
-                encode_one_subchunk(&mut w2, raw, sc_shape, &plan2, dtype, config, &mut tmp, None);
-                bits2 += w2.bit_len();
+                let sc_strides = compute_strides(sc_shape);
+                let z_orig = vec![0usize; ndim];
+                let (b1, _, _, _) = encode_one_subchunk(
+                    raw,
+                    &z_orig,
+                    sc_shape,
+                    sc_shape,
+                    &sc_strides,
+                    &plan1,
+                    dtype,
+                    config,
+                    None,
+                    false,
+                    None,
+                    None,
+                );
+                bytes1 += b1.len();
+                let (b2, _, _, _) = encode_one_subchunk(
+                    raw,
+                    &z_orig,
+                    sc_shape,
+                    sc_shape,
+                    &sc_strides,
+                    &plan2,
+                    dtype,
+                    config,
+                    None,
+                    false,
+                    None,
+                    None,
+                );
+                bytes2 += b2.len();
             }
-            return if bits2 < bits1 { plan2 } else { plan1 };
+            return if bytes2 < bytes1 { plan2 } else { plan1 };
         }
 
         let mut best_ci = 0usize;
@@ -4334,32 +4578,210 @@ fn select_order_exhaustive(
 
     let perms = DimPlan::all_permutations(ndim);
     let mut best_plan = DimPlan::identity(ndim);
-    let mut best_bits = usize::MAX;
+    let mut best_bytes = usize::MAX;
+    let z_orig = vec![0usize; ndim];
 
     for plan in perms {
-        let mut total_bits = 0usize;
-        let mut tmp = BitBreakdown::default();
+        let mut total_bytes = 0usize;
         for (raw, sc_shape) in raw_samples {
-            let mut w = BitWriter::new();
-            encode_one_subchunk(&mut w, raw, sc_shape, &plan, dtype, config, &mut tmp, None);
-            total_bits += w.bit_len();
+            let sc_strides = compute_strides(sc_shape);
+            let (b, _, _, _) = encode_one_subchunk(
+                raw,
+                &z_orig,
+                sc_shape,
+                sc_shape,
+                &sc_strides,
+                &plan,
+                dtype,
+                config,
+                None,
+                false,
+                None,
+                None,
+            );
+            total_bytes += b.len();
         }
-        if total_bits < best_bits {
-            best_bits = total_bits;
+        if total_bytes < best_bytes {
+            best_bytes = total_bytes;
             best_plan = plan;
         }
     }
     best_plan
 }
 
-/// Encode an arbitrary ND C-contiguous little-endian byte buffer into a self-describing LPCodec chunk.
+/// Encode an arbitrary ND C-contiguous little-endian byte buffer into a self-describing `LPCodecD` chunk.
 pub fn encode_array(
     data: &[u8],
     dtype: Dtype,
     shape: &[usize],
     config: &EncodeConfig,
 ) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
-    encode_array_inner(data, dtype, shape, config, None)
+    encode_array_inner(data, dtype, shape, config, None, None)
+}
+
+/// Encode with a broadcastable little-endian `f64` pointwise `max_error` map `(max_err_f64_le, map_shape)`.
+pub fn encode_array_max_error_map_with_policy(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    max_err_f64_le: &[u8],
+    map_shape: &[usize],
+    policy: InvalidMapEntryPolicy,
+) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
+    validate_broadcast_error_map(
+        data,
+        dtype,
+        shape,
+        config.nodata,
+        max_err_f64_le,
+        map_shape,
+        1.0,
+        policy,
+    )?;
+    let em = ErrorMapSpec {
+        le_bytes: max_err_f64_le,
+        shape: map_shape,
+        scale: 1.0,
+    };
+    encode_array_inner(data, dtype, shape, config, Some(em), None)
+}
+
+/// Encode with a broadcastable little-endian `f64` standard-error (`sigma`) map `(sigma_f64_le, sigma_shape)`
+/// calibrated at `step_over_sigma = Δ / σ` (`max_error_i = 0.5 * step_over_sigma * sigma_i`).
+pub fn encode_array_noise_sigma_map_with_policy(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    config: &EncodeConfig,
+    sigma_f64_le: &[u8],
+    sigma_shape: &[usize],
+    step_over_sigma: f64,
+    policy: InvalidMapEntryPolicy,
+) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
+    if !(step_over_sigma >= 0.0) || !step_over_sigma.is_finite() {
+        return Err(LpcodecError::InvalidConfig(
+            "step_over_sigma must be finite and >= 0",
+        ));
+    }
+    let scale = 0.5 * step_over_sigma;
+    validate_broadcast_error_map(
+        data,
+        dtype,
+        shape,
+        config.nodata,
+        sigma_f64_le,
+        sigma_shape,
+        scale,
+        policy,
+    )?;
+    if scale == 0.0 {
+        return encode_array_inner(data, dtype, shape, config, None, None);
+    }
+    let em = ErrorMapSpec {
+        le_bytes: sigma_f64_le,
+        shape: sigma_shape,
+        scale,
+    };
+    encode_array_inner(data, dtype, shape, config, Some(em), None)
+}
+
+fn validate_broadcast_error_map(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    map_le: &[u8],
+    map_shape: &[usize],
+    scale: f64,
+    policy: InvalidMapEntryPolicy,
+) -> Result<(), LpcodecError> {
+    if map_shape.len() > shape.len() {
+        return Err(LpcodecError::InvalidConfig(
+            "map_shape rank exceeds data shape rank",
+        ));
+    }
+    let offset = shape.len() - map_shape.len();
+    for (m_ax, &ms) in map_shape.iter().enumerate() {
+        let ds = shape[offset + m_ax];
+        if ms != ds && ms != 1 {
+            return Err(LpcodecError::InvalidConfig(
+                "map_shape is not NumPy-broadcast-compatible with data shape",
+            ));
+        }
+    }
+    let map_elems = checked_num_elements(map_shape)?;
+    let expected_map_bytes = map_elems
+        .checked_mul(8)
+        .ok_or(LpcodecError::InvalidConfig("map byte count overflow"))?;
+    if map_le.len() != expected_map_bytes {
+        return Err(LpcodecError::ShapeMismatch {
+            expected: expected_map_bytes,
+            actual: map_le.len(),
+        });
+    }
+    let num_elems = checked_num_elements(shape)?;
+    let expected_data_bytes = num_elems
+        .checked_mul(dtype.byte_width())
+        .ok_or(LpcodecError::InvalidConfig("data byte length overflow"))?;
+    if data.len() != expected_data_bytes {
+        return Err(LpcodecError::ShapeMismatch {
+            expected: expected_data_bytes,
+            actual: data.len(),
+        });
+    }
+
+    if policy == InvalidMapEntryPolicy::Error && num_elems > 0 {
+        let ndim = shape.len();
+        let m_rank = map_shape.len();
+        let mut data_strides = vec![1usize; ndim];
+        for a in (0..ndim.saturating_sub(1)).rev() {
+            data_strides[a] = data_strides[a + 1] * shape[a + 1];
+        }
+        let mut map_strides = vec![1usize; m_rank];
+        for a in (0..m_rank.saturating_sub(1)).rev() {
+            map_strides[a] = map_strides[a + 1] * map_shape[a + 1];
+        }
+        let same_shape = map_shape == shape;
+        for i in 0..num_elems {
+            let r = read_raw_element(data, dtype, i);
+            if nodata.is_nodata_raw(dtype, r) || (dtype.is_float() && !raw_float_is_finite(dtype, r))
+            {
+                continue;
+            }
+            let m_idx = if same_shape {
+                i
+            } else {
+                let mut rem = i;
+                let mut acc = 0usize;
+                for d in 0..ndim {
+                    let c = rem / data_strides[d];
+                    rem %= data_strides[d];
+                    if d >= offset && map_shape[d - offset] > 1 {
+                        acc += c * map_strides[d - offset];
+                    }
+                }
+                acc
+            };
+            let b_off = m_idx * 8;
+            let mv = f64::from_le_bytes([
+                map_le[b_off],
+                map_le[b_off + 1],
+                map_le[b_off + 2],
+                map_le[b_off + 3],
+                map_le[b_off + 4],
+                map_le[b_off + 5],
+                map_le[b_off + 6],
+                map_le[b_off + 7],
+            ]) * scale;
+            if !mv.is_finite() || mv < 0.0 {
+                return Err(LpcodecError::InvalidConfig(
+                    "non-finite or negative map entry on valid finite element under Policy::Error",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate alternative entropy coders (`Subexp`, `EG_k`, `Rice+Esc`, `Golomb+Esc`, `DepthHuff`,
@@ -4371,7 +4793,7 @@ pub fn evaluate_entropy_coders(
     config: &EncodeConfig,
 ) -> Result<(usize, EntropyTotals), LpcodecError> {
     let mut acc = EvalAcc::Entropy(EntropyTotals::default());
-    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, None, Some(&mut acc))?;
     match acc {
         EvalAcc::Entropy(t) => Ok((enc.len(), t)),
         _ => unreachable!(),
@@ -4386,7 +4808,7 @@ pub fn evaluate_pair_coders(
     config: &EncodeConfig,
 ) -> Result<(usize, PairTotals), LpcodecError> {
     let mut acc = EvalAcc::Pairs(PairTotals::default());
-    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, None, Some(&mut acc))?;
     match acc {
         EvalAcc::Pairs(t) => Ok((enc.len(), t)),
         _ => unreachable!(),
@@ -4401,11 +4823,53 @@ pub fn evaluate_partition_coders(
     config: &EncodeConfig,
 ) -> Result<(usize, PartitionTotals), LpcodecError> {
     let mut acc = EvalAcc::Partition(PartitionTotals::default());
-    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, Some(&mut acc))?;
+    let (enc, _stats) = encode_array_inner(data, dtype, shape, config, None, Some(&mut acc))?;
     match acc {
         EvalAcc::Partition(t) => Ok((enc.len(), t)),
         _ => unreachable!(),
     }
+}
+
+/// Build the minimal `CHUNK_MODE_RAW` bypass packet (`9 + 4 * ndim + data.len()` bytes total).
+fn build_chunk_raw_packet(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    tol: Tolerance,
+) -> Vec<u8> {
+    let hdr_bytes = 9 + 4 * shape.len();
+    let mut w = BitWriter::with_capacity_bytes(hdr_bytes + data.len());
+    w.write_aligned_bytes(&MAGIC);
+    w.write_bits(dtype.to_id() as u64, 4);
+    w.write_bits(shape.len() as u64, 4);
+    w.write_bit(true); // chunk_is_raw = 1
+    for &d in shape {
+        w.write_bits(d as u64, 32);
+    }
+    if dtype.is_float()
+        && matches!(
+            tol,
+            Tolerance::LosslessUnsignedZero | Tolerance::RelativeUnsignedZero { .. }
+        )
+    {
+        let bw = dtype.byte_width();
+        let n = data.len() / bw;
+        let mut norm = vec![0u8; data.len()];
+        for i in 0..n {
+            let r = read_raw_element(data, dtype, i);
+            let rc = if nodata.is_nodata_raw(dtype, r) {
+                r
+            } else {
+                canonicalize_float_zero_raw(dtype, r)
+            };
+            write_raw_element(&mut norm, dtype, i, rc);
+        }
+        w.write_aligned_bytes(&norm);
+    } else {
+        w.write_aligned_bytes(data);
+    }
+    w.finish()
 }
 
 fn encode_array_inner(
@@ -4413,6 +4877,7 @@ fn encode_array_inner(
     dtype: Dtype,
     shape: &[usize],
     config: &EncodeConfig,
+    err_map: Option<ErrorMapSpec<'_>>,
     mut entropy_acc: Option<&mut EvalAcc>,
 ) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
     if !(1..=12).contains(&config.coef_shift) {
@@ -4421,6 +4886,21 @@ fn encode_array_inner(
     if shape.len() > 15 {
         return Err(LpcodecError::InvalidConfig("ndim must be <= 15"));
     }
+    if let Tolerance::Absolute { max_error } = config.tolerance
+        && (!max_error.is_finite() || max_error < 0.0)
+    {
+        return Err(LpcodecError::InvalidConfig(
+            "Absolute max_error must be finite and >= 0",
+        ));
+    }
+    if let Tolerance::AbsAndRel { max_abs_error, .. } = config.tolerance
+        && (!max_abs_error.is_finite() || max_abs_error < 0.0)
+    {
+        return Err(LpcodecError::InvalidConfig(
+            "AbsAndRel max_abs_error must be finite and >= 0",
+        ));
+    }
+
     let num_elems = checked_num_elements(shape)?;
     let expected_bytes = num_elems
         .checked_mul(dtype.byte_width())
@@ -4458,9 +4938,9 @@ fn encode_array_inner(
     } else {
         vec![0usize; ndim]
     };
-    let mut grid = SubchunkGrid::new(shape, &sc_shape)?;
+    let grid = SubchunkGrid::new(shape, &sc_shape)?;
+    let num_tiles = grid.total_tiles();
 
-    // Choose DimPlan according to OrderStrategy.
     let chosen_plan = if num_elems == 0 {
         match &config.order_strategy {
             OrderStrategy::Fixed(p) => {
@@ -4476,8 +4956,7 @@ fn encode_array_inner(
                 p.clone()
             }
             OrderStrategy::GreedyCorr => {
-                let idxs =
-                    select_sample_tile_indices(grid.total_tiles(), config.order_sample_subchunks);
+                let idxs = select_sample_tile_indices(num_tiles, config.order_sample_subchunks);
                 let mut samples = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let (origin, clipped) = grid.tile_at(idx);
@@ -4492,8 +4971,7 @@ fn encode_array_inner(
                 select_order_greedy_corr(&samples, ndim)
             }
             OrderStrategy::GreedyForward => {
-                let idxs =
-                    select_sample_tile_indices(grid.total_tiles(), config.order_sample_subchunks);
+                let idxs = select_sample_tile_indices(num_tiles, config.order_sample_subchunks);
                 let mut raw_samples = Vec::with_capacity(idxs.len());
                 let mut mapped_samples = Vec::with_capacity(idxs.len());
                 for idx in idxs {
@@ -4510,8 +4988,7 @@ fn encode_array_inner(
                 select_order_greedy_forward(&raw_samples, &mapped_samples, ndim, dtype, config)
             }
             OrderStrategy::Exhaustive => {
-                let idxs =
-                    select_sample_tile_indices(grid.total_tiles(), config.order_sample_subchunks);
+                let idxs = select_sample_tile_indices(num_tiles, config.order_sample_subchunks);
                 let mut samples = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let (origin, clipped) = grid.tile_at(idx);
@@ -4525,112 +5002,285 @@ fn encode_array_inner(
     };
     chosen_plan.validate(ndim)?;
 
-    let mut writer = BitWriter::with_capacity_bytes(data.len() / 2 + 64);
-    // Write chunk header.
-    writer.write_aligned_bytes(&MAGIC);
-    writer.write_bits(dtype.to_id() as u64, 4);
-    writer.write_bits(ndim as u64, 4);
-    match config.nodata {
-        NodataValue::None => writer.write_bits(0, 2),
-        NodataValue::Bits(b) => {
-            writer.write_bits(1, 2);
-            writer.write_bits(b, dtype.bit_width());
+    let lossy_enabled = err_map.is_some() || !config.tolerance.is_lossless();
+    let chunk_key = if lossy_enabled && num_elems > 0 {
+        config
+            .dither_mode
+            .resolve_chunk_key(dtype, config.tolerance, err_map.is_some())
+    } else {
+        None
+    };
+
+    // Encode all sub-chunks independently (sequentially or deterministically across worker threads).
+    let encoded_tiles: Vec<(Vec<u8>, SubchunkModeStat, bool, BitBreakdown)> = if num_elems == 0 {
+        Vec::new()
+    } else if config.num_threads <= 1 || num_tiles <= 1 || entropy_acc.is_some() {
+        let mut out_tiles = Vec::with_capacity(num_tiles);
+        for ti in 0..num_tiles {
+            let (origin, clipped) = grid.tile_at(ti);
+            let raw = extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
+            out_tiles.push(encode_one_subchunk(
+                &raw,
+                &origin,
+                &clipped,
+                shape,
+                &full_strides,
+                &chosen_plan,
+                dtype,
+                config,
+                chunk_key,
+                lossy_enabled,
+                err_map,
+                entropy_acc.as_deref_mut(),
+            ));
         }
-        NodataValue::FloatNaN => writer.write_bits(2, 2),
+        out_tiles
+    } else {
+        let n_workers = config.num_threads.min(num_tiles);
+        let chunk_sz = num_tiles.div_ceil(n_workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w_idx in 0..n_workers {
+                let t0 = w_idx * chunk_sz;
+                let t1 = ((w_idx + 1) * chunk_sz).min(num_tiles);
+                if t0 >= t1 {
+                    break;
+                }
+                let grid_ref = &grid;
+                let strides_ref = &full_strides;
+                let plan_ref = &chosen_plan;
+                handles.push(s.spawn(move || {
+                    let mut part = Vec::with_capacity(t1 - t0);
+                    for ti in t0..t1 {
+                        let (origin, clipped) = grid_ref.tile_at(ti);
+                        let raw = extract_subchunk_raw(
+                            data,
+                            dtype,
+                            shape,
+                            strides_ref,
+                            &origin,
+                            &clipped,
+                        );
+                        part.push(encode_one_subchunk(
+                            &raw,
+                            &origin,
+                            &clipped,
+                            shape,
+                            strides_ref,
+                            plan_ref,
+                            dtype,
+                            config,
+                            chunk_key,
+                            lossy_enabled,
+                            err_map,
+                            None,
+                        ));
+                    }
+                    part
+                }));
+            }
+            let mut merged = Vec::with_capacity(num_tiles);
+            for h in handles {
+                merged.extend(h.join().expect("LPCodecD worker thread panicked"));
+            }
+            merged
+        })
+    };
+
+    let dir_is_u32 = encoded_tiles.iter().any(|(b, _, _, _)| b.len() > u16::MAX as usize);
+    let payload_bytes: usize = encoded_tiles.iter().map(|(b, _, _, _)| b.len()).sum();
+    let dir_bytes = if num_tiles >= 2 {
+        num_tiles * if dir_is_u32 { 4 } else { 2 }
+    } else {
+        0
+    };
+
+    let mut hdr = BitWriter::with_capacity_bytes(64 + dir_bytes + payload_bytes);
+    hdr.write_aligned_bytes(&MAGIC);
+    hdr.write_bits(dtype.to_id() as u64, 4);
+    hdr.write_bits(ndim as u64, 4);
+    hdr.write_bit(false); // chunk_is_raw = 0
+
+    match config.nodata {
+        NodataValue::None => hdr.write_bits(0, 2),
+        NodataValue::Bits(b) => {
+            hdr.write_bits(1, 2);
+            hdr.write_bits(b & dtype.width_mask(), dtype.bit_width());
+        }
+        NodataValue::FloatNaN => hdr.write_bits(2, 2),
     }
-    writer.write_bits((config.coef_shift - 1) as u64, 4);
-    writer.write_bits(config.k_min.min(63) as u64, 6);
+    hdr.write_bits((config.coef_shift - 1) as u64, 4);
+    hdr.write_bits(config.k_min.min(63) as u64, 6);
     let sm_id = config.shadow_mode.to_id();
     if sm_id < 3 {
-        writer.write_bits(sm_id, 2);
+        hdr.write_bits(sm_id, 2);
     } else {
-        writer.write_bits(3, 2);
-        writer.write_bits(sm_id - 3, 3);
+        hdr.write_bits(3, 2);
+        hdr.write_bits(sm_id - 3, 3);
     }
     let has_v2_ext = config.startup_mode != StartupMode::RawC1
         || config.warmup_margin_k
         || config.adaptive_short_gap
-        || config.palette_subchunk;
+        || config.palette_subchunk
+        || config.int_gcd_scale;
     if has_v2_ext {
-        writer.write_bits(3, 2); // escape tag in 2-bit kalman_ma slot
-        writer.write_bits(config.kalman_ma.order() as u64, 2);
-        writer.write_bits(config.startup_mode.to_id(), 4);
-        writer.write_bit(config.warmup_margin_k);
-        writer.write_bit(config.adaptive_short_gap);
-        writer.write_bit(config.palette_subchunk);
+        hdr.write_bits(3, 2);
+        hdr.write_bits(config.kalman_ma.order() as u64, 2);
+        hdr.write_bits(config.startup_mode.to_id(), 4);
+        hdr.write_bit(config.warmup_margin_k);
+        hdr.write_bit(config.adaptive_short_gap);
+        hdr.write_bit(config.palette_subchunk);
+        hdr.write_bit(config.int_gcd_scale);
     } else {
-        writer.write_bits(config.kalman_ma.order() as u64, 2);
+        hdr.write_bits(config.kalman_ma.order() as u64, 2);
     }
     let allow_per_slice_k = !matches!(config.channel_mode, ChannelMode::Off);
-    writer.write_bit(allow_per_slice_k);
-    writer.write_bit(config.sparse_zero);
-    writer.write_bit(config.dominant_bg);
-    writer.write_bit(config.enable_rice);
+    hdr.write_bit(allow_per_slice_k);
+    hdr.write_bit(config.sparse_zero);
+    hdr.write_bit(config.dominant_bg);
+    hdr.write_bit(config.enable_rice);
+    hdr.write_bit(lossy_enabled);
+    if let Some(ck) = chunk_key {
+        hdr.write_bit(true);
+        for word in ck {
+            hdr.write_bits(word as u64, 32);
+        }
+    } else {
+        hdr.write_bit(false);
+    }
 
     for &d in shape {
-        writer.write_bits(d as u64, 32);
+        hdr.write_bits(d as u64, 32);
     }
     for &s in &sc_shape {
-        writer.write_bits(s as u64, 32);
+        hdr.write_bits(s as u64, 32);
     }
     for &p in &chosen_plan.perm {
-        writer.write_bits(p as u64, 4);
+        hdr.write_bits(p as u64, 4);
     }
-    writer.write_bits(chosen_plan.groups.len() as u64, 4);
+    hdr.write_bits(chosen_plan.groups.len() as u64, 4);
     for &g in &chosen_plan.groups {
-        writer.write_bits(g as u64, 4);
+        hdr.write_bits(g as u64, 4);
+    }
+    if num_tiles >= 2 {
+        hdr.write_bit(dir_is_u32);
+    }
+
+    let mut out_bytes = hdr.finish();
+    let hdr_bits_before_tiles = (out_bytes.len() + dir_bytes) * 8;
+
+    if num_tiles >= 2 {
+        if dir_is_u32 {
+            for (b, _, _, _) in &encoded_tiles {
+                out_bytes.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            }
+        } else {
+            for (b, _, _, _) in &encoded_tiles {
+                out_bytes.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            }
+        }
+    }
+    for (b, _, _, _) in &encoded_tiles {
+        out_bytes.extend_from_slice(b);
+    }
+
+    // Chunk-level `CHUNK_MODE_RAW` worst-case expansion guard (`<= 10 + 4*ndim + data.len()` bytes)!
+    let raw_bypass_len = 10 + 4 * ndim + data.len();
+    if num_elems > 0 && chunk_key.is_none() && out_bytes.len() > raw_bypass_len {
+        let raw_pkt = build_chunk_raw_packet(data, dtype, shape, config.nodata, config.tolerance);
+        let stats = EncodeStats {
+            chosen_plan,
+            subchunk_shape: sc_shape,
+            num_subchunks: 1,
+            chunk_raw_bypass: true,
+            dither_chunk_key: None,
+            mode_all_nodata: 0,
+            mode_constant: 0,
+            mode_palette: 0,
+            mode_raw: 1,
+            mode_lp: 0,
+            mode_lossy: 0,
+            mode_sign_mag: 0,
+            bits: BitBreakdown {
+                chunk_hdr_bits: (10 + 4 * ndim) * 8,
+                raw_bits: data.len() * 8,
+                ..BitBreakdown::default()
+            },
+        };
+        return Ok((raw_pkt, stats));
     }
 
     let mut stats = EncodeStats {
-        chosen_plan: chosen_plan.clone(),
-        subchunk_shape: sc_shape.clone(),
-        num_subchunks: grid.total_tiles(),
+        chosen_plan,
+        subchunk_shape: sc_shape,
+        num_subchunks: num_tiles,
+        chunk_raw_bypass: false,
+        dither_chunk_key: chunk_key,
         mode_all_nodata: 0,
         mode_constant: 0,
+        mode_palette: 0,
         mode_raw: 0,
         mode_lp: 0,
+        mode_lossy: 0,
         mode_sign_mag: 0,
         bits: BitBreakdown {
-            chunk_hdr_bits: writer.bit_len(),
+            chunk_hdr_bits: hdr_bits_before_tiles,
             ..BitBreakdown::default()
         },
     };
-
-    if num_elems == 0 {
-        return Ok((writer.finish(), stats));
-    }
-
-    let mut origin = vec![0usize; ndim];
-    let mut clipped = vec![0usize; ndim];
-    while grid.next_tile(&mut origin, &mut clipped) {
-        let raw = extract_subchunk_raw(data, dtype, shape, &full_strides, &origin, &clipped);
-        let (mode, used_sm) = encode_one_subchunk(
-            &mut writer,
-            &raw,
-            &clipped,
-            &chosen_plan,
-            dtype,
-            config,
-            &mut stats.bits,
-            entropy_acc.as_deref_mut(),
-        );
-        if used_sm {
+    for (_, mstat, used_sm, bd) in &encoded_tiles {
+        stats.bits.add_assign(bd);
+        if *used_sm {
             stats.mode_sign_mag += 1;
         }
-        match mode {
-            SC_MODE_ALL_NODATA => stats.mode_all_nodata += 1,
-            SC_MODE_CONSTANT => stats.mode_constant += 1,
-            SC_MODE_RAW => stats.mode_raw += 1,
-            SC_MODE_LP => stats.mode_lp += 1,
-            _ => {}
+        match mstat {
+            SubchunkModeStat::AllNodata => stats.mode_all_nodata += 1,
+            SubchunkModeStat::Constant => stats.mode_constant += 1,
+            SubchunkModeStat::Palette => stats.mode_palette += 1,
+            SubchunkModeStat::Raw => stats.mode_raw += 1,
+            SubchunkModeStat::LpLossless => stats.mode_lp += 1,
+            SubchunkModeStat::LpLossy => {
+                stats.mode_lp += 1;
+                stats.mode_lossy += 1;
+            }
         }
     }
 
-    Ok((writer.finish(), stats))
+    Ok((out_bytes, stats))
 }
 
-/// Decode an LPCodec-encoded chunk buffer, enforcing `max_elements` before allocating output memory.
-pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray, LpcodecError> {
+struct ParsedChunkHeader {
+    dtype: Dtype,
+    ndim: usize,
+    chunk_is_raw: bool,
+    nodata: NodataValue,
+    coef_shift: u32,
+    k_min: u32,
+    shadow_mode: ShadowMode,
+    kalman_ma: KalmanMaMode,
+    startup_mode: StartupMode,
+    allow_warmup_margin_k: bool,
+    allow_adaptive_short_gap: bool,
+    allow_palette: bool,
+    allow_int_gcd_scale: bool,
+    allow_per_slice_k: bool,
+    allow_sparse_zero: bool,
+    allow_dominant_bg: bool,
+    allow_rice: bool,
+    lossy_enabled: bool,
+    chunk_key: Option<[u32; 4]>,
+    shape: Vec<usize>,
+    num_elems: usize,
+    sc_shape: Vec<usize>,
+    plan: DimPlan,
+    dir_is_u32: bool,
+    payload_offset: usize,
+}
+
+fn parse_chunk_header(
+    encoded: &[u8],
+    max_elements: usize,
+) -> Result<ParsedChunkHeader, LpcodecError> {
     let mut reader = BitReader::new(encoded);
     let magic = reader.read_aligned_bytes(8)?;
     if magic != MAGIC {
@@ -4639,11 +5289,54 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     let dtype_id = reader.read_bits(4)? as u8;
     let dtype = Dtype::from_id(dtype_id).ok_or(LpcodecError::UnsupportedDtype)?;
     let ndim = reader.read_bits(4)? as usize;
+    let chunk_is_raw = reader.read_bit()?;
+
+    if chunk_is_raw {
+        let mut shape = Vec::with_capacity(ndim);
+        for _ in 0..ndim {
+            shape.push(reader.read_bits(32)? as usize);
+        }
+        let num_elems = checked_num_elements(&shape)?;
+        if num_elems > max_elements {
+            return Err(LpcodecError::ElementLimitExceeded {
+                requested: num_elems,
+                limit: max_elements,
+            });
+        }
+        let payload_offset = reader.align_zero_padded()?;
+        return Ok(ParsedChunkHeader {
+            dtype,
+            ndim,
+            chunk_is_raw: true,
+            nodata: NodataValue::None,
+            coef_shift: 4,
+            k_min: 0,
+            shadow_mode: ShadowMode::ZeroReset,
+            kalman_ma: KalmanMaMode::Off,
+            startup_mode: StartupMode::RawC1,
+            allow_warmup_margin_k: false,
+            allow_adaptive_short_gap: false,
+            allow_palette: false,
+            allow_int_gcd_scale: false,
+            allow_per_slice_k: false,
+            allow_sparse_zero: false,
+            allow_dominant_bg: false,
+            allow_rice: false,
+            lossy_enabled: false,
+            chunk_key: None,
+            shape: shape.clone(),
+            num_elems,
+            sc_shape: shape,
+            plan: DimPlan::identity(ndim),
+            dir_is_u32: false,
+            payload_offset,
+        });
+    }
 
     let nodata_kind = reader.read_bits(2)?;
     let nodata = match nodata_kind {
         0 => NodataValue::None,
-        1 => NodataValue::Bits(reader.read_bits(dtype.bit_width())?),
+        1 => NodataValue::Bits(reader.read_bits(dtype.bit_width())? & dtype.width_mask()),
         2 => NodataValue::FloatNaN,
         _ => return Err(LpcodecError::InvalidHeader("invalid nodata kind")),
     };
@@ -4661,25 +5354,42 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
     let shadow_mode =
         ShadowMode::from_id(sm_id).ok_or(LpcodecError::InvalidHeader("invalid shadow mode"))?;
     let ma_raw = reader.read_bits(2)?;
-    let (kalman_ma, startup_mode, allow_warmup_margin_k, allow_adaptive_short_gap, allow_palette) =
-        if ma_raw == 3 {
-            let km = KalmanMaMode::from_id(reader.read_bits(2)?)
-                .ok_or(LpcodecError::InvalidHeader("invalid kalman_ma mode"))?;
-            let su = StartupMode::from_id(reader.read_bits(4)?)
-                .ok_or(LpcodecError::InvalidHeader("invalid startup mode"))?;
-            let wm = reader.read_bit()?;
-            let asg = reader.read_bit()?;
-            let pal = reader.read_bit()?;
-            (km, su, wm, asg, pal)
-        } else {
-            let km = KalmanMaMode::from_id(ma_raw)
-                .ok_or(LpcodecError::InvalidHeader("invalid kalman_ma mode"))?;
-            (km, StartupMode::RawC1, false, false, false)
-        };
+    let (
+        kalman_ma,
+        startup_mode,
+        allow_warmup_margin_k,
+        allow_adaptive_short_gap,
+        allow_palette,
+        allow_int_gcd_scale,
+    ) = if ma_raw == 3 {
+        let km = KalmanMaMode::from_id(reader.read_bits(2)?)
+            .ok_or(LpcodecError::InvalidHeader("invalid kalman_ma mode"))?;
+        let su = StartupMode::from_id(reader.read_bits(4)?)
+            .ok_or(LpcodecError::InvalidHeader("invalid startup mode"))?;
+        let wm = reader.read_bit()?;
+        let asg = reader.read_bit()?;
+        let pal = reader.read_bit()?;
+        let igcd = reader.read_bit()?;
+        (km, su, wm, asg, pal, igcd)
+    } else {
+        let km = KalmanMaMode::from_id(ma_raw)
+            .ok_or(LpcodecError::InvalidHeader("invalid kalman_ma mode"))?;
+        (km, StartupMode::RawC1, false, false, false, false)
+    };
     let allow_per_slice_k = reader.read_bit()?;
     let allow_sparse_zero = reader.read_bit()?;
     let allow_dominant_bg = reader.read_bit()?;
     let allow_rice = reader.read_bit()?;
+    let lossy_enabled = reader.read_bit()?;
+    let chunk_key = if reader.read_bit()? {
+        let k0 = reader.read_bits(32)? as u32;
+        let k1 = reader.read_bits(32)? as u32;
+        let k2 = reader.read_bits(32)? as u32;
+        let k3 = reader.read_bits(32)? as u32;
+        Some([k0, k1, k2, k3])
+    } else {
+        None
+    };
 
     let mut shape = Vec::with_capacity(ndim);
     for _ in 0..ndim {
@@ -4712,59 +5422,146 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
         groups.push(reader.read_bits(4)? as usize);
     }
     let plan = DimPlan::new(perm, groups).map_err(|_| LpcodecError::InvalidHeader("invalid dim plan"))?;
+    let grid = SubchunkGrid::new(&shape, &sc_shape)?;
+    let dir_is_u32 = if grid.total_tiles() >= 2 {
+        reader.read_bit()?
+    } else {
+        false
+    };
+    let payload_offset = reader.align_zero_padded()?;
 
-    if num_elems == 0 {
-        return Ok(DecodedArray {
-            dtype,
-            shape,
-            data: Vec::new(),
-        });
+    Ok(ParsedChunkHeader {
+        dtype,
+        ndim,
+        chunk_is_raw: false,
+        nodata,
+        coef_shift,
+        k_min,
+        shadow_mode,
+        kalman_ma,
+        startup_mode,
+        allow_warmup_margin_k,
+        allow_adaptive_short_gap,
+        allow_palette,
+        allow_int_gcd_scale,
+        allow_per_slice_k,
+        allow_sparse_zero,
+        allow_dominant_bg,
+        allow_rice,
+        lossy_enabled,
+        chunk_key,
+        shape,
+        num_elems,
+        sc_shape,
+        plan,
+        dir_is_u32,
+        payload_offset,
+    })
+}
+
+fn parse_subchunk_directory(
+    encoded: &[u8],
+    hdr: &ParsedChunkHeader,
+    num_tiles: usize,
+) -> Result<Vec<(usize, usize)>, LpcodecError> {
+    if num_tiles == 0 {
+        if hdr.payload_offset != encoded.len() {
+            return Err(LpcodecError::InvalidHeader("trailing bytes on empty chunk"));
+        }
+        return Ok(Vec::new());
+    }
+    if num_tiles == 1 {
+        if hdr.payload_offset > encoded.len() {
+            return Err(LpcodecError::TruncatedInput);
+        }
+        return Ok(vec![(hdr.payload_offset, encoded.len() - hdr.payload_offset)]);
     }
 
-    let total_bytes = num_elems
-        .checked_mul(dtype.byte_width())
-        .ok_or(LpcodecError::InvalidHeader("output byte count overflow"))?;
-    let mut out = vec![0u8; total_bytes];
-    let full_strides = compute_strides(&shape);
-    let mut grid = SubchunkGrid::new(&shape, &sc_shape)?;
+    let entry_sz = if hdr.dir_is_u32 { 4usize } else { 2usize };
+    let dir_bytes = num_tiles
+        .checked_mul(entry_sz)
+        .ok_or(LpcodecError::InvalidHeader("directory byte overflow"))?;
+    let data_start = hdr
+        .payload_offset
+        .checked_add(dir_bytes)
+        .ok_or(LpcodecError::InvalidHeader("directory offset overflow"))?;
+    if data_start > encoded.len() {
+        return Err(LpcodecError::TruncatedInput);
+    }
 
+    let mut slices = Vec::with_capacity(num_tiles);
+    let mut cur = data_start;
+    for ti in 0..num_tiles {
+        let d_off = hdr.payload_offset + ti * entry_sz;
+        let len = if hdr.dir_is_u32 {
+            u32::from_le_bytes([
+                encoded[d_off],
+                encoded[d_off + 1],
+                encoded[d_off + 2],
+                encoded[d_off + 3],
+            ]) as usize
+        } else {
+            u16::from_le_bytes([encoded[d_off], encoded[d_off + 1]]) as usize
+        };
+        let next = cur.checked_add(len).ok_or(LpcodecError::TruncatedInput)?;
+        if next > encoded.len() {
+            return Err(LpcodecError::TruncatedInput);
+        }
+        slices.push((cur, len));
+        cur = next;
+    }
+    if cur != encoded.len() {
+        return Err(LpcodecError::InvalidHeader(
+            "trailing bytes after subchunk directory payload",
+        ));
+    }
+    Ok(slices)
+}
+
+fn decode_one_subchunk_slice(
+    sc_bytes: &[u8],
+    origin: &[usize],
+    clipped: &[usize],
+    full_strides: &[usize],
+    hdr: &ParsedChunkHeader,
+) -> Result<Vec<u64>, LpcodecError> {
+    let n: usize = clipped.iter().product();
+    let eff_shape = hdr.plan.effective_shape(clipped);
+    let dtype = hdr.dtype;
+    let nodata = hdr.nodata;
     let default_nodata_bits = match nodata {
-        NodataValue::Bits(b) => b,
+        NodataValue::Bits(b) => b & dtype.width_mask(),
         NodataValue::FloatNaN => canonical_nan_bits(dtype),
         NodataValue::None => 0,
     };
 
-    let mut origin = vec![0usize; ndim];
-    let mut clipped = vec![0usize; ndim];
-    while grid.next_tile(&mut origin, &mut clipped) {
-        let n: usize = clipped.iter().product();
-        let eff_shape = plan.effective_shape(&clipped);
-        let sc_mode = reader.read_bits(2)?;
+    let mut reader = BitReader::new(sc_bytes);
+    let sc_mode = reader.read_bits(2)?;
 
-        let raw_orig = match sc_mode {
-            SC_MODE_ALL_NODATA => {
-                if matches!(nodata, NodataValue::FloatNaN) && dtype.is_float() {
-                    let all_canon = reader.read_bit()?;
-                    if all_canon {
-                        vec![default_nodata_bits; n]
-                    } else {
-                        let w = dtype.bit_width();
-                        let mut perm_raw = Vec::with_capacity(n);
-                        for _ in 0..n {
-                            perm_raw.push(reader.read_bits(w)?);
-                        }
-                        unpermute_slice(&perm_raw, &clipped, &plan.perm)
-                    }
-                } else {
+    let out_orig = match sc_mode {
+        SC_MODE_ALL_NODATA => {
+            if matches!(nodata, NodataValue::FloatNaN) && dtype.is_float() {
+                let all_canon = reader.read_bit()?;
+                if all_canon {
                     vec![default_nodata_bits; n]
-                }
-            }
-            SC_MODE_CONSTANT => {
-                let is_palette = if allow_palette {
-                    reader.read_bit()?
                 } else {
-                    false
-                };
+                    let perm_raw = read_nan_payloads(&mut reader, n, dtype.bit_width())?;
+                    unpermute_slice(&perm_raw, clipped, &hdr.plan.perm)
+                }
+            } else {
+                vec![default_nodata_bits; n]
+            }
+        }
+        SC_MODE_CONSTANT => {
+            let is_palette = if hdr.allow_palette {
+                reader.read_bit()?
+            } else {
+                false
+            };
+            if is_palette {
+                let perm_raw = decode_palette_subchunk(&mut reader, n, &eff_shape, dtype, nodata)?;
+                unpermute_slice(&perm_raw, clipped, &hdr.plan.perm)
+            } else {
                 let has_nodata = reader.read_bit()?;
                 let valid = if has_nodata {
                     decode_mask(&mut reader, n, &eff_shape)?
@@ -4777,108 +5574,410 @@ pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray,
                     all_canon = reader.read_bit()?;
                     if !all_canon {
                         let n_inv = valid.iter().filter(|&&v| !v).count();
-                        let w = dtype.bit_width();
-                        nan_payloads.reserve(n_inv);
-                        for _ in 0..n_inv {
-                            nan_payloads.push(reader.read_bits(w)?);
-                        }
+                        nan_payloads = read_nan_payloads(&mut reader, n_inv, dtype.bit_width())?;
                     }
                 }
-                if is_palette {
-                    let k_sym = (reader.read_bits(4)? as usize) + 2;
-                    let w = dtype.bit_width();
-                    let mut pal = Vec::with_capacity(k_sym);
-                    for _ in 0..k_sym {
-                        pal.push(reader.read_bits(w)?);
+                let val_raw = reader.read_bits(dtype.bit_width())? & dtype.width_mask();
+                let mut perm_raw = Vec::with_capacity(n);
+                let mut ni = 0usize;
+                for &ok in &valid {
+                    if ok {
+                        perm_raw.push(val_raw);
+                    } else if !all_canon {
+                        perm_raw.push(*nan_payloads.get(ni).ok_or(LpcodecError::TruncatedInput)?);
+                        ni += 1;
+                    } else {
+                        perm_raw.push(default_nodata_bits);
                     }
-                    let bits_idx = (usize::BITS - (k_sym - 1).leading_zeros()) as usize;
-                    let mut g_idx = vec![0usize; n];
-                    for bp in 0..bits_idx {
-                        let plane = decode_mask(&mut reader, n, &eff_shape)?;
-                        for i in 0..n {
-                            if plane[i] {
-                                g_idx[i] |= 1usize << bp;
-                            }
-                        }
-                    }
-                    let mut perm_raw = Vec::with_capacity(n);
-                    let mut ni = 0usize;
-                    for (i, &ok) in valid.iter().enumerate() {
-                        if ok {
-                            // Invert 4-bit Gray code `g = idx ^ (idx >> 1)`.
-                            let mut idx = g_idx[i];
-                            idx ^= idx >> 2;
-                            idx ^= idx >> 1;
-                            if idx >= k_sym {
-                                return Err(LpcodecError::InvalidHeader(
-                                    "palette index out of range",
-                                ));
-                            }
-                            perm_raw.push(pal[idx]);
-                        } else if !all_canon {
-                            perm_raw.push(nan_payloads[ni]);
-                            ni += 1;
-                        } else {
-                            perm_raw.push(default_nodata_bits);
-                        }
-                    }
-                    unpermute_slice(&perm_raw, &clipped, &plan.perm)
+                }
+                unpermute_slice(&perm_raw, clipped, &hdr.plan.perm)
+            }
+        }
+        SC_MODE_RAW => {
+            let bw = dtype.byte_width();
+            let req = n.checked_mul(bw).ok_or(LpcodecError::InvalidHeader("raw subchunk overflow"))?;
+            let off = reader.align_zero_padded()?;
+            if off + req != sc_bytes.len() {
+                return Err(if off + req > sc_bytes.len() {
+                    LpcodecError::TruncatedInput
                 } else {
-                    let val_raw = reader.read_bits(dtype.bit_width())?;
-                    let mut perm_raw = Vec::with_capacity(n);
-                    let mut ni = 0usize;
-                    for &ok in &valid {
-                        if ok {
-                            perm_raw.push(val_raw);
-                        } else if !all_canon {
-                            perm_raw.push(nan_payloads[ni]);
-                            ni += 1;
+                    LpcodecError::InvalidHeader("trailing bytes in raw subchunk")
+                });
+            }
+            let slice = &sc_bytes[off..off + req];
+            let mut orig = Vec::with_capacity(n);
+            for i in 0..n {
+                orig.push(read_raw_element(slice, dtype, i));
+            }
+            return Ok(orig);
+        }
+        SC_MODE_LP => {
+            let is_lossy = if hdr.lossy_enabled {
+                reader.read_bit()?
+            } else {
+                false
+            };
+            let perm_raw = if is_lossy {
+                let r64_perm = hdr.chunk_key.map(|ck| {
+                    let r64_orig = fill_subchunk_global_r64(ck, full_strides, origin, clipped);
+                    permute_slice(&r64_orig, clipped, &hdr.plan.perm)
+                });
+                let decode_cascade_fn =
+                    |r: &mut BitReader<'_>, fg_valid: &[bool], q_width: u32| {
+                        let has_any_inv = fg_valid.iter().any(|&v| !v);
+                        let eff_sh = if hdr.allow_adaptive_short_gap && has_any_inv {
+                            if r.read_bit()? {
+                                ShadowMode::ShortGapKalman
+                            } else {
+                                hdr.shadow_mode
+                            }
                         } else {
-                            perm_raw.push(default_nodata_bits);
-                        }
-                    }
-                    unpermute_slice(&perm_raw, &clipped, &plan.perm)
-                }
-            }
-            SC_MODE_RAW => {
-                let bw = dtype.byte_width();
-                let slice = reader.read_aligned_bytes(n * bw)?;
-                let mut orig = Vec::with_capacity(n);
-                for i in 0..n {
-                    orig.push(read_raw_element(slice, dtype, i));
-                }
-                orig
-            }
-            SC_MODE_LP => {
-                let perm_raw = decode_subchunk_lp_body(
+                            hdr.shadow_mode
+                        };
+                        decode_subchunk_lp_cascade_tail(
+                            r,
+                            &eff_shape,
+                            n,
+                            fg_valid,
+                            q_width,
+                            hdr.coef_shift,
+                            hdr.k_min,
+                            eff_sh,
+                            hdr.startup_mode,
+                            hdr.kalman_ma.order(),
+                            hdr.allow_per_slice_k,
+                            hdr.allow_sparse_zero,
+                            hdr.allow_rice,
+                            hdr.allow_warmup_margin_k,
+                        )
+                    };
+                decode_lossy_subchunk(
+                    &mut reader,
+                    n,
+                    &eff_shape,
+                    dtype,
+                    nodata,
+                    r64_perm.as_deref(),
+                    &decode_cascade_fn,
+                )?
+            } else {
+                decode_subchunk_lp_body(
                     &mut reader,
                     &eff_shape,
                     n,
                     dtype,
                     nodata,
-                    coef_shift,
-                    k_min,
-                    shadow_mode,
-                    startup_mode,
-                    kalman_ma.order(),
-                    allow_per_slice_k,
-                    allow_sparse_zero,
-                    allow_dominant_bg,
-                    allow_rice,
-                    allow_warmup_margin_k,
-                    allow_adaptive_short_gap,
-                )?;
-                unpermute_slice(&perm_raw, &clipped, &plan.perm)
-            }
-            _ => return Err(LpcodecError::InvalidHeader("invalid subchunk mode")),
-        };
+                    hdr.coef_shift,
+                    hdr.k_min,
+                    hdr.shadow_mode,
+                    hdr.startup_mode,
+                    hdr.kalman_ma.order(),
+                    hdr.allow_per_slice_k,
+                    hdr.allow_sparse_zero,
+                    hdr.allow_dominant_bg,
+                    hdr.allow_rice,
+                    hdr.allow_warmup_margin_k,
+                    hdr.allow_adaptive_short_gap,
+                    hdr.allow_int_gcd_scale,
+                )?
+            };
+            unpermute_slice(&perm_raw, clipped, &hdr.plan.perm)
+        }
+        _ => return Err(LpcodecError::InvalidHeader("invalid subchunk mode")),
+    };
 
-        scatter_subchunk_raw(&mut out, dtype, &shape, &full_strides, &origin, &clipped, &raw_orig);
+    reader.finish_exact()?;
+    Ok(out_orig)
+}
+
+/// Decode an `LPCodecD` chunk buffer (`1` thread), enforcing `max_elements` before allocating output memory.
+pub fn decode_array(encoded: &[u8], max_elements: usize) -> Result<DecodedArray, LpcodecError> {
+    decode_array_with_threads(encoded, max_elements, 1)
+}
+
+/// Decode an `LPCodecD` chunk buffer across `num_threads` worker threads (`100%` byte-identical to `1` thread).
+pub fn decode_array_with_threads(
+    encoded: &[u8],
+    max_elements: usize,
+    num_threads: usize,
+) -> Result<DecodedArray, LpcodecError> {
+    let hdr = parse_chunk_header(encoded, max_elements)?;
+    let total_bytes = hdr
+        .num_elems
+        .checked_mul(hdr.dtype.byte_width())
+        .ok_or(LpcodecError::InvalidHeader("output byte count overflow"))?;
+
+    if hdr.chunk_is_raw {
+        let end = hdr
+            .payload_offset
+            .checked_add(total_bytes)
+            .ok_or(LpcodecError::TruncatedInput)?;
+        if end != encoded.len() {
+            return Err(if end > encoded.len() {
+                LpcodecError::TruncatedInput
+            } else {
+                LpcodecError::InvalidHeader("trailing bytes in raw chunk")
+            });
+        }
+        return Ok(DecodedArray {
+            dtype: hdr.dtype,
+            shape: hdr.shape,
+            data: encoded[hdr.payload_offset..end].to_vec(),
+        });
+    }
+
+    if hdr.num_elems == 0 {
+        if hdr.payload_offset != encoded.len() {
+            return Err(LpcodecError::InvalidHeader("trailing bytes on empty chunk"));
+        }
+        return Ok(DecodedArray {
+            dtype: hdr.dtype,
+            shape: hdr.shape,
+            data: Vec::new(),
+        });
+    }
+
+    let grid = SubchunkGrid::new(&hdr.shape, &hdr.sc_shape)?;
+    let num_tiles = grid.total_tiles();
+    let dir = parse_subchunk_directory(encoded, &hdr, num_tiles)?;
+    let full_strides = compute_strides(&hdr.shape);
+    let mut out = vec![0u8; total_bytes];
+
+    if num_threads <= 1 || num_tiles <= 1 {
+        for (ti, &(off, len)) in dir.iter().enumerate() {
+            let (origin, clipped) = grid.tile_at(ti);
+            let raw_orig =
+                decode_one_subchunk_slice(&encoded[off..off + len], &origin, &clipped, &full_strides, &hdr)?;
+            scatter_subchunk_raw(
+                &mut out,
+                hdr.dtype,
+                &hdr.shape,
+                &full_strides,
+                &origin,
+                &clipped,
+                &raw_orig,
+            );
+        }
+    } else {
+        let n_workers = num_threads.min(num_tiles);
+        let chunk_sz = num_tiles.div_ceil(n_workers);
+        let decoded_tiles: Result<Vec<Vec<u64>>, LpcodecError> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w_idx in 0..n_workers {
+                let t0 = w_idx * chunk_sz;
+                let t1 = ((w_idx + 1) * chunk_sz).min(num_tiles);
+                if t0 >= t1 {
+                    break;
+                }
+                let dir_ref = &dir;
+                let grid_ref = &grid;
+                let strides_ref = &full_strides;
+                let hdr_ref = &hdr;
+                handles.push(s.spawn(move || -> Result<Vec<Vec<u64>>, LpcodecError> {
+                    let mut part = Vec::with_capacity(t1 - t0);
+                    for ti in t0..t1 {
+                        let (off, len) = dir_ref[ti];
+                        let (origin, clipped) = grid_ref.tile_at(ti);
+                        part.push(decode_one_subchunk_slice(
+                            &encoded[off..off + len],
+                            &origin,
+                            &clipped,
+                            strides_ref,
+                            hdr_ref,
+                        )?);
+                    }
+                    Ok(part)
+                }));
+            }
+            let mut all = Vec::with_capacity(num_tiles);
+            for h in handles {
+                all.extend(h.join().expect("LPCodecD decode worker panicked")?);
+            }
+            Ok(all)
+        });
+        for (ti, raw_orig) in decoded_tiles?.iter().enumerate() {
+            let (origin, clipped) = grid.tile_at(ti);
+            scatter_subchunk_raw(
+                &mut out,
+                hdr.dtype,
+                &hdr.shape,
+                &full_strides,
+                &origin,
+                &clipped,
+                raw_orig,
+            );
+        }
     }
 
     Ok(DecodedArray {
-        dtype,
-        shape,
+        dtype: hdr.dtype,
+        shape: hdr.shape,
         data: out,
     })
 }
+
+/// Decode only the N-D bounding box `[box_start[d] .. box_end[d])`, reading ONLY the sub-chunks
+/// whose coordinates intersect the requested bounding box (via the byte-aligned subchunk directory).
+pub fn decode_subchunks_box(
+    encoded: &[u8],
+    box_start: &[usize],
+    box_end: &[usize],
+    max_elements: usize,
+) -> Result<DecodedArray, LpcodecError> {
+    let hdr = parse_chunk_header(encoded, usize::MAX)?;
+    if box_start.len() != hdr.ndim || box_end.len() != hdr.ndim {
+        return Err(LpcodecError::InvalidConfig(
+            "box_start / box_end rank mismatch",
+        ));
+    }
+    let mut box_shape = Vec::with_capacity(hdr.ndim);
+    for d in 0..hdr.ndim {
+        if box_start[d] > box_end[d] || box_end[d] > hdr.shape[d] {
+            return Err(LpcodecError::InvalidConfig("box bounds out of range"));
+        }
+        box_shape.push(box_end[d] - box_start[d]);
+    }
+    let box_elems = checked_num_elements(&box_shape)?;
+    if box_elems > max_elements {
+        return Err(LpcodecError::ElementLimitExceeded {
+            requested: box_elems,
+            limit: max_elements,
+        });
+    }
+    let bw = hdr.dtype.byte_width();
+    let box_bytes = box_elems
+        .checked_mul(bw)
+        .ok_or(LpcodecError::InvalidHeader("box byte count overflow"))?;
+    if box_elems == 0 {
+        return Ok(DecodedArray {
+            dtype: hdr.dtype,
+            shape: box_shape,
+            data: Vec::new(),
+        });
+    }
+
+    let full_strides = compute_strides(&hdr.shape);
+    let box_strides = compute_strides(&box_shape);
+    let mut out = vec![0u8; box_bytes];
+
+    if hdr.chunk_is_raw {
+        let total_bytes = hdr
+            .num_elems
+            .checked_mul(bw)
+            .ok_or(LpcodecError::InvalidHeader("raw byte count overflow"))?;
+        let end = hdr
+            .payload_offset
+            .checked_add(total_bytes)
+            .ok_or(LpcodecError::TruncatedInput)?;
+        if end != encoded.len() {
+            return Err(LpcodecError::TruncatedInput);
+        }
+        let raw_payload = &encoded[hdr.payload_offset..end];
+        let mut coord = vec![0usize; hdr.ndim];
+        for dst_i in 0..box_elems {
+            let mut src_i = 0usize;
+            for d in 0..hdr.ndim {
+                src_i += (box_start[d] + coord[d]) * full_strides[d];
+            }
+            let r = read_raw_element(raw_payload, hdr.dtype, src_i);
+            write_raw_element(&mut out, hdr.dtype, dst_i, r);
+            for d in (0..hdr.ndim).rev() {
+                coord[d] += 1;
+                if coord[d] < box_shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        return Ok(DecodedArray {
+            dtype: hdr.dtype,
+            shape: box_shape,
+            data: out,
+        });
+    }
+
+    let grid = SubchunkGrid::new(&hdr.shape, &hdr.sc_shape)?;
+    let num_tiles = grid.total_tiles();
+    let dir = parse_subchunk_directory(encoded, &hdr, num_tiles)?;
+
+    for (ti, &(off, len)) in dir.iter().enumerate() {
+        let (origin, clipped) = grid.tile_at(ti);
+        let mut overlaps = true;
+        for d in 0..hdr.ndim {
+            if origin[d] + clipped[d] <= box_start[d] || origin[d] >= box_end[d] {
+                overlaps = false;
+                break;
+            }
+        }
+        if !overlaps {
+            continue;
+        }
+        let tile_raw =
+            decode_one_subchunk_slice(&encoded[off..off + len], &origin, &clipped, &full_strides, &hdr)?;
+        let tile_strides = compute_strides(&clipped);
+
+        // Copy only the intersection `[inter_lo .. inter_hi)` into `out`.
+        let mut inter_lo = vec![0usize; hdr.ndim];
+        let mut inter_len = vec![0usize; hdr.ndim];
+        for d in 0..hdr.ndim {
+            let lo = origin[d].max(box_start[d]);
+            let hi = (origin[d] + clipped[d]).min(box_end[d]);
+            inter_lo[d] = lo;
+            inter_len[d] = hi - lo;
+        }
+        let inter_elems: usize = inter_len.iter().product();
+        let mut ic = vec![0usize; hdr.ndim];
+        for _ in 0..inter_elems {
+            let mut tile_i = 0usize;
+            let mut dst_i = 0usize;
+            for d in 0..hdr.ndim {
+                let g = inter_lo[d] + ic[d];
+                tile_i += (g - origin[d]) * tile_strides[d];
+                dst_i += (g - box_start[d]) * box_strides[d];
+            }
+            write_raw_element(&mut out, hdr.dtype, dst_i, tile_raw[tile_i]);
+            for d in (0..hdr.ndim).rev() {
+                ic[d] += 1;
+                if ic[d] < inter_len[d] {
+                    break;
+                }
+                ic[d] = 0;
+            }
+        }
+    }
+
+    Ok(DecodedArray {
+        dtype: hdr.dtype,
+        shape: box_shape,
+        data: out,
+    })
+}
+
+/// Read the 128-bit `chunk_key` stored in an `LPCodecD` chunk header (`None` for lossless/undithered chunks).
+pub fn inspect_chunk_dither_key(encoded: &[u8]) -> Result<Option<[u32; 4]>, LpcodecError> {
+    let hdr = parse_chunk_header(encoded, usize::MAX)?;
+    Ok(hdr.chunk_key)
+}
+
+/// Re-encode an existing `LPCodecD` chunk under `new_config` (including **arbitrary changes in
+/// `subchunk_shape` and `order_strategy`**), replaying the original chunk's 128-bit `chunk_key` so
+/// chunk-global `Threefry-4x32-12` coordinates yield **zero additional quantization error**.
+pub fn reencode_preserving_dither(
+    encoded: &[u8],
+    new_config: &EncodeConfig,
+    max_elements: usize,
+) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
+    let orig_key = inspect_chunk_dither_key(encoded)?;
+    let dec = decode_array_with_threads(encoded, max_elements, new_config.num_threads)?;
+    let mut cfg = new_config.clone();
+    if let Some(ck) = orig_key {
+        cfg.dither_mode = match new_config.dither_mode {
+            DitherMode::AutoWithRelative | DitherMode::SeededWithRelative(_) => {
+                DitherMode::SeededWithRelative(ck)
+            }
+            _ => DitherMode::Seeded(ck),
+        };
+    }
+    encode_array(&dec.data, dec.dtype, &dec.shape, &cfg)
+}
+

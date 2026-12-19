@@ -454,6 +454,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w.write_aligned_bytes(&lpcodec_lab::MAGIC);
     w.write_bits(Dtype::I16.to_id() as u64, 4);
     w.write_bits(4, 4); // ndim = 4
+    w.write_bit(false); // chunk_is_raw = 0
     w.write_bits(0, 2); // nodata = None
     w.write_bits(5, 4); // coef_shift = 6
     w.write_bits(0, 6); // k_min = 0
@@ -463,6 +464,8 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w.write_bit(false);
     w.write_bit(false);
     w.write_bit(false); // allow_rice
+    w.write_bit(false); // lossy_enabled
+    w.write_bit(false); // has_dither_key
     // shape = [0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]
     w.write_bits(0, 32);
     w.write_bits(0xffff_ffff, 32);
@@ -488,6 +491,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w2.write_aligned_bytes(&lpcodec_lab::MAGIC);
     w2.write_bits(Dtype::U8.to_id() as u64, 4);
     w2.write_bits(1, 4);
+    w2.write_bit(false); // chunk_is_raw = 0
     w2.write_bits(0, 2);
     w2.write_bits(3, 4);
     w2.write_bits(0, 6);
@@ -497,11 +501,14 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
     w2.write_bit(false);
     w2.write_bit(false);
     w2.write_bit(false); // allow_rice
+    w2.write_bit(false); // lossy_enabled
+    w2.write_bit(false); // has_dither_key
     w2.write_bits(100_000, 32);
     w2.write_bits(1, 32);
     w2.write_bits(0, 4);
     w2.write_bits(1, 4);
     w2.write_bits(1, 4);
+    w2.write_bit(false); // dir_is_u32
     let crafted_bomb = w2.finish();
     assert!(matches!(
         decode_array(&crafted_bomb, 1_000_000),
@@ -824,5 +831,288 @@ fn lp2_startup_luts_margin_shortgap_and_palette_roundtrip() {
         enc_lp.len()
     );
 }
+
+#[test]
+fn phase1a_f16_bf16_exhaustive_and_chunk_raw_expansion_bound() {
+    use lpcodec_lab::{Tolerance, f64_to_raw_float_rne, raw_float_is_finite, raw_float_to_f64};
+
+    // 1. Exhaustive all-65,536 bit patterns on F16 and BF16 (subnormals, +-0.0, +-Inf, payload NaNs).
+    let mut all_bits = Vec::with_capacity(65536 * 2);
+    for b in 0u32..=65535 {
+        all_bits.extend_from_slice(&(b as u16).to_le_bytes());
+    }
+    for dt in [Dtype::F16, Dtype::BF16] {
+        for nd in [NodataValue::None, NodataValue::FloatNaN] {
+            let cfg = EncodeConfig {
+                nodata: nd,
+                subchunk_target_elems: 4096,
+                ..EncodeConfig::lpcodecd_default()
+            };
+            let (enc, _) = encode_array(&all_bits, dt, &[256, 256], &cfg).unwrap();
+            let dec = decode_array(&enc, 65536).unwrap();
+            assert_eq!(dec.data, all_bits, "exhaustive {dt:?} nodata={nd:?} failed");
+        }
+
+        // Lossy Absolute + ShotNoise on smooth F16/BF16 grid.
+        let mut smooth = Vec::with_capacity(1024 * 2);
+        for i in 0..1024 {
+            let v = ((i as f64) * 0.05).sin() * 12.0;
+            let rb = f64_to_raw_float_rne(dt, v) as u16;
+            smooth.extend_from_slice(&rb.to_le_bytes());
+        }
+        for seed_i in 0u32..32 {
+            for tol in [
+                Tolerance::Absolute { max_error: 0.25 },
+                Tolerance::shot_noise(0.2, 0.05, 1.0),
+                Tolerance::Relative { keepbits: 4 },
+            ] {
+                let cfg_l = EncodeConfig {
+                    tolerance: tol,
+                    dither_mode: lpcodec_lab::DitherMode::SeededWithRelative([
+                        seed_i,
+                        seed_i.wrapping_mul(7),
+                        0x1234,
+                        0x5678,
+                    ]),
+                    ..EncodeConfig::lpcodecd_default()
+                };
+                let (enc_l, _) = encode_array(&smooth, dt, &[32, 32], &cfg_l).unwrap();
+                let dec_l = decode_array(&enc_l, 1024).unwrap();
+                for i in 0..1024 {
+                    let r0 = u16::from_le_bytes([smooth[2 * i], smooth[2 * i + 1]]) as u64;
+                    let r1 = u16::from_le_bytes([dec_l.data[2 * i], dec_l.data[2 * i + 1]]) as u64;
+                    assert!(raw_float_is_finite(dt, r1));
+                    let x0 = raw_float_to_f64(dt, r0);
+                    let x1 = raw_float_to_f64(dt, r1);
+                    let bound = match tol {
+                        Tolerance::Absolute { max_error } => max_error,
+                        Tolerance::AbsAndRel {
+                            max_abs_error,
+                            keepbits,
+                        } => max_abs_error.max(2.0_f64.powi(-((keepbits as i32) + 1)) * x0.abs()),
+                        Tolerance::Relative { keepbits } => {
+                            2.0_f64.powi(-((keepbits as i32) + 1)) * x0.abs()
+                        }
+                        _ => 0.0,
+                    };
+                    assert!(
+                        (x1 - x0).abs() <= bound * (1.0 + 1e-5) + 1e-12,
+                        "{dt:?} {tol:?} seed={seed_i} idx={i}: |{x1} - {x0}| > {bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. `CHUNK_MODE_RAW` worst-case expansion bound (`<= 9 + 4*ndim + data.len()` even with 256 tiny tiles).
+    let mut rng = Rng::new(0xdead_beef_cafe_f00d);
+    let shape = [16, 16, 16];
+    let n = 4096usize;
+    let mut noise = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        noise.extend_from_slice(&(rng.next_u64() as u32).to_le_bytes());
+    }
+    let cfg_tiny_tiles = EncodeConfig {
+        subchunk_shape: Some(vec![2, 4, 2]), // 256 tiny 16-element tiles!
+        ..EncodeConfig::lpcodecd_default()
+    };
+    let (enc_raw, st_raw) = encode_array(&noise, Dtype::U32, &shape, &cfg_tiny_tiles).unwrap();
+    assert!(st_raw.chunk_raw_bypass);
+    assert_eq!(enc_raw.len(), 10 + 4 * shape.len() + noise.len());
+    assert_eq!(decode_array(&enc_raw, n).unwrap().data, noise);
+}
+
+#[test]
+fn phase1a_chunk_global_dither_retiling_cond_pred_and_sigma_outliers() {
+    use lpcodec_lab::{
+        DitherMode, InvalidMapEntryPolicy, OrderStrategy, Tolerance, decode_array_with_threads,
+        decode_subchunks_box, encode_array_noise_sigma_map_with_policy, inspect_chunk_dither_key,
+        reencode_preserving_dither,
+    };
+
+    // 1. 3D smooth field: verify white dither error, closed-loop dither-conditioning savings,
+    //    multithreaded byte-identity, partial box decode, AND zero-additional-error `reencode`
+    //    across completely different `subchunk_shape` AND `OrderStrategy`!
+    let shape = [12, 24, 32];
+    let n: usize = shape.iter().product();
+    let mut orig_f32 = Vec::with_capacity(n);
+    let mut raw_bytes = Vec::with_capacity(n * 4);
+    for z in 0..shape[0] {
+        for y in 0..shape[1] {
+            for x in 0..shape[2] {
+                let v = 10.0 + 0.17 * (x as f32) + 0.23 * (y as f32) - 0.11 * (z as f32);
+                orig_f32.push(v);
+                raw_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+    }
+
+    let seed = [0x1234_5678, 0x9abc_def0, 0x1357_9bdf, 0x2468_ace0];
+    let cfg_open = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.5 },
+        dither_mode: DitherMode::Seeded(seed),
+        dither_cond: false,
+        subchunk_shape: Some(vec![5, 9, 13]), // deliberately unaligned with 2-elem & 6-elem edge remainders!
+        order_strategy: OrderStrategy::Fixed(DimPlan::identity(3)),
+        ..EncodeConfig::lpcodecd_default()
+    };
+    let cfg_closed = EncodeConfig {
+        dither_cond: true,
+        ..cfg_open.clone()
+    };
+
+    let (enc_open, _) = encode_array(&raw_bytes, Dtype::F32, &shape, &cfg_open).unwrap();
+    let (enc_closed, _) = encode_array(&raw_bytes, Dtype::F32, &shape, &cfg_closed).unwrap();
+    assert!(
+        enc_closed.len() < enc_open.len(),
+        "expected closed-loop dither conditioning ({}) < open-loop ({})",
+        enc_closed.len(),
+        enc_open.len()
+    );
+    assert_eq!(inspect_chunk_dither_key(&enc_closed).unwrap(), Some(seed));
+
+    let dec1 = decode_array(&enc_closed, n).unwrap();
+    let dec_open = decode_array(&enc_open, n).unwrap();
+    // Closed-loop dither conditioning changes ONLY bitrate, NEVER reconstructed values!
+    assert_eq!(dec1.data, dec_open.data);
+
+    // Multi-threaded encode & decode must be 100% byte-for-byte identical to 1-thread.
+    let cfg_mt = EncodeConfig {
+        num_threads: 4,
+        ..cfg_closed.clone()
+    };
+    let (enc_mt, _) = encode_array(&raw_bytes, Dtype::F32, &shape, &cfg_mt).unwrap();
+    assert_eq!(enc_mt, enc_closed);
+    let dec_mt = decode_array_with_threads(&enc_mt, n, 4).unwrap();
+    assert_eq!(dec_mt.data, dec1.data);
+
+    // Verify pointwise bound <= 0.5, zero mean bias, and near-zero lag-1 error autocorrelation (`|AC1| < 0.08`).
+    let mut errs = Vec::with_capacity(n);
+    for i in 0..n {
+        let v_hat = f32::from_le_bytes(dec1.data[4 * i..4 * i + 4].try_into().unwrap()) as f64;
+        let e = v_hat - (orig_f32[i] as f64);
+        assert!(e.abs() <= 0.5, "error {e} exceeded 0.5 at {i}");
+        errs.push(e);
+    }
+    let mean_e = errs.iter().sum::<f64>() / (n as f64);
+    assert!(mean_e.abs() < 0.02, "mean bias too large: {mean_e}");
+    let var_e: f64 = errs.iter().map(|&e| (e - mean_e).powi(2)).sum::<f64>();
+    let cov1: f64 = errs
+        .windows(2)
+        .map(|w| (w[0] - mean_e) * (w[1] - mean_e))
+        .sum::<f64>();
+    let ac1 = cov1 / var_e;
+    assert!(ac1.abs() < 0.08, "ramp error autocorrelation not white: ac1={ac1}");
+
+    // Partial box decode across multiple unaligned tiles must match slicing `dec1` bit-for-bit.
+    let box_dec = decode_subchunks_box(&enc_closed, &[3, 7, 11], &[11, 21, 29], n).unwrap();
+    assert_eq!(box_dec.shape, vec![8, 14, 18]);
+    let mut bi = 0usize;
+    for z in 3..11 {
+        for y in 7..21 {
+            for x in 11..29 {
+                let gi = (z * 24 + y) * 32 + x;
+                assert_eq!(&box_dec.data[4 * bi..4 * bi + 4], &dec1.data[4 * gi..4 * gi + 4]);
+                bi += 1;
+            }
+        }
+    }
+
+    // Re-encode with DIFFERENT `subchunk_shape` AND REVERSED `OrderStrategy`: zero additional error!
+    let cfg_retiled = EncodeConfig {
+        tolerance: Tolerance::Absolute { max_error: 0.5 },
+        subchunk_shape: Some(vec![4, 6, 8]),
+        order_strategy: OrderStrategy::Fixed(DimPlan::new(vec![2, 1, 0], vec![1, 1, 1]).unwrap()),
+        ..EncodeConfig::lpcodecd_default()
+    };
+    let (enc2, _) = reencode_preserving_dither(&enc_closed, &cfg_retiled, n).unwrap();
+    let dec2 = decode_array(&enc2, n).unwrap();
+    assert_eq!(
+        dec2.data, dec1.data,
+        "reencode_preserving_dither across new subchunk_shape + dim_order added error!"
+    );
+
+    // 2. Decoupled `NaN` payloads + `preserve_zero_in_lossy` (`+0.0f`) + isolated `sigma == 0` outliers + per-band sigma!
+    let h_shape = [4, 16, 16]; // 4 bands x 16 x 16
+    let hn = 1024usize;
+    let mut h_raw = Vec::with_capacity(hn * 4);
+    let mut sig_le = Vec::with_capacity(hn * 8);
+    let custom_nan = 0x7fc0_1234u32;
+    for b in 0..4 {
+        let base_sig = if b == 0 { 0.02f64 } else { 0.40f64 };
+        for i in 0..256 {
+            let idx = b * 256 + i;
+            let (bits, sig) = if idx % 37 == 0 {
+                (custom_nan, f64::NAN)
+            } else if idx % 11 == 0 {
+                (0.0f32.to_bits(), base_sig)
+            } else if idx == 500 {
+                // Isolated lossless pixel inside noisy Band 1 (`sigma = 0.0` under Policy::Lossless)!
+                (3.1415927f32.to_bits(), 0.0)
+            } else if idx == 700 {
+                (f32::INFINITY.to_bits(), base_sig)
+            } else {
+                (((i as f32) * 0.03 + (b as f32)).to_bits(), base_sig)
+            };
+            h_raw.extend_from_slice(&bits.to_le_bytes());
+            sig_le.extend_from_slice(&sig.to_le_bytes());
+        }
+    }
+    let cfg_h = EncodeConfig {
+        nodata: NodataValue::FloatNaN,
+        preserve_zero_in_lossy: true,
+        subchunk_shape: Some(vec![4, 16, 16]),
+        ..EncodeConfig::lpcodecd_default()
+    };
+    let (enc_h, st_h) = encode_array_noise_sigma_map_with_policy(
+        &h_raw,
+        Dtype::F32,
+        &h_shape,
+        &cfg_h,
+        &sig_le,
+        &h_shape,
+        0.5, // +-0.25 sigma
+        InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    assert_eq!(st_h.mode_lossy, 1, "isolated sigma=0 pixel must NOT force subchunk lossless");
+    let dec_h = decode_array(&enc_h, hn).unwrap();
+    for idx in 0..hn {
+        let r0 = u32::from_le_bytes(h_raw[4 * idx..4 * idx + 4].try_into().unwrap());
+        let r1 = u32::from_le_bytes(dec_h.data[4 * idx..4 * idx + 4].try_into().unwrap());
+        let sig = f64::from_le_bytes(sig_le[8 * idx..8 * idx + 8].try_into().unwrap());
+        if idx % 37 == 0 || idx % 11 == 0 || idx == 500 || idx == 700 {
+            assert_eq!(r1, r0, "special/zero/outlier mismatch at {idx}");
+        } else {
+            let v0 = f32::from_bits(r0) as f64;
+            let v1 = f32::from_bits(r1) as f64;
+            assert!((v1 - v0).abs() <= 0.25 * sig * (1.0 + 1e-12));
+        }
+    }
+
+    // 3. `IntMult` Stein binary-GCD scaling on millisecond-in-nanosecond `int64` timestamps.
+    let ts_n = 2048usize;
+    let mut ts_bytes = Vec::with_capacity(ts_n * 8);
+    let mut t_cur: i64 = 1_700_000_000_000_000_000;
+    for i in 0..ts_n {
+        t_cur += ((1000 + (i % 3) * 5) as i64) * 1_000_000;
+        ts_bytes.extend_from_slice(&t_cur.to_le_bytes());
+    }
+    let cfg_no_gcd = EncodeConfig {
+        int_gcd_scale: false,
+        ..EncodeConfig::lpcodecd_default()
+    };
+    let cfg_gcd = EncodeConfig::lpcodecd_default();
+    let (enc_ng, _) = encode_array(&ts_bytes, Dtype::I64, &[ts_n], &cfg_no_gcd).unwrap();
+    let (enc_g, _) = encode_array(&ts_bytes, Dtype::I64, &[ts_n], &cfg_gcd).unwrap();
+    assert_eq!(decode_array(&enc_g, ts_n).unwrap().data, ts_bytes);
+    assert!(
+        enc_g.len() * 2 < enc_ng.len(),
+        "expected >2x IntMult GCD savings on ms-in-ns timestamps: gcd={} vs plain={}",
+        enc_g.len(),
+        enc_ng.len()
+    );
+}
+
 
 

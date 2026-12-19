@@ -1,5 +1,8 @@
 use crate::bitstream::{BitReader, BitWriter};
-use crate::dtype::{Dtype, NodataValue};
+use crate::dtype::{
+    Dtype, NodataValue, f64_bits_to_raw_float_rne, f64_to_raw_float_rne, raw_float_is_finite,
+    raw_float_to_f64,
+};
 use crate::error::LpcodecError;
 use crate::subexp::{sign_extend, wrap_add, wrap_sub};
 
@@ -119,30 +122,76 @@ pub fn soft_ieee_mul_i64(q: i64, scale_bits: u64, dtype: Dtype) -> u64 {
     (out_sign << (w - 1)) | ((e_out as u64) << m) | (mant_full & ((1u64 << m) - 1))
 }
 
+/// Write non-canonical `NaN` bit patterns compactly: 1-bit `all_equal` flag emits a single
+/// `width`-bit word when all `NaN`s in the sub-chunk share the same bit pattern (e.g. `0xffc00000`
+/// negative quiet `NaN`s in x86/NumPy/ERA5 grids), falling back to raw words when mixed.
+pub fn write_nan_payloads(writer: &mut BitWriter, nan_payloads: &[u64], width: u32) {
+    if nan_payloads.is_empty() {
+        return;
+    }
+    let first = nan_payloads[0];
+    let all_eq = nan_payloads.iter().all(|&b| b == first);
+    writer.write_bit(all_eq);
+    if all_eq {
+        writer.write_bits(first, width);
+    } else {
+        for &b in nan_payloads {
+            writer.write_bits(b, width);
+        }
+    }
+}
+
+/// Inverse of `write_nan_payloads`.
+pub fn read_nan_payloads(
+    reader: &mut BitReader<'_>,
+    n_nan: usize,
+    width: u32,
+) -> Result<Vec<u64>, LpcodecError> {
+    if n_nan == 0 {
+        return Ok(Vec::new());
+    }
+    let all_eq = reader.read_bit()?;
+    if all_eq {
+        let val = reader.read_bits(width)?;
+        Ok(vec![val; n_nan])
+    } else {
+        let mut out = Vec::with_capacity(n_nan);
+        for _ in 0..n_nan {
+            out.push(reader.read_bits(width)?);
+        }
+        Ok(out)
+    }
+}
+
 #[inline]
 pub const fn canonical_nan_bits(dtype: Dtype) -> u64 {
     match dtype {
-        Dtype::F32 => f32::NAN.to_bits() as u64,
-        Dtype::F64 => f64::NAN.to_bits(),
+        Dtype::F16 => 0x7E00,
+        Dtype::BF16 => 0x7FC0,
+        Dtype::F32 => 0x7FC0_0000,
+        Dtype::F64 => 0x7FF8_0000_0000_0000,
         _ => 0,
     }
 }
 
 #[inline]
-const fn mantissa_bits(dtype: Dtype) -> u32 {
-    match dtype {
-        Dtype::F32 => 23,
-        Dtype::F64 => 52,
-        _ => 0,
-    }
+pub(crate) const fn mantissa_bits(dtype: Dtype) -> u32 {
+    dtype.mantissa_bits()
 }
 
 #[inline]
-const fn exp_bits(dtype: Dtype) -> u32 {
+pub(crate) const fn exp_bits(dtype: Dtype) -> u32 {
+    dtype.exp_bits()
+}
+
+#[inline]
+const fn tz_hdr_bits(dtype: Dtype) -> u32 {
     match dtype {
-        Dtype::F32 => 8,
-        Dtype::F64 => 11,
-        _ => 0,
+        Dtype::F16 => 4,  // 0..=10
+        Dtype::BF16 => 3, // 0..=7
+        Dtype::F32 => 5,  // 0..=23
+        Dtype::F64 => 6,  // 0..=52
+        _ => 6,
     }
 }
 
@@ -214,7 +263,7 @@ impl FloatTransformMeta {
         match self.kind {
             FloatEncodingKind::TotalOrderTzSqueeze => {
                 writer.write_bits(0, 2);
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                let tz_bits = tz_hdr_bits(dtype);
                 let e_bits = exp_bits(dtype);
                 writer.write_bits(self.tz as u64, tz_bits);
                 writer.write_bits(self.e_min as u64, e_bits);
@@ -232,7 +281,7 @@ impl FloatTransformMeta {
             }
             FloatEncodingKind::SignSplitCenteredMag => {
                 writer.write_bits(3, 2);
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                let tz_bits = tz_hdr_bits(dtype);
                 writer.write_bits(self.tz as u64, tz_bits);
                 writer.write_bits(self.scale_bits, self.eff_width);
             }
@@ -250,7 +299,7 @@ impl FloatTransformMeta {
         let kind_id = reader.read_bits(2)?;
         let (kind, tz, e_min, eff_width, scale_bits, all_ulp_zero) = match kind_id {
             0 => {
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                let tz_bits = tz_hdr_bits(dtype);
                 let e_bits = exp_bits(dtype);
                 let tz = reader.read_bits(tz_bits)? as u32;
                 if tz > mantissa_bits(dtype) {
@@ -283,7 +332,7 @@ impl FloatTransformMeta {
             }
             2 => {
                 let scale_bits = reader.read_bits(dtype.bit_width())?;
-                let eff_width = (reader.read_bits(6)? as u32) + 1;
+                let eff_width = (reader.read_bits(6)? as u64 + 1) as u32;
                 if eff_width > 64 {
                     return Err(LpcodecError::InvalidHeader("invalid decimal q width"));
                 }
@@ -298,7 +347,7 @@ impl FloatTransformMeta {
                 )
             }
             3 => {
-                let tz_bits = if dtype == Dtype::F32 { 5 } else { 6 };
+                let tz_bits = tz_hdr_bits(dtype);
                 let tz = reader.read_bits(tz_bits)? as u32;
                 if tz > mantissa_bits(dtype) {
                     return Err(LpcodecError::InvalidHeader("tz exceeds mantissa width"));
@@ -381,11 +430,7 @@ fn detect_decimal_scale(
     // Also include smallest positive difference among adjacent probe values as a dynamic candidate.
     let mut cands: Vec<u64> = Vec::with_capacity(CANDIDATES_F64.len() + 2);
     for &c in CANDIDATES_F64 {
-        let bits = match dtype {
-            Dtype::F32 => (c as f32).to_bits() as u64,
-            Dtype::F64 => c.to_bits(),
-            _ => 0,
-        };
+        let bits = f64_to_raw_float_rne(dtype, c);
         let se = (bits >> m) & exp_mask;
         if se > 0 && se < exp_mask {
             cands.push(bits);
@@ -409,20 +454,18 @@ fn detect_decimal_scale(
 
     let mut best_cand: Option<(u64, u32, u32)> = None; // (scale_bits, exact_hits, q_bits)
     for &sbits in &cands {
-        let scale = match dtype {
-            Dtype::F32 => f32::from_bits(sbits as u32) as f64,
-            Dtype::F64 => f64::from_bits(sbits),
-            _ => continue,
-        };
+        let scale = raw_float_to_f64(dtype, sbits);
+        if !(scale > 0.0) || !scale.is_finite() {
+            continue;
+        }
         let mut exact_hits = 0u32;
         let mut near_hits = 0u32;
         let mut max_abs_q = 0u64;
         for &r in &probe_raw {
-            let x = match dtype {
-                Dtype::F32 => f32::from_bits(r as u32) as f64,
-                Dtype::F64 => f64::from_bits(r),
-                _ => 0.0,
-            };
+            if !raw_float_is_finite(dtype, r) {
+                continue;
+            }
+            let x = raw_float_to_f64(dtype, r);
             if !x.is_finite() {
                 continue;
             }
@@ -461,11 +504,10 @@ fn detect_decimal_scale(
     }
 
     let (scale_bits, _, _) = best_cand?;
-    let scale = match dtype {
-        Dtype::F32 => f32::from_bits(scale_bits as u32) as f64,
-        Dtype::F64 => f64::from_bits(scale_bits),
-        _ => return None,
-    };
+    let scale = raw_float_to_f64(dtype, scale_bits);
+    if !(scale > 0.0) || !scale.is_finite() {
+        return None;
+    }
 
     let mut qvals = vec![0i64; raw_vals.len()];
     let mut ulp_errs = vec![0i64; raw_vals.len()];
@@ -477,12 +519,8 @@ fn detect_decimal_scale(
         if !ok {
             continue;
         }
-        let x = match dtype {
-            Dtype::F32 => f32::from_bits(r as u32) as f64,
-            Dtype::F64 => f64::from_bits(r),
-            _ => 0.0,
-        };
-        let q = if x.is_finite() {
+        let x = raw_float_to_f64(dtype, r);
+        let q = if raw_float_is_finite(dtype, r) && x.is_finite() {
             let qf = (x / scale).round();
             if qf.is_finite() && qf.abs() <= (1u64 << 44) as f64 {
                 qf as i64
@@ -730,7 +768,7 @@ pub fn float_forward(
         return (meta, mapped, nan_payloads, Vec::new(), signs);
     }
 
-    // Optional uniform quantization mode.
+    // Optional uniform quantization mode (100% FPU-free reconstruction via `soft_ieee_mul_i64` in F64 + RNE narrow).
     if let FloatMode::UniformQuant { step } = mode
         && step > 0.0
         && step.is_finite()
@@ -742,15 +780,11 @@ pub fn float_forward(
             if !is_v {
                 continue;
             }
-            let x = match dtype {
-                Dtype::F32 => f32::from_bits(raw as u32) as f64,
-                Dtype::F64 => f64::from_bits(raw),
-                _ => 0.0,
-            };
-            if !x.is_finite() {
+            if !raw_float_is_finite(dtype, raw) {
                 ok = false;
                 break;
             }
+            let x = raw_float_to_f64(dtype, raw);
             let qf = (x / step).round();
             if !qf.is_finite() || qf < -(1i64 << 60) as f64 || qf > (1i64 << 60) as f64 {
                 ok = false;
@@ -926,7 +960,6 @@ pub fn float_inverse(
             return Ok(out);
         }
         FloatEncodingKind::UniformQuant => {
-            let step = f64::from_bits(meta.scale_bits);
             for (i, (&val, &is_v)) in mapped.iter().zip(valid.iter()).enumerate() {
                 if !is_v {
                     out[i] = if matches!(nodata, NodataValue::FloatNaN) && !meta.all_nans_canonical
@@ -940,12 +973,9 @@ pub fn float_inverse(
                         nodata_bits
                     };
                 } else {
-                    let x = (val as f64) * step;
-                    out[i] = match dtype {
-                        Dtype::F32 => (x as f32).to_bits() as u64,
-                        Dtype::F64 => x.to_bits(),
-                        _ => 0,
-                    };
+                    // 100% integer-only IEEE 754 product `val * step` + RNE narrowing.
+                    let dbits = soft_ieee_mul_i64(val, meta.scale_bits, Dtype::F64);
+                    out[i] = f64_bits_to_raw_float_rne(dtype, dbits);
                 }
             }
             return Ok(out);

@@ -96,6 +96,28 @@ impl BitWriter {
         }
         self.out.extend_from_slice(bytes);
     }
+
+    /// Append all bits written to `other` without cloning or consuming `other`.
+    pub fn append_bitwriter(&mut self, other: &BitWriter) {
+        let mut i = 0usize;
+        while i + 4 <= other.out.len() {
+            let w = u32::from_le_bytes([
+                other.out[i],
+                other.out[i + 1],
+                other.out[i + 2],
+                other.out[i + 3],
+            ]);
+            self.write_bits(w as u64, 32);
+            i += 4;
+        }
+        while i < other.out.len() {
+            self.write_bits(other.out[i] as u64, 8);
+            i += 1;
+        }
+        if other.nacc > 0 {
+            self.write_bits(other.acc, other.nacc);
+        }
+    }
 }
 
 /// LSB-first 64-bit buffered bitstream reader with strict bounds checks.
@@ -211,6 +233,27 @@ impl<'a> BitReader<'a> {
             }
         }
         Ok(ones)
+    }
+
+    /// Align to the next byte boundary, rejecting non-zero padding bits, and return the aligned byte offset.
+    pub fn align_zero_padded(&mut self) -> Result<usize, LpcodecError> {
+        let rem = (self.bits_read & 7) as u32;
+        if rem != 0 {
+            let pad = 8 - rem;
+            if self.read_bits(pad)? != 0 {
+                return Err(LpcodecError::InvalidHeader("non-zero alignment padding bits"));
+            }
+        }
+        Ok(self.bits_read / 8)
+    }
+
+    /// Verify zero-padded byte alignment and exact end of buffer (no trailing bytes).
+    pub fn finish_exact(&mut self) -> Result<(), LpcodecError> {
+        let pos = self.align_zero_padded()?;
+        if pos != self.data.len() {
+            return Err(LpcodecError::InvalidHeader("unexpected trailing bytes"));
+        }
+        Ok(())
     }
 
     /// Align to the next byte boundary (discarding 0..7 padding bits) and return `len` bytes.

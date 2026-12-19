@@ -213,6 +213,6 @@ pub fn bench_pco(data: &[u8], dtype: Dtype, level: usize) -> Option<BaselineResu
         Dtype::U64 => run_pco!(u64, 8),
         Dtype::F32 => run_pco!(f32, 4),
         Dtype::F64 => run_pco!(f64, 8),
-        Dtype::I8 | Dtype::U8 => None,
+        Dtype::I8 | Dtype::U8 | Dtype::F16 | Dtype::BF16 => None,
     }
 }

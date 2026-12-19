@@ -943,9 +943,41 @@ fn host_specs_summary() -> String {
     out
 }
 
+fn run_lpcodecd_verified(
+    data: &[u8],
+    dtype: Dtype,
+    shape: &[usize],
+    nodata: NodataValue,
+    num_threads: usize,
+) -> (usize, f64, f64, lpcodec_lab::EncodeStats) {
+    let eff_threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    };
+    let mut cfg = EncodeConfig::lpcodecd_with_threads(eff_threads);
+    cfg.nodata = nodata;
+    let t0 = Instant::now();
+    let (enc, stats) = encode_array(data, dtype, shape, &cfg).expect("LPCodecD encode failed");
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let n_elems: usize = shape.iter().product();
+    let t1 = Instant::now();
+    let dec = lpcodec_lab::decode_array_with_threads(&enc, n_elems, eff_threads)
+        .expect("LPCodecD decode failed");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    assert_eq!(dec.dtype, dtype);
+    assert_eq!(dec.shape, shape);
+    assert_eq!(dec.data, data, "LPCodecD BIT-EXACT ROUNDTRIP FAILURE!");
+    (enc.len(), enc_s, dec_s, stats)
+}
+
 fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     println!(
-        "\n=== LPCodec1 (`lpcodec` baseline) vs LPCodecD (`lpcodec-lab`) & BASELINES (threads={}, bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "\n=== LPCodecD (`lpcodec-lab` Phase-1A) vs LPCodec1 (`lpcodec` baseline) & BASELINES (threads={}, bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>8} {:>8} {:>7} {:>6} {:>6} {:12}",
         num_threads,
         "Dataset",
         "Dtype",
@@ -955,42 +987,51 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         "Pco8",
         "LPCodecD",
         "LPCodec1",
-        "b/el",
-        "EncMBs",
-        "DecMBs",
+        "ΔBytes",
+        "DEncMB",
+        "DDecMB",
         "Plan"
     );
-    println!("{}", "-".repeat(126));
+    println!("{}", "-".repeat(130));
 
     let mut sum_raw = 0usize;
     let mut sum_zstd = 0usize;
     let mut sum_bshf = 0usize;
     let mut sum_pco_raw = 0usize;
     let mut sum_pco = 0usize;
-    let mut sum_lpcodec0 = 0usize;
+    let mut sum_lpcodecd = 0usize;
     let mut sum_lpcodec1 = 0usize;
+    let mut encd_s = 0.0f64;
+    let mut decd_s = 0.0f64;
     let mut enc1_s = 0.0f64;
     let mut dec1_s = 0.0f64;
     let mut geo_zstd = 0.0f64;
     let mut geo_bshf = 0.0f64;
     let mut geo_pco = 0.0f64;
     let mut pco_cnt = 0usize;
-    let mut geo_lpcodec0 = 0.0f64;
+    let mut geo_lpcodecd = 0.0f64;
     let mut geo_lpcodec1 = 0.0f64;
+    let mut wins_d = 0usize;
+    let mut ties_d = 0usize;
+    let mut losses_d = 0usize;
 
     for ds in datasets {
         let raw_len = ds.arr.data.len();
-        let n_elems = raw_len / ds.arr.dtype.byte_width();
         let bw = ds.arr.dtype.byte_width();
 
         let r_zstd = bench_zstd_raw(&ds.arr.data, 3);
         let r_bshf = bench_zstd_byte_shuffle(&ds.arr.data, bw, 3);
         let r_pco = bench_pco(&ds.arr.data, ds.arr.dtype, 8);
 
-        let cfg0 = base_config(ds.nodata);
-        let (b0, _, _, _) = run_lpcodec_verified(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg0);
+        let (bd, ed, dd, std_d) = run_lpcodecd_verified(
+            &ds.arr.data,
+            ds.arr.dtype,
+            &ds.arr.shape,
+            ds.nodata,
+            num_threads,
+        );
 
-        let (b1, e1, d1, st1) = run_prod_verified(
+        let (b1, e1, d1, _st1) = run_prod_verified(
             &ds.arr.data,
             ds.arr.dtype,
             &ds.arr.shape,
@@ -999,11 +1040,19 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
             num_threads,
         );
 
+        if bd < b1 {
+            wins_d += 1;
+        } else if bd == b1 {
+            ties_d += 1;
+        } else {
+            losses_d += 1;
+        }
+
         let rz = ratio(raw_len, r_zstd.bytes);
         let rb = ratio(raw_len, r_bshf.bytes);
-        let r0 = ratio(raw_len, b0);
+        let rd = ratio(raw_len, bd);
         let r1 = ratio(raw_len, b1);
-        let bpe = (b1 as f64 * 8.0) / (n_elems as f64);
+        let pct_diff = ((bd as f64 - b1 as f64) / (b1 as f64)) * 100.0;
 
         let pco_str = if let Some(ref p) = r_pco {
             let rp = ratio(raw_len, p.bytes);
@@ -1019,51 +1068,54 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         sum_raw += raw_len;
         sum_zstd += r_zstd.bytes;
         sum_bshf += r_bshf.bytes;
-        sum_lpcodec0 += b0;
+        sum_lpcodecd += bd;
         sum_lpcodec1 += b1;
+        encd_s += ed;
+        decd_s += dd;
         enc1_s += e1;
         dec1_s += d1;
 
         geo_zstd += rz.ln();
         geo_bshf += rb.ln();
-        geo_lpcodec0 += r0.ln();
+        geo_lpcodecd += rd.ln();
         geo_lpcodec1 += r1.ln();
 
         println!(
-            "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>6} | {:>6.2}x {:>6.2}x {:>6.2} {:>6.1} {:>6.1} {:12}",
+            "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>6} | {:>7.2}x {:>7.2}x {:>+6.1}% {:>6.1} {:>6.1} {:12}",
             ds.meta.name,
             ds.arr.dtype.name(),
             raw_len as f64 / 1024.0,
             rz,
             rb,
             pco_str,
-            r0,
+            rd,
             r1,
-            bpe,
-            (raw_len as f64 / 1e6) / e1.max(1e-9),
-            (raw_len as f64 / 1e6) / d1.max(1e-9),
-            st1.chosen_plan.label(),
+            pct_diff,
+            (raw_len as f64 / 1e6) / ed.max(1e-9),
+            (raw_len as f64 / 1e6) / dd.max(1e-9),
+            std_d.chosen_plan.label(),
         );
     }
 
     let n = datasets.len().max(1) as f64;
-    println!("{}", "-".repeat(126));
+    let tot_pct = ((sum_lpcodecd as f64 - sum_lpcodec1 as f64) / (sum_lpcodec1 as f64)) * 100.0;
+    println!("{}", "-".repeat(130));
     println!(
-        "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>6.2}x {:>6.2}x {:>6} {:>6.1} {:>6.1}",
+        "{:32} {:7} {:>8.1} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>7.2}x {:>7.2}x {:>+6.2}% {:>6.1} {:>6.1}",
         "TOTAL (weighted)",
         "",
         sum_raw as f64 / 1024.0,
         ratio(sum_raw, sum_zstd),
         ratio(sum_raw, sum_bshf),
         ratio(sum_pco_raw, sum_pco),
-        ratio(sum_raw, sum_lpcodec0),
+        ratio(sum_raw, sum_lpcodecd),
         ratio(sum_raw, sum_lpcodec1),
-        "",
-        (sum_raw as f64 / 1e6) / enc1_s.max(1e-9),
-        (sum_raw as f64 / 1e6) / dec1_s.max(1e-9),
+        tot_pct,
+        (sum_raw as f64 / 1e6) / encd_s.max(1e-9),
+        (sum_raw as f64 / 1e6) / decd_s.max(1e-9),
     );
     println!(
-        "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>6.2}x {:>6.2}x",
+        "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>7.2}x {:>7.2}x",
         "GEOMEAN ratio",
         "",
         "",
@@ -1074,10 +1126,14 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         } else {
             0.0
         },
-        (geo_lpcodec0 / n).exp(),
+        (geo_lpcodecd / n).exp(),
         (geo_lpcodec1 / n).exp(),
     );
-    println!("LPCodec1 encoded bytes: {sum_lpcodec1}");
+    println!(
+        "LPCodecD vs LPCodec1 lossless: {sum_lpcodecd} B vs {sum_lpcodec1} B ({tot_pct:+.2}%), record {wins_d}W / {ties_d}T / {losses_d}L | LPCodec1 speed: {:.1} enc / {:.1} dec MB/s",
+        (sum_raw as f64 / 1e6) / enc1_s.max(1e-9),
+        (sum_raw as f64 / 1e6) / dec1_s.max(1e-9),
+    );
 }
 
 fn run_release_summary(
@@ -3221,11 +3277,239 @@ fn verify_and_time_sigma_tolerance(
     (b, e, d, rmse / sigma_scalar)
 }
 
+/// Encode, decode, and exhaustively verify **`LPCodecD`** (`crates/lpcodec-lab`) at `|x_hat - x| <= tol_sigma * sigma_i`.
+fn verify_and_time_lpcodecd_sigma_tolerance(
+    ds: &LoadedDataset,
+    tol_sigma: f64,
+) -> (usize, f64, f64, f64) {
+    let dt = ds.arr.dtype;
+    let nd = ds.nodata;
+    let n_elems: usize = ds.arr.shape.iter().product();
+
+    if tol_sigma <= 0.0 {
+        let mut cfg = EncodeConfig::lpcodecd_default();
+        cfg.nodata = nd;
+        let t0 = Instant::now();
+        let (enc, _) = encode_array(&ds.arr.data, dt, &ds.arr.shape, &cfg).expect("LPCodecD ll encode");
+        let enc_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let dec = decode_array(&enc, n_elems).expect("LPCodecD ll decode");
+        let dec_s = t1.elapsed().as_secs_f64();
+        assert_eq!(dec.data, ds.arr.data, "LPCodecD lossless mismatch on {}", ds.meta.name);
+        return (enc.len(), enc_s, dec_s, 0.0);
+    }
+
+    let Some(se) = ds.meta.standard_error.as_ref() else {
+        return verify_and_time_lpcodecd_sigma_tolerance(ds, 0.0);
+    };
+    if se.kind == "exact_discrete" || se.error_model == "exact" {
+        return verify_and_time_lpcodecd_sigma_tolerance(ds, 0.0);
+    }
+
+    if let Some(map) = ds.sigma_map.as_ref() {
+        let step_over_sigma = 2.0 * tol_sigma;
+        let mut cfg = EncodeConfig::lpcodecd_default();
+        cfg.nodata = nd;
+        let t0 = Instant::now();
+        let (enc, _) = lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+            &ds.arr.data,
+            dt,
+            &ds.arr.shape,
+            &cfg,
+            &map.le_bytes,
+            &map.shape,
+            step_over_sigma,
+            lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+        )
+        .unwrap_or_else(|e| panic!("LPCodecD sigma-map encode failed on {}: {:?}", ds.meta.name, e));
+        let enc_s = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let dec = decode_array(&enc, n_elems).expect("LPCodecD sigma-map decode failed");
+        let dec_s = t1.elapsed().as_secs_f64();
+        assert_eq!(dec.dtype, dt);
+        assert_eq!(dec.shape, ds.arr.shape);
+
+        let same_shape = map.shape == ds.arr.shape;
+        let d_rank = ds.arr.shape.len();
+        let m_rank = map.shape.len();
+        let mut data_strides = vec![1usize; d_rank];
+        for ax in (0..d_rank.saturating_sub(1)).rev() {
+            data_strides[ax] = data_strides[ax + 1] * ds.arr.shape[ax + 1];
+        }
+        let mut map_strides = vec![1usize; m_rank];
+        for ax in (0..m_rank.saturating_sub(1)).rev() {
+            map_strides[ax] = map_strides[ax + 1] * map.shape[ax + 1];
+        }
+        let offset_rank = d_rank - m_rank;
+
+        let mut sum_norm_sq = 0.0f64;
+        let mut n_norm = 0u64;
+        for i in 0..n_elems {
+            let r0 = lpcodec_lab::read_raw_element_checked(&ds.arr.data, dt, i).unwrap();
+            let r1 = lpcodec_lab::read_raw_element_checked(&dec.data, dt, i).unwrap();
+            if nd.is_nodata_raw(dt, r0) {
+                assert_eq!(r1, r0, "LPCodecD nodata mismatch on {} idx={}", ds.meta.name, i);
+                continue;
+            }
+            let sig_i = if same_shape {
+                map.values[i]
+            } else {
+                let mut rem = i;
+                let mut m_idx = 0usize;
+                for ax in 0..d_rank {
+                    let coord = rem / data_strides[ax];
+                    rem %= data_strides[ax];
+                    if ax >= offset_rank {
+                        let m_ax = ax - offset_rank;
+                        if map.shape[m_ax] > 1 {
+                            m_idx += coord * map_strides[m_ax];
+                        }
+                    }
+                }
+                map.values[m_idx]
+            };
+            if !sig_i.is_finite() || sig_i <= 0.0 {
+                assert_eq!(r1, r0, "LPCodecD zero-sigma pixel mismatch on {} idx={}", ds.meta.name, i);
+                continue;
+            }
+            let bound = tol_sigma * sig_i;
+            if dt.is_float() {
+                let v0 = lpcodec_lab::raw_float_to_f64(dt, r0);
+                let v1 = lpcodec_lab::raw_float_to_f64(dt, r1);
+                if !v0.is_finite() {
+                    assert_eq!(r1, r0, "LPCodecD non-finite mismatch on {} idx={}", ds.meta.name, i);
+                    continue;
+                }
+                let err = (v1 - v0).abs();
+                assert!(
+                    err <= bound * (1.0 + 1e-12),
+                    "LPCodecD {} idx={}: abs err {} > {}",
+                    ds.meta.name,
+                    i,
+                    err,
+                    bound
+                );
+                let norm = err / sig_i;
+                sum_norm_sq += norm * norm;
+                n_norm += 1;
+            } else {
+                let err = if dt.is_unsigned_int() {
+                    r1.abs_diff(r0) as f64
+                } else {
+                    (lpcodec_lab::int_raw_to_signed(dt, r1) as i128
+                        - lpcodec_lab::int_raw_to_signed(dt, r0) as i128)
+                        .abs() as f64
+                };
+                assert!(
+                    err <= bound * (1.0 + 1e-12),
+                    "LPCodecD {} idx={}: int err {} > {}",
+                    ds.meta.name,
+                    i,
+                    err,
+                    bound
+                );
+                let norm = err / sig_i;
+                sum_norm_sq += norm * norm;
+                n_norm += 1;
+            }
+        }
+        let norm_rmse = if n_norm > 0 {
+            (sum_norm_sq / (n_norm as f64)).sqrt()
+        } else {
+            0.0
+        };
+        return (enc.len(), enc_s, dec_s, norm_rmse);
+    }
+
+    let sigma_scalar = se.sigma_scalar.unwrap_or(0.0);
+    if sigma_scalar <= 0.0 || !sigma_scalar.is_finite() {
+        return verify_and_time_lpcodecd_sigma_tolerance(ds, 0.0);
+    }
+
+    let mut cfg = EncodeConfig::lpcodecd_default();
+    cfg.nodata = nd;
+    let is_mult = se.error_model == "multiplicative";
+    cfg.tolerance = if is_mult {
+        lpcodec_lab::Tolerance::relative_max_error(tol_sigma * sigma_scalar)
+    } else {
+        lpcodec_lab::Tolerance::from_noise_sigma(sigma_scalar, 2.0 * tol_sigma)
+    };
+    let t0 = Instant::now();
+    let (enc, _) = encode_array(&ds.arr.data, dt, &ds.arr.shape, &cfg).expect("LPCodecD tol encode");
+    let enc_s = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let dec = decode_array(&enc, n_elems).expect("LPCodecD tol decode");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    let rel_bound = cfg.tolerance.effective_max_rel_error(dt).unwrap_or(0.0);
+    let abs_bound = tol_sigma * sigma_scalar;
+    let mut sum_sq = 0.0f64;
+    let mut n_val = 0u64;
+    for i in 0..n_elems {
+        let r0 = lpcodec_lab::read_raw_element_checked(&ds.arr.data, dt, i).unwrap();
+        let r1 = lpcodec_lab::read_raw_element_checked(&dec.data, dt, i).unwrap();
+        if nd.is_nodata_raw(dt, r0) {
+            assert_eq!(r1, r0, "LPCodecD nodata mismatch on {} idx={}", ds.meta.name, i);
+            continue;
+        }
+        if dt.is_float() {
+            let v0 = lpcodec_lab::raw_float_to_f64(dt, r0);
+            let v1 = lpcodec_lab::raw_float_to_f64(dt, r1);
+            if !v0.is_finite() {
+                assert_eq!(r1, r0);
+                continue;
+            }
+            let err = (v1 - v0).abs();
+            if is_mult {
+                if v0 != 0.0 {
+                    assert!(
+                        err / v0.abs() <= rel_bound * (1.0 + 1e-6),
+                        "LPCodecD {} idx={}: rel err {} > {}",
+                        ds.meta.name,
+                        i,
+                        err / v0.abs(),
+                        rel_bound
+                    );
+                }
+            } else {
+                assert!(
+                    err <= abs_bound * (1.0 + 1e-12),
+                    "LPCodecD {} idx={}: abs err {} > {}",
+                    ds.meta.name,
+                    i,
+                    err,
+                    abs_bound
+                );
+                sum_sq += err * err;
+                n_val += 1;
+            }
+        } else {
+            let err = if dt.is_unsigned_int() {
+                r1.abs_diff(r0) as f64
+            } else {
+                (lpcodec_lab::int_raw_to_signed(dt, r1) as i128
+                    - lpcodec_lab::int_raw_to_signed(dt, r0) as i128)
+                    .abs() as f64
+            };
+            assert!(err <= abs_bound * (1.0 + 1e-12));
+            sum_sq += err * err;
+            n_val += 1;
+        }
+    }
+    let norm_rmse = if !is_mult && n_val > 0 {
+        (sum_sq / (n_val as f64)).sqrt() / sigma_scalar
+    } else {
+        0.0
+    };
+    (enc.len(), enc_s, dec_s, norm_rmse)
+}
+
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     let n_native = datasets.iter().filter(|d| is_native_sigma_dataset(d)).count();
     println!(
-        "\n=== STANDARD-ERROR CALIBRATED TOLERANCE BENCHMARK (LPCodec1, {} scalar datasets / {} native-σ, {:.1} MB) ===",
+        "\n=== STANDARD-ERROR TOLERANCE BENCHMARK: LPCodecD (Phase-1A) vs LPCodec1 ({} scalar / {} native-σ, {:.1} MB) ===",
         datasets.len(),
         n_native,
         raw_mb_hdr
@@ -3234,182 +3518,204 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         "Pointwise error tolerances: ±0.25σ (Δ=0.5σ, +1.0% RMS noise), ±0.50σ (Δ=1.0σ, +4.1% RMS), ±1.00σ (Δ=2.0σ, +15.5% RMS)"
     );
     println!(
-        "Every element verified: exact nodata/NaN/Inf + strict |x_hat - x| <= c * sigma_i\n"
+        "Every element verified on BOTH codecs: exact nodata/NaN/Inf + strict |x_hat - x| <= c * sigma_i\n"
     );
     println!(
-        "{:32} {:7} {:13} | {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>8}",
+        "{:30} {:7} {:13} | {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>7}",
         "Dataset",
         "Dtype",
         "SigmaSource",
-        "Lossls",
-        "±0.25σ",
-        "±0.50σ",
-        "±1.00σ",
-        ".25Enc",
-        ".25Dec",
-        "RMSE/σ"
+        "D:Loss",
+        "1:Loss",
+        "D:.25σ",
+        "D:.50σ",
+        "D:1.0σ",
+        "1:.25σ",
+        "1:.50σ",
+        "1:1.0σ",
+        "Δ.25σ%"
     );
-    println!("{}", "-".repeat(124));
+    println!("{}", "-".repeat(134));
 
     let mut sum_raw = 0usize;
-    let mut sum_ll = 0usize;
-    let mut sum_025 = 0usize;
-    let mut sum_050 = 0usize;
-    let mut sum_100 = 0usize;
-    let mut geo_ll = 0.0f64;
-    let mut geo_025 = 0.0f64;
-    let mut geo_050 = 0.0f64;
-    let mut geo_100 = 0.0f64;
+    let mut d_sum = [0usize; 4];
+    let mut v1_sum = [0usize; 4];
+    let mut d_geo = [0.0f64; 4];
+    let mut v1_geo = [0.0f64; 4];
 
     let mut nat_raw = 0usize;
-    let mut nat_ll = 0usize;
-    let mut nat_025 = 0usize;
-    let mut nat_050 = 0usize;
-    let mut nat_100 = 0usize;
-    let mut nat_geo_ll = 0.0f64;
-    let mut nat_geo_025 = 0.0f64;
-    let mut nat_geo_050 = 0.0f64;
-    let mut nat_geo_100 = 0.0f64;
+    let mut d_nat_sum = [0usize; 4];
+    let mut v1_nat_sum = [0usize; 4];
+    let mut d_nat_geo = [0.0f64; 4];
+    let mut v1_nat_geo = [0.0f64; 4];
     let mut nat_cnt = 0usize;
 
-    let mut enc_ll_s = 0.0f64;
-    let mut dec_ll_s = 0.0f64;
-    let mut enc_025_s = 0.0f64;
-    let mut dec_025_s = 0.0f64;
-    let mut enc_050_s = 0.0f64;
-    let mut dec_050_s = 0.0f64;
-    let mut enc_100_s = 0.0f64;
-    let mut dec_100_s = 0.0f64;
+    let mut d_enc_s = [0.0f64; 4];
+    let mut d_dec_s = [0.0f64; 4];
+    let mut v1_enc_s = [0.0f64; 4];
+    let mut v1_dec_s = [0.0f64; 4];
+    let mut wins_025 = 0usize;
+    let mut ties_025 = 0usize;
+    let mut losses_025 = 0usize;
+
+    let tols = [0.0f64, 0.25, 0.50, 1.00];
 
     for ds in datasets {
         let raw_len = ds.arr.data.len();
         let src_lbl = sigma_source_label(ds);
 
-        let (b_ll, e_ll, d_ll, _) = verify_and_time_sigma_tolerance(ds, 0.0);
-        let (b_025, e_025, d_025, norm_rmse_025) = verify_and_time_sigma_tolerance(ds, 0.25);
-        let (b_050, e_050, d_050, _) = verify_and_time_sigma_tolerance(ds, 0.50);
-        let (b_100, e_100, d_100, _) = verify_and_time_sigma_tolerance(ds, 1.00);
-
-        let r_ll = ratio(raw_len, b_ll);
-        let r_025 = ratio(raw_len, b_025);
-        let r_050 = ratio(raw_len, b_050);
-        let r_100 = ratio(raw_len, b_100);
-
+        let mut db = [0usize; 4];
+        let mut vb = [0usize; 4];
+        for (ti, &ts) in tols.iter().enumerate() {
+            let (b_d, e_d, d_d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, ts);
+            let (b_1, e_1, d_1, _) = verify_and_time_sigma_tolerance(ds, ts);
+            db[ti] = b_d;
+            vb[ti] = b_1;
+            d_sum[ti] += b_d;
+            v1_sum[ti] += b_1;
+            d_geo[ti] += ratio(raw_len, b_d).ln();
+            v1_geo[ti] += ratio(raw_len, b_1).ln();
+            d_enc_s[ti] += e_d;
+            d_dec_s[ti] += d_d;
+            v1_enc_s[ti] += e_1;
+            v1_dec_s[ti] += d_1;
+        }
         sum_raw += raw_len;
-        sum_ll += b_ll;
-        sum_025 += b_025;
-        sum_050 += b_050;
-        sum_100 += b_100;
-        geo_ll += r_ll.ln();
-        geo_025 += r_025.ln();
-        geo_050 += r_050.ln();
-        geo_100 += r_100.ln();
+
+        if db[1] < vb[1] {
+            wins_025 += 1;
+        } else if db[1] == vb[1] {
+            ties_025 += 1;
+        } else {
+            losses_025 += 1;
+        }
 
         if is_native_sigma_dataset(ds) {
             nat_raw += raw_len;
-            nat_ll += b_ll;
-            nat_025 += b_025;
-            nat_050 += b_050;
-            nat_100 += b_100;
-            nat_geo_ll += r_ll.ln();
-            nat_geo_025 += r_025.ln();
-            nat_geo_050 += r_050.ln();
-            nat_geo_100 += r_100.ln();
+            for ti in 0..4 {
+                d_nat_sum[ti] += db[ti];
+                v1_nat_sum[ti] += vb[ti];
+                d_nat_geo[ti] += ratio(raw_len, db[ti]).ln();
+                v1_nat_geo[ti] += ratio(raw_len, vb[ti]).ln();
+            }
             nat_cnt += 1;
         }
 
-        enc_ll_s += e_ll;
-        dec_ll_s += d_ll;
-        enc_025_s += e_025;
-        dec_025_s += d_025;
-        enc_050_s += e_050;
-        dec_050_s += d_050;
-        enc_100_s += e_100;
-        dec_100_s += d_100;
-
+        let delta_025_pct = ((db[1] as f64 - vb[1] as f64) / (vb[1].max(1) as f64)) * 100.0;
         println!(
-            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>6.1} {:>6.1} | {:>8.4}",
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.1}%",
             ds.meta.name,
             ds.arr.dtype.name(),
             src_lbl,
-            r_ll,
-            r_025,
-            r_050,
-            r_100,
-            (raw_len as f64 / 1e6) / e_025.max(1e-9),
-            (raw_len as f64 / 1e6) / d_025.max(1e-9),
-            norm_rmse_025,
+            ratio(raw_len, db[0]),
+            ratio(raw_len, vb[0]),
+            ratio(raw_len, db[1]),
+            ratio(raw_len, db[2]),
+            ratio(raw_len, db[3]),
+            ratio(raw_len, vb[1]),
+            ratio(raw_len, vb[2]),
+            ratio(raw_len, vb[3]),
+            delta_025_pct,
         );
     }
 
     let n = datasets.len().max(1) as f64;
     let mb = sum_raw as f64 / 1e6;
-    println!("{}", "-".repeat(124));
+    let tot_d025_pct = ((d_sum[1] as f64 - v1_sum[1] as f64) / (v1_sum[1].max(1) as f64)) * 100.0;
+    println!("{}", "-".repeat(134));
     println!(
-        "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>6.1} {:>6.1} |",
+        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.2}%",
         "ALL SCALAR (weighted)",
         "",
         "",
-        ratio(sum_raw, sum_ll),
-        ratio(sum_raw, sum_025),
-        ratio(sum_raw, sum_050),
-        ratio(sum_raw, sum_100),
-        mb / enc_025_s.max(1e-9),
-        mb / dec_025_s.max(1e-9),
+        ratio(sum_raw, d_sum[0]),
+        ratio(sum_raw, v1_sum[0]),
+        ratio(sum_raw, d_sum[1]),
+        ratio(sum_raw, d_sum[2]),
+        ratio(sum_raw, d_sum[3]),
+        ratio(sum_raw, v1_sum[1]),
+        ratio(sum_raw, v1_sum[2]),
+        ratio(sum_raw, v1_sum[3]),
+        tot_d025_pct,
     );
     println!(
-        "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
         "ALL SCALAR (geomean)",
         "",
         "",
-        (geo_ll / n).exp(),
-        (geo_025 / n).exp(),
-        (geo_050 / n).exp(),
-        (geo_100 / n).exp(),
+        (d_geo[0] / n).exp(),
+        (v1_geo[0] / n).exp(),
+        (d_geo[1] / n).exp(),
+        (d_geo[2] / n).exp(),
+        (d_geo[3] / n).exp(),
+        (v1_geo[1] / n).exp(),
+        (v1_geo[2] / n).exp(),
+        (v1_geo[3] / n).exp(),
     );
     if nat_cnt > 0 {
         let nf = nat_cnt as f64;
+        let nat_d025_pct =
+            ((d_nat_sum[1] as f64 - v1_nat_sum[1] as f64) / (v1_nat_sum[1].max(1) as f64)) * 100.0;
         println!(
-            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
-            format!("NATIVE-σ SUBSET ({} arrays, wt)", nat_cnt),
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.2}%",
+            format!("NATIVE-σ ({} arrays, wt)", nat_cnt),
             "",
             "",
-            ratio(nat_raw, nat_ll),
-            ratio(nat_raw, nat_025),
-            ratio(nat_raw, nat_050),
-            ratio(nat_raw, nat_100),
+            ratio(nat_raw, d_nat_sum[0]),
+            ratio(nat_raw, v1_nat_sum[0]),
+            ratio(nat_raw, d_nat_sum[1]),
+            ratio(nat_raw, d_nat_sum[2]),
+            ratio(nat_raw, d_nat_sum[3]),
+            ratio(nat_raw, v1_nat_sum[1]),
+            ratio(nat_raw, v1_nat_sum[2]),
+            ratio(nat_raw, v1_nat_sum[3]),
+            nat_d025_pct,
         );
         println!(
-            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
-            format!("NATIVE-σ SUBSET ({} arrays, gm)", nat_cnt),
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+            format!("NATIVE-σ ({} arrays, gm)", nat_cnt),
             "",
             "",
-            (nat_geo_ll / nf).exp(),
-            (nat_geo_025 / nf).exp(),
-            (nat_geo_050 / nf).exp(),
-            (nat_geo_100 / nf).exp(),
+            (d_nat_geo[0] / nf).exp(),
+            (v1_nat_geo[0] / nf).exp(),
+            (d_nat_geo[1] / nf).exp(),
+            (d_nat_geo[2] / nf).exp(),
+            (d_nat_geo[3] / nf).exp(),
+            (v1_nat_geo[1] / nf).exp(),
+            (v1_nat_geo[2] / nf).exp(),
+            (v1_nat_geo[3] / nf).exp(),
         );
     }
     println!(
-        "\nThroughput (MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
-        mb / enc_ll_s.max(1e-9),
-        mb / dec_ll_s.max(1e-9),
-        mb / enc_025_s.max(1e-9),
-        mb / dec_025_s.max(1e-9),
-        mb / enc_050_s.max(1e-9),
-        mb / dec_050_s.max(1e-9),
-        mb / enc_100_s.max(1e-9),
-        mb / dec_100_s.max(1e-9),
+        "\nLPCodecD vs LPCodec1 at ±0.25σ: {:.2} MB vs {:.2} MB ({:+.2}%), record {}W / {}T / {}L",
+        d_sum[1] as f64 / 1e6,
+        v1_sum[1] as f64 / 1e6,
+        tot_d025_pct,
+        wins_025,
+        ties_025,
+        losses_025,
     );
     println!(
-        "Compressed size: Lossless {:.1} MB -> ±0.25σ {:.1} MB ({:.2}x smaller) -> ±0.50σ {:.1} MB ({:.2}x smaller) -> ±1.00σ {:.1} MB ({:.2}x smaller)",
-        sum_ll as f64 / 1e6,
-        sum_025 as f64 / 1e6,
-        sum_ll as f64 / sum_025.max(1) as f64,
-        sum_050 as f64 / 1e6,
-        sum_ll as f64 / sum_050.max(1) as f64,
-        sum_100 as f64 / 1e6,
-        sum_ll as f64 / sum_100.max(1) as f64,
+        "LPCodecD throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
+        mb / d_enc_s[0].max(1e-9),
+        mb / d_dec_s[0].max(1e-9),
+        mb / d_enc_s[1].max(1e-9),
+        mb / d_dec_s[1].max(1e-9),
+        mb / d_enc_s[2].max(1e-9),
+        mb / d_dec_s[2].max(1e-9),
+        mb / d_enc_s[3].max(1e-9),
+        mb / d_dec_s[3].max(1e-9),
+    );
+    println!(
+        "LPCodec1 throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
+        mb / v1_enc_s[0].max(1e-9),
+        mb / v1_dec_s[0].max(1e-9),
+        mb / v1_enc_s[1].max(1e-9),
+        mb / v1_dec_s[1].max(1e-9),
+        mb / v1_enc_s[2].max(1e-9),
+        mb / v1_dec_s[2].max(1e-9),
+        mb / v1_enc_s[3].max(1e-9),
+        mb / v1_dec_s[3].max(1e-9),
     );
 }
 
