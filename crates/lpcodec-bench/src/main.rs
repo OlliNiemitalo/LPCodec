@@ -30,6 +30,13 @@ pub(crate) struct StandardErrorMeta {
     pub(crate) sigma_scalar: Option<f64>,
     #[serde(default)]
     pub(crate) sigma_file: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) innovation_sigma: Option<f64>,
+    #[serde(default)]
+    pub(crate) vq_crossover_max_error: Option<f64>,
+    #[serde(default)]
+    pub(crate) vq_crossover_sigma_mult: Option<f64>,
 }
 
 pub(crate) struct LoadedSigmaMap {
@@ -3505,23 +3512,134 @@ fn verify_and_time_lpcodecd_sigma_tolerance(
     (enc.len(), enc_s, dec_s, norm_rmse)
 }
 
+/// Evaluate `LPCodec1` at the approximate VQ-LPCodec crossover threshold (`vq_crossover_max_error`).
+fn verify_and_time_vq_crossover_lpcodec1(ds: &LoadedDataset) -> (usize, f64, f64) {
+    let Some(se) = ds.meta.standard_error.as_ref() else {
+        let (b, e, d, _) = verify_and_time_sigma_tolerance(ds, 0.0);
+        return (b, e, d);
+    };
+    let vq_emax = se.vq_crossover_max_error.unwrap_or(0.0);
+    if vq_emax <= 0.0 || !vq_emax.is_finite() {
+        let (b, e, d, _) = verify_and_time_sigma_tolerance(ds, 0.0);
+        return (b, e, d);
+    }
+    let vq_mult = se.vq_crossover_sigma_mult.unwrap_or(0.0);
+    if ds.sigma_map.is_some() && vq_mult > 0.0 {
+        let (b, e, d, _) = verify_and_time_sigma_tolerance(ds, vq_mult);
+        return (b, e, d);
+    }
+    let sig_s = se.sigma_scalar.unwrap_or(0.0);
+    if se.kind != "exact_discrete" && se.error_model != "exact" && sig_s > 0.0 {
+        let (b, e, d, _) = verify_and_time_sigma_tolerance(ds, vq_emax / sig_s);
+        return (b, e, d);
+    }
+    let tol = if se.error_model == "multiplicative" {
+        lpcodec::Tolerance::relative_max_error(vq_emax)
+    } else {
+        lpcodec::Tolerance::Absolute { max_error: vq_emax }
+    };
+    let (b, e, d, _, _) = verify_and_time_tolerance(ds, tol);
+    (b, e, d)
+}
+
+/// Evaluate `LPCodecD` at the approximate VQ-LPCodec crossover threshold (`vq_crossover_max_error`).
+fn verify_and_time_vq_crossover_lpcodecd(ds: &LoadedDataset) -> (usize, f64, f64) {
+    let Some(se) = ds.meta.standard_error.as_ref() else {
+        let (b, e, d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, 0.0);
+        return (b, e, d);
+    };
+    let vq_emax = se.vq_crossover_max_error.unwrap_or(0.0);
+    if vq_emax <= 0.0 || !vq_emax.is_finite() {
+        let (b, e, d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, 0.0);
+        return (b, e, d);
+    }
+    let vq_mult = se.vq_crossover_sigma_mult.unwrap_or(0.0);
+    if ds.sigma_map.is_some() && vq_mult > 0.0 {
+        let (b, e, d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, vq_mult);
+        return (b, e, d);
+    }
+    let sig_s = se.sigma_scalar.unwrap_or(0.0);
+    if se.kind != "exact_discrete" && se.error_model != "exact" && sig_s > 0.0 {
+        let (b, e, d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, vq_emax / sig_s);
+        return (b, e, d);
+    }
+
+    // Continuous array stored as pre-quantized / embedding grid (`tessera_embeddings_4d`, `cmip6_ocean_thetao_bitround_4d`).
+    let dt = ds.arr.dtype;
+    let nd = ds.nodata;
+    let n_elems: usize = ds.arr.shape.iter().product();
+    let mut cfg = EncodeConfig::lpcodecd_default();
+    cfg.nodata = nd;
+    cfg.tolerance = lpcodec_lab::Tolerance::Absolute { max_error: vq_emax };
+
+    let t0 = Instant::now();
+    let (enc, _) =
+        encode_array(&ds.arr.data, dt, &ds.arr.shape, &cfg).expect("LPCodecD VQ-Xovr encode");
+    let enc_s = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let dec = decode_array(&enc, n_elems).expect("LPCodecD VQ-Xovr decode");
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    for i in 0..n_elems {
+        let r0 = lpcodec_lab::read_raw_element_checked(&ds.arr.data, dt, i).unwrap();
+        let r1 = lpcodec_lab::read_raw_element_checked(&dec.data, dt, i).unwrap();
+        if nd.is_nodata_raw(dt, r0) {
+            assert_eq!(r1, r0, "LPCodecD VQ-Xovr nodata mismatch on {} idx={}", ds.meta.name, i);
+            continue;
+        }
+        if dt.is_float() {
+            let v0 = lpcodec_lab::raw_float_to_f64(dt, r0);
+            let v1 = lpcodec_lab::raw_float_to_f64(dt, r1);
+            if !v0.is_finite() {
+                assert_eq!(r1, r0);
+                continue;
+            }
+            assert!(
+                (v1 - v0).abs() <= vq_emax * (1.0 + 1e-12),
+                "LPCodecD VQ-Xovr {} idx={}: abs err {} > {}",
+                ds.meta.name,
+                i,
+                (v1 - v0).abs(),
+                vq_emax
+            );
+        } else {
+            let err = if dt.is_unsigned_int() {
+                r1.abs_diff(r0) as f64
+            } else {
+                (lpcodec_lab::int_raw_to_signed(dt, r1) as i128
+                    - lpcodec_lab::int_raw_to_signed(dt, r0) as i128)
+                    .abs() as f64
+            };
+            assert!(
+                err <= vq_emax * (1.0 + 1e-12),
+                "LPCodecD VQ-Xovr {} idx={}: int err {} > {}",
+                ds.meta.name,
+                i,
+                err,
+                vq_emax
+            );
+        }
+    }
+    (enc.len(), enc_s, dec_s)
+}
+
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     let n_native = datasets.iter().filter(|d| is_native_sigma_dataset(d)).count();
     println!(
-        "\n=== STANDARD-ERROR TOLERANCE BENCHMARK: LPCodecD (Phase-1A) vs LPCodec1 ({} scalar / {} native-σ, {:.1} MB) ===",
+        "\n=== STANDARD-ERROR & VQ-CROSSOVER TOLERANCE BENCHMARK: LPCodecD (Phase-1A) vs LPCodec1 ({} scalar / {} native-σ, {:.1} MB) ===",
         datasets.len(),
         n_native,
         raw_mb_hdr
     );
     println!(
-        "Pointwise error tolerances: ±0.25σ (Δ=0.5σ, +1.0% RMS noise), ±0.50σ (Δ=1.0σ, +4.1% RMS), ±1.00σ (Δ=2.0σ, +15.5% RMS)"
+        "Tiers: Lossless | ±0.25σ (+1.0% RMS) | ±0.50σ (+4.1% RMS) | ±1.00σ (+15.5% RMS) | VQ-Xovr (max(2σ, 1.5·σ_innov), ~1 b/el VQ-LPCodec crossover)"
     );
     println!(
-        "Every element verified on BOTH codecs: exact nodata/NaN/Inf + strict |x_hat - x| <= c * sigma_i\n"
+        "Every element verified on BOTH codecs: exact nodata/NaN/Inf + strict |x_hat - x| <= e_max,i\n"
     );
     println!(
-        "{:30} {:7} {:13} | {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>7}",
+        "{:30} {:7} {:13} | {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>5} {:>7}",
         "Dataset",
         "Dtype",
         "SigmaSource",
@@ -3530,42 +3648,53 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         "D:.25σ",
         "D:.50σ",
         "D:1.0σ",
+        "D:VQXo",
         "1:.25σ",
         "1:.50σ",
         "1:1.0σ",
+        "1:VQXo",
+        "b/el",
         "Δ.25σ%"
     );
-    println!("{}", "-".repeat(134));
+    println!("{}", "-".repeat(156));
 
     let mut sum_raw = 0usize;
-    let mut d_sum = [0usize; 4];
-    let mut v1_sum = [0usize; 4];
-    let mut d_geo = [0.0f64; 4];
-    let mut v1_geo = [0.0f64; 4];
+    let mut sum_elems = 0usize;
+    let mut sum_vq_elems = 0usize;
+    let mut sum_vq_bytes = 0usize;
+    let mut d_sum = [0usize; 5];
+    let mut v1_sum = [0usize; 5];
+    let mut d_geo = [0.0f64; 5];
+    let mut v1_geo = [0.0f64; 5];
 
     let mut nat_raw = 0usize;
-    let mut d_nat_sum = [0usize; 4];
-    let mut v1_nat_sum = [0usize; 4];
-    let mut d_nat_geo = [0.0f64; 4];
-    let mut v1_nat_geo = [0.0f64; 4];
-    let mut nat_cnt = 0usize;
+    let mut d_nat_sum = [0usize; 5];
+    let mut v1_nat_sum = [0usize; 5];
+    let mut d_nat_geo = [0.0f64; 5];
+    let mut v1_nat_geo = [0.0f64; 5];
+    let nat_cnt_init = 0usize;
+    let mut nat_cnt = nat_cnt_init;
 
-    let mut d_enc_s = [0.0f64; 4];
-    let mut d_dec_s = [0.0f64; 4];
-    let mut v1_enc_s = [0.0f64; 4];
-    let mut v1_dec_s = [0.0f64; 4];
+    let mut d_enc_s = [0.0f64; 5];
+    let mut d_dec_s = [0.0f64; 5];
+    let mut v1_enc_s = [0.0f64; 5];
+    let mut v1_dec_s = [0.0f64; 5];
     let mut wins_025 = 0usize;
     let mut ties_025 = 0usize;
     let mut losses_025 = 0usize;
+    let mut wins_vq = 0usize;
+    let mut ties_vq = 0usize;
+    let mut losses_vq = 0usize;
 
     let tols = [0.0f64, 0.25, 0.50, 1.00];
 
     for ds in datasets {
         let raw_len = ds.arr.data.len();
+        let n_el: usize = ds.arr.shape.iter().product();
         let src_lbl = sigma_source_label(ds);
 
-        let mut db = [0usize; 4];
-        let mut vb = [0usize; 4];
+        let mut db = [0usize; 5];
+        let mut vb = [0usize; 5];
         for (ti, &ts) in tols.iter().enumerate() {
             let (b_d, e_d, d_d, _) = verify_and_time_lpcodecd_sigma_tolerance(ds, ts);
             let (b_1, e_1, d_1, _) = verify_and_time_sigma_tolerance(ds, ts);
@@ -3580,7 +3709,33 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             v1_enc_s[ti] += e_1;
             v1_dec_s[ti] += d_1;
         }
+
+        let (b_dvq, e_dvq, d_dvq) = verify_and_time_vq_crossover_lpcodecd(ds);
+        let (b_1vq, e_1vq, d_1vq) = verify_and_time_vq_crossover_lpcodec1(ds);
+        db[4] = b_dvq;
+        vb[4] = b_1vq;
+        d_sum[4] += b_dvq;
+        v1_sum[4] += b_1vq;
+        d_geo[4] += ratio(raw_len, b_dvq).ln();
+        v1_geo[4] += ratio(raw_len, b_1vq).ln();
+        d_enc_s[4] += e_dvq;
+        d_dec_s[4] += d_dvq;
+        v1_enc_s[4] += e_1vq;
+        v1_dec_s[4] += d_1vq;
+
         sum_raw += raw_len;
+        sum_elems += n_el;
+        let vq_active = ds
+            .meta
+            .standard_error
+            .as_ref()
+            .and_then(|s| s.vq_crossover_max_error)
+            .unwrap_or(0.0)
+            > 0.0;
+        if vq_active {
+            sum_vq_elems += n_el;
+            sum_vq_bytes += b_dvq;
+        }
 
         if db[1] < vb[1] {
             wins_025 += 1;
@@ -3589,10 +3744,17 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         } else {
             losses_025 += 1;
         }
+        if db[4] < vb[4] {
+            wins_vq += 1;
+        } else if db[4] == vb[4] {
+            ties_vq += 1;
+        } else {
+            losses_vq += 1;
+        }
 
         if is_native_sigma_dataset(ds) {
             nat_raw += raw_len;
-            for ti in 0..4 {
+            for ti in 0..5 {
                 d_nat_sum[ti] += db[ti];
                 v1_nat_sum[ti] += vb[ti];
                 d_nat_geo[ti] += ratio(raw_len, db[ti]).ln();
@@ -3601,9 +3763,10 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             nat_cnt += 1;
         }
 
+        let bpe_vq = (b_dvq as f64 * 8.0) / (n_el.max(1) as f64);
         let delta_025_pct = ((db[1] as f64 - vb[1] as f64) / (vb[1].max(1) as f64)) * 100.0;
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.1}%",
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.1}%",
             ds.meta.name,
             ds.arr.dtype.name(),
             src_lbl,
@@ -3612,9 +3775,12 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             ratio(raw_len, db[1]),
             ratio(raw_len, db[2]),
             ratio(raw_len, db[3]),
+            ratio(raw_len, db[4]),
             ratio(raw_len, vb[1]),
             ratio(raw_len, vb[2]),
             ratio(raw_len, vb[3]),
+            ratio(raw_len, vb[4]),
+            bpe_vq,
             delta_025_pct,
         );
     }
@@ -3622,9 +3788,12 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let n = datasets.len().max(1) as f64;
     let mb = sum_raw as f64 / 1e6;
     let tot_d025_pct = ((d_sum[1] as f64 - v1_sum[1] as f64) / (v1_sum[1].max(1) as f64)) * 100.0;
-    println!("{}", "-".repeat(134));
+    let tot_dvq_pct = ((d_sum[4] as f64 - v1_sum[4] as f64) / (v1_sum[4].max(1) as f64)) * 100.0;
+    let tot_bpe_vq = (d_sum[4] as f64 * 8.0) / (sum_elems.max(1) as f64);
+    let cont_bpe_vq = (sum_vq_bytes as f64 * 8.0) / (sum_vq_elems.max(1) as f64);
+    println!("{}", "-".repeat(156));
     println!(
-        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.2}%",
+        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.2}%",
         "ALL SCALAR (weighted)",
         "",
         "",
@@ -3633,13 +3802,16 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         ratio(sum_raw, d_sum[1]),
         ratio(sum_raw, d_sum[2]),
         ratio(sum_raw, d_sum[3]),
+        ratio(sum_raw, d_sum[4]),
         ratio(sum_raw, v1_sum[1]),
         ratio(sum_raw, v1_sum[2]),
         ratio(sum_raw, v1_sum[3]),
+        ratio(sum_raw, v1_sum[4]),
+        tot_bpe_vq,
         tot_d025_pct,
     );
     println!(
-        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}",
         "ALL SCALAR (geomean)",
         "",
         "",
@@ -3648,16 +3820,19 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         (d_geo[1] / n).exp(),
         (d_geo[2] / n).exp(),
         (d_geo[3] / n).exp(),
+        (d_geo[4] / n).exp(),
         (v1_geo[1] / n).exp(),
         (v1_geo[2] / n).exp(),
         (v1_geo[3] / n).exp(),
+        (v1_geo[4] / n).exp(),
+        cont_bpe_vq,
     );
     if nat_cnt > 0 {
         let nf = nat_cnt as f64;
         let nat_d025_pct =
             ((d_nat_sum[1] as f64 - v1_nat_sum[1] as f64) / (v1_nat_sum[1].max(1) as f64)) * 100.0;
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>+6.2}%",
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |       {:>+6.2}%",
             format!("NATIVE-σ ({} arrays, wt)", nat_cnt),
             "",
             "",
@@ -3666,13 +3841,15 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             ratio(nat_raw, d_nat_sum[1]),
             ratio(nat_raw, d_nat_sum[2]),
             ratio(nat_raw, d_nat_sum[3]),
+            ratio(nat_raw, d_nat_sum[4]),
             ratio(nat_raw, v1_nat_sum[1]),
             ratio(nat_raw, v1_nat_sum[2]),
             ratio(nat_raw, v1_nat_sum[3]),
+            ratio(nat_raw, v1_nat_sum[4]),
             nat_d025_pct,
         );
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |",
             format!("NATIVE-σ ({} arrays, gm)", nat_cnt),
             "",
             "",
@@ -3681,13 +3858,15 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             (d_nat_geo[1] / nf).exp(),
             (d_nat_geo[2] / nf).exp(),
             (d_nat_geo[3] / nf).exp(),
+            (d_nat_geo[4] / nf).exp(),
             (v1_nat_geo[1] / nf).exp(),
             (v1_nat_geo[2] / nf).exp(),
             (v1_nat_geo[3] / nf).exp(),
+            (v1_nat_geo[4] / nf).exp(),
         );
     }
     println!(
-        "\nLPCodecD vs LPCodec1 at ±0.25σ: {:.2} MB vs {:.2} MB ({:+.2}%), record {}W / {}T / {}L",
+        "\nLPCodecD vs LPCodec1 at ±0.25σ : {:.2} MB vs {:.2} MB ({:+.2}%), record {}W / {}T / {}L",
         d_sum[1] as f64 / 1e6,
         v1_sum[1] as f64 / 1e6,
         tot_d025_pct,
@@ -3696,26 +3875,36 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         losses_025,
     );
     println!(
-        "LPCodecD throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
+        "LPCodecD vs LPCodec1 at VQ-Xovr: {:.2} MB vs {:.2} MB ({:+.2}%), record {}W / {}T / {}L (continuous avg {:.2} bits/el)",
+        d_sum[4] as f64 / 1e6,
+        v1_sum[4] as f64 / 1e6,
+        tot_dvq_pct,
+        wins_vq,
+        ties_vq,
+        losses_vq,
+        cont_bpe_vq,
+    );
+    println!(
+        "LPCodecD throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec | VQ-Xovr {:.1} enc / {:.1} dec",
         mb / d_enc_s[0].max(1e-9),
         mb / d_dec_s[0].max(1e-9),
         mb / d_enc_s[1].max(1e-9),
         mb / d_dec_s[1].max(1e-9),
-        mb / d_enc_s[2].max(1e-9),
-        mb / d_dec_s[2].max(1e-9),
         mb / d_enc_s[3].max(1e-9),
         mb / d_dec_s[3].max(1e-9),
+        mb / d_enc_s[4].max(1e-9),
+        mb / d_dec_s[4].max(1e-9),
     );
     println!(
-        "LPCodec1 throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
+        "LPCodec1 throughput (1T MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec | VQ-Xovr {:.1} enc / {:.1} dec",
         mb / v1_enc_s[0].max(1e-9),
         mb / v1_dec_s[0].max(1e-9),
         mb / v1_enc_s[1].max(1e-9),
         mb / v1_dec_s[1].max(1e-9),
-        mb / v1_enc_s[2].max(1e-9),
-        mb / v1_dec_s[2].max(1e-9),
         mb / v1_enc_s[3].max(1e-9),
         mb / v1_dec_s[3].max(1e-9),
+        mb / v1_enc_s[4].max(1e-9),
+        mb / v1_dec_s[4].max(1e-9),
     );
 }
 

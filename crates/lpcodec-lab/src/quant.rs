@@ -80,16 +80,17 @@ impl Tolerance {
         Self::from_cf_physical_error(phys_max_error, scale)
     }
 
-    /// Construct the coarsest `Relative { keepbits }` guaranteeing `2^{-(keepbits + 1)} <= max_rel_error`.
+    /// Construct the coarsest `Relative { keepbits }` guaranteeing `1 / (2^{keepbits + 1} + 1) <= max_rel_error`
+    /// (exact IEEE-754 RNE bitround worst-case relative error bound, matching `crates/lpcodec/src/quant.rs`).
     pub fn relative_max_error(max_rel_error: f64) -> Self {
         if !(max_rel_error > 0.0) || !max_rel_error.is_finite() {
             return Self::Lossless;
         }
-        if max_rel_error >= 0.5 {
+        if max_rel_error >= 1.0 / 3.0 {
             return Self::Relative { keepbits: 0 };
         }
         let mut kb = 0u32;
-        while kb < 52 && 2.0_f64.powi(-((kb as i32) + 1)) > max_rel_error {
+        while kb < 52 && 1.0 / (2.0_f64.powi((kb as i32) + 1) + 1.0) > max_rel_error {
             kb += 1;
         }
         Self::Relative { keepbits: kb }
@@ -121,7 +122,7 @@ impl Tolerance {
         }
     }
 
-    /// Effective relative error bound `2^{-(keepbits + 1)}` for `Relative*` tolerances on `dtype`.
+    /// Effective worst-case RNE relative error bound `1 / (2^{keepbits + 1} + 1)` for `Relative*` tolerances on `dtype`.
     pub fn effective_max_rel_error(&self, dtype: Dtype) -> Option<f64> {
         if !dtype.is_float() {
             return None;
@@ -132,7 +133,7 @@ impl Tolerance {
                 if keepbits >= m {
                     Some(0.0)
                 } else {
-                    Some(2.0_f64.powi(-((keepbits as i32) + 1)))
+                    Some(1.0 / (2.0_f64.powi((keepbits as i32) + 1) + 1.0))
                 }
             }
             _ => None,

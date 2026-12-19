@@ -635,7 +635,7 @@ pub fn quantize_float_rel_dither(
     // Verify strict relative error bound; fall back to deterministic `bitround_raw` on rare octave-boundary ULP edge.
     let x0 = raw_float_to_f64(dtype, raw);
     let x_hat = raw_float_to_f64(dtype, float_rel_dither_recon(dtype, nodata, wire_cand, drop, r64));
-    let max_rel = 2.0_f64.powi(-((keepbits as i32) + 1));
+    let max_rel = 1.0 / (2.0_f64.powi((keepbits as i32) + 1) + 1.0);
     if (x_hat - x0).abs() <= max_rel * x0.abs() {
         wire_cand
     } else {

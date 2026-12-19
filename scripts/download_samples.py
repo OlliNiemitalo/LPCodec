@@ -53,6 +53,7 @@ except ImportError:
 import numpy as np
 
 from noise_estimation import (
+    attach_vq_crossover_threshold,
     build_companion_standard_error,
     estimate_standard_error_good_practice,
     save_sigma_array,
@@ -594,6 +595,13 @@ def save_sample_array(
             name=name,
             arr=arr,
             axes=axes,
+            nodata=nodata,
+        )
+    if "vq_crossover_max_error" not in standard_error:
+        standard_error = attach_vq_crossover_threshold(
+            standard_error,
+            name=name,
+            arr=arr,
             nodata=nodata,
         )
 
@@ -4121,11 +4129,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                     sig_rel = se.get("sigma_file") if isinstance(se, dict) else None
                     if se is None or (sig_rel is not None and not (out_dir / sig_rel).exists()):
                         arr_local = np.load(out_dir / entry["file"], allow_pickle=False)
-                        entry["standard_error"] = estimate_standard_error_good_practice(
+                        se_new = estimate_standard_error_good_practice(
                             out_dir,
                             name=name,
                             arr=arr_local,
                             axes=entry.get("axes", []),
+                            nodata=entry.get("nodata"),
+                        )
+                        entry["standard_error"] = attach_vq_crossover_threshold(
+                            se_new,
+                            name=name,
+                            arr=arr_local,
+                            nodata=entry.get("nodata"),
+                        )
+                        amended_local_se = True
+                    elif isinstance(se, dict) and "vq_crossover_max_error" not in se:
+                        arr_local = np.load(out_dir / entry["file"], allow_pickle=False)
+                        entry["standard_error"] = attach_vq_crossover_threshold(
+                            se,
+                            name=name,
+                            arr=arr_local,
                             nodata=entry.get("nodata"),
                         )
                         amended_local_se = True

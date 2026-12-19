@@ -131,13 +131,14 @@ def build_companion_standard_error(
         sig_clean = np.where(vm, sig_clean, np.float32(np.nan))
 
     saved = save_sigma_array(out_dir, name, sig_clean)
-    return {
+    base_se = {
         "kind": "companion_array",
         "error_model": "additive",
         "method": method,
         "units_note": units_note,
         **saved,
     }
+    return attach_vq_crossover_threshold(base_se, name=name, arr=data_arr, nodata=nodata)
 
 
 def immerkaer_patch_mad_2d(
@@ -244,6 +245,25 @@ def _fmt_scalar(v: float) -> float:
 
 
 def estimate_standard_error_good_practice(
+    out_dir: Path,
+    *,
+    name: str,
+    arr: np.ndarray,
+    axes: Sequence[str],
+    nodata: Any,
+) -> Dict[str, Any]:
+    """Estimate `sigma` using best-practice literature estimators when no archive standard error exists."""
+    se = _estimate_standard_error_inner(
+        out_dir,
+        name=name,
+        arr=arr,
+        axes=axes,
+        nodata=nodata,
+    )
+    return attach_vq_crossover_threshold(se, name=name, arr=arr, nodata=nodata)
+
+
+def _estimate_standard_error_inner(
     out_dir: Path,
     *,
     name: str,
@@ -498,10 +518,150 @@ def estimate_standard_error_good_practice(
         }
 
     sig = _estimate_stack_immerkaer(arr, vm, arr.ndim - 2, arr.ndim - 1, quantile=20.0)
-    return {
-        "kind": "empirical_scalar",
-        "error_model": "additive",
-        "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
-        "sigma_scalar": _fmt_scalar(sig),
-        "units_note": "stored array units",
-    }
+    return attach_vq_crossover_threshold(
+        {
+            "kind": "empirical_scalar",
+            "error_model": "additive",
+            "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+            "sigma_scalar": _fmt_scalar(sig),
+            "units_note": "stored array units",
+        },
+        name=name,
+        arr=arr,
+        nodata=nodata,
+    )
+
+
+def attach_vq_crossover_threshold(
+    se: Dict[str, Any],
+    *,
+    name: str,
+    arr: np.ndarray,
+    nodata: Any,
+) -> Dict[str, Any]:
+    """Attach `innovation_sigma`, `vq_crossover_max_error`, and `vq_crossover_sigma_mult` (`~1 bit/el` VQ-LPCodec crossover).
+
+    By Zamir & Feder (1992), subtractively dithered predictive coding reaches the `~0.7-1.1 bits/element`
+    rate-distortion crossover with vector quantization when quantization step `Delta = 2 * e_max`
+    is roughly `3 * sigma_innov` (`e_max = max(2.0 * sigma_noise, 1.5 * sigma_innov)`), while
+    discrete categorical class maps and exact server timestamps remain strictly lossless (`0.0`).
+    """
+    out = dict(se)
+    if name in ("esa_worldcover_2d", "hls_s30_fmask_3d", "pco_airq_timestamp_1d", "pco_airq_kafkats_1d"):
+        out["innovation_sigma"] = 0.0
+        out["vq_crossover_max_error"] = 0.0
+        out["vq_crossover_sigma_mult"] = 0.0
+        return out
+
+    vm = valid_mask_for(arr, nodata)
+    sig_n = float(out.get("sigma_scalar", 0.0) or 0.0)
+
+    if np.issubdtype(arr.dtype, np.complexfloating):
+        best_innov = float("inf")
+        for ax in range(arr.ndim):
+            if arr.shape[ax] < 2:
+                continue
+            s0 = [slice(None)] * arr.ndim
+            s1 = [slice(None)] * arr.ndim
+            s0[ax] = slice(0, -1)
+            s1[ax] = slice(1, None)
+            m = vm[tuple(s0)] & vm[tuple(s1)]
+            if int(m.sum()) < 16:
+                continue
+            dre = np.abs(arr.real[tuple(s1)][m].astype(np.float64) - arr.real[tuple(s0)][m].astype(np.float64))
+            dim = np.abs(arr.imag[tuple(s1)][m].astype(np.float64) - arr.imag[tuple(s0)][m].astype(np.float64))
+            st = max(1, dre.size // 200_000)
+            s_i = 0.5 * (float(np.median(dre[::st])) + float(np.median(dim[::st]))) / PHI_INV_75
+            if s_i > 0.0:
+                best_innov = min(best_innov, s_i)
+        innov = best_innov if np.isfinite(best_innov) else sig_n
+        vq_e = max(2.0 * sig_n, 1.5 * innov)
+        out["innovation_sigma"] = _fmt_scalar(innov)
+        out["vq_crossover_max_error"] = _fmt_scalar(vq_e)
+        out["vq_crossover_sigma_mult"] = round(vq_e / sig_n, 4) if sig_n > 0.0 else 0.0
+        return out
+
+    if out.get("error_model") == "multiplicative":
+        pos_m = vm & (arr > 0)
+        best_ln = float("inf")
+        for ax in range(arr.ndim):
+            if arr.shape[ax] < 2:
+                continue
+            s0 = [slice(None)] * arr.ndim
+            s1 = [slice(None)] * arr.ndim
+            s0[ax] = slice(0, -1)
+            s1[ax] = slice(1, None)
+            m = pos_m[tuple(s0)] & pos_m[tuple(s1)]
+            if int(m.sum()) < 16:
+                continue
+            dl = np.abs(np.log(arr[tuple(s1)][m].astype(np.float64)) - np.log(arr[tuple(s0)][m].astype(np.float64)))
+            st = max(1, dl.size // 200_000)
+            s_l = float(np.median(dl[::st])) / PHI_INV_75
+            if s_l > 0.0:
+                best_ln = min(best_ln, s_l)
+        ln_innov = best_ln if np.isfinite(best_ln) else sig_n
+        vq_rel = min(0.45, max(2.0 * sig_n, float(np.expm1(1.5 * ln_innov))))
+        out["innovation_sigma"] = _fmt_scalar(float(np.expm1(ln_innov)))
+        out["vq_crossover_max_error"] = _fmt_scalar(vq_rel)
+        out["vq_crossover_sigma_mult"] = round(vq_rel / sig_n, 4) if sig_n > 0.0 else 0.0
+        return out
+
+    vals_all = arr[vm]
+    if vals_all.size > 0 and float(vals_all.min()) >= 0.0 and float((vals_all == 0).mean()) >= 0.08:
+        vm_fg = vm & (arr != 0)
+    else:
+        vm_fg = vm
+
+    best_innov = float("inf")
+    for ax in range(arr.ndim):
+        if arr.shape[ax] < 2:
+            continue
+        s0 = [slice(None)] * arr.ndim
+        s1 = [slice(None)] * arr.ndim
+        s0[ax] = slice(0, -1)
+        s1[ax] = slice(1, None)
+        m = vm_fg[tuple(s0)] & vm_fg[tuple(s1)]
+        if int(m.sum()) < 16:
+            continue
+        df = np.abs(arr[tuple(s1)][m].astype(np.float64) - arr[tuple(s0)][m].astype(np.float64))
+        st = max(1, df.size // 200_000)
+        sub = df[::st]
+        med_d = float(np.median(sub))
+        if med_d == 0.0:
+            med_d = float(np.percentile(sub, 75)) * 0.5887
+        s_i = med_d / PHI_INV_75
+        if s_i > 0.0:
+            best_innov = min(best_innov, s_i)
+
+    for ax in range(arr.ndim):
+        if arr.shape[ax] < 3:
+            continue
+        s0 = [slice(None)] * arr.ndim
+        s1 = [slice(None)] * arr.ndim
+        s2 = [slice(None)] * arr.ndim
+        s0[ax] = slice(0, -2)
+        s1[ax] = slice(1, -1)
+        s2[ax] = slice(2, None)
+        m = vm_fg[tuple(s0)] & vm_fg[tuple(s1)] & vm_fg[tuple(s2)]
+        if int(m.sum()) < 16:
+            continue
+        d2 = np.abs(
+            arr[tuple(s2)][m].astype(np.float64)
+            - 2.0 * arr[tuple(s1)][m].astype(np.float64)
+            + arr[tuple(s0)][m].astype(np.float64)
+        )
+        st = max(1, d2.size // 200_000)
+        sub2 = d2[::st]
+        med2 = float(np.median(sub2))
+        if med2 == 0.0:
+            med2 = float(np.percentile(sub2, 75)) * 0.5887
+        s_i2 = med2 / PHI_INV_75
+        if s_i2 > 0.0:
+            best_innov = min(best_innov, s_i2)
+
+    innov = best_innov if np.isfinite(best_innov) else sig_n
+    vq_e = max(2.0 * sig_n, 1.5 * innov)
+    out["innovation_sigma"] = _fmt_scalar(innov)
+    out["vq_crossover_max_error"] = _fmt_scalar(vq_e)
+    out["vq_crossover_sigma_mult"] = round(vq_e / sig_n, 4) if sig_n > 0.0 else 0.0
+    return out
