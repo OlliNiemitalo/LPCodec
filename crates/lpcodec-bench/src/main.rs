@@ -3734,7 +3734,7 @@ fn verify_and_time_vq_crossover_lpcodecd(ds: &LoadedDataset) -> (usize, f64, f64
     (enc.len(), enc_s, dec_s)
 }
 
-fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
+fn run_tolerance_benchmark(datasets: &[LoadedDataset], json_out: Option<&Path>) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     let n_native = datasets.iter().filter(|d| is_native_sigma_dataset(d)).count();
     let n_complex = datasets.iter().filter(|d| d.arr.is_complex).count();
@@ -3813,6 +3813,7 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     > = std::collections::HashMap::new();
 
     let tols = [0.0f64, 0.25, 0.50, 1.00];
+    let mut json_rows: Vec<serde_json::Value> = Vec::with_capacity(datasets.len());
 
     for (di, ds) in datasets.iter().enumerate() {
         let raw_len = ds.arr.data.len();
@@ -3929,6 +3930,21 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         };
         let bpe_vq = (b_dvq as f64 * 8.0) / (n_el.max(1) as f64);
         let delta_025_pct = ((db[1] as f64 - vb[1] as f64) / (vb[1].max(1) as f64)) * 100.0;
+        json_rows.push(serde_json::json!({
+            "name": ds.meta.name,
+            "dtype": dt_lbl,
+            "is_complex": ds.arr.is_complex,
+            "raw_bytes": raw_len,
+            "num_scalar_elements": n_el,
+            "sigma_source": src_lbl,
+            "global_volume_weight": gw,
+            "lpcodecd_bytes": db,
+            "lpcodec1_bytes": vb,
+            "lpcodecd_ratios": db.map(|b| ratio(raw_len, b)),
+            "lpcodec1_ratios": vb.map(|b| ratio(raw_len, b)),
+            "vq_xovr_bits_per_el": bpe_vq,
+            "delta_025_pct": delta_025_pct,
+        }));
         println!(
             "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.1}%",
             ds.meta.name,
@@ -4155,6 +4171,30 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
                 v4,
             );
         }
+    }
+
+    if let Some(jpath) = json_out {
+        if let Some(parent) = jpath.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serde_json::json!({
+            "host": host_specs_summary(),
+            "tiers": ["lossless", "pm_0.25_sigma", "pm_0.50_sigma", "pm_1.00_sigma", "vq_crossover"],
+            "num_datasets": datasets.len(),
+            "total_raw_bytes": sum_raw,
+            "crop_weighted_lpcodecd_ratios": d_sum.map(|b| ratio(sum_raw, b)),
+            "crop_weighted_lpcodec1_ratios": v1_sum.map(|b| ratio(sum_raw, b)),
+            "equal_geomean_lpcodecd_ratios": d_geo.map(|g| (g / n).exp()),
+            "equal_geomean_lpcodec1_ratios": v1_geo.map(|g| (g / n).exp()),
+            "global_vol_storage_lpcodecd_ratios": gv_d_cf.map(|cf| 1.0 / cf.max(1e-12)),
+            "global_vol_storage_lpcodec1_ratios": gv_v1_cf.map(|cf| 1.0 / cf.max(1e-12)),
+            "global_vol_geomean_lpcodecd_ratios": gv_d_ln.map(|ln| ln.exp()),
+            "global_vol_geomean_lpcodec1_ratios": gv_v1_ln.map(|ln| ln.exp()),
+            "datasets": json_rows,
+        });
+        fs::write(jpath, serde_json::to_string_pretty(&payload).unwrap() + "\n")
+            .expect("write tolerance json_out");
+        println!("\nWrote per-dataset tolerance JSON to {}", jpath.display());
     }
 }
 
@@ -4789,6 +4829,7 @@ fn main() {
     let mut ndims: Vec<usize> = Vec::new();
     let mut num_threads: usize = 0;
     let mut markdown_out: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -4804,6 +4845,10 @@ fn main() {
             "--markdown-out" => {
                 i += 1;
                 markdown_out = Some(PathBuf::from(&args[i]));
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(&args[i]));
             }
             "--threads" => {
                 i += 1;
@@ -4904,7 +4949,7 @@ fn main() {
                     .cmp(&b.meta.ndim)
                     .then_with(|| a.meta.name.cmp(&b.meta.name))
             });
-            run_tolerance_benchmark(&all_tol);
+            run_tolerance_benchmark(&all_tol, json_out.as_deref());
         }
         "dither" => dither::run_dither_benchmark(&datasets),
         "dither-rng" => dither_rng_boundary::run_dither_rng_and_boundary_study(&datasets),

@@ -157,6 +157,6 @@ Because $A_k$ increases monotonically as $k$ decreases, $B(k - 1) - B(k)$ is non
 - **Workspace crates on `lpcodec2`:**
   - **[crates/lpcodec-lab](../crates/lpcodec-lab)**: Living **`LPCodecD`** (`b"LPCodecD"`) prototype engine ([docs/lpcodec2_guidance.md](./lpcodec2_guidance.md)).
   - **[crates/lpcodec](../crates/lpcodec)**: Temporarily holds the verified `LPCodec1` baseline (`3,243 verified, 0 errors`) for side-by-side benchmarking until `LPCodecD` freezes (`LPCodec1` support will then be removed).
-  - **[crates/lpcodec-bench](../crates/lpcodec-bench)**: Benchmark runner across the **63-array (`498.6 MB`) development corpus** ([docs/sample_datasets.md](./sample_datasets.md)), including standard-error-calibrated `±0.25σ`, `±0.50σ`, and `±1.00σ` lossy benchmarks.
+  - **[crates/lpcodec-bench](../crates/lpcodec-bench)**: Benchmark runner across the **71-array (`587.9 MB`, 10-domain) development corpus** ([docs/sample_datasets.md](./sample_datasets.md)), including standard-error-calibrated `±0.25σ`, `±0.50σ`, `±1.00σ`, `VQ-Xovr`, and 12-stratum `GLOBAL-VOL` benchmarks.
   - **[crates/lpcodec-zarrs](../crates/lpcodec-zarrs)**, **[crates/lpcodec-py](../crates/lpcodec-py)**, **[crates/lpcodec-wasm](../crates/lpcodec-wasm)**, **[crates/lpcodec-cli](../crates/lpcodec-cli)**, **[crates/lpcodec-capi](../crates/lpcodec-capi)**, **[crates/lpcodec-micro](../crates/lpcodec-micro)**: Zarr v3, Python, WebAssembly, CLI, C99, and 32-bit microcontroller packages.
 

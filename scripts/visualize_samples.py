@@ -418,6 +418,132 @@ def plot_1d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         plt.close(fig)
         return
 
+    if name == "tess_wasp18b_lc_1d":
+        cad_days = x * (2.0 / 1440.0)
+        axes[0].plot(cad_days, y, linewidth=0.55, color="#1f77b4")
+        axes[0].set_title("TESS 2-min light curve of WASP-18 (Sector 1)")
+        axes[0].set_xlabel("elapsed time (days)")
+        axes[0].set_ylabel("PDCSAP flux (e⁻/s)")
+
+        period_d = 0.941452
+        fin_idx = np.where(valid)[0]
+        min_i = int(fin_idx[np.argmin(y[fin_idx])])
+        t0_d = cad_days[min_i]
+        phase = ((cad_days - t0_d + 0.5 * period_d) % period_d) / period_d - 0.5
+        in_tr = valid & (np.abs(phase) <= 0.14)
+        order = np.argsort(phase[in_tr])
+        axes[1].scatter(phase[in_tr][order] * 24.0, y[in_tr][order], s=2.5, alpha=0.45, color="#1f77b4", label="2-min cadences")
+        sig_rel = (meta.get("standard_error") or {}).get("sigma_file")
+        if sig_rel:
+            sp = out_path.resolve().parents[3] / "tmp" / "sample_data" / sig_rel
+            if sp.exists():
+                med_s = float(np.nanmedian(np.load(sp)))
+                med_f = float(np.nanmedian(y))
+                axes[1].axhspan(med_f - med_s, med_f + med_s, color="#dc2626", alpha=0.18, label=f"±1σ ({med_s:.1f} e⁻/s)")
+        axes[1].set_title("Phase-folded WASP-18b transit (P = 0.9415 d)")
+        axes[1].set_xlabel("time from mid-transit (hours)")
+        axes[1].set_ylabel("flux (e⁻/s)")
+        axes[1].legend(frameon=False, loc="lower right")
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
+    if name == "mbari_hydrophone_1d":
+        fs = 256_000.0
+        t_sec = x / fs
+        dc = float(np.mean(y))
+        y_ac = y - dc
+        axes[0].plot(t_sec[::64], y_ac[::64], linewidth=0.55, color="#0f766e")
+        axes[0].set_title(f"MBARI MARS deep-sea hydrophone (DC={dc:.0f} removed)")
+        axes[0].set_xlabel("time (s, 256 kHz)")
+        axes[0].set_ylabel("AC pressure (24-bit counts)")
+
+        nperseg = 16384
+        win = np.hanning(nperseg)
+        w_norm = float(np.sum(win * win)) * fs
+        n_seg = arr.shape[0] // nperseg
+        psd = np.zeros(nperseg // 2 + 1, dtype=np.float64)
+        for s_i in range(n_seg):
+            seg = y_ac[s_i * nperseg : (s_i + 1) * nperseg]
+            ft = np.fft.rfft((seg - seg.mean()) * win)
+            psd += (np.abs(ft) ** 2) * (2.0 / w_norm)
+        psd /= max(n_seg, 1)
+        freqs = np.fft.rfftfreq(nperseg, d=1.0 / fs)
+        axes[1].loglog(freqs[2:], np.sqrt(psd[2:]), linewidth=0.75, color="#d97706")
+        axes[1].set_xlim(20, fs / 2)
+        axes[1].set_title("Ocean acoustic amplitude spectrum (20 Hz–128 kHz)")
+        axes[1].set_xlabel("frequency (Hz)")
+        axes[1].set_ylabel("counts / √Hz")
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
+    if name == "xiph_ed_audio_mono_1d":
+        fs = 48_000.0
+        t_sec = x / fs
+        axes[0].plot(t_sec[::120], y[::120], linewidth=0.5, color="#1f77b4")
+        axes[0].set_title("60 s mono soundtrack waveform (48 kHz)")
+        axes[0].set_xlabel("time (s)")
+        axes[0].set_ylabel("amplitude (int16)")
+
+        s0 = 960_000
+        axes[1].plot((np.arange(960) / fs) * 1000.0, y[s0 : s0 + 960], linewidth=0.9, color="#d62728")
+        axes[1].set_title("Zoomed 20 ms waveform (t = 20.00 s)")
+        axes[1].set_xlabel("elapsed time (ms)")
+        axes[1].set_ylabel("amplitude (int16)")
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
+    if name in ("pco_airq_timestamp_1d", "pco_airq_kafkats_1d"):
+        t_hr = (arr.astype(np.float64) - float(arr[0])) / 3.6e12
+        axes[0].plot(x[::200], t_hr[::200], linewidth=1.0, color="#1f77b4")
+        axes[0].set_title("Cumulative elapsed clock over 823,743 events")
+        axes[0].set_xlabel("row index")
+        axes[0].set_ylabel("elapsed time (hours)")
+
+        dt_ms = np.diff(arr[:4000]) / 1.0e6
+        axes[1].plot(np.arange(len(dt_ms)), dt_ms, linewidth=0.75, color="#059669")
+        axes[1].set_title(
+            "Inter-event Δt (ms, exact 1 µs multiples)"
+            if name == "pco_airq_timestamp_1d"
+            else "Broker Δt (ms, exact 1 ms multiples, trimodal)"
+        )
+        axes[1].set_xlabel("row index (first 4,000)")
+        axes[1].set_ylabel("Δt (ms)")
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
+    if name in ("pco_airq_pm25_1d", "pco_airq_p03_1d"):
+        axes[0].plot(x[::150], y[::150], linewidth=0.6, color="#1f77b4")
+        axes[0].set_title(
+            "PM2.5 concentration across 823,743 rows"
+            if name == "pco_airq_pm25_1d"
+            else "0.3 µm particle count (exact multiples of 3)"
+        )
+        axes[0].set_xlabel("row index")
+        axes[0].set_ylabel("µg/m³" if name == "pco_airq_pm25_1d" else "count / 0.1 L")
+
+        s0 = 150_000
+        axes[1].step(np.arange(s0, s0 + 1200), y[s0 : s0 + 1200], where="mid", linewidth=0.85, color="#d97706")
+        axes[1].set_title(f"Zoomed sensor staircase [{s0}:{s0 + 1200}]")
+        axes[1].set_xlabel("row index")
+        axes[1].set_ylabel("stored int16 value")
+        plot_dist_and_rho(axes[2], arr, valid, stats)
+        add_header(fig, stats)
+        fig.savefig(out_path)
+        plt.close(fig)
+        return
+
     # Panel 1: full series (nodata breaks the line naturally)
     ax = axes[0]
     ax.plot(x, y, linewidth=0.9, color="#1f77b4")
@@ -554,6 +680,124 @@ def plot_2d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.set_title("Inverse-variance band-averaged FRB20180911A pulse")
         ax1.set_xlabel("time bin")
         ax1.set_ylabel("weighted flux (Jy·ms)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name in ("argo_socean_temp_2d", "argo_socean_psal_2d"):
+        is_temp = name == "argo_socean_temp_2d"
+        sec = f.T  # (pressure_level=396, profile=304)
+        vmin, vmax = robust_vmin_vmax(sec, p_low=1.0, p_high=99.0)
+        cmap_n = "coolwarm" if is_temp else "viridis"
+        im = ax0.imshow(sec, origin="upper", aspect="auto", cmap=make_cmap(cmap_n), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="°C" if is_temp else "PSU")
+        ax0.set_title("Argo Southern Ocean section (depth × profile)")
+        ax0.set_xlabel("float cycle profile (0–303)")
+        ax0.set_ylabel("pressure level (0=surface)")
+
+        lv = np.arange(arr.shape[1])
+        for p_i in [20, 100, 190, 275]:
+            ax1.plot(f[p_i], lv, linewidth=1.0, label=f"prof {p_i}")
+        ax1.invert_yaxis()
+        ax1.set_title("Vertical water-column casts")
+        ax1.set_xlabel("temperature (°C)" if is_temp else "salinity (PSU)")
+        ax1.set_ylabel("pressure level")
+        ax1.legend(frameon=False, loc="lower right")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "desi_galaxy_spectra_2d":
+        vmin, vmax = robust_vmin_vmax(f, p_low=3.0, p_high=97.0, symmetric_zero=True)
+        im = ax0.imshow(f, aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("DESI 750 targets × 2,751 blue-arm wavelengths")
+        ax0.set_xlabel("wavelength bin (3600–5800 Å)")
+        ax0.set_ylabel("fiber target (0–749)")
+
+        wl = np.linspace(3600.0, 5800.0, arr.shape[1])
+        cov = valid.mean(axis=1)
+        cand_rows = np.where(cov > 0.95)[0]
+        p99s = [float(np.nanpercentile(f[r], 99.5)) for r in cand_rows]
+        hi_r = int(cand_rows[int(np.argmax(p99s))])
+        med_r = int(cand_rows[len(cand_rows) // 2])
+        ax1.plot(wl, f[hi_r], linewidth=0.75, color="#1d4ed8", label=f"emission target {hi_r}")
+        ax1.plot(wl, f[med_r], linewidth=0.75, color="#059669", alpha=0.85, label=f"continuum target {med_r}")
+        ax1.axhline(0.0, color="#666666", linestyle="--", linewidth=0.7)
+        ax1.set_title("Example galaxy/quasar blue-channel spectra")
+        ax1.set_xlabel("wavelength (Å)")
+        ax1.set_ylabel("flux (10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹)")
+        ax1.legend(frameon=False, loc="upper right")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "esa_worldcover_2d":
+        # Official ESA WorldCover nominal class codes -> categorical palette
+        wc_codes = [10, 20, 30, 40, 50, 60, 80, 90, 95]
+        wc_hex = ["#006400", "#ffbb22", "#ffff4c", "#f096ff", "#fa0000", "#b4b4b4", "#0064c8", "#0096a0", "#00cf75"]
+        lut = np.zeros((256, 3), dtype=np.float32)
+        for code, hx in zip(wc_codes, wc_hex):
+            lut[code] = mcolors.to_rgb(hx)
+        rgb_overview = lut[arr[::4, ::4]]
+        ax0.imshow(rgb_overview)
+        ax0.set_title("ESA WorldCover 10 m southern Finland (41 × 41 km)")
+        ax0.set_xlabel("x (downsampled 4×)")
+        ax0.set_ylabel("y (downsampled 4×)")
+
+        zoom = lut[arr[1800:2056, 1800:2056]]
+        ax1.imshow(zoom)
+        ax1.set_title("2.56 × 2.56 km zoom (forest / crop / built-up / water)")
+        ax1.set_xlabel("x offset (10 m px)")
+        ax1.set_ylabel("y offset (10 m px)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "silesia_xray_2d":
+        vmin, vmax = robust_vmin_vmax(f, p_low=1.0, p_high=99.5)
+        im = ax0.imshow(f, cmap="gray", vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Full 16-bit medical X-ray (2230 × 1900)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        r0, c0 = arr.shape[0] // 2 - 160, arr.shape[1] // 2 - 160
+        ax1.imshow(f[r0 : r0 + 320, c0 : c0 + 320], cmap="gray", vmin=vmin, vmax=vmax)
+        ax1.set_title(f"320 × 320 anatomical detail [{r0}:{r0+320}, {c0}:{c0+320}]")
+        ax1.set_xlabel("x offset")
+        ax1.set_ylabel("y offset")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "porotomo_das_2d":
+        # (time=4096 @ 1 kHz, channel=384 borehole depth)
+        vmin, vmax = robust_vmin_vmax(f, p_low=2.0, p_high=98.0, symmetric_zero=True)
+        im = ax0.imshow(f.T, aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Borehole fiber-optic DAS wavefield (channel × time)")
+        ax0.set_xlabel("time sample (0–4.096 s @ 1 kHz)")
+        ax0.set_ylabel("borehole fiber channel (0–383)")
+
+        t_s = np.arange(arr.shape[0]) / 1000.0
+        for ch_i in [32, 128, 224, 320]:
+            ax1.plot(t_s[:1000], f[:1000, ch_i], linewidth=0.8, alpha=0.85, label=f"ch {ch_i}")
+        ax1.set_title("First 1.0 s seismic strain-rate traces")
+        ax1.set_xlabel("time (s)")
+        ax1.set_ylabel("strain rate")
+        ax1.legend(frameon=False, loc="upper right", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "xiph_ed_audio_stereo_2d":
+        fs = 48_000.0
+        t_s = np.arange(0, arr.shape[0], 240) / fs
+        ax0.plot(t_s, f[::240, 0], linewidth=0.5, alpha=0.85, label="Left", color="#1f77b4")
+        ax0.plot(t_s, f[::240, 1], linewidth=0.5, alpha=0.75, label="Right", color="#d62728")
+        ax0.set_title("60 s stereo soundtrack (2,880,000 × 2)")
+        ax0.set_xlabel("time (s)")
+        ax0.set_ylabel("amplitude (int16)")
+        ax0.legend(frameon=False, loc="upper right")
+
+        s0 = 960_000
+        t_ms = (np.arange(720) / fs) * 1000.0
+        ax1.plot(t_ms, f[s0 : s0 + 720, 0], linewidth=0.9, label="L", color="#1f77b4")
+        ax1.plot(t_ms, f[s0 : s0 + 720, 1], linewidth=0.9, label="R", color="#d62728")
+        ax1.plot(t_ms, f[s0 : s0 + 720, 0] - f[s0 : s0 + 720, 1], linewidth=0.75, linestyle="--", label="L − R", color="#059669")
+        ax1.set_title("15 ms stereo zoom & side difference (L − R)")
+        ax1.set_xlabel("elapsed time (ms)")
+        ax1.set_ylabel("amplitude (int16)")
+        ax1.legend(frameon=False, loc="upper right", ncol=3)
         plot_dist_and_rho(ax2, arr, valid, stats)
 
     else:  # tropomi_co_2d, tropomi_co_qa_2d
@@ -772,6 +1016,212 @@ def plot_3d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.legend(frameon=False, loc="upper right")
         plot_dist_and_rho(ax2, arr, valid, stats)
 
+    elif name in ("hsi_indian_pines_3d", "hsi_salinas_3d", "hsi_paviau_3d"):
+        # (band, y, x)
+        b_show = min(35, arr.shape[0] // 3)
+        sl = arr[b_show].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap("terrain"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Spatial scene y × x (band {b_show})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        b_idx = np.arange(arr.shape[0])
+        ny, nx = arr.shape[1], arr.shape[2]
+        for qy, qx in [(ny // 5, nx // 5), (2 * ny // 5, 3 * nx // 5), (3 * ny // 5, 2 * nx // 5), (4 * ny // 5, 4 * nx // 5)]:
+            ax1.plot(b_idx, arr[:, qy, qx], linewidth=0.85, alpha=0.85, label=f"({qy},{qx})")
+        ax1.set_title(f"Pixel reflectance spectra ({arr.shape[0]} bands)")
+        ax1.set_xlabel("spectral band")
+        ax1.set_ylabel("sensor DN")
+        ax1.legend(frameon=False, loc="upper right", ncol=2)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name in ("era5_mslp_3d", "era5_u10_wind_3d", "era5_precip_6hr_3d", "era5_sst_3d"):
+        # (time=32, lon=512, lat=256) -> transpose to lat x lon
+        t_mid = arr.shape[0] // 2
+        raw_sl = mask_to_float(arr[t_mid], meta["nodata"]).T
+        if name == "era5_precip_6hr_3d":
+            sl = np.where(np.isfinite(raw_sl), np.log10(np.maximum(raw_sl, 0.0) + 1e-5), np.nan)
+            vmin, vmax = -5.0, float(np.nanpercentile(sl, 99.5))
+            cmap_n, lbl = "YlGnBu", "log10(m + 10⁻⁵)"
+        elif name == "era5_u10_wind_3d":
+            sl = raw_sl
+            vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
+            cmap_n, lbl = "RdBu_r", "m/s"
+        elif name == "era5_sst_3d":
+            sl = raw_sl - 273.15
+            vmin, vmax = robust_vmin_vmax(sl)
+            cmap_n, lbl = "turbo", "°C"
+        else:
+            sl = raw_sl / 100.0
+            vmin, vmax = robust_vmin_vmax(sl)
+            cmap_n, lbl = "coolwarm", "hPa"
+        im = ax0.imshow(sl, origin="lower", aspect="auto", cmap=make_cmap(cmap_n), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label=lbl)
+        ax0.set_title(f"Global ERA5 field lat × lon (t={t_mid})")
+        ax0.set_xlabel("longitude (0–360°)")
+        ax0.set_ylabel("latitude (−90°..+90°)")
+
+        lat_mid = (2 * arr.shape[2]) // 3  # ~30°N mid-latitude storm track
+        hov = mask_to_float(arr[:, :, lat_mid], meta["nodata"])
+        if name == "era5_precip_6hr_3d":
+            hov = np.where(np.isfinite(hov), np.log10(np.maximum(hov, 0.0) + 1e-5), np.nan)
+        elif name == "era5_sst_3d":
+            hov = hov - 273.15
+        elif name == "era5_mslp_3d":
+            hov = hov / 100.0
+        ax1.imshow(hov, aspect="auto", cmap=make_cmap(cmap_n), vmin=vmin, vmax=vmax)
+        ax1.set_title(f"6-hourly Hovmöller time × lon (lat_idx={lat_mid})")
+        ax1.set_xlabel("longitude index")
+        ax1.set_ylabel("6-hr step (0–31)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "itslive_glacier_vel_3d":
+        # (observation=512, y=30, x=30)
+        cov = valid.mean(axis=(1, 2))
+        obs_best = int(np.argmax(cov))
+        sl = mask_to_float(arr[obs_best], meta["nodata"])
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, cmap=make_cmap("plasma"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="m/yr")
+        ax0.set_title(f"Jakobshavn ice speed y × x (pair={obs_best})")
+        ax0.set_xlabel("x (30 px)")
+        ax0.set_ylabel("y (30 px)")
+
+        med_map = np.nanmedian(mask_to_float(arr, meta["nodata"]), axis=0)
+        fast_y, fast_x = np.unravel_index(int(np.nanargmax(med_map)), med_map.shape)
+        slow_y, slow_x = np.unravel_index(int(np.nanargmin(med_map)), med_map.shape)
+        o_idx = np.arange(arr.shape[0])
+        ax1.scatter(o_idx, mask_to_float(arr[:, fast_y, fast_x], meta["nodata"]), s=5, alpha=0.7, color="#dc2626", label=f"fast ({fast_y},{fast_x})")
+        ax1.scatter(o_idx, mask_to_float(arr[:, slow_y, slow_x], meta["nodata"]), s=5, alpha=0.7, color="#1d4ed8", label=f"margin ({slow_y},{slow_x})")
+        ax1.set_title("Ice-flow speed across 512 image pairs")
+        ax1.set_xlabel("satellite pair index")
+        ax1.set_ylabel("speed (m/yr)")
+        ax1.legend(frameon=False, loc="best")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "noaa_oisst_3d":
+        # (day=16, lat=360, lon=720) in 0.01 C
+        sl = mask_to_float(arr[0], meta["nodata"]) * 0.01
+        vmin, vmax = robust_vmin_vmax(sl)
+        im = ax0.imshow(sl, origin="lower", aspect="auto", cmap=make_cmap("turbo"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="°C")
+        ax0.set_title("Daily OISST v2.1 global ocean (day 0, land=white)")
+        ax0.set_xlabel("longitude (0.5° grid)")
+        ax0.set_ylabel("latitude (−90°..+90°)")
+
+        sig_rel = (meta.get("standard_error") or {}).get("sigma_file")
+        sp_oisst = out_path.resolve().parents[3] / "tmp" / "sample_data" / sig_rel if sig_rel else None
+        if sp_oisst is not None and sp_oisst.exists():
+            sig_map = np.load(sp_oisst)[0] * 0.01
+            svmin, svmax = robust_vmin_vmax(sig_map, p_low=1.0, p_high=99.0)
+            im1 = ax1.imshow(sig_map, origin="lower", aspect="auto", cmap=make_cmap("magma"), vmin=svmin, vmax=svmax)
+            fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03, label="σ (°C)")
+            ax1.set_title("Companion analysis error σ (°C)")
+            ax1.set_xlabel("longitude (0.5° grid)")
+            ax1.set_ylabel("latitude")
+        else:
+            diff_sl = (mask_to_float(arr[-1], meta["nodata"]) - mask_to_float(arr[0], meta["nodata"])) * 0.01
+            im1 = ax1.imshow(diff_sl, origin="lower", aspect="auto", cmap=make_cmap("RdBu_r"), vmin=-2.5, vmax=2.5)
+            fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03, label="ΔT (°C)")
+            ax1.set_title("15-day SST change (day 15 − day 0)")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "emdb_cryoem_map_3d":
+        z_mid = arr.shape[0] // 2
+        sl = arr[z_mid].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl, p_low=0.5, p_high=99.7, symmetric_zero=True)
+        im = ax0.imshow(sl, cmap="RdBu_r", vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Cryo-EM EMD-17000 density slice (z={z_mid})")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        sig_rel = (meta.get("standard_error") or {}).get("sigma_file")
+        sp_em = out_path.resolve().parents[3] / "tmp" / "sample_data" / sig_rel if sig_rel else None
+        if sp_em is not None and sp_em.exists():
+            sig_sl = np.load(sp_em)[z_mid]
+            svmin, svmax = robust_vmin_vmax(sig_sl, p_low=1.0, p_high=99.5)
+            im1 = ax1.imshow(sig_sl, cmap="magma", vmin=svmin, vmax=svmax)
+            fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03)
+            ax1.set_title(f"Half-map local error σ (z={z_mid})")
+        else:
+            ax1.imshow(arr[:, arr.shape[1] // 2, :], cmap="RdBu_r", vmin=vmin, vmax=vmax)
+            ax1.set_title("Orthogonal slice z × x")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("y")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "silesia_mr_3d":
+        z_mid = arr.shape[0] // 2
+        sl = arr[z_mid].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl[sl > 0], p_low=1.0, p_high=99.5)
+        im = ax0.imshow(sl, cmap="gray", vmin=0.0, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Head MRI slice y × x (z={z_mid}, 28.1% exact 0 air)")
+        ax0.set_xlabel("x (0–511)")
+        ax0.set_ylabel("y (0–511)")
+
+        ax1.plot(np.arange(arr.shape[2]), sl[arr.shape[1] // 2, :], linewidth=0.9, color="#1f77b4")
+        ax1.set_title(f"Mid-row intensity profile (y={arr.shape[1] // 2}, exact-0 air rails)")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("uint16 intensity")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "medical_ct_abdo_3d":
+        z_mid = arr.shape[0] // 2
+        sl_yx = mask_to_float(arr[z_mid], meta["nodata"])
+        im = ax0.imshow(sl_yx, cmap=make_cmap("gray"), vmin=-160.0, vmax=240.0)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title(f"Axial CT (z={z_mid}, [-160, +240] HU)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        sl_zx = mask_to_float(arr[:, arr.shape[1] // 2, :], meta["nodata"])
+        ax1.imshow(sl_zx, origin="lower", aspect="auto", cmap=make_cmap("gray"), vmin=-160.0, vmax=240.0)
+        ax1.set_title(f"Coronal CT reformat z × x (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("z slice")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "nyx_baryon_density_3d":
+        z_mid = arr.shape[0] // 2
+        lrho = np.log10(np.maximum(arr[z_mid].astype(np.float64), 1e-6))
+        vmin, vmax = robust_vmin_vmax(lrho, p_low=0.5, p_high=99.8)
+        im = ax0.imshow(lrho, cmap="inferno", vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="log10(ρ_b)")
+        ax0.set_title(f"NYX cosmic-web baryon density (z={z_mid}, 512 × 512)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        py, px = np.unravel_index(int(np.argmax(arr[z_mid])), arr[z_mid].shape)
+        r0 = int(np.clip(py - 64, 0, arr.shape[1] - 128))
+        c0 = int(np.clip(px - 64, 0, arr.shape[2] - 128))
+        im1 = ax1.imshow(lrho[r0 : r0 + 128, c0 : c0 + 128], cmap="inferno", vmin=vmin, vmax=vmax)
+        fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03, label="log10(ρ_b)")
+        ax1.set_title(f"128 × 128 halo & filament zoom [{r0}:{r0+128}, {c0}:{c0+128}]")
+        ax1.set_xlabel("x offset")
+        ax1.set_ylabel("y offset")
+        plot_dist_and_rho(ax2, arr, valid, stats, log_x=True)
+
+    elif name == "miranda_density_3d":
+        z_mid = arr.shape[0] // 2
+        sl = arr[z_mid]
+        im = ax0.imshow(sl, cmap="RdYlBu_r", vmin=1.0, vmax=3.0)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="ρ")
+        ax0.set_title(f"Miranda Rayleigh–Taylor mixing plane (z={z_mid})")
+        ax0.set_xlabel("x (0–383)")
+        ax0.set_ylabel("y (0–383)")
+
+        for zz in [0, arr.shape[0] // 2, arr.shape[0] - 1]:
+            ax1.plot(np.arange(arr.shape[2]), arr[zz, arr.shape[1] // 2, :], linewidth=0.95, label=f"z={zz}")
+        ax1.set_title(f"Fluid density transects across plumes (y={arr.shape[1] // 2})")
+        ax1.set_xlabel("x")
+        ax1.set_ylabel("density (float64)")
+        ax1.legend(frameon=False, loc="best")
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
     else:  # tropomi_co_ak_3d: (scanline, ground_pixel, layer)
         sl = arr[:, :, 10]
         vmin, vmax = robust_vmin_vmax(sl)
@@ -988,16 +1438,39 @@ def plot_4d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         se_meta = meta.get("standard_error", {})
         sig_rel = se_meta.get("sigma_file")
         if sig_rel:
-            sig_path = out_path.parent.parent.parent / "tmp" / "sample_data" / sig_rel
+            sig_path = out_path.resolve().parents[3] / "tmp" / "sample_data" / sig_rel
             if sig_path.exists():
                 sig_b = np.load(sig_path).reshape(-1)
-                ax1.plot(b_idx, 5.0 * sig_b, color="#dc2626", linewidth=1.3, linestyle="--", label="5 × σ_Matryoshka")
+                scale_mult = 10.0 if name == "tessera_v2_matryoshka_4d" else 5.0
+                ax1.plot(b_idx, scale_mult * sig_b, color="#dc2626", linewidth=1.3, linestyle="--", label=f"{int(scale_mult)}× σ_Matryoshka")
         for kd in (4, 16, 32, 64):
             ax1.axvline(kd - 0.5, color="#6b7280", linestyle=":", linewidth=0.8)
         ax1.set_title("Matryoshka shells {4,16,32,64,128} & σ_b")
         ax1.set_xlabel("Matryoshka band (0–127)")
         ax1.set_ylabel("amplitude")
         ax1.legend(frameon=False, loc="upper right", fontsize=7.5)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
+    elif name == "exafel_diffraction_4d":
+        # (event=4, panel=32, y=185, x=388) -> tile 8x4 mosaic of all 32 CSPAD detector panels for event 0
+        ev0 = arr[0].astype(np.float64)
+        mosaic = ev0.reshape(8, 4, arr.shape[2], arr.shape[3]).transpose(0, 2, 1, 3).reshape(8 * arr.shape[2], 4 * arr.shape[3])
+        vmin, vmax = robust_vmin_vmax(ev0, p_low=2.0, p_high=99.0)
+        im = ax0.imshow(mosaic[::4, ::4], aspect="auto", cmap="viridis", vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03, label="ADU")
+        ax0.set_title("LCLS CXI 32-panel CSPAD mosaic (event 0)")
+        ax0.set_xlabel("tiled panel columns")
+        ax0.set_ylabel("tiled panel rows")
+
+        pe, pp, py, px = np.unravel_index(int(np.argmax(arr)), arr.shape)
+        r0 = int(np.clip(py - 24, 0, arr.shape[2] - 48))
+        c0 = int(np.clip(px - 24, 0, arr.shape[3] - 48))
+        patch = np.log10(np.maximum(arr[pe, pp, r0 : r0 + 48, c0 : c0 + 48].astype(np.float64), 1.0))
+        im1 = ax1.imshow(patch, cmap="magma")
+        fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03, label="log10(ADU)")
+        ax1.set_title(f"Bragg diffraction peak zoom (ev={pe}, panel={pp})")
+        ax1.set_xlabel("col offset")
+        ax1.set_ylabel("row offset")
         plot_dist_and_rho(ax2, arr, valid, stats)
 
     else:  # tessera_embeddings_4d: (year=9, y=64, x=128, channel=128)
@@ -1199,30 +1672,43 @@ def plot_complex(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], o
 
 def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     """Create a corpus-wide overview figure: sparsity (nodata + exact 0) and axis autocorrelation range."""
-    # Sort by domain order matching README, then ndim, then name
-    domain_order = {"eo": 0, "sits": 1, "embeddings": 2, "microscopy": 3, "medical": 4, "astrophysics": 5}
-    ordered = sorted(all_stats, key=lambda s: (domain_order.get(s["domain"], 9), s["ndim"], s["name"]))
+    # Sort by domain order matching sample_datasets.md Sections 1..10, then ndim, then name
+    domain_order = {
+        "eo": 0,
+        "sits": 1,
+        "embeddings": 2,
+        "microscopy": 3,
+        "medical": 4,
+        "astrophysics": 5,
+        "geophysics": 6,
+        "simulation": 7,
+        "tabular": 8,
+        "audio": 9,
+    }
+    ordered = sorted(all_stats, key=lambda s: (domain_order.get(s["domain"], 99), s["ndim"], s["name"]))
 
-    names = [f"{s['name']} ({s['ndim']}D {s['dtype']})" for s in ordered]
+    names = [f"[{s['domain'].upper()}] {s['name']} ({s['ndim']}D {s['dtype']})" for s in ordered]
     nd_pcts = np.array([s["nodata_pct"] for s in ordered])
     z0_pcts = np.array([s["zero_pct"] for s in ordered])
     valid_nz = np.maximum(0.0, 100.0 - nd_pcts - z0_pcts)
 
     y = np.arange(len(ordered))
-    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(14.4, max(8.8, 0.25 * len(ordered) + 0.6)), sharey=True)
-    fig.subplots_adjust(left=0.29, right=0.985, bottom=0.08, top=0.92, wspace=0.08)
+    fig_h = max(8.8, 0.245 * len(ordered) + 1.2)
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(15.0, fig_h), sharey=True)
+    fig.subplots_adjust(left=0.31, right=0.985, bottom=0.055, top=0.955, wspace=0.07)
 
     # Left: stacked composition bar (valid non-zero / exact zero / nodata)
     ax0.barh(y, valid_nz, color="#4c78a8", height=0.72, label="Valid non-zero")
     ax0.barh(y, z0_pcts, left=valid_nz, color="#f58518", height=0.72, label="Valid exact 0")
     ax0.barh(y, nd_pcts, left=valid_nz + z0_pcts, color="#b279a2", height=0.72, label="Nodata / NaN")
     ax0.set_xlim(0, 100)
+    ax0.set_ylim(-0.7, len(ordered) - 0.3)
     ax0.set_yticks(y)
-    ax0.set_yticklabels(names, fontsize=8.0)
+    ax0.set_yticklabels(names, fontsize=7.6)
     ax0.invert_yaxis()
     ax0.set_xlabel("Percentage of elements (%)")
     ax0.set_title("Sparsity & nodata composition")
-    ax0.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, -0.10), ncol=3)
+    ax0.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, -0.048), ncol=3)
 
     # Right: per-axis lag-1 autocorrelation dot plot (min..max span + individual axes)
     ax1.axvline(0.0, color="#666666", linewidth=0.8, linestyle="--")
@@ -1232,11 +1718,10 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
             continue
         if len(vals) > 1:
             ax1.plot([min(vals), max(vals)], [idx, idx], color="#999999", linewidth=1.6, zorder=1)
-        ax1.scatter(vals, [idx] * len(vals), color="#1f77b4", s=24, zorder=2)
+        ax1.scatter(vals, [idx] * len(vals), color="#1f77b4", s=22, zorder=2)
         cvals = [r for r in (s.get("rhos_complex_abs") or []) if r is not None]
         if cvals:
-            ax1.scatter(cvals, [idx] * len(cvals), color="#f58518", marker="D", s=22, zorder=3)
-        # Annotate max-rho axis name on the right if helpful
+            ax1.scatter(cvals, [idx] * len(cvals), color="#f58518", marker="D", s=20, zorder=3)
         best_i = int(np.argmax(vals))
         valid_axes = [ax for ax, r in zip(s["axes"], s["rhos"]) if r is not None]
         worst_i = int(np.argmin(vals))
@@ -1247,7 +1732,7 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
             lbl = f"{valid_axes[0]}={vals[0]:.2f}"
         else:
             lbl = f"max:{valid_axes[best_i]}({vals[best_i]:.2f}), min:{valid_axes[worst_i]}({vals[worst_i]:.2f})"
-        ax1.text(1.03, idx, lbl, va="center", ha="left", fontsize=7.0, color="#333333")
+        ax1.text(1.03, idx, lbl, va="center", ha="left", fontsize=6.9, color="#333333")
 
     ax1.set_xlim(-0.30, 2.25)
     ax1.set_xticks([-0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
@@ -1255,9 +1740,9 @@ def plot_overview(all_stats: List[Dict[str, Any]], out_path: Path) -> None:
     ax1.set_title("Directional predictability (each dot = one axis)")
 
     fig.suptitle(
-        f"LPCodec {len(all_stats)}-Dataset Evaluation Corpus — Sparsity & Directional Correlation Overview",
+        f"LPCodecD {len(all_stats)}-Dataset Development Corpus — Sparsity & Directional Correlation Overview",
         fontweight="bold",
-        y=0.965,
+        y=0.982,
     )
     fig.savefig(out_path)
     plt.close(fig)
@@ -1267,19 +1752,33 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Visualize LPCodec sample datasets.")
     parser.add_argument("--data-dir", type=Path, default=Path("tmp/sample_data"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/images/samples"))
+    parser.add_argument("--only", type=str, default=None, help="Comma-separated dataset name substrings to render.")
+    parser.add_argument("--missing-only", action="store_true", help="Only render per-dataset PNGs that do not exist yet.")
+    parser.add_argument("--overview-only", action="store_true", help="Only compute stats and render corpus_overview.png.")
     parser.add_argument("--stats-json", type=Path, default=None, help="Optional path to write computed stats JSON.")
     args = parser.parse_args()
 
     manifest_path = args.data_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    only_filters = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else []
 
     all_stats: List[Dict[str, Any]] = []
     for meta in manifest["datasets"]:
+        name = meta["name"]
+        if only_filters and not any(f in name for f in only_filters):
+            continue
         arr = np.load(args.data_dir / meta["file"])
         stats = compute_stats(arr, meta)
+        stats["standard_error"] = meta.get("standard_error")
+        stats["global_volume"] = meta.get("global_volume")
+        stats["source_url"] = meta.get("source_url")
+        stats["license_or_origin"] = meta.get("license_or_origin")
         all_stats.append(stats)
-        out_png = args.out_dir / f"{meta['name']}.png"
+
+        out_png = args.out_dir / f"{name}.png"
+        if args.overview_only or (args.missing_only and out_png.exists()):
+            continue
 
         ndim = meta["ndim"]
         if stats["is_complex"]:
@@ -1295,15 +1794,17 @@ def main() -> None:
         elif ndim == 5:
             plot_5d(arr, meta, stats, out_png)
         else:
-            raise ValueError(f"Unsupported ndim {ndim} for {meta['name']}")
+            raise ValueError(f"Unsupported ndim {ndim} for {name}")
         print(f"wrote {out_png} ({out_png.stat().st_size // 1024} KB)")
 
-    overview_png = args.out_dir / "corpus_overview.png"
-    plot_overview(all_stats, overview_png)
-    print(f"wrote {overview_png} ({overview_png.stat().st_size // 1024} KB)")
+    if not only_filters:
+        overview_png = args.out_dir / "corpus_overview.png"
+        plot_overview(all_stats, overview_png)
+        print(f"wrote {overview_png} ({overview_png.stat().st_size // 1024} KB)")
 
     if args.stats_json is not None:
-        args.stats_json.write_text(json.dumps(all_stats, indent=2), encoding="utf-8")
+        args.stats_json.parent.mkdir(parents=True, exist_ok=True)
+        args.stats_json.write_text(json.dumps(all_stats, indent=2) + "\n", encoding="utf-8")
         print(f"wrote {args.stats_json}")
 
 

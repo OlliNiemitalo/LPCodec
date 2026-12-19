@@ -1,0 +1,5340 @@
+[
+  {
+    "name": "jason3_altitude_1d",
+    "group": "jason3",
+    "domain": "eo",
+    "ndim": 1,
+    "shape": [
+      35167
+    ],
+    "axes": [
+      "along_track"
+    ],
+    "dtype": "int32",
+    "is_complex": false,
+    "nodata": 2147483647,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 140668,
+    "unique_approx": 35163,
+    "p0": 390720081.0,
+    "p1": 390731138.2,
+    "p5": 391004380.9,
+    "p50": 449502725.0,
+    "p95": 543886050.8,
+    "p99": 545748587.92,
+    "p100": 545905434.0,
+    "rhos": [
+      1.0
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D 20 Hz along-track orbital altitude (scaled int32, strong 2nd-order curvature).",
+    "source_name": "NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159)",
+    "regime_tags": [
+      "1d",
+      "int32",
+      "smooth_trajectory",
+      "no_nodata"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-window (p25) 1D 2nd/3rd-order finite-difference MAD (Rice 1984; Donoho & Johnstone 1994).",
+      "sigma_scalar": 0.33151993,
+      "units_note": "stored array units",
+      "innovation_sigma": 1.48260222,
+      "vq_crossover_max_error": 2.22390333,
+      "vq_crossover_sigma_mult": 6.7082
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://www.ncei.noaa.gov/data/oceans/jason3/gdr_f/s_gdr/cycle300/JA3_GPS_2PfP300_159_20220425_103806_20220425_113418.nc",
+    "license_or_origin": "NOAA / CNES / NASA / EUMETSAT Public Domain"
+  },
+  {
+    "name": "jason3_range_ocean_1d",
+    "group": "jason3",
+    "domain": "eo",
+    "ndim": 1,
+    "shape": [
+      35167
+    ],
+    "axes": [
+      "along_track"
+    ],
+    "dtype": "int32",
+    "is_complex": false,
+    "nodata": 2147483647,
+    "nodata_pct": 24.35,
+    "zero_pct": 0.0,
+    "nbytes": 140668,
+    "unique_approx": 26598,
+    "p0": 382924669.0,
+    "p1": 385127397.2,
+    "p5": 386247428.0,
+    "p50": 444410522.0,
+    "p95": 541231983.8,
+    "p99": 543191459.44,
+    "p100": 544254952.0,
+    "rhos": [
+      1.0
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D 20 Hz Ku-band ocean altimeter range (int32) with ~24% land/ice/coastal fill gaps.",
+    "source_name": "NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159)",
+    "regime_tags": [
+      "1d",
+      "int32",
+      "altimetry",
+      "1d_gaps",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file 1-Hz Ku-band range scatter (`data_01/ku/range_ocean_mle3_rms`, mapped via `index_1hz_measurement`).",
+      "units_note": "0.1 mm scaled int32 range units (`scale_factor = 1e-4 m`)",
+      "sigma_file": "sigma/jason3_range_ocean_1d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        35167
+      ],
+      "sigma_nbytes": 140668,
+      "sigma_scalar": 825.0,
+      "sigma_p10": 825.0,
+      "sigma_p90": 825.0,
+      "data_sha256": "88e70eb3f487aa34bd8abbecc1e36c8fc1bc87f368ca146ba40e3840215215fb",
+      "npy_sha256": "34cce80cae377a81ea87913c0bf48f008a845ce735e85f43a099786ed1301a75",
+      "innovation_sigma": 9382.64813981,
+      "vq_crossover_max_error": 14073.97220972,
+      "vq_crossover_sigma_mult": 17.0594
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://www.ncei.noaa.gov/data/oceans/jason3/gdr_f/s_gdr/cycle300/JA3_GPS_2PfP300_159_20220425_103806_20220425_113418.nc",
+    "license_or_origin": "NOAA / CNES / NASA / EUMETSAT Public Domain"
+  },
+  {
+    "name": "ligo_gw150914_strain_1d",
+    "group": "ligo_gwosc",
+    "domain": "astrophysics",
+    "ndim": 1,
+    "shape": [
+      524288
+    ],
+    "axes": [
+      "time"
+    ],
+    "dtype": "float64",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 4194304,
+    "unique_approx": 262144,
+    "p0": -7.368665303435229e-19,
+    "p1": -5.402942300237614e-19,
+    "p5": -3.701585154425635e-19,
+    "p50": -1.6036058729545237e-21,
+    "p95": 3.7829007573084066e-19,
+    "p99": 5.426427365540084e-19,
+    "p100": 7.912043421880075e-19,
+    "rhos": [
+      0.9962
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "1D 32-second 16,384 Hz LIGO Hanford gravitational-wave strain (524288 float64 samples) around binary black hole merger GW150914: steep colored seismic noise wall, 60 Hz power harmonics, and suspension violin-mode spectral lines.",
+    "source_name": "LIGO/Virgo GWOSC GW150914 Hanford H1 16 kHz Strain (GWTC-1 v3)",
+    "regime_tags": [
+      "1d",
+      "float64",
+      "astrophysics",
+      "gravitational_waves",
+      "zero_crossing",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Median-corrected Welch PSD integrated over the 50-400 Hz gravitational-wave sensitivity bucket (Abbott et al. 2020).",
+      "sigma_scalar": 1.50044e-22,
+      "units_note": "dimensionless strain h",
+      "innovation_sigma": 1.94892e-20,
+      "vq_crossover_max_error": 2.92338e-20,
+      "vq_crossover_sigma_mult": 194.8351
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://gwosc.org/eventapi/json/GWTC-1-confident/GW150914/v3/H-H1_GWOSC_16KHZ_R1-1126259447-32.hdf5",
+    "license_or_origin": "CC BY 4.0 (Gravitational Wave Open Science Center)"
+  },
+  {
+    "name": "mbari_hydrophone_1d",
+    "group": "mbari_acoustics",
+    "domain": "geophysics",
+    "ndim": 1,
+    "shape": [
+      2097152
+    ],
+    "axes": [
+      "sample"
+    ],
+    "dtype": "int32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 5252,
+    "p0": -34622.0,
+    "p1": -32579.0,
+    "p5": -32020.0,
+    "p50": -30675.0,
+    "p95": -29381.0,
+    "p99": -28843.0,
+    "p100": -27309.0,
+    "rhos": [
+      0.987
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D 256 kHz 24-bit deep-sea cabled-observatory passive acoustic waveform (2097152 samples, int32): Monterey Canyon ambient ocean acoustics, marine-mammal vocalizations, and transducer DC offset.",
+    "source_name": "MBARI MARS Deep-Ocean Cabled Observatory 256 kHz Passive Acoustic Hydrophone (AWS Open Data)",
+    "regime_tags": [
+      "1d",
+      "int32",
+      "geophysics",
+      "ocean_acoustics",
+      "24bit_in_int32"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-window (p25) 1D 2nd/3rd-order finite-difference MAD (Rice 1984; Donoho & Johnstone 1994).",
+      "sigma_scalar": 60.50238803,
+      "units_note": "stored array units",
+      "innovation_sigma": 130.46899523,
+      "vq_crossover_max_error": 195.70349284,
+      "vq_crossover_sigma_mult": 3.2346
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://pacific-sound-256khz-2022.s3.amazonaws.com/01/MARS_20220101_000507.wav",
+    "license_or_origin": "CC BY 4.0 (Monterey Bay Aquarium Research Institute)"
+  },
+  {
+    "name": "pco_airq_kafkats_1d",
+    "group": "pco_air_quality",
+    "domain": "tabular",
+    "ndim": 1,
+    "shape": [
+      823743
+    ],
+    "axes": [
+      "row"
+    ],
+    "dtype": "int64",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 6589944,
+    "unique_approx": 274581,
+    "p0": 1.655869784356e+18,
+    "p1": 1.6558893339610401e+18,
+    "p5": 1.6559665781385e+18,
+    "p50": 1.656841206436e+18,
+    "p95": 1.6577227480344e+18,
+    "p99": 1.65779988734212e+18,
+    "p100": 1.657819120839e+18,
+    "rhos": [
+      1.0
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D Kafka broker ingestion timestamp column (823,743 int64 ns; exact 1,000,000-ns millisecond multiples, trimodal ~871 ms cadence).",
+    "source_name": "Devin R. Smith / PCodec Air Quality Parquet `KafkaTimestamp`",
+    "regime_tags": [
+      "1d",
+      "int64",
+      "tabular",
+      "timestamps",
+      "gcd_scaled",
+      "multimodal_delta",
+      "pcodec_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Exact broker ingestion timestamps (`int64` ns); kept lossless.",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 0.0,
+      "vq_crossover_max_error": 0.0,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "environmental_sensor_tables",
+      "stratum_label": "Environmental Station & Sensor Telemetry Columns",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet",
+    "license_or_origin": "Public Benchmark Dataset (pcodec/pcodec, arXiv:2502.06112)"
+  },
+  {
+    "name": "pco_airq_p03_1d",
+    "group": "pco_air_quality",
+    "domain": "tabular",
+    "ndim": 1,
+    "shape": [
+      823743
+    ],
+    "axes": [
+      "row"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 1647486,
+    "unique_approx": 1157,
+    "p0": 24.0,
+    "p1": 102.0,
+    "p5": 165.0,
+    "p50": 576.0,
+    "p95": 1596.0,
+    "p99": 2073.0,
+    "p100": 19968.0,
+    "rhos": [
+      0.9977
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D Plantower PMS5003 >=0.3 um particle count time series (823,743 int16 counts/0.1L; exact multiples of 3).",
+    "source_name": "Devin R. Smith / PCodec Air Quality Parquet `p_0_3`",
+    "regime_tags": [
+      "1d",
+      "int16",
+      "tabular",
+      "iot_sensor",
+      "gcd_scaled",
+      "pcodec_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-window (p25) 1D 2nd/3rd-order finite-difference MAD (Rice 1984; Donoho & Johnstone 1994).",
+      "sigma_scalar": 11.93471764,
+      "units_note": "stored array units",
+      "innovation_sigma": 22.23903328,
+      "vq_crossover_max_error": 33.35854992,
+      "vq_crossover_sigma_mult": 2.7951
+    },
+    "global_volume": {
+      "stratum_id": "environmental_sensor_tables",
+      "stratum_label": "Environmental Station & Sensor Telemetry Columns",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet",
+    "license_or_origin": "Public Benchmark Dataset (pcodec/pcodec, arXiv:2502.06112)"
+  },
+  {
+    "name": "pco_airq_pm25_1d",
+    "group": "pco_air_quality",
+    "domain": "tabular",
+    "ndim": 1,
+    "shape": [
+      823743
+    ],
+    "axes": [
+      "row"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 12.0,
+    "nbytes": 1647486,
+    "unique_approx": 80,
+    "p0": 0.0,
+    "p1": 0.0,
+    "p5": 0.0,
+    "p50": 3.0,
+    "p95": 11.0,
+    "p99": 15.0,
+    "p100": 201.0,
+    "rhos": [
+      0.9863
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D Plantower PMS5003 PM2.5 particulate concentration time series (823,743 int16 ug/m^3; 12% exact zero).",
+    "source_name": "Devin R. Smith / PCodec Air Quality Parquet `pm_2_5`",
+    "regime_tags": [
+      "1d",
+      "int16",
+      "tabular",
+      "iot_sensor",
+      "time_series",
+      "pcodec_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-window (p25) 1D 2nd/3rd-order finite-difference MAD (Rice 1984; Donoho & Johnstone 1994).",
+      "sigma_scalar": 0.33151993,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.87280793,
+      "vq_crossover_max_error": 1.30921189,
+      "vq_crossover_sigma_mult": 3.9491
+    },
+    "global_volume": {
+      "stratum_id": "environmental_sensor_tables",
+      "stratum_label": "Environmental Station & Sensor Telemetry Columns",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet",
+    "license_or_origin": "Public Benchmark Dataset (pcodec/pcodec, arXiv:2502.06112)"
+  },
+  {
+    "name": "pco_airq_timestamp_1d",
+    "group": "pco_air_quality",
+    "domain": "tabular",
+    "ndim": 1,
+    "shape": [
+      823743
+    ],
+    "axes": [
+      "row"
+    ],
+    "dtype": "int64",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 6589944,
+    "unique_approx": 274581,
+    "p0": 1.655869784340281e+18,
+    "p1": 1.6558893339482778e+18,
+    "p5": 1.6559665781203848e+18,
+    "p50": 1.656841206419792e+18,
+    "p95": 1.6577227480166177e+18,
+    "p99": 1.6577998873269332e+18,
+    "p100": 1.657819120827223e+18,
+    "rhos": [
+      1.0
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D Plantower PMS5003 sensor event timestamp column (823,743 int64 ns; exact 1,000-ns microsecond multiples).",
+    "source_name": "Devin R. Smith / PCodec Air Quality Parquet `timestamp`",
+    "regime_tags": [
+      "1d",
+      "int64",
+      "tabular",
+      "timestamps",
+      "gcd_scaled",
+      "pcodec_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Exact sensor event timestamps (`int64` ns); kept lossless.",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 0.0,
+      "vq_crossover_max_error": 0.0,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "environmental_sensor_tables",
+      "stratum_label": "Environmental Station & Sensor Telemetry Columns",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet",
+    "license_or_origin": "Public Benchmark Dataset (pcodec/pcodec, arXiv:2502.06112)"
+  },
+  {
+    "name": "tess_wasp18b_lc_1d",
+    "group": "tess_lightcurve",
+    "domain": "astrophysics",
+    "ndim": 1,
+    "shape": [
+      20076
+    ],
+    "axes": [
+      "cadence"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 8.96,
+    "zero_pct": 0.0,
+    "nbytes": 80304,
+    "unique_approx": 14966,
+    "p0": 9183.7646484375,
+    "p1": 9212.24935546875,
+    "p5": 9254.65537109375,
+    "p50": 9282.10888671875,
+    "p95": 9302.706201171875,
+    "p99": 9311.235322265626,
+    "p100": 9357.68359375,
+    "rhos": [
+      0.5039
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "1D 2-minute cadence TESS exoplanet transit light curve (20076 float32 e-/s samples): periodic ultra-short-period hot-Jupiter primary transits and secondary eclipses of WASP-18b, ~9.4% momentum-dump/orbit-gap NaNs, and photon-counting shot noise.",
+    "source_name": "NASA MAST TESS Sector 1 TIC 25155310 (WASP-18b) 2-min Light Curve (`stpubdata` AWS Open Data)",
+    "regime_tags": [
+      "1d",
+      "float32",
+      "astrophysics",
+      "exoplanet_transit",
+      "time_series",
+      "1d_gaps",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official NASA/MIT TESS SPOC pipeline `PDCSAP_FLUX_ERR` 1-sigma photometric uncertainty column (HDU 1 BINTABLE).",
+      "units_note": "e-/s",
+      "sigma_file": "sigma/tess_wasp18b_lc_1d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        20076
+      ],
+      "sigma_nbytes": 80304,
+      "sigma_scalar": 12.62581825,
+      "sigma_p10": 12.44651413,
+      "sigma_p90": 12.82974911,
+      "data_sha256": "6c6963708def652b96d00fe8c38266ea9b4e04c6938d057b1263f6ba57a3d330",
+      "npy_sha256": "133d47b41f4e76cf41a0c5164690bad74ef9bb0af27c4e45c7ae67e95a7f7e49",
+      "innovation_sigma": 17.1223182,
+      "vq_crossover_max_error": 25.6834773,
+      "vq_crossover_sigma_mult": 2.0342
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://stpubdata.s3.amazonaws.com/tess/public/tid/s0001/0000/0000/2515/5310/tess2018206045859-s0001-0000000025155310-0120-s_lc.fits",
+    "license_or_origin": "Public Domain (NASA / MIT / STScI MAST)"
+  },
+  {
+    "name": "wmap_cmb_healpix_1d",
+    "group": "wmap_healpix",
+    "domain": "astrophysics",
+    "ndim": 1,
+    "shape": [
+      1048576
+    ],
+    "axes": [
+      "healpix_nested"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 4194304,
+    "unique_approx": 261651,
+    "p0": -0.4798450469970703,
+    "p1": -0.2180267944931984,
+    "p5": -0.147683534771204,
+    "p50": 0.023736778646707535,
+    "p95": 0.2013605758547783,
+    "p99": 0.2832558900117874,
+    "p100": 11.265498161315918,
+    "rhos": [
+      0.6936
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "1D HEALPix NESTED (Morton Z-order quadtree) spherical sky map (1048576 float32 pixels in mK, Nside=512): zero-crossing Cosmic Microwave Background fluctuations plus Galactic synchrotron/dust and point sources folded from 2D sphere neighborhoods into multiscale 1D jumps.",
+    "source_name": "NASA LAMBDA WMAP DR5 9-Year W-Band (94 GHz) Sky Map (HEALPix r9 Nside=512 NESTED)",
+    "regime_tags": [
+      "1d",
+      "float32",
+      "astrophysics",
+      "cmb",
+      "healpix_nested",
+      "zero_crossing",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official WMAP DR5 radiometer noise formula `sigma_0 / sqrt(N_OBS)` (`sigma_0 = 6.549 mK`, in-file `N_OBS` column).",
+      "units_note": "mK thermodynamic temperature",
+      "sigma_file": "sigma/wmap_cmb_healpix_1d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1048576
+      ],
+      "sigma_nbytes": 4194304,
+      "sigma_scalar": 0.06065843,
+      "sigma_p10": 0.04845457,
+      "sigma_p90": 0.06661943,
+      "data_sha256": "3992aaa951e666fd0d4d8c1615fb19369b063bb7a48e16cd86795d0b900c4fe3",
+      "npy_sha256": "38f37d6d4c5e293b4f1c67998039cdca0116ee8a507a9216954eb3166cde1365",
+      "innovation_sigma": 0.0884331,
+      "vq_crossover_max_error": 0.13264965,
+      "vq_crossover_sigma_mult": 2.1868
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://lambda.gsfc.nasa.gov/data/map/dr5/skymaps/9yr/raw/wmap_band_imap_r9_9yr_W_v5.fits",
+    "license_or_origin": "Public Domain (NASA GSFC LAMBDA)"
+  },
+  {
+    "name": "xiph_ed_audio_mono_1d",
+    "group": "xiph_audio",
+    "domain": "audio",
+    "ndim": 1,
+    "shape": [
+      2880000
+    ],
+    "axes": [
+      "sample"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.32,
+    "nbytes": 5760000,
+    "unique_approx": 23342,
+    "p0": -32397.0,
+    "p1": -10514.0,
+    "p5": -5359.0,
+    "p50": -3.0,
+    "p95": 5364.0,
+    "p99": 10397.0,
+    "p100": 32397.0,
+    "rhos": [
+      0.9838
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "1D 60-second 48 kHz 16-bit mono PCM audio waveform (2,880,000 int16 samples).",
+    "source_name": "Xiph.org Elephants Dream 48 kHz 16-bit Left-Channel Mono PCM (`t = 120s..180s`)",
+    "regime_tags": [
+      "1d",
+      "int16",
+      "audio",
+      "pcm_48khz",
+      "mono",
+      "flac_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-window (p15) 1D 2nd/3rd-order finite-difference MAD (Rice 1984; Donoho & Johnstone 1994).",
+      "sigma_scalar": 10.21081398,
+      "units_note": "stored array units",
+      "innovation_sigma": 148.26022185,
+      "vq_crossover_max_error": 222.39033278,
+      "vq_crossover_sigma_mult": 21.7799
+    },
+    "global_volume": {
+      "stratum_id": "non_scientific_reference",
+      "stratum_label": "Non-Scientific Reference Data (Excluded from Scientific Volume Weighting)",
+      "stratum_global_share": 0.0,
+      "weight_all": 0.0,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://media.xiph.org/ED/ED-CM-St-16bit.flac",
+    "license_or_origin": "CC BY 2.5 (Blender Foundation / Xiph.org Test Media)"
+  },
+  {
+    "name": "argo_socean_psal_2d",
+    "group": "argo_profiles",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      304,
+      396
+    ],
+    "axes": [
+      "profile",
+      "pressure_level"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 28.04,
+    "zero_pct": 0.0,
+    "nbytes": 481536,
+    "unique_approx": 36676,
+    "p0": 34.32566833496094,
+    "p1": 34.36977291107178,
+    "p5": 34.42375659942627,
+    "p50": 34.927879333496094,
+    "p95": 35.1692008972168,
+    "p99": 35.1963996887207,
+    "p100": 35.213958740234375,
+    "rhos": [
+      0.9893,
+      0.9994
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D delayed-mode Southern Ocean Argo vertical practical salinity section (304 profiles x 396 pressure levels, float32 PSU, ~28% bottom/depth-padding NaNs).",
+    "source_name": "Argo GDAC / CSIRO Delayed-Mode Southern Ocean Float WMO 5905023 (`5905023_prof.nc`)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "ocean_profiles",
+      "vertical_curtain",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official delayed-mode Argo QC `PSAL_ADJUSTED_ERROR` per-sample practical salinity uncertainty array.",
+      "units_note": "PSU (PSS-78)",
+      "sigma_file": "sigma/argo_socean_psal_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        304,
+        396
+      ],
+      "sigma_nbytes": 481536,
+      "sigma_scalar": 0.01,
+      "sigma_p10": 0.01,
+      "sigma_p90": 0.01,
+      "data_sha256": "e99f5ba816b0ddcbad7d060a0afae37572b4a3763001eab4d0779780d1959473",
+      "npy_sha256": "b4a2d008a0a973fd8832abf44eea63332df368d84993f32fe9c080cc981fff6e",
+      "innovation_sigma": 0.0014422,
+      "vq_crossover_max_error": 0.02,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://argo-gdac-sandbox.s3-eu-west-3.amazonaws.com/pub/dac/csiro/5905023/5905023_prof.nc",
+    "license_or_origin": "CC BY 4.0 (International Argo Program / CSIRO)"
+  },
+  {
+    "name": "argo_socean_temp_2d",
+    "group": "argo_profiles",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      304,
+      396
+    ],
+    "axes": [
+      "profile",
+      "pressure_level"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 27.98,
+    "zero_pct": 0.0,
+    "nbytes": 481536,
+    "unique_approx": 11679,
+    "p0": 2.426800012588501,
+    "p1": 4.133959827423095,
+    "p5": 6.0588000297546385,
+    "p50": 11.21399974822998,
+    "p95": 15.793999671936035,
+    "p99": 16.43400001525879,
+    "p100": 18.03499984741211,
+    "rhos": [
+      0.9948,
+      0.9997
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D delayed-mode Southern Ocean Argo vertical temperature section (304 profiles x 396 pressure levels, float32 degC, ~28% bottom/depth-padding NaNs).",
+    "source_name": "Argo GDAC / CSIRO Delayed-Mode Southern Ocean Float WMO 5905023 (`5905023_prof.nc`)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "ocean_profiles",
+      "vertical_curtain",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official delayed-mode Argo QC `TEMP_ADJUSTED_ERROR` per-sample temperature uncertainty array.",
+      "units_note": "degC (ITS-90)",
+      "sigma_file": "sigma/argo_socean_temp_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        304,
+        396
+      ],
+      "sigma_nbytes": 481536,
+      "sigma_scalar": 0.002,
+      "sigma_p10": 0.002,
+      "sigma_p90": 0.002,
+      "data_sha256": "926a115ef64fdf52884b6ffad9270f8f375870b52cb65eb53dabb7371cb7c25a",
+      "npy_sha256": "052a6e76638c759d93d661e5ff2c0290b2e8d32f55d88accc8f96f8568b30fc3",
+      "innovation_sigma": 0.00592857,
+      "vq_crossover_max_error": 0.00889285,
+      "vq_crossover_sigma_mult": 4.4464
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://argo-gdac-sandbox.s3-eu-west-3.amazonaws.com/pub/dac/csiro/5905023/5905023_prof.nc",
+    "license_or_origin": "CC BY 4.0 (International Argo Program / CSIRO)"
+  },
+  {
+    "name": "chime_frb_waterfall_2d",
+    "group": "chime_frb",
+    "domain": "astrophysics",
+    "ndim": 2,
+    "shape": [
+      8192,
+      96
+    ],
+    "axes": [
+      "frequency",
+      "time"
+    ],
+    "dtype": "float64",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 55.38,
+    "zero_pct": 0.05,
+    "nbytes": 6291456,
+    "unique_approx": 339635,
+    "p0": -779.2564316057371,
+    "p1": -74.51070253138694,
+    "p5": -19.066368349088147,
+    "p50": 0.0,
+    "p95": 21.429562290593,
+    "p99": 80.97160657386513,
+    "p100": 860.2644756602558,
+    "rhos": [
+      -0.0041,
+      0.0004
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 1,
+    "description": "2D radio astronomy time-frequency dynamic spectrum (8192x96, float64 Jy-ms): ~60% horizontal NaN-masked terrestrial RFI bands across 400-800 MHz, zero-mean radiometer noise, and a de-dispersed extragalactic Fast Radio Burst pulse.",
+    "source_name": "CHIME/FRB Catalog 1 FRB20180911A Calibrated Dynamic Spectrum (CANFAR DOI 10.11570/21.0007)",
+    "regime_tags": [
+      "2d",
+      "float64",
+      "astrophysics",
+      "radio_transient",
+      "rfi_masked",
+      "zero_crossing"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 7.69858391,
+      "units_note": "stored array units",
+      "innovation_sigma": 14.53051651,
+      "vq_crossover_max_error": 21.79577477,
+      "vq_crossover_sigma_mult": 2.8311
+    },
+    "global_volume": {
+      "stratum_id": "radio_interferometry",
+      "stratum_label": "Radio Interferometry Visibilities & Dynamic Spectra",
+      "stratum_global_share": 0.09,
+      "weight_all": 0.045,
+      "weight_scalar": 0.09
+    },
+    "source_url": "https://www.canfar.net/storage/vault/file/AstroDataCitationDOI/CISTI.CANFAR/21.0007/data/waterfalls/data/FRB20180911A_waterfall.h5",
+    "license_or_origin": "CHIME/FRB Public Data Release (CANFAR Data Citation DOI 10.11570/21.0007)"
+  },
+  {
+    "name": "cloudnet_lidar_beta_2d",
+    "group": "cloudnet",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      2880,
+      370
+    ],
+    "axes": [
+      "time",
+      "height"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 74.65,
+    "zero_pct": 0.0,
+    "nbytes": 4262400,
+    "unique_approx": 269142,
+    "p0": 1.7176650726757892e-11,
+    "p1": 6.111252872642581e-08,
+    "p5": 1.206024649036408e-07,
+    "p50": 4.6903926431696163e-07,
+    "p95": 3.5136112273903564e-05,
+    "p99": 0.00014672913239337506,
+    "p100": 0.0006164260557852685,
+    "rhos": [
+      0.8813,
+      0.8238
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D vertical lidar attenuated backscatter curtain (positive multi-decade float32, ~75% NaN).",
+    "source_name": "FMI / ACTRIS Cloudnet Hyytiala Categorize (2024-07-05)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "positive_multidecade",
+      "vertical_curtain",
+      "heavy_nodata",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "metadata_multiplicative",
+      "error_model": "multiplicative",
+      "method": "Official in-file ACTRIS Cloudnet `beta_error = 0.50 dB` scalar uncertainty variable.",
+      "sigma_scalar": 0.122018,
+      "sigma_db": 0.5,
+      "units_note": "dimensionless fractional 1-sigma relative error (`10^(dB/10) - 1`)",
+      "innovation_sigma": 0.13409289,
+      "vq_crossover_max_error": 0.244036,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://cloudnet.fmi.fi/api/download/product/dcd9b594-d91f-4f49-864d-a095edf523e8/20240705_hyytiala_categorize.nc",
+    "license_or_origin": "ACTRIS / FMI CC BY 4.0"
+  },
+  {
+    "name": "cloudnet_radar_z_2d",
+    "group": "cloudnet",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      2880,
+      370
+    ],
+    "axes": [
+      "time",
+      "height"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 77.57,
+    "zero_pct": 0.0,
+    "nbytes": 4262400,
+    "unique_approx": 238219,
+    "p0": -64.65460205078125,
+    "p1": -52.62480682373047,
+    "p5": -47.49917068481445,
+    "p50": -17.684030532836914,
+    "p95": 13.722744607925412,
+    "p99": 18.79412111282349,
+    "p100": 34.31693649291992,
+    "rhos": [
+      0.9666,
+      0.9904
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D vertical cloud radar reflectivity curtain (dBZ, zero-crossing float32, ~78% clear-sky NaN).",
+    "source_name": "FMI / ACTRIS Cloudnet Hyytiala Categorize (2024-07-05)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "zero_crossing",
+      "vertical_curtain",
+      "heavy_nodata",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file ACTRIS Cloudnet radar reflectivity standard error (`Z_error`, dBZ).",
+      "units_note": "dBZ",
+      "sigma_file": "sigma/cloudnet_radar_z_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        2880,
+        370
+      ],
+      "sigma_nbytes": 4262400,
+      "sigma_scalar": 0.14905246,
+      "sigma_p10": 0.03155376,
+      "sigma_p90": 0.64580083,
+      "data_sha256": "977cc6a40aa5b0de3a8717ecaa83ea8aab4598e1614db6b9f68d8bdd1431a129",
+      "npy_sha256": "cd7b0f41ac64ec6de4fc4d9234c78637aab44052165f6f924facfd0fb9bbb921",
+      "innovation_sigma": 0.53788155,
+      "vq_crossover_max_error": 0.80682232,
+      "vq_crossover_sigma_mult": 5.413
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://cloudnet.fmi.fi/api/download/product/dcd9b594-d91f-4f49-864d-a095edf523e8/20240705_hyytiala_categorize.nc",
+    "license_or_origin": "ACTRIS / FMI CC BY 4.0"
+  },
+  {
+    "name": "desi_galaxy_spectra_2d",
+    "group": "desi_spectra",
+    "domain": "astrophysics",
+    "ndim": 2,
+    "shape": [
+      750,
+      2751
+    ],
+    "axes": [
+      "target",
+      "wavelength"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 19.67,
+    "zero_pct": 0.0,
+    "nbytes": 8253000,
+    "unique_approx": 275819,
+    "p0": -327.6114807128906,
+    "p1": -6.170199012756347,
+    "p5": -1.3777263164520264,
+    "p50": 0.2512298822402954,
+    "p95": 3.5564758300781194,
+    "p99": 17.782284469604594,
+    "p100": 341.3299255371094,
+    "rhos": [
+      0.0003,
+      0.6403
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D spectroscopic galaxy/quasar blue-arm coadd matrix (750 targets x 2751 0.8-A wavelength bins, float32): continuum + redshifted emission/absorption lines + sky-subtraction noise spikes.",
+    "source_name": "DESI Early Data Release SV3 Dark Tile 25909 Blue Coadd Spectra (`coadd-sv3-dark-25909.fits`)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "astrophysics",
+      "spectroscopy",
+      "zero_crossing",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official DESI Early Data Release inverse-variance HDU `B_IVAR`: `sigma = 1 / sqrt(B_IVAR)` (unobserved fibers and masked cosmic-ray pixels with `B_IVAR == 0` mapped to `NaN`).",
+      "units_note": "10^-17 erg / (s cm^2 Angstrom)",
+      "sigma_file": "sigma/desi_galaxy_spectra_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        750,
+        2751
+      ],
+      "sigma_nbytes": 8253000,
+      "sigma_scalar": 0.52022284,
+      "sigma_p10": 0.36289617,
+      "sigma_p90": 1.91077995,
+      "data_sha256": "b1525af6548a1f7404c4e45abd3610c891c9beb3ea0c4acbc7ffd6450ea5204b",
+      "npy_sha256": "2fb7dc542dd0c46c075be109d60eb2d921df9113285f5359f9a6070f0ad678b2",
+      "innovation_sigma": 0.85094757,
+      "vq_crossover_max_error": 1.27642136,
+      "vq_crossover_sigma_mult": 2.4536
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://data.desi.lbl.gov/public/edr/spectro/redux/fuji/healpix/sv3/dark/259/25909/coadd-sv3-dark-25909.fits",
+    "license_or_origin": "CC BY 4.0 (DESI Collaboration / NOIRLab / NERSC)"
+  },
+  {
+    "name": "esa_worldcover_2d",
+    "group": "esa_worldcover",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      4096,
+      4096
+    ],
+    "axes": [
+      "y",
+      "x"
+    ],
+    "dtype": "uint8",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 16777216,
+    "unique_approx": 8,
+    "p0": 10.0,
+    "p1": 10.0,
+    "p5": 10.0,
+    "p50": 10.0,
+    "p95": 50.0,
+    "p99": 80.0,
+    "p100": 90.0,
+    "rhos": [
+      0.9213,
+      0.9543
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "2D 10 m categorical land-cover map (4096x4096, uint8): 9 unordered nominal class codes (10 tree cover, 40 cropland, 30 grassland, 50 built-up, 80 water, 90 wetland, shrub/bare/moss).",
+    "source_name": "ESA WorldCover 10 m 2021 v200 Land Cover Classification (`N60E024`, Southern Finland)",
+    "regime_tags": [
+      "2d",
+      "uint8",
+      "categorical",
+      "land_cover",
+      "nominal_classes",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Unordered nominal land-cover class IDs; requires exact lossless coding.",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 0.0,
+      "vq_crossover_max_error": 0.0,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_N60E024_Map.tif",
+    "license_or_origin": "CC BY 4.0 (ESA WorldCover 2021 / Modified Copernicus Sentinel data)"
+  },
+  {
+    "name": "jason3_waveforms_2d",
+    "group": "jason3",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      4096,
+      104
+    ],
+    "axes": [
+      "shot",
+      "range_gate"
+    ],
+    "dtype": "int32",
+    "is_complex": false,
+    "nodata": 2147483647,
+    "nodata_pct": 0.0,
+    "zero_pct": 9.32,
+    "nbytes": 1703936,
+    "unique_approx": 20239,
+    "p0": 0.0,
+    "p1": 0.0,
+    "p5": 0.0,
+    "p50": 24059.0,
+    "p95": 141457.84999999998,
+    "p99": 245337.0,
+    "p100": 1309645.0,
+    "rhos": [
+      0.612,
+      0.7764
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "2D 20 Hz Ku-band radar altimeter return waveforms (shot x 104 gates, 21-bit int32 pulses).",
+    "source_name": "NOAA NCEI Jason-3 GDR-F SGDR (Cycle 300, Pass 159)",
+    "regime_tags": [
+      "2d",
+      "int32",
+      "waveforms",
+      "no_nodata"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Pre-leading-edge thermal noise floor (gates 0..17) 2nd-difference MAD (Brown 1977).",
+      "sigma_scalar": 634.32277256,
+      "units_note": "scaled waveform power counts",
+      "innovation_sigma": 6028.26062044,
+      "vq_crossover_max_error": 9042.39093067,
+      "vq_crossover_sigma_mult": 14.2552
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://www.ncei.noaa.gov/data/oceans/jason3/gdr_f/s_gdr/cycle300/JA3_GPS_2PfP300_159_20220425_103806_20220425_113418.nc",
+    "license_or_origin": "NOAA / CNES / NASA / EUMETSAT Public Domain"
+  },
+  {
+    "name": "porotomo_das_2d",
+    "group": "porotomo_das",
+    "domain": "geophysics",
+    "ndim": 2,
+    "shape": [
+      4096,
+      384
+    ],
+    "axes": [
+      "time",
+      "channel"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 6291456,
+    "unique_approx": 261708,
+    "p0": -0.6965851783752441,
+    "p1": -0.05750049639493227,
+    "p5": -0.024559107702225445,
+    "p50": -0.0008754080918151885,
+    "p95": 0.018786294199526297,
+    "p99": 0.031797965504229066,
+    "p100": 0.7176792621612549,
+    "rhos": [
+      0.8094,
+      0.9692
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D vertical borehole fiber-optic Distributed Acoustic Sensing strain-rate array (4096x384, float32, 1 kHz x 384 channels): propagating seismic waves + optical phase noise.",
+    "source_name": "DOE OEDI PoroTomo Natural Laboratory Borehole Fiber-Optic DAS (`iDAS025`, Brady Hot Springs NV)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "geophysics",
+      "fiber_optic_das",
+      "zero_crossing"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.00037819,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.00178344,
+      "vq_crossover_max_error": 0.00267516,
+      "vq_crossover_sigma_mult": 7.0736
+    },
+    "global_volume": {
+      "stratum_id": "seismology_das_radar_acoustics",
+      "stratum_label": "Geophysics: Seismology, Fiber-Optic DAS, Altimetry/Cloud Radar & Ocean Acoustics",
+      "stratum_global_share": 0.02,
+      "weight_all": 0.0025,
+      "weight_scalar": 0.0025
+    },
+    "source_url": "https://nrel-pds-porotomo.s3.amazonaws.com/DAS/H5/DASV/20160321/PoroTomo_iDAS025_160321000017.h5",
+    "license_or_origin": "CC BY 4.0 / US DOE Open Energy Data Initiative (AWS Open Data)"
+  },
+  {
+    "name": "silesia_xray_2d",
+    "group": "silesia_medical",
+    "domain": "medical",
+    "ndim": 2,
+    "shape": [
+      2230,
+      1900
+    ],
+    "axes": [
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8474000,
+    "unique_approx": 3418,
+    "p0": 273.0,
+    "p1": 451.0,
+    "p5": 975.0,
+    "p50": 1825.0,
+    "p95": 3719.0,
+    "p99": 3737.0,
+    "p100": 3763.0,
+    "rhos": [
+      0.999,
+      0.9992
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "2D high-resolution 16-bit medical X-ray radiograph (2230x1900, uint16, 12-bit dynamic range).",
+    "source_name": "Silesia Compression Corpus `x-ray` 16-bit Medical X-Ray (S. Deorowicz)",
+    "regime_tags": [
+      "2d",
+      "uint16",
+      "medical_imaging",
+      "xray",
+      "silesia_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 8.52496276,
+      "units_note": "stored array units",
+      "innovation_sigma": 25.20423771,
+      "vq_crossover_max_error": 37.80635657,
+      "vq_crossover_sigma_mult": 4.4348
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.022
+    },
+    "source_url": "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip",
+    "license_or_origin": "Public Compression Benchmark Corpus (Silesia Corpus)"
+  },
+  {
+    "name": "tropomi_co_2d",
+    "group": "tropomi_co",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      372,
+      215
+    ],
+    "axes": [
+      "scanline",
+      "ground_pixel"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 36.24,
+    "zero_pct": 0.0,
+    "nbytes": 319920,
+    "unique_approx": 50735,
+    "p0": 0.00987178087234497,
+    "p1": 0.01979450661689043,
+    "p5": 0.023694058135151862,
+    "p50": 0.029591305181384087,
+    "p95": 0.034483298659324646,
+    "p99": 0.036941474303603165,
+    "p100": 0.09249801188707352,
+    "rhos": [
+      0.82,
+      0.4128
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D TROPOMI carbon monoxide total column (float32, ~36% peppered cloud/retrieval NaNs).",
+    "source_name": "ESA Sentinel-5P TROPOMI NRTI L2__CO (AWS Open Data meeo-s5p, 2024-07-01 12:00Z)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "peppered_nodata",
+      "trace_gas",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file Sentinel-5P `PRODUCT/carbonmonoxide_total_column_precision` (CF `standard_error`).",
+      "units_note": "mol/m^2",
+      "sigma_file": "sigma/tropomi_co_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        372,
+        215
+      ],
+      "sigma_nbytes": 319920,
+      "sigma_scalar": 0.00097938,
+      "sigma_p10": 0.00039961,
+      "sigma_p90": 0.0018594,
+      "data_sha256": "fe299ab818fd7964456aa6bb0f25bfb32f6b27fb9f87461c256db9c1a59cf760",
+      "npy_sha256": "1c7dddf21c62af96fb2edaac7afea599b6a72aef463539f09dcca5cebc6b365c",
+      "innovation_sigma": 0.00134982,
+      "vq_crossover_max_error": 0.00202474,
+      "vq_crossover_sigma_mult": 2.0674
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://meeo-s5p.s3.eu-central-1.amazonaws.com/NRTI/L2__CO____/2024/07/01/S5P_NRTI_L2__CO_____20240701T120024_20240701T120524_34803_03_020600_20240701T124429.nc",
+    "license_or_origin": "Copernicus Sentinel-5P Open Data (via MEEO AWS Open Data)"
+  },
+  {
+    "name": "tropomi_co_qa_2d",
+    "group": "tropomi_co",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      372,
+      215
+    ],
+    "axes": [
+      "scanline",
+      "ground_pixel"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 50.91,
+    "zero_pct": 0.0,
+    "nbytes": 319920,
+    "unique_approx": 39105,
+    "p0": 0.011389472521841526,
+    "p1": 0.020254106223583222,
+    "p5": 0.023966397717595102,
+    "p50": 0.029658427461981773,
+    "p95": 0.03436176925897598,
+    "p99": 0.036546721197664736,
+    "p100": 0.09249801188707352,
+    "rhos": [
+      0.8284,
+      0.4421
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "2D QA-filtered (qa_value>=0.5) TROPOMI CO column (float32, ~51% heavily speckled NaNs, mean run ~5).",
+    "source_name": "ESA Sentinel-5P TROPOMI NRTI L2__CO qa>=0.5 (AWS Open Data meeo-s5p, 2024-07-01 12:00Z)",
+    "regime_tags": [
+      "2d",
+      "float32",
+      "peppered_nodata",
+      "heavy_speckle",
+      "trace_gas",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file Sentinel-5P `PRODUCT/carbonmonoxide_total_column_precision` restricted to `qa_value >= 0.5`.",
+      "units_note": "mol/m^2",
+      "sigma_file": "sigma/tropomi_co_qa_2d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        372,
+        215
+      ],
+      "sigma_nbytes": 319920,
+      "sigma_scalar": 0.00098054,
+      "sigma_p10": 0.00040882,
+      "sigma_p90": 0.00179749,
+      "data_sha256": "360a9c01036907c6f0fe122fbc2b51d65563cb67e78b25ca67b36568932e6496",
+      "npy_sha256": "5f425a744c85ea4aba84ffeba04747d6bc66716987eb38d74c5eaf728f305991",
+      "innovation_sigma": 0.00133908,
+      "vq_crossover_max_error": 0.00200861,
+      "vq_crossover_sigma_mult": 2.0485
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://meeo-s5p.s3.eu-central-1.amazonaws.com/NRTI/L2__CO____/2024/07/01/S5P_NRTI_L2__CO_____20240701T120024_20240701T120524_34803_03_020600_20240701T124429.nc",
+    "license_or_origin": "Copernicus Sentinel-5P Open Data (via MEEO AWS Open Data)"
+  },
+  {
+    "name": "umbra_sar_slc_2d",
+    "group": "umbra_sar_slc",
+    "domain": "eo",
+    "ndim": 2,
+    "shape": [
+      512,
+      1024
+    ],
+    "axes": [
+      "azimuth",
+      "range"
+    ],
+    "dtype": "complex64",
+    "is_complex": true,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 4194304,
+    "unique_approx": 262144,
+    "p0": 2.5755663955351338e-05,
+    "p1": 0.0016077149275224656,
+    "p5": 0.0036923455074429515,
+    "p50": 0.01675821002572775,
+    "p95": 0.09189198352396485,
+    "p99": 0.25926757633686076,
+    "p100": 25.221088409423828,
+    "rhos": [
+      0.2511,
+      0.1935
+    ],
+    "rhos_im": [
+      0.2339,
+      0.3842
+    ],
+    "rhos_abs": [
+      0.6,
+      0.7467
+    ],
+    "rhos_complex_abs": [
+      0.2443,
+      0.3166
+    ],
+    "rhos_complex_deg": [
+      -8.4,
+      -13.6
+    ],
+    "min_tz": 0,
+    "description": "2D X-band Spotlight SAR Single-Look Complex (512x1024, native RE32F_IM32F complex64): coherent speckled radar with urban point scatterers spanning 5+ decades and non-zero carrier phase offset.",
+    "source_name": "Umbra Open Data X-band Spotlight SAR SICD (Melbourne, Australia, VV, AWS Open Data)",
+    "regime_tags": [
+      "2d",
+      "complex64",
+      "sar",
+      "slc",
+      "speckle",
+      "complex_valued"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p15) 2D Immerkaer Laplacian MAD per Re/Im component.",
+      "sigma_scalar": 0.00671849,
+      "units_note": "per Re/Im component",
+      "innovation_sigma": 0.01946039,
+      "vq_crossover_max_error": 0.02919058,
+      "vq_crossover_sigma_mult": 4.3448
+    },
+    "global_volume": {
+      "stratum_id": "sar_backscatter_slc",
+      "stratum_label": "Spaceborne & Airborne SAR (SLC, RTC & Ice Velocity)",
+      "stratum_global_share": 0.16,
+      "weight_all": 0.05333333,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://umbra-open-data-catalog.s3.amazonaws.com/sar-data/tasks/Melbourne%2C%20Australia/02a3d6c7-d9e1-4a50-be13-5b2112a3ec1e/2023-02-08-11-51-12_UMBRA-04/2023-02-08-11-51-12_UMBRA-04_SICD.nitf",
+    "license_or_origin": "CC BY 4.0 (Umbra Space Open Data)"
+  },
+  {
+    "name": "xiph_ed_audio_stereo_2d",
+    "group": "xiph_audio",
+    "domain": "audio",
+    "ndim": 2,
+    "shape": [
+      2880000,
+      2
+    ],
+    "axes": [
+      "sample",
+      "channel"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.31,
+    "nbytes": 11520000,
+    "unique_approx": 22896,
+    "p0": -32399.0,
+    "p1": -10370.0,
+    "p5": -5246.0,
+    "p50": -3.0,
+    "p95": 5279.0,
+    "p99": 10289.0,
+    "p100": 32398.0,
+    "rhos": [
+      0.9833,
+      0.4629
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "2D 60-second 48 kHz 16-bit stereo PCM audio soundtrack (2,880,000x2, int16).",
+    "source_name": "Xiph.org Elephants Dream 48 kHz 16-bit Stereo PCM (`t = 120s..180s`)",
+    "regime_tags": [
+      "2d",
+      "int16",
+      "audio",
+      "pcm_48khz",
+      "stereo",
+      "flac_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Quiet-frame (p15 512-sample window) 3rd-order temporal finite-difference MAD per stereo channel.",
+      "sigma_scalar": 10.40972594,
+      "units_note": "16-bit PCM amplitude units",
+      "innovation_sigma": 148.26022185,
+      "vq_crossover_max_error": 222.39033278,
+      "vq_crossover_sigma_mult": 21.3637
+    },
+    "global_volume": {
+      "stratum_id": "non_scientific_reference",
+      "stratum_label": "Non-Scientific Reference Data (Excluded from Scientific Volume Weighting)",
+      "stratum_global_share": 0.0,
+      "weight_all": 0.0,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://media.xiph.org/ED/ED-CM-St-16bit.flac",
+    "license_or_origin": "CC BY 2.5 (Blender Foundation / Xiph.org Test Media)"
+  },
+  {
+    "name": "aviris_cuprite_3d",
+    "group": "aviris_cuprite",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      128,
+      128,
+      224
+    ],
+    "axes": [
+      "y",
+      "x",
+      "wavelength"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": 0,
+    "nodata_pct": 8.04,
+    "zero_pct": 0.0,
+    "nbytes": 7340032,
+    "unique_approx": 7179,
+    "p0": -50.0,
+    "p1": 722.0,
+    "p5": 1787.0,
+    "p50": 3857.0,
+    "p95": 5325.0,
+    "p99": 7528.0,
+    "p100": 12000.0,
+    "rhos": [
+      0.8455,
+      0.8432,
+      0.6689
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D 224-band contiguous hyperspectral cube (int16) with atmospheric H2O absorption dead bands (0).",
+    "source_name": "NASA AVIRIS Cuprite 224-Band Hyperspectral Cube (via HuggingFace danaroth/cuprite)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "hyperspectral",
+      "dead_spectral_bands"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-band spatial-spectral cross-difference MAD `(Delta_band x Delta_x)` (cf. Roger & Arnold 1996).",
+      "units_note": "sensor DN per spectral band (broadcast along spatial axes)",
+      "sigma_file": "sigma/aviris_cuprite_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        1,
+        224
+      ],
+      "sigma_nbytes": 896,
+      "sigma_scalar": 11.86081791,
+      "sigma_p10": 7.41301107,
+      "sigma_p90": 45.51588821,
+      "data_sha256": "1d141e0603e6fd9ba3ecf9a1570b31dec4240af15e3b1b557344501bc782cfa1",
+      "npy_sha256": "33c0c2904ed6ed9c530377c583c697e2aac7d02abdd81ff1146c35b6e07ac265",
+      "innovation_sigma": 34.09985103,
+      "vq_crossover_max_error": 51.14977654,
+      "vq_crossover_sigma_mult": 4.3125
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://huggingface.co/datasets/danaroth/cuprite/resolve/main/Cuprite_S1_F224.img",
+    "license_or_origin": "NASA JPL AVIRIS Public Data (HuggingFace mirror)"
+  },
+  {
+    "name": "emdb_cryoem_map_3d",
+    "group": "cryoem_emdb",
+    "domain": "microscopy",
+    "ndim": 3,
+    "shape": [
+      128,
+      128,
+      128
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 261551,
+    "p0": -0.3013991117477417,
+    "p1": -0.02652046486735344,
+    "p5": -0.01670796601101756,
+    "p50": -0.003606965532526374,
+    "p95": 0.02013109643012282,
+    "p99": 0.14631922051310536,
+    "p100": 0.6570965647697449,
+    "rhos": [
+      0.878,
+      0.8827,
+      0.8713
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D cryo-electron microscopy gold-standard coadded density volume (128x128x128, float32): high-contrast macromolecular core surrounded by solvent/vitreous-ice shot noise.",
+    "source_name": "EMDB EMD-17000 Cryo-EM Gold-Standard Half-Map Reconstruction (`files.wwpdb.org`, CC0)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "cryo_em",
+      "structural_biology",
+      "zero_crossing",
+      "no_nodata",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Gold-standard independent cryo-EM half-map difference variance: `sigma(r) = sqrt(mean_{5x5x5}((0.5 * (H1 - H2))^2))` for `M = 0.5 * (H1 + H2)`.",
+      "units_note": "cryo-EM electrostatic potential density units",
+      "sigma_file": "sigma/emdb_cryoem_map_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        128,
+        128,
+        128
+      ],
+      "sigma_nbytes": 8388608,
+      "sigma_scalar": 0.00517486,
+      "sigma_p10": 0.00401012,
+      "sigma_p90": 0.0081153,
+      "data_sha256": "fd2383648ce18b35a74dd92054999b46a647ccf26cbe4bf7500f64bbbc2108c6",
+      "npy_sha256": "f0c64cacc9bca69110c5c10730eb07f990eb22aed59a879c14319b43883e0823",
+      "innovation_sigma": 0.0059892,
+      "vq_crossover_max_error": 0.01034972,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "bioimaging_em_xfel",
+      "stratum_label": "Bioimaging, Volume EM, Cryo-EM & X-ray Light-Source Detectors",
+      "stratum_global_share": 0.05,
+      "weight_all": 0.0125,
+      "weight_scalar": 0.0125
+    },
+    "source_url": "https://files.wwpdb.org/pub/emdb/structures/EMD-17000/other/emd_17000_half_map_1.map.gz",
+    "license_or_origin": "CC0 1.0 Public Domain (EMDB / wwPDB)"
+  },
+  {
+    "name": "era5_mslp_3d",
+    "group": "arco_era5",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      32,
+      512,
+      256
+    ],
+    "axes": [
+      "time",
+      "lon",
+      "lat"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 16777216,
+    "unique_approx": 209604,
+    "p0": 92550.1484375,
+    "p1": 97270.5703125,
+    "p5": 98544.1484375,
+    "p50": 101135.71875,
+    "p95": 104056.717578125,
+    "p99": 105410.124296875,
+    "p100": 106594.9375,
+    "rhos": [
+      0.9842,
+      0.9992,
+      0.9973
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D ARCO-ERA5 global mean sea-level pressure (32x512x256, 6-hourly float32 Pa): smooth synoptic pressure field inside a narrow binary exponent band.",
+    "source_name": "Copernicus C3S / Google ARCO-ERA5 `mean_sea_level_pressure` (Blosc2 Zarr benchmark)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "reanalysis",
+      "pressure",
+      "blosc2_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.54120772,
+      "units_note": "stored array units",
+      "innovation_sigma": 7.30876562,
+      "vq_crossover_max_error": 10.96314844,
+      "vq_crossover_sigma_mult": 20.2568
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-6h-512x256_equiangular_conservative.zarr/mean_sea_level_pressure/0.0.0",
+    "license_or_origin": "Copernicus C3S License (ECMWF ERA5 / Google Public Data)"
+  },
+  {
+    "name": "era5_precip_6hr_3d",
+    "group": "arco_era5",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      32,
+      512,
+      256
+    ],
+    "axes": [
+      "time",
+      "lon",
+      "lat"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 6.25,
+    "zero_pct": 8.1,
+    "nbytes": 16777216,
+    "unique_approx": 212838,
+    "p0": -2.2351745343485163e-08,
+    "p1": -2.2351741790771484e-08,
+    "p5": 0.0,
+    "p50": 5.3268651754478924e-05,
+    "p95": 0.0030129166087135653,
+    "p99": 0.00823655962944031,
+    "p100": 0.16515395045280457,
+    "rhos": [
+      0.585,
+      0.8701,
+      0.8317
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D ARCO-ERA5 global 6-hour total precipitation (32x512x256, float32 m): 6.25% NaN plus 8.1% exact-0.0f dry cells alongside skewed convective rain bands.",
+    "source_name": "Copernicus C3S / Google ARCO-ERA5 `total_precipitation_6hr` (Blosc2 Zarr benchmark)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "reanalysis",
+      "precipitation",
+      "sparse_zero_float",
+      "blosc2_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Positive wet-cell (`x > 0`) homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD.",
+      "sigma_scalar": 2.39591e-06,
+      "units_note": "stored precipitation units on active rain cells",
+      "innovation_sigma": 2.12831e-05,
+      "vq_crossover_max_error": 3.19247e-05,
+      "vq_crossover_sigma_mult": 13.3247
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-6h-512x256_equiangular_conservative.zarr/total_precipitation_6hr/0.0.0",
+    "license_or_origin": "Copernicus C3S License (ECMWF ERA5 / Google Public Data)"
+  },
+  {
+    "name": "era5_sst_3d",
+    "group": "arco_era5",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      32,
+      512,
+      256
+    ],
+    "axes": [
+      "time",
+      "lon",
+      "lat"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 30.55,
+    "zero_pct": 0.0,
+    "nbytes": 16777216,
+    "unique_approx": 189484,
+    "p0": 271.02294921875,
+    "p1": 271.459716796875,
+    "p5": 271.459716796875,
+    "p50": 287.35406494140625,
+    "p95": 301.76217193603514,
+    "p99": 302.5655517578125,
+    "p100": 307.0574035644531,
+    "rhos": [
+      1.0,
+      0.9998,
+      0.9992
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D ARCO-ERA5 global sea-surface temperature (32x512x256, 6-hourly float32 K): 30.55% continental land NaNs with non-canonical negative-NaN sign bit (0xffc00000).",
+    "source_name": "Copernicus C3S / Google ARCO-ERA5 `sea_surface_temperature` (Blosc2 Zarr benchmark)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "reanalysis",
+      "sst",
+      "noncanonical_nan",
+      "blosc2_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.02202434,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.0200569,
+      "vq_crossover_max_error": 0.04404868,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-6h-512x256_equiangular_conservative.zarr/sea_surface_temperature/0.0.0",
+    "license_or_origin": "Copernicus C3S License (ECMWF ERA5 / Google Public Data)"
+  },
+  {
+    "name": "era5_u10_wind_3d",
+    "group": "arco_era5",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      32,
+      512,
+      256
+    ],
+    "axes": [
+      "time",
+      "lon",
+      "lat"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 16777216,
+    "unique_approx": 261709,
+    "p0": -26.871437072753906,
+    "p1": -11.965550365447998,
+    "p5": -8.155761289596558,
+    "p50": -0.6144222319126129,
+    "p95": 9.453745603561396,
+    "p99": 13.642656173706037,
+    "p100": 23.380462646484375,
+    "rhos": [
+      0.9268,
+      0.9909,
+      0.9667
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D ARCO-ERA5 global 10 m eastward wind component (32x512x256, 6-hourly float32 m/s): turbulent zero-crossing atmospheric velocity field.",
+    "source_name": "Copernicus C3S / Google ARCO-ERA5 `10m_u_component_of_wind` (Blosc2 Zarr benchmark)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "reanalysis",
+      "zero_crossing",
+      "blosc2_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.03225313,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.29466227,
+      "vq_crossover_max_error": 0.44199341,
+      "vq_crossover_sigma_mult": 13.7039
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-6h-512x256_equiangular_conservative.zarr/10m_u_component_of_wind/0.0.0",
+    "license_or_origin": "Copernicus C3S License (ECMWF ERA5 / Google Public Data)"
+  },
+  {
+    "name": "goes18_abi_limb_3d",
+    "group": "goes18_limb",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      36,
+      256,
+      256
+    ],
+    "axes": [
+      "time",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": 65535,
+    "nodata_pct": 19.17,
+    "zero_pct": 0.0,
+    "nbytes": 4718592,
+    "unique_approx": 32120,
+    "p0": 2.0,
+    "p1": 246.0,
+    "p5": 632.0,
+    "p50": 2938.0,
+    "p95": 28127.0,
+    "p99": 33415.159999999916,
+    "p100": 46076.0,
+    "rhos": [
+      0.9475,
+      0.8711,
+      0.9379
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D 6-hour (36 x 10-min) geostationary cloud-top height time series (uint16) crossing Earth's circular outer-space limb.",
+    "source_name": "NOAA GOES-18 AWS Open Data ABI-L2-ACHAF Cloud-Top Height (36 x 10-min, 2024-06-28 12:00-17:50Z)",
+    "regime_tags": [
+      "3d",
+      "uint16",
+      "circular_limb_nodata",
+      "cloud_mask",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 376.81570885,
+      "units_note": "stored array units",
+      "innovation_sigma": 496.6717432,
+      "vq_crossover_max_error": 753.6314177,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://noaa-goes18.s3.amazonaws.com/ABI-L2-ACHAF/2024/180/12/OR_ABI-L2-ACHAF-M6_G18_s20241801200214_e20241801209522_c20241801211562.nc",
+    "license_or_origin": "NOAA Public Domain (AWS Open Data)"
+  },
+  {
+    "name": "goes18_abi_rrqpe_3d",
+    "group": "goes18_rrqpe",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      36,
+      256,
+      256
+    ],
+    "axes": [
+      "time",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": 65535,
+    "nodata_pct": 0.0,
+    "zero_pct": 69.3,
+    "nbytes": 4718592,
+    "unique_approx": 874,
+    "p0": 0.0,
+    "p1": 0.0,
+    "p5": 0.0,
+    "p50": 0.0,
+    "p95": 20852.0,
+    "p99": 31585.0,
+    "p100": 65530.0,
+    "rhos": [
+      0.9469,
+      0.9763,
+      0.936
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D 6-hour (36 x 10-min) sparse-zero precipitation time series (uint16, ~75% exact 0 dry air + convective rain cores).",
+    "source_name": "NOAA GOES-18 AWS Open Data ABI-L2-RRQPEF (36 x 10-min, 2024-06-28 15:00-20:50Z)",
+    "regime_tags": [
+      "3d",
+      "uint16",
+      "sparse_zero",
+      "circular_limb_nodata",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Positive wet-cell (`x > 0`) homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD.",
+      "sigma_scalar": 168.72013247,
+      "units_note": "stored precipitation units on active rain cells",
+      "innovation_sigma": 437.36765446,
+      "vq_crossover_max_error": 656.05148169,
+      "vq_crossover_sigma_mult": 3.8884
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://noaa-goes18.s3.amazonaws.com/ABI-L2-RRQPEF/2024/180/15/OR_ABI-L2-RRQPEF-M6_G18_s20241801500215_e20241801509523_c20241801510002.nc",
+    "license_or_origin": "NOAA Public Domain (AWS Open Data)"
+  },
+  {
+    "name": "hls_s30_fmask_3d",
+    "group": "hls_s30",
+    "domain": "sits",
+    "ndim": 3,
+    "shape": [
+      32,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "y",
+      "x"
+    ],
+    "dtype": "uint8",
+    "is_complex": false,
+    "nodata": 255,
+    "nodata_pct": 38.56,
+    "zero_pct": 0.0,
+    "nbytes": 524288,
+    "unique_approx": 35,
+    "p0": 64.0,
+    "p1": 64.0,
+    "p5": 64.0,
+    "p50": 66.0,
+    "p95": 194.0,
+    "p99": 200.0,
+    "p100": 228.0,
+    "rhos": [
+      -0.0882,
+      0.9612,
+      0.9661
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D 32-date uint8 cloud/shadow/water/swath QA bitmask companion to hls_s30_ard_4d (nodata=255).",
+    "source_name": "NASA HLS S30 v2.0 Fmask via Microsoft Planetary Computer (MGRS T35VLG, 32 dates)",
+    "regime_tags": [
+      "3d",
+      "uint8",
+      "bitmask",
+      "swath_edge_nodata",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Discrete QA/cloud bitmask flags; requires exact lossless coding.",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 0.0,
+      "vq_crossover_max_error": 0.0,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://planetarycomputer.microsoft.com/dataset/hls2-s30",
+    "license_or_origin": "NASA / USGS / ESA Public Data (via Planetary Computer)"
+  },
+  {
+    "name": "hsi_indian_pines_3d",
+    "group": "hsi_benchmark",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      200,
+      145,
+      145
+    ],
+    "axes": [
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8410000,
+    "unique_approx": 6550,
+    "p0": 955.0,
+    "p1": 1010.0,
+    "p5": 1033.0,
+    "p50": 2168.0,
+    "p95": 5523.0,
+    "p99": 6695.0,
+    "p100": 9604.0,
+    "rhos": [
+      0.9762,
+      0.9902,
+      0.993
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D AVIRIS Indian Pines hyperspectral cube (200x145x145, BSQ uint16, 200 water-absorption-filtered bands).",
+    "source_name": "AVIRIS Indian Pines (Purdue / mhaut HSI-datasets, BSQ uint16, 14-bit range)",
+    "regime_tags": [
+      "3d",
+      "uint16",
+      "hyperspectral",
+      "bsq",
+      "ccsds123_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-band spatial-spectral cross-difference MAD `(Delta_band x Delta_x)` (cf. Roger & Arnold 1996).",
+      "units_note": "sensor DN per spectral band (broadcast along spatial axes)",
+      "sigma_file": "sigma/hsi_indian_pines_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        200,
+        1,
+        1
+      ],
+      "sigma_nbytes": 800,
+      "sigma_scalar": 10.37821579,
+      "sigma_p10": 3.70650554,
+      "sigma_p90": 33.35855103,
+      "data_sha256": "e9bfc27b99cd7fbbced5a254bd498655bc8081b29fa93b798ca170e18794c3e9",
+      "npy_sha256": "f391f8da3486e579068522f5960fc79d3bf20281feca32f7a54073e3083fff90",
+      "innovation_sigma": 37.06505546,
+      "vq_crossover_max_error": 55.59758319,
+      "vq_crossover_sigma_mult": 5.3571
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/indian_pines_corrected.mat",
+    "license_or_origin": "Public Research Benchmark (NASA JPL AVIRIS / Purdue)"
+  },
+  {
+    "name": "hsi_paviau_3d",
+    "group": "hsi_benchmark",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      103,
+      610,
+      340
+    ],
+    "axes": [
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.01,
+    "nbytes": 42724400,
+    "unique_approx": 5187,
+    "p0": 0.0,
+    "p1": 129.0,
+    "p5": 274.0,
+    "p50": 1215.0,
+    "p95": 3035.0,
+    "p99": 4153.0,
+    "p100": 8000.0,
+    "rhos": [
+      0.9982,
+      0.9254,
+      0.9279
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D ROSIS-03 Pavia University urban hyperspectral cube (103x610x340, BSQ uint16, 1.3 m resolution).",
+    "source_name": "ROSIS-03 Pavia University (Prof. P. Gamba / mhaut HSI-datasets, BSQ uint16, 13-bit range)",
+    "regime_tags": [
+      "3d",
+      "uint16",
+      "hyperspectral",
+      "bsq",
+      "ccsds123_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-band spatial-spectral cross-difference MAD `(Delta_band x Delta_x)` (cf. Roger & Arnold 1996).",
+      "units_note": "sensor DN per spectral band (broadcast along spatial axes)",
+      "sigma_file": "sigma/hsi_paviau_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        103,
+        1,
+        1
+      ],
+      "sigma_nbytes": 412,
+      "sigma_scalar": 13.34342003,
+      "sigma_p10": 9.63691425,
+      "sigma_p90": 26.98336029,
+      "data_sha256": "30355ab26de769f9c4b6cc90aa2f3254a80bbdac98b41c0320682a0cf0df726a",
+      "npy_sha256": "7356ab3bbdde96daeea18e98a16a6ec70224827b8049e968c6da5a588705339f",
+      "innovation_sigma": 23.7216355,
+      "vq_crossover_max_error": 35.58245324,
+      "vq_crossover_sigma_mult": 2.6667
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/paviaU.mat",
+    "license_or_origin": "Academic Research Benchmark (University of Pavia)"
+  },
+  {
+    "name": "hsi_salinas_3d",
+    "group": "hsi_benchmark",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      204,
+      512,
+      217
+    ],
+    "axes": [
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.04,
+    "nbytes": 45330432,
+    "unique_approx": 6400,
+    "p0": -11.0,
+    "p1": 14.0,
+    "p5": 45.0,
+    "p50": 869.0,
+    "p95": 3117.0,
+    "p99": 4842.0,
+    "p100": 9207.0,
+    "rhos": [
+      0.9781,
+      0.9926,
+      0.9942
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D AVIRIS Salinas Valley agricultural hyperspectral cube (204x512x217, BSQ int16, 3.7 m spatial resolution).",
+    "source_name": "AVIRIS Salinas Valley (mhaut HSI-datasets, BSQ int16, 14-bit range)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "hyperspectral",
+      "bsq",
+      "ccsds123_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-band spatial-spectral cross-difference MAD `(Delta_band x Delta_x)` (cf. Roger & Arnold 1996).",
+      "units_note": "sensor DN per spectral band (broadcast along spatial axes)",
+      "sigma_file": "sigma/hsi_salinas_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        204,
+        1,
+        1
+      ],
+      "sigma_nbytes": 816,
+      "sigma_scalar": 3.70650554,
+      "sigma_p10": 2.22390342,
+      "sigma_p90": 11.11951637,
+      "data_sha256": "f53a3301995fdba23137746abdb2e28bfbc0daeb636d394a5150ccddfcc89a96",
+      "npy_sha256": "03f868188a72dca17814b036994e037998d67018ef6550fe35d0dcb9aee2e7a4",
+      "innovation_sigma": 13.34341997,
+      "vq_crossover_max_error": 20.01512995,
+      "vq_crossover_sigma_mult": 5.4
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/salinas_corrected.mat",
+    "license_or_origin": "Public Research Benchmark (NASA JPL AVIRIS)"
+  },
+  {
+    "name": "itslive_glacier_vel_3d",
+    "group": "itslive_glacier",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      512,
+      30,
+      30
+    ],
+    "axes": [
+      "observation",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -32767,
+    "nodata_pct": 6.17,
+    "zero_pct": 0.35,
+    "nbytes": 921600,
+    "unique_approx": 3864,
+    "p0": 0.0,
+    "p1": 5.0,
+    "p5": 21.0,
+    "p50": 201.0,
+    "p95": 967.0,
+    "p99": 2268.0,
+    "p100": 5463.0,
+    "rhos": [
+      0.2658,
+      0.963,
+      0.9697
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D multi-sensor Greenland outlet-glacier ice-velocity stack (512 scenes x 30x30 120-m pixels, int16 m/yr, ~4.2% correlation-drop `-32767` gaps).",
+    "source_name": "NASA MEaSUREs ITS_LIVE v2 Jakobshavn Isbrae Ice Velocity Cube (`X-250000_Y-2250000.zarr`, AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "cryosphere",
+      "glacier_velocity",
+      "irregular_time_series",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official NASA MEaSUREs ITS_LIVE v2 per-pair image-correlation velocity uncertainty (`v_error`, m/yr).",
+      "units_note": "m/yr integer ice-surface speed",
+      "sigma_file": "sigma/itslive_glacier_vel_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        512,
+        30,
+        30
+      ],
+      "sigma_nbytes": 1843200,
+      "sigma_scalar": 71.0,
+      "sigma_p10": 23.0,
+      "sigma_p90": 202.0,
+      "data_sha256": "d8ccaff4dd2e2cd835a3795f090e5361c33f7e925ee6db797c5cfe62c0f459b0",
+      "npy_sha256": "156b4bd13375d7814d2eea8e953862b079410805a0926ecdfff8aa597c5c70c4",
+      "innovation_sigma": 29.65204437,
+      "vq_crossover_max_error": 142.0,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "sar_backscatter_slc",
+      "stratum_label": "Spaceborne & Airborne SAR (SLC, RTC & Ice Velocity)",
+      "stratum_global_share": 0.16,
+      "weight_all": 0.05333333,
+      "weight_scalar": 0.08
+    },
+    "source_url": "https://its-live-data.s3.amazonaws.com/datacubes/v2/N60W050/ITS_LIVE_vel_EPSG3413_G0120_X-250000_Y-2250000.zarr/.zmetadata",
+    "license_or_origin": "Public Domain (NASA JPL MEaSUREs ITS_LIVE)"
+  },
+  {
+    "name": "janelia_fibsem_3d",
+    "group": "microscopy",
+    "domain": "microscopy",
+    "ndim": 3,
+    "shape": [
+      128,
+      128,
+      128
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "uint8",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 2097152,
+    "unique_approx": 87,
+    "p0": 86.0,
+    "p1": 116.0,
+    "p5": 127.0,
+    "p50": 153.0,
+    "p95": 165.0,
+    "p99": 169.0,
+    "p100": 179.0,
+    "rhos": [
+      0.727,
+      0.7732,
+      0.7273
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D isotropic volume Electron Microscopy of a HeLa cell in continuous uint8.",
+    "source_name": "HHMI Janelia OpenOrganelle jrc_hela-2 FIB-SEM s2 (AWS Open Data OME-Zarr)",
+    "regime_tags": [
+      "3d",
+      "uint8",
+      "microscopy",
+      "electron_microscopy",
+      "no_nodata"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 2.4710037,
+      "units_note": "stored array units",
+      "innovation_sigma": 5.93040887,
+      "vq_crossover_max_error": 8.89561331,
+      "vq_crossover_sigma_mult": 3.6
+    },
+    "global_volume": {
+      "stratum_id": "bioimaging_em_xfel",
+      "stratum_label": "Bioimaging, Volume EM, Cryo-EM & X-ray Light-Source Detectors",
+      "stratum_global_share": 0.05,
+      "weight_all": 0.0125,
+      "weight_scalar": 0.0125
+    },
+    "source_url": "https://janelia-cosem-datasets.s3.amazonaws.com/jrc_hela-2/jrc_hela-2.zarr/recon-1/em/fibsem-uint8/s2/12/3/23",
+    "license_or_origin": "CC BY 4.0 (HHMI Janelia OpenOrganelle)"
+  },
+  {
+    "name": "jwst_smacs0723_nircam_3d",
+    "group": "jwst",
+    "domain": "astrophysics",
+    "ndim": 3,
+    "shape": [
+      3,
+      512,
+      512
+    ],
+    "axes": [
+      "filter",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 3145728,
+    "unique_approx": 258528,
+    "p0": 0.0735146701335907,
+    "p1": 0.09904596477746963,
+    "p5": 0.10657014101743698,
+    "p50": 0.14724408090114594,
+    "p95": 0.3645053803920742,
+    "p99": 1.1487489891052203,
+    "p100": 373.743408203125,
+    "rhos": [
+      0.9011,
+      0.8987,
+      0.9232
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D JWST First Deep Field multi-filter NIRCam cutout (3x512x512, float32 MJy/sr): background-limited sky noise floor punctuated by >10^5:1 6-point diffraction-spiked stars, galaxy cluster members, and gravitationally lensed arcs.",
+    "source_name": "STScI MAST JWST ERO jw02736 SMACS J0723.3-7327 NIRCam L3 (F277W/F356W/F444W, AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "astrophysics",
+      "space_telescope",
+      "heavy_tailed_psf",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official STScI JWST calibration pipeline FITS HDU 2 `ERR` 1-sigma uncertainty cube (readout + photon Poisson noise).",
+      "units_note": "MJy/sr",
+      "sigma_file": "sigma/jwst_smacs0723_nircam_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        3,
+        512,
+        512
+      ],
+      "sigma_nbytes": 3145728,
+      "sigma_scalar": 0.00227749,
+      "sigma_p10": 0.00194933,
+      "sigma_p90": 0.00298697,
+      "data_sha256": "5686f6c597c61371dfb1282b6978a1377bc4629217c833e82bd19c37593eb1ef",
+      "npy_sha256": "4462eda39670f728d0ac4fb0df259dbaa52a973b441c98ddf778b4b820063ad1",
+      "innovation_sigma": 0.00255685,
+      "vq_crossover_max_error": 0.00455498,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://stpubdata.s3.amazonaws.com/jwst/public/jw02736/L3/t/o001/jw02736-o001_t001_nircam_clear-f277w_i2d.fits",
+    "license_or_origin": "Public Domain (NASA / ESA / CSA / STScI MAST)"
+  },
+  {
+    "name": "jwst_stephans_quintet_ifu_3d",
+    "group": "jwst",
+    "domain": "astrophysics",
+    "ndim": 3,
+    "shape": [
+      1050,
+      43,
+      47
+    ],
+    "axes": [
+      "wavelength",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 44.82,
+    "zero_pct": 0.0,
+    "nbytes": 8488200,
+    "unique_approx": 292031,
+    "p0": -532.9232177734375,
+    "p1": -48.36407211303711,
+    "p5": -28.53067283630371,
+    "p50": 9.14019775390625,
+    "p95": 75.21172943115226,
+    "p99": 632.2782275390632,
+    "p100": 5399.28515625,
+    "rhos": [
+      0.996,
+      0.8029,
+      0.7427
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D 1,050-channel JWST MIRI Integral-Field-Unit spectral cube (1050x43x47, float32 MJy/sr): ~45% rotated IFU field-of-view NaN borders, zero-crossing sky readout noise, and Doppler-broadened AGN emission lines in NGC 7319.",
+    "source_name": "STScI MAST JWST ERO jw02732 Stephan's Quintet MIRI MRS CH1-short IFU Cube (AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "astrophysics",
+      "ifu_spectral_cube",
+      "zero_crossing",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official STScI JWST calibration pipeline FITS HDU 2 `ERR` 1-sigma uncertainty cube (3D drizzled MIRI IFU spaxel error).",
+      "units_note": "MJy/sr",
+      "sigma_file": "sigma/jwst_stephans_quintet_ifu_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1050,
+        43,
+        47
+      ],
+      "sigma_nbytes": 8488200,
+      "sigma_scalar": 12.1893034,
+      "sigma_p10": 9.43475342,
+      "sigma_p90": 20.82962418,
+      "data_sha256": "5d8cc667ea5c55ab12c36f48d8d4bab5890aa75cfae4f638b9a9323560833b58",
+      "npy_sha256": "6228e735c4d7c9aa79b20222f0f4aaf5d812c9bc530db676d1e7f02613eea90b",
+      "innovation_sigma": 13.86922841,
+      "vq_crossover_max_error": 24.3786068,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://stpubdata.s3.amazonaws.com/jwst/public/jw02732/L3/t/c1001/jw02732-c1001_t004_miri_ch1-short_s3d.fits",
+    "license_or_origin": "Public Domain (NASA / ESA / CSA / STScI MAST)"
+  },
+  {
+    "name": "medical_ct_abdo_3d",
+    "group": "medical_ct",
+    "domain": "medical",
+    "ndim": 3,
+    "shape": [
+      256,
+      178,
+      255
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -1024,
+    "nodata_pct": 46.91,
+    "zero_pct": 0.09,
+    "nbytes": 23239680,
+    "unique_approx": 2891,
+    "p0": -1023.0,
+    "p1": -990.0,
+    "p5": -778.0,
+    "p50": 52.0,
+    "p95": 416.0,
+    "p99": 803.0,
+    "p100": 3302.0,
+    "rhos": [
+      0.961,
+      0.9096,
+      0.9328
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D clinical abdominal X-ray CT volume (256x178x255, int16 Hounsfield units [-1024, +3302]): out-of-FOV -1024 padding, -1000 HU lung/bowel air, 0..+80 HU soft tissue, and dense vertebral bone.",
+    "source_name": "Clinical Abdominal X-Ray Computed Tomography (`CT_Abdo.nii.gz`, NiiVue / TCIA Open Data)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "medical",
+      "ct_hounsfield",
+      "sentinel_nodata"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous 8x8 soft-tissue ROI ([-20, +100] HU, p20) sample standard deviation (Christianson et al., Med. Phys. 2015).",
+      "sigma_scalar": 4.70439679,
+      "units_note": "Hounsfield units (HU)",
+      "innovation_sigma": 7.41301109,
+      "vq_crossover_max_error": 11.11951664,
+      "vq_crossover_sigma_mult": 2.3636
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.022
+    },
+    "source_url": "https://raw.githubusercontent.com/niivue/niivue-demo-images/main/CT_Abdo.nii.gz",
+    "license_or_origin": "BSD-2-Clause / Open Clinical Demo (niivue-demo-images)"
+  },
+  {
+    "name": "miranda_density_3d",
+    "group": "sdrbench_hydro_dns",
+    "domain": "simulation",
+    "ndim": 3,
+    "shape": [
+      12,
+      384,
+      384
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "float64",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 14155776,
+    "unique_approx": 252782,
+    "p0": 1.0002519966240075,
+    "p1": 1.0061015583866488,
+    "p5": 1.0193787869681006,
+    "p50": 1.471133691097959,
+    "p95": 2.6651656269807247,
+    "p99": 2.8023047369544107,
+    "p100": 2.9496794137591844,
+    "rhos": [
+      0.9968,
+      0.99,
+      0.9914
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D double-precision Rayleigh-Taylor turbulent mixing-zone fluid density (12x384x384, float64): multi-scale Kelvin-Helmholtz roll-ups between rho=1.0 and rho=3.0 fluids.",
+    "source_name": "DOE SDRBench LLNL Miranda Rayleigh-Taylor Instability DNS (`density`, float64)",
+    "regime_tags": [
+      "3d",
+      "float64",
+      "simulation",
+      "turbulence_dns",
+      "smooth_pde"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Active Rayleigh-Taylor mixing-layer (`1.005 < rho < 2.995`) homogeneous-patch 2D Immerkaer truncation MAD.",
+      "sigma_scalar": 6.77949e-05,
+      "units_note": "dimensionless fluid density",
+      "innovation_sigma": 0.00481468,
+      "vq_crossover_max_error": 0.00722201,
+      "vq_crossover_sigma_mult": 106.5274
+    },
+    "global_volume": {
+      "stratum_id": "hpc_pde_simulations",
+      "stratum_label": "HPC Direct Numerical Simulations (Turbulence, Cosmology Hydro & CFD)",
+      "stratum_global_share": 0.07,
+      "weight_all": 0.035,
+      "weight_scalar": 0.035
+    },
+    "source_url": "https://huggingface.co/datasets/sdrbench/miranda/resolve/main/256x384x384/density.d64",
+    "license_or_origin": "SDRBench Open Scientific Benchmark (LLNL / ANL)"
+  },
+  {
+    "name": "mri_kspace_complex_3d",
+    "group": "complex_mri",
+    "domain": "medical",
+    "ndim": 3,
+    "shape": [
+      8,
+      320,
+      256
+    ],
+    "axes": [
+      "coil",
+      "kx",
+      "ky_line"
+    ],
+    "dtype": "complex128",
+    "is_complex": true,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 10485760,
+    "unique_approx": 327680,
+    "p0": 5.737874378991301e-09,
+    "p1": 7.50138544101742e-07,
+    "p5": 1.7319483783651814e-06,
+    "p50": 7.637473606767822e-06,
+    "p95": 5.180755555867134e-05,
+    "p99": 0.00017101492538000872,
+    "p100": 0.0072260915469335996,
+    "rhos": [
+      0.1083,
+      -0.1684,
+      0.3172
+    ],
+    "rhos_im": [
+      0.0963,
+      -0.1364,
+      0.3319
+    ],
+    "rhos_abs": [
+      0.6265,
+      0.9421,
+      0.9369
+    ],
+    "rhos_complex_abs": [
+      0.1762,
+      0.5289,
+      0.5081
+    ],
+    "rhos_complex_deg": [
+      54.5,
+      106.7,
+      50.3
+    ],
+    "min_tz": 0,
+    "description": "3D raw multi-coil MRI k-space (8x320x256, native complex128): centered on k=0 DC peak with strong cross-component linear phase rotation (angle ~107 deg along kx).",
+    "source_name": "Zenodo 19086853 Multi-Coil Free-Breathing Breast MRI k-space (Isaieva et al., MRM 2023)",
+    "regime_tags": [
+      "3d",
+      "complex128",
+      "medical_imaging",
+      "mri",
+      "kspace",
+      "complex_valued"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Outer high-frequency (kx, ky) corner thermal-noise MAD per component (Henkelman 1985).",
+      "sigma_scalar": 4.34462e-06,
+      "units_note": "per Re/Im k-space component",
+      "innovation_sigma": 8.86763e-06,
+      "vq_crossover_max_error": 1.33014e-05,
+      "vq_crossover_sigma_mult": 3.0616
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://zenodo.org/api/records/19086853/files/demo_breast_data.h5/content",
+    "license_or_origin": "CC BY 4.0 (Zenodo)"
+  },
+  {
+    "name": "noaa_oisst_3d",
+    "group": "noaa_oisst",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      16,
+      360,
+      720
+    ],
+    "axes": [
+      "day",
+      "lat",
+      "lon"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -999,
+    "nodata_pct": 33.38,
+    "zero_pct": 0.01,
+    "nbytes": 8294400,
+    "unique_approx": 3521,
+    "p0": -180.0,
+    "p1": -180.0,
+    "p5": -180.0,
+    "p50": 1512.0,
+    "p95": 2984.0,
+    "p99": 3072.0,
+    "p100": 3518.0,
+    "rhos": [
+      0.9999,
+      0.9991,
+      0.9997
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D 16-day global ocean sea surface temperature analysis (16x360x720, scaled int16 in 0.01 degC, ~33.6% continental land-mask `-999` fill).",
+    "source_name": "NOAA NCEI Daily Optimum Interpolation Sea Surface Temperature v2.1 (2024-07-01..16, AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "ocean_sst",
+      "land_mask",
+      "time_series",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official NOAA OISST v2.1 optimum-interpolation analysis standard error (`err` variable in matching `0.01 degC` units).",
+      "units_note": "0.01 degC scaled int16 units (`scale_factor = 0.01`)",
+      "sigma_file": "sigma/noaa_oisst_3d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        16,
+        360,
+        720
+      ],
+      "sigma_nbytes": 16588800,
+      "sigma_scalar": 13.0,
+      "sigma_p10": 11.0,
+      "sigma_p90": 30.0,
+      "data_sha256": "375462b58c041914113795c5aaca4ecef2d5b144af80960b52fda5a2ca0c26f9",
+      "npy_sha256": "8479e7cf71847b05b44d93a2498e77648172ec66e7c507c355a35b4840b565d9",
+      "innovation_sigma": 7.41301109,
+      "vq_crossover_max_error": 26.0,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://noaa-cdr-sea-surface-temp-optimum-interpolation-pds.s3.amazonaws.com/data/v2.1/avhrr/202407/oisst-avhrr-v02r01.20240701.nc",
+    "license_or_origin": "Public Domain (NOAA NCEI)"
+  },
+  {
+    "name": "noaa_ssh_sla_3d",
+    "group": "noaa_ssh",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      61,
+      65,
+      129
+    ],
+    "axes": [
+      "time",
+      "lat",
+      "lon"
+    ],
+    "dtype": "float64",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 9.79,
+    "zero_pct": 0.03,
+    "nbytes": 4091880,
+    "unique_approx": 16705,
+    "p0": -1.2656,
+    "p1": -0.5427000000000001,
+    "p5": -0.24021499999999982,
+    "p50": 0.0287,
+    "p95": 0.25780000000000003,
+    "p99": 0.578702999999997,
+    "p100": 1.3453000000000002,
+    "rhos": [
+      0.9718,
+      0.9293,
+      0.9584
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D 64-day satellite altimetry sea-level anomaly time series in float64 with Western Atlantic coastal NaN mask.",
+    "source_name": "NOAA CoastWatch ERDDAP Multi-Satellite Altimetry SLA (nesdisSSH1day, 64 days May-Jul 2024)",
+    "regime_tags": [
+      "3d",
+      "float64",
+      "zero_crossing",
+      "coastal_nodata",
+      "altimetry",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.00306404,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.01586384,
+      "vq_crossover_max_error": 0.02379577,
+      "vq_crossover_sigma_mult": 7.7661
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://coastwatch.pfeg.noaa.gov/erddap/griddap/nesdisSSH1day.nc?sla[(2024-05-01T00:00:00Z):1:(2024-07-03T00:00:00Z)][(24.0):1:(40.0)][(-82.0):1:(-50.0)]",
+    "license_or_origin": "NOAA CoastWatch / NESDIS Public Domain"
+  },
+  {
+    "name": "nyx_baryon_density_3d",
+    "group": "sdrbench_hydro_dns",
+    "domain": "simulation",
+    "ndim": 3,
+    "shape": [
+      8,
+      512,
+      512
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 260817,
+    "p0": 0.08092197775840759,
+    "p1": 0.1406946870684624,
+    "p5": 0.19273329004645348,
+    "p50": 0.5478155314922333,
+    "p95": 3.5121025204658496,
+    "p99": 11.678787269592277,
+    "p100": 14129.5537109375,
+    "rhos": [
+      0.8213,
+      0.7859,
+      0.8568
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D cosmological hydrodynamics baryon overdensity slab (8x512x512, float32): smooth cosmic voids (0.14) and filamentary sheets punctuated by 14,000x dense halo cores.",
+    "source_name": "DOE SDRBench LBNL NYX Cosmological Hydrodynamics (`baryon_density`, 512^3 AMR)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "simulation",
+      "cosmology_hydro",
+      "positive_only",
+      "high_dynamic_range"
+    ],
+    "standard_error": {
+      "kind": "empirical_multiplicative",
+      "error_model": "multiplicative",
+      "method": "Log-intensity homogeneous-patch (16x16 p20) 2D Immerkaer MAD (Oliver & Quegan 2004).",
+      "sigma_scalar": 0.00238982,
+      "units_note": "dimensionless fractional 1-sigma relative standard error",
+      "innovation_sigma": 0.07714625,
+      "vq_crossover_max_error": 0.11792331,
+      "vq_crossover_sigma_mult": 49.344
+    },
+    "global_volume": {
+      "stratum_id": "hpc_pde_simulations",
+      "stratum_label": "HPC Direct Numerical Simulations (Turbulence, Cosmology Hydro & CFD)",
+      "stratum_global_share": 0.07,
+      "weight_all": 0.035,
+      "weight_scalar": 0.035
+    },
+    "source_url": "https://huggingface.co/datasets/sdrbench/nyx/resolve/main/512x512x512/baryon_density.f32",
+    "license_or_origin": "SDRBench Open Scientific Benchmark (LBNL / ANL)"
+  },
+  {
+    "name": "openneuro_mri_t1w_3d",
+    "group": "medical_mri",
+    "domain": "medical",
+    "ndim": 3,
+    "shape": [
+      128,
+      160,
+      160
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": 0,
+    "nodata_pct": 12.18,
+    "zero_pct": 0.0,
+    "nbytes": 6553600,
+    "unique_approx": 737,
+    "p0": 1.0,
+    "p1": 2.0,
+    "p5": 4.0,
+    "p50": 74.0,
+    "p95": 354.0,
+    "p99": 434.0,
+    "p100": 1258.0,
+    "rhos": [
+      0.943,
+      0.9379,
+      0.9621
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D structural T1-weighted brain MRI volume (int16, smooth anatomy + air background).",
+    "source_name": "OpenNeuro ds000001 sub-01 T1w Structural Brain MRI (AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "int16",
+      "medical_imaging",
+      "mri"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Unmasked air-background Rayleigh median (`median(r_air) / sqrt(2 ln 2)`, Gudbjartsson & Patz 1995, resilient to k-space zero-fill).",
+      "sigma_scalar": 9.3425398,
+      "units_note": "scanner magnitude intensity units",
+      "innovation_sigma": 14.82602219,
+      "vq_crossover_max_error": 22.23903328,
+      "vq_crossover_sigma_mult": 2.3804
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.022
+    },
+    "source_url": "https://s3.amazonaws.com/openneuro.org/ds000001/sub-01/anat/sub-01_T1w.nii.gz",
+    "license_or_origin": "CC0 / PDDL (OpenNeuro)"
+  },
+  {
+    "name": "openneuro_mri_t2star_complex_3d",
+    "group": "complex_mri",
+    "domain": "medical",
+    "ndim": 3,
+    "shape": [
+      28,
+      256,
+      256
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "complex64",
+    "is_complex": true,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 5.98,
+    "nbytes": 14680064,
+    "unique_approx": 180792,
+    "p0": 0.0,
+    "p1": 0.0,
+    "p5": 0.0,
+    "p50": 929.460205078125,
+    "p95": 1982.848388671875,
+    "p99": 2302.995849609375,
+    "p100": 3852.09619140625,
+    "rhos": [
+      0.8365,
+      0.9828,
+      0.9772
+    ],
+    "rhos_im": [
+      0.8025,
+      0.9801,
+      0.9752
+    ],
+    "rhos_abs": [
+      0.8808,
+      0.9858,
+      0.9791
+    ],
+    "rhos_complex_abs": [
+      0.8228,
+      0.9817,
+      0.9763
+    ],
+    "rhos_complex_deg": [
+      4.2,
+      -1.0,
+      -0.3
+    ],
+    "min_tz": 0,
+    "description": "3D 7-Tesla T2*-weighted spatial-domain complex brain MRI (28x256x256, complex64): smooth anatomical magnitude, susceptibility phase wraps, and ~6% exact 0+0j air background.",
+    "source_name": "OpenNeuro ds003990 sub-01 7T T2*w Complex Brain MRI (part-mag + part-phase, AWS Open Data)",
+    "regime_tags": [
+      "3d",
+      "complex64",
+      "medical_imaging",
+      "mri",
+      "spatial_complex",
+      "complex_valued"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p15) 2D Immerkaer Laplacian MAD per Re/Im component.",
+      "sigma_scalar": 11.18036936,
+      "units_note": "per Re/Im component",
+      "innovation_sigma": 65.79843664,
+      "vq_crossover_max_error": 98.69765496,
+      "vq_crossover_sigma_mult": 8.8278
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://s3.amazonaws.com/openneuro.org/ds003990/sub-01/ses-01/anat/sub-01_ses-01_part-mag_T2starw.nii.gz",
+    "license_or_origin": "CC0 (OpenNeuro)"
+  },
+  {
+    "name": "silesia_mr_3d",
+    "group": "silesia_medical",
+    "domain": "medical",
+    "ndim": 3,
+    "shape": [
+      19,
+      512,
+      512
+    ],
+    "axes": [
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 28.08,
+    "nbytes": 9961472,
+    "unique_approx": 843,
+    "p0": 0.0,
+    "p1": 0.0,
+    "p5": 0.0,
+    "p50": 9.0,
+    "p95": 312.0,
+    "p99": 539.0,
+    "p100": 991.0,
+    "rhos": [
+      0.8168,
+      0.9899,
+      0.9877
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "3D DICOM 16-bit cranial MRI volume (19x512x512, uint16): ~28.1% exact-zero air background surrounding smooth anatomical tissue.",
+    "source_name": "Silesia Compression Corpus `mr` DICOM 16-bit Cranial MRI (S. Deorowicz)",
+    "regime_tags": [
+      "3d",
+      "uint16",
+      "medical_imaging",
+      "mri",
+      "dominant_zero_bg",
+      "silesia_suite",
+      "v1_holdout"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Unmasked air-background Rayleigh median (`median(r_air) / sqrt(2 ln 2)`, Gudbjartsson & Patz 1995, resilient to k-space zero-fill).",
+      "sigma_scalar": 6.7945744,
+      "units_note": "scanner magnitude intensity units",
+      "innovation_sigma": 5.93040887,
+      "vq_crossover_max_error": 13.5891488,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.022
+    },
+    "source_url": "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip",
+    "license_or_origin": "Public Compression Benchmark Corpus (Silesia Corpus)"
+  },
+  {
+    "name": "tessera_scales_3d",
+    "group": "tessera",
+    "domain": "embeddings",
+    "ndim": 3,
+    "shape": [
+      9,
+      64,
+      128
+    ],
+    "axes": [
+      "year",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": 0.0,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 294912,
+    "unique_approx": 73249,
+    "p0": 0.03745483234524727,
+    "p1": 0.04479987122118473,
+    "p5": 0.047592725791037085,
+    "p50": 0.05663931183516979,
+    "p95": 0.0717041466385126,
+    "p99": 0.07779832758009433,
+    "p100": 0.09207088500261307,
+    "rhos": [
+      -0.0164,
+      0.7091,
+      0.7297
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D annual per-pixel float32 scale factors companion to tessera_embeddings_4d.",
+    "source_name": "Cambridge TESSERA v1 Per-Pixel Dequantization Scales (grid_0.15_52.25, 2017-2025)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "positive_only",
+      "embeddings",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_multiplicative",
+      "error_model": "multiplicative",
+      "method": "Log-intensity homogeneous-patch (16x16 p20) 2D Immerkaer MAD (Oliver & Quegan 2004).",
+      "sigma_scalar": 0.04495975,
+      "units_note": "dimensionless fractional 1-sigma relative standard error",
+      "innovation_sigma": 0.08523913,
+      "vq_crossover_max_error": 0.13054582,
+      "vq_crossover_sigma_mult": 2.9036
+    },
+    "global_volume": {
+      "stratum_id": "geospatial_embeddings",
+      "stratum_label": "Planetary Geospatial Foundation-Model Embeddings",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://data.source.coop/tessera/tessera/npy/v1/2025/grid_0.15_52.25/grid_0.15_52.25_scales.npy",
+    "license_or_origin": "TESSERA Open Data (University of Cambridge / Source Cooperative)"
+  },
+  {
+    "name": "tropomi_co_ak_3d",
+    "group": "tropomi_co",
+    "domain": "eo",
+    "ndim": 3,
+    "shape": [
+      128,
+      215,
+      50
+    ],
+    "axes": [
+      "scanline",
+      "ground_pixel",
+      "layer"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 27.87,
+    "zero_pct": 0.0,
+    "nbytes": 5504000,
+    "unique_approx": 321384,
+    "p0": -0.035227082669734955,
+    "p1": 0.5193032449483871,
+    "p5": 0.8534633666276932,
+    "p50": 1.0534819960594177,
+    "p95": 1.4703027963638298,
+    "p99": 1.786918650865555,
+    "p100": 2.2455193996429443,
+    "rhos": [
+      0.901,
+      0.8471,
+      0.9691
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "3D TROPOMI CO column averaging kernel across 50 vertical layers with peppered column-wise NaNs.",
+    "source_name": "ESA Sentinel-5P TROPOMI NRTI L2__CO Averaging Kernel (AWS Open Data meeo-s5p, 2024-07-01 12:00Z)",
+    "regime_tags": [
+      "3d",
+      "float32",
+      "peppered_nodata",
+      "vertical_profile",
+      "trace_gas"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 6.8324e-05,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.00235135,
+      "vq_crossover_max_error": 0.00352702,
+      "vq_crossover_sigma_mult": 51.622
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://meeo-s5p.s3.eu-central-1.amazonaws.com/NRTI/L2__CO____/2024/07/01/S5P_NRTI_L2__CO_____20240701T120024_20240701T120524_34803_03_020600_20240701T124429.nc",
+    "license_or_origin": "Copernicus Sentinel-5P Open Data (via MEEO AWS Open Data)"
+  },
+  {
+    "name": "alma_antennae_vis_4d",
+    "group": "alma_msv4",
+    "domain": "astrophysics",
+    "ndim": 4,
+    "shape": [
+      70,
+      86,
+      96,
+      2
+    ],
+    "axes": [
+      "time",
+      "baseline",
+      "frequency",
+      "polarization"
+    ],
+    "dtype": "complex64",
+    "is_complex": true,
+    "nodata": "NaN",
+    "nodata_pct": 34.88,
+    "zero_pct": 0.0,
+    "nbytes": 9246720,
+    "unique_approx": 250880,
+    "p0": 0.0006256233318708837,
+    "p1": 0.06542019322514535,
+    "p5": 0.14740064293146132,
+    "p50": 0.5553684234619141,
+    "p95": 1.3702400267124164,
+    "p99": 5.051034493446347,
+    "p100": 10.050203323364258,
+    "rhos": [
+      0.6977,
+      0.7091,
+      0.3906,
+      0.7003
+    ],
+    "rhos_im": [
+      0.0074,
+      0.0051,
+      0.4697,
+      0.0121
+    ],
+    "rhos_abs": [
+      0.8041,
+      0.8161,
+      0.3338,
+      0.8106
+    ],
+    "rhos_complex_abs": [
+      0.5411,
+      0.5498,
+      0.4084,
+      0.5406
+    ],
+    "rhos_complex_deg": [
+      0.1,
+      -0.1,
+      0.1,
+      0.1
+    ],
+    "min_tz": 0,
+    "description": "4D radio interferometry complex visibilities (70x86x96x2, [time, baseline, freq, pol], complex64): ~41% NaN-flagged antennas/RFI, unstructured baseline pair index, dual polarization, and bright CO(3-2) line emission.",
+    "source_name": "NRAO XRADIO MeasurementSet v4 ALMA Band 7 Antennae Galaxies CO(3-2) Visibilities (ps.zarr)",
+    "regime_tags": [
+      "4d",
+      "complex64",
+      "astrophysics",
+      "radio_interferometry",
+      "msv4_zarr",
+      "complex_valued"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Line-free continuum spectral 2nd-difference MAD per visibility component.",
+      "sigma_scalar": 0.26310422,
+      "units_note": "Jy per Re/Im visibility component",
+      "innovation_sigma": 0.46230353,
+      "vq_crossover_max_error": 0.6934553,
+      "vq_crossover_sigma_mult": 2.6357
+    },
+    "global_volume": {
+      "stratum_id": "radio_interferometry",
+      "stratum_label": "Radio Interferometry Visibilities & Dynamic Spectra",
+      "stratum_global_share": 0.09,
+      "weight_all": 0.045,
+      "weight_scalar": 0.0
+    },
+    "source_url": "https://downloadnrao.org/radps/measurement_set/Antennae_fld1_casa_lsrk.ps.zarr.zip",
+    "license_or_origin": "ALMA / NRAO Public Test Archive (XRADIO MSv4)"
+  },
+  {
+    "name": "cells3d_confocal_4d",
+    "group": "microscopy",
+    "domain": "microscopy",
+    "ndim": 4,
+    "shape": [
+      60,
+      2,
+      128,
+      128
+    ],
+    "axes": [
+      "z",
+      "channel",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 3932160,
+    "unique_approx": 6054,
+    "p0": 0.0,
+    "p1": 1039.0,
+    "p5": 1283.0,
+    "p50": 4173.0,
+    "p95": 13041.0,
+    "p99": 19442.0,
+    "p100": 65535.0,
+    "rhos": [
+      0.9475,
+      -0.2133,
+      0.9402,
+      0.9408
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 2-channel confocal fluorescence microscopy (membrane + nuclei, anti-correlated channels, uint16 shot noise).",
+    "source_name": "Allen Institute for Cell Science cells3d (via scikit-image data repository)",
+    "regime_tags": [
+      "4d",
+      "uint16",
+      "microscopy",
+      "fluorescence",
+      "heterogeneous_bands",
+      "no_nodata"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p10) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/cells3d_confocal_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        2,
+        1,
+        1
+      ],
+      "sigma_nbytes": 8,
+      "sigma_scalar": 404.16662598,
+      "sigma_p10": 165.40589905,
+      "sigma_p90": 642.92736816,
+      "data_sha256": "66e12290bb7739da9625dfc6a3adce3aa9de0c6291f6ccbca91ab0378398ad02",
+      "npy_sha256": "4d10ab0786ed83f275186f17e919440e7b1bf35f5e6b8fae565fde510387954f",
+      "innovation_sigma": 502.60215207,
+      "vq_crossover_max_error": 808.33325196,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "bioimaging_em_xfel",
+      "stratum_label": "Bioimaging, Volume EM, Cryo-EM & X-ray Light-Source Detectors",
+      "stratum_global_share": 0.05,
+      "weight_all": 0.0125,
+      "weight_scalar": 0.0125
+    },
+    "source_url": "https://gitlab.com/scikit-image/data/-/raw/master/cells3d.tif",
+    "license_or_origin": "CC0 / Allen Institute for Cell Science"
+  },
+  {
+    "name": "cmip6_ocean_thetao_4d",
+    "group": "cmip6_ocean",
+    "domain": "eo",
+    "ndim": 4,
+    "shape": [
+      36,
+      40,
+      32,
+      48
+    ],
+    "axes": [
+      "time",
+      "depth",
+      "lat",
+      "lon"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 33.28,
+    "zero_pct": 0.0,
+    "nbytes": 8847360,
+    "unique_approx": 293816,
+    "p0": 0.9937191009521484,
+    "p1": 1.0707494688034058,
+    "p5": 1.2098380088806153,
+    "p50": 7.715636730194092,
+    "p95": 27.52566652297974,
+    "p99": 28.959254875183117,
+    "p100": 31.598291397094727,
+    "rhos": [
+      0.9989,
+      0.9954,
+      0.9992,
+      0.9997
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D 36-month (3-year) ocean potential temperature (float32, zero-crossing) with depth-varying bathymetry NaNs.",
+    "source_name": "CMIP6 NASA-GISS GISS-E2-1-G Ocean Potential Temperature (36 months, AWS Open Data cmip6-pds)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "zero_crossing",
+      "bathymetry_nodata",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "sigma_scalar": 0.00079126,
+      "units_note": "stored array units",
+      "innovation_sigma": 0.01039602,
+      "vq_crossover_max_error": 0.01559403,
+      "vq_crossover_sigma_mult": 19.7078
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://cmip6-pds.s3.us-west-2.amazonaws.com/CMIP6/CMIP/NASA-GISS/GISS-E2-1-G/historical/r1i1p1f1/Omon/thetao/gn/v20180827/thetao/0.0.0.0",
+    "license_or_origin": "CMIP6 CC BY 4.0 (AWS Open Data)"
+  },
+  {
+    "name": "cmip6_ocean_thetao_bitround_4d",
+    "group": "cmip6_ocean",
+    "domain": "eo",
+    "ndim": 4,
+    "shape": [
+      36,
+      40,
+      32,
+      48
+    ],
+    "axes": [
+      "time",
+      "depth",
+      "lat",
+      "lon"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 33.28,
+    "zero_pct": 0.0,
+    "nbytes": 8847360,
+    "unique_approx": 10080,
+    "p0": 0.99365234375,
+    "p1": 1.07080078125,
+    "p5": 1.2099609375,
+    "p50": 7.71484375,
+    "p95": 27.5234375,
+    "p99": 28.9609375,
+    "p100": 31.6015625,
+    "rhos": [
+      0.9989,
+      0.9954,
+      0.9992,
+      0.9997
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 12,
+    "description": "Bit-groomed (keepbits=11, min_tz=12) 36-month companion to cmip6_ocean_thetao_4d for trailing-zero stripping tests.",
+    "source_name": "CMIP6 NASA-GISS GISS-E2-1-G Ocean Temperature BitRound(keepbits=11) (36 months)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "bit_groomed",
+      "trailing_zeros",
+      "bathymetry_nodata",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Already bit-groomed to 11 mantissa bits (`min_tz = 12`).",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 0.01158283,
+      "vq_crossover_max_error": 0.01737424,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://cmip6-pds.s3.us-west-2.amazonaws.com/CMIP6/CMIP/NASA-GISS/GISS-E2-1-G/historical/r1i1p1f1/Omon/thetao/gn/v20180827/thetao/0.0.0.0",
+    "license_or_origin": "CMIP6 CC BY 4.0 (derived via IEEE-754 half-to-even BitRound)"
+  },
+  {
+    "name": "cris_fs_lwir_4d",
+    "group": "cris_fs",
+    "domain": "eo",
+    "ndim": 4,
+    "shape": [
+      16,
+      30,
+      9,
+      717
+    ],
+    "axes": [
+      "scan",
+      "for",
+      "fov",
+      "channel"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 12389760,
+    "unique_approx": 256102,
+    "p0": 6.8311848640441895,
+    "p1": 10.743642597198486,
+    "p5": 14.980568265914918,
+    "p50": 38.00859451293945,
+    "p95": 60.832954978942865,
+    "p99": 66.95593376159667,
+    "p100": 84.75117492675781,
+    "rhos": [
+      0.9773,
+      0.9759,
+      0.9893,
+      0.9407
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D hyperspectral LWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 717 ch, strictly positive float32).",
+    "source_name": "NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 4 consecutive granules / 16 scans, 2024-07-01)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "positive_only",
+      "hyperspectral_ir",
+      "no_nodata",
+      "time_series",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file NOAA-20 CrIS Noise-Equivalent Differential Radiance (`ES_NEdNLW`, 4D per scan/FOR/FOV/channel).",
+      "units_note": "mW/(m^2 sr cm^-1)",
+      "sigma_file": "sigma/cris_fs_lwir_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        16,
+        30,
+        9,
+        717
+      ],
+      "sigma_nbytes": 12389760,
+      "sigma_scalar": 0.07188036,
+      "sigma_p10": 0.05914306,
+      "sigma_p90": 0.11468108,
+      "data_sha256": "dea4771eb387be4ce3d8f45337bc5725ff629e3f5cd60f3e15155d634ce22a6f",
+      "npy_sha256": "2c9d18df7db9040c2e34240ce1121c88b7d35fef9e1d50e9922fa530c1d8c2fd",
+      "innovation_sigma": 0.6322879,
+      "vq_crossover_max_error": 0.94843186,
+      "vq_crossover_sigma_mult": 13.1946
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://noaa-nesdis-n20-pds.s3.amazonaws.com/CrIS-FS-SDR/2024/07/01/SCRIF_j01_d20240701_t0000189_e0000487_b34286_c20240701002149738000_oebc_ops.h5",
+    "license_or_origin": "NOAA JPSS Public Domain (AWS Open Data)"
+  },
+  {
+    "name": "cris_fs_swir_4d",
+    "group": "cris_fs",
+    "domain": "eo",
+    "ndim": 4,
+    "shape": [
+      16,
+      30,
+      9,
+      637
+    ],
+    "axes": [
+      "scan",
+      "for",
+      "fov",
+      "channel"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 11007360,
+    "unique_approx": 249340,
+    "p0": -0.03476553037762642,
+    "p1": 0.001059119952842593,
+    "p5": 0.011480770679190755,
+    "p50": 0.06934220716357231,
+    "p95": 0.3116802349686616,
+    "p99": 0.45797455400228493,
+    "p100": 1.046674132347107,
+    "rhos": [
+      0.9641,
+      0.9631,
+      0.9791,
+      0.9686
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D hyperspectral SWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 637 ch, zero-crossing float32).",
+    "source_name": "NOAA-20 JPSS CrIS-FS-SDR (AWS Open Data, 4 consecutive granules / 16 scans, 2024-07-01)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "zero_crossing",
+      "hyperspectral_ir",
+      "no_nodata",
+      "time_series",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Official in-file NOAA-20 CrIS Noise-Equivalent Differential Radiance (`ES_NEdNSW`, 4D per scan/FOR/FOV/channel).",
+      "units_note": "mW/(m^2 sr cm^-1)",
+      "sigma_file": "sigma/cris_fs_swir_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        16,
+        30,
+        9,
+        637
+      ],
+      "sigma_nbytes": 11007360,
+      "sigma_scalar": 0.0084106,
+      "sigma_p10": 0.00666725,
+      "sigma_p90": 0.01088345,
+      "data_sha256": "5281fddf2f2b096edb7df7a1ec892d69d199e0761f9181fe44fe4ae5ace7ec3d",
+      "npy_sha256": "b5cd12733175cedfa045bf3f7b3222d7cf8d65e598fe840754514ebc36f9d53f",
+      "innovation_sigma": 0.0136154,
+      "vq_crossover_max_error": 0.02042311,
+      "vq_crossover_sigma_mult": 2.4283
+    },
+    "global_volume": {
+      "stratum_id": "hyperspectral_sounders",
+      "stratum_label": "Hyperspectral Imaging & Atmospheric Infrared/UV Sounders",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.00333333,
+      "weight_scalar": 0.00333333
+    },
+    "source_url": "https://noaa-nesdis-n20-pds.s3.amazonaws.com/CrIS-FS-SDR/2024/07/01/SCRIF_j01_d20240701_t0000189_e0000487_b34286_c20240701002149738000_oebc_ops.h5",
+    "license_or_origin": "NOAA JPSS Public Domain (AWS Open Data)"
+  },
+  {
+    "name": "exafel_diffraction_4d",
+    "group": "exafel_detector",
+    "domain": "microscopy",
+    "ndim": 4,
+    "shape": [
+      4,
+      32,
+      185,
+      388
+    ],
+    "axes": [
+      "event",
+      "panel",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 18375680,
+    "unique_approx": 702,
+    "p0": 0.0,
+    "p1": 1384.0,
+    "p5": 1427.0,
+    "p50": 1540.0,
+    "p95": 1660.0,
+    "p99": 1713.0,
+    "p100": 16237.0,
+    "rhos": [
+      0.8906,
+      0.2136,
+      0.2977,
+      0.2892
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D X-ray free-electron laser serial femtosecond crystallography detector frames (4x32x185x388, uint16) paired with per-pixel dark-pedestal detector noise map (`sigma/exafel_diffraction_4d_sigma.npy`).",
+    "source_name": "SLAC LCLS CXI 32-Panel CSPAD X-Ray Free-Electron Laser Diffraction (`cxif5315`, SDRBench)",
+    "regime_tags": [
+      "4d",
+      "uint16",
+      "microscopy",
+      "xfel_diffraction",
+      "spiky_peaks",
+      "native_sigma"
+    ],
+    "standard_error": {
+      "kind": "companion_array",
+      "error_model": "additive",
+      "method": "Per-pixel sample standard deviation across the 10-event SLAC LCLS CXI CSPAD dark-pedestal calibration run (`smd-cxif5315-r129-dark.u16`, shape 32x185x388).",
+      "units_note": "detector ADU counts",
+      "sigma_file": "sigma/exafel_diffraction_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        32,
+        185,
+        388
+      ],
+      "sigma_nbytes": 9187840,
+      "sigma_scalar": 3.19026303,
+      "sigma_p10": 2.25092578,
+      "sigma_p90": 4.24787521,
+      "data_sha256": "d6b943a7aa77c8b99725de1afd6e823983bc23fc715f7182f5c0b51ea260dc4d",
+      "npy_sha256": "a18ef47bd9e25c3a915784f3e98c30acf68d829c921f644308d40af752306c38",
+      "innovation_sigma": 35.58245324,
+      "vq_crossover_max_error": 53.37367987,
+      "vq_crossover_sigma_mult": 16.7302
+    },
+    "global_volume": {
+      "stratum_id": "bioimaging_em_xfel",
+      "stratum_label": "Bioimaging, Volume EM, Cryo-EM & X-ray Light-Source Detectors",
+      "stratum_global_share": 0.05,
+      "weight_all": 0.0125,
+      "weight_scalar": 0.0125
+    },
+    "source_url": "https://huggingface.co/datasets/sdrbench/exafel/resolve/main/10x32x185x388/smd-cxif5315-r169-raw.u16",
+    "license_or_origin": "SDRBench Open Scientific Benchmark (SLAC LCLS / ANL)"
+  },
+  {
+    "name": "goes18_abi_radm_4d",
+    "group": "goes18_radm",
+    "domain": "eo",
+    "ndim": 4,
+    "shape": [
+      48,
+      4,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": 4095,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 6291456,
+    "unique_approx": 2422,
+    "p0": 488.0,
+    "p1": 539.0,
+    "p5": 562.0,
+    "p50": 2045.0,
+    "p95": 2719.0,
+    "p99": 2930.0,
+    "p100": 3268.0,
+    "rhos": [
+      0.9996,
+      0.7713,
+      0.9912,
+      0.9922
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 48-minute geostationary mesoscale IR time series (C08,C11,C13,C14) in 12/14-bit int16 counts.",
+    "source_name": "NOAA GOES-18 AWS Open Data ABI-L1b-RadM1 (48 min x 4 IR bands, 2024-06-28 18:00-18:47Z)",
+    "regime_tags": [
+      "4d",
+      "int16",
+      "12bit_counts",
+      "geostationary",
+      "spatiotemporal",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/goes18_abi_radm_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "sigma_nbytes": 16,
+      "sigma_scalar": 10.34115028,
+      "sigma_p10": 3.7831068,
+      "sigma_p90": 11.11333942,
+      "data_sha256": "0ab6e7d160152dc207a57eb7a233f595429d501de66bc1892cf91f340a052db8",
+      "npy_sha256": "154a3d0d0a2a63f9ec7289a6bd021c78eb8e27e05cc7773ccd0822521f61bba7",
+      "innovation_sigma": 4.44780666,
+      "vq_crossover_max_error": 20.68230056,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://noaa-goes18.s3.amazonaws.com/ABI-L1b-RadM/2024/180/18/OR_ABI-L1b-RadM1-M6C13_G18_s20241801800559_e20241801801029_c20241801801064.nc",
+    "license_or_origin": "NOAA Public Domain (AWS Open Data)"
+  },
+  {
+    "name": "hls_s30_ard_4d",
+    "group": "hls_s30",
+    "domain": "sits",
+    "ndim": 4,
+    "shape": [
+      32,
+      6,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -9999,
+    "nodata_pct": 37.19,
+    "zero_pct": 0.01,
+    "nbytes": 6291456,
+    "unique_approx": 10293,
+    "p0": -1868.0,
+    "p1": -183.0,
+    "p5": 138.0,
+    "p50": 1273.0,
+    "p95": 7506.0,
+    "p99": 8394.0,
+    "p100": 11091.0,
+    "rhos": [
+      0.2104,
+      0.8542,
+      0.9939,
+      0.9918
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 32-date multispectral ARD time series (B02,B03,B04,B8A,B11,B12) in int16 with diagonal -9999 swath edges.",
+    "source_name": "NASA HLS S30 v2.0 via Microsoft Planetary Computer (MGRS T35VLG, 32 dates Apr-Jul 2024)",
+    "regime_tags": [
+      "4d",
+      "int16",
+      "multispectral",
+      "swath_edge_nodata",
+      "spatiotemporal",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/hls_s30_ard_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        6,
+        1,
+        1
+      ],
+      "sigma_nbytes": 24,
+      "sigma_scalar": 26.93394089,
+      "sigma_p10": 21.73247719,
+      "sigma_p90": 45.44793701,
+      "data_sha256": "ccbb730152845f2fb468fef276c98750c50f2707f39bbef8960b39a3aa4aa4c6",
+      "npy_sha256": "a26000854dd570e671d04d5d8d8476ef64d2a0f49cbe96abb635f3486600c519",
+      "innovation_sigma": 112.67776861,
+      "vq_crossover_max_error": 169.01665291,
+      "vq_crossover_sigma_mult": 6.2752
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://planetarycomputer.microsoft.com/dataset/hls2-s30",
+    "license_or_origin": "NASA / USGS / ESA Public Data (via Planetary Computer)"
+  },
+  {
+    "name": "hls_s30_sits_4d",
+    "group": "hls_s30_sits",
+    "domain": "sits",
+    "ndim": 4,
+    "shape": [
+      64,
+      4,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -9999,
+    "nodata_pct": 0.03,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 11641,
+    "p0": -1793.0,
+    "p1": 156.0,
+    "p5": 364.0,
+    "p50": 1869.0,
+    "p95": 7297.0,
+    "p99": 10480.0,
+    "p100": 13850.0,
+    "rhos": [
+      0.2406,
+      0.9269,
+      0.994,
+      0.9944
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 64-date (full annual cycle) all-weather Satellite Image Time Series (B02,B03,B04,B8A) in int16.",
+    "source_name": "NASA HLS S30 v2.0 Seasonal SITS via Planetary Computer (MGRS T29SQB, 64 dates Aug 2023-Aug 2024)",
+    "regime_tags": [
+      "4d",
+      "int16",
+      "sits",
+      "multispectral",
+      "spatiotemporal",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/hls_s30_sits_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "sigma_nbytes": 16,
+      "sigma_scalar": 31.4496994,
+      "sigma_p10": 25.52052689,
+      "sigma_p90": 35.72700882,
+      "data_sha256": "21e49dfa164cc1a23056c1002d1c0b31cceb95c742ba93b3a10b6615e50ef5cc",
+      "npy_sha256": "e0f4832cae1d45dddbe8644494ca01172b6a2677ae65968bc2f7fcae76fdd5c5",
+      "innovation_sigma": 124.53858635,
+      "vq_crossover_max_error": 186.80787953,
+      "vq_crossover_sigma_mult": 5.9399
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://planetarycomputer.microsoft.com/dataset/hls2-s30",
+    "license_or_origin": "NASA / USGS / ESA Public Data (via Planetary Computer)"
+  },
+  {
+    "name": "hls_s30_sits_clear_4d",
+    "group": "hls_s30_sits",
+    "domain": "sits",
+    "ndim": 4,
+    "shape": [
+      64,
+      4,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": -9999,
+    "nodata_pct": 43.59,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 5346,
+    "p0": -79.0,
+    "p1": 201.0,
+    "p5": 344.0,
+    "p50": 1367.0,
+    "p95": 3859.0,
+    "p99": 4478.0,
+    "p100": 6817.0,
+    "rhos": [
+      0.9889,
+      0.6489,
+      0.9764,
+      0.9773
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 64-date Fmask cloud/shadow-masked SITS (int16, dynamic 3D cloud-hole -9999 + annual crop phenology).",
+    "source_name": "NASA HLS S30 v2.0 Cloud-Masked Seasonal SITS via Planetary Computer (MGRS T29SQB, 64 dates)",
+    "regime_tags": [
+      "4d",
+      "int16",
+      "sits",
+      "dynamic_cloud_nodata",
+      "spatiotemporal",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/hls_s30_sits_clear_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "sigma_nbytes": 16,
+      "sigma_scalar": 40.47504044,
+      "sigma_p10": 29.20973396,
+      "sigma_p90": 46.94906998,
+      "data_sha256": "f06807066986dc0ca9cd324b6f6743cee09ae6e8df2d1e7a3a17b91752f5a1d8",
+      "npy_sha256": "53a6e9fcff984b855a4272e157f2cc65863a20807e70122027a31fb933e3b548",
+      "innovation_sigma": 78.57791758,
+      "vq_crossover_max_error": 117.86687637,
+      "vq_crossover_sigma_mult": 2.9121
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://planetarycomputer.microsoft.com/dataset/hls2-s30",
+    "license_or_origin": "NASA / USGS / ESA Public Data (via Planetary Computer)"
+  },
+  {
+    "name": "openneuro_fmri_bold_4d",
+    "group": "medical_mri",
+    "domain": "medical",
+    "ndim": 4,
+    "shape": [
+      121,
+      32,
+      48,
+      40
+    ],
+    "axes": [
+      "time",
+      "z",
+      "y",
+      "x"
+    ],
+    "dtype": "int16",
+    "is_complex": false,
+    "nodata": 0,
+    "nodata_pct": 2.5,
+    "zero_pct": 0.0,
+    "nbytes": 14868480,
+    "unique_approx": 2576,
+    "p0": 2.0,
+    "p1": 15.0,
+    "p5": 30.0,
+    "p50": 291.0,
+    "p95": 2044.0,
+    "p99": 2254.0,
+    "p100": 2833.0,
+    "rhos": [
+      0.9997,
+      0.9626,
+      0.97,
+      0.9623
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D functional BOLD brain MRI volume time series (all 121 TRs x 32x48x40, int16, rho_t=0.999).",
+    "source_name": "OpenNeuro ds000105 sub-1 Functional BOLD Brain MRI (AWS Open Data)",
+    "regime_tags": [
+      "4d",
+      "int16",
+      "medical_imaging",
+      "fmri",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "In-brain voxel temporal 2nd-difference MAD along BOLD TR axis (Donoho & Johnstone 1994).",
+      "sigma_scalar": 10.28958696,
+      "units_note": "NIfTI int16 intensity units",
+      "innovation_sigma": 11.86081775,
+      "vq_crossover_max_error": 20.57917392,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "medical_radiology_tomography",
+      "stratum_label": "Medical Volumetric Radiology (3D CT, 3D/4D MRI, X-ray & k-Space)",
+      "stratum_global_share": 0.11,
+      "weight_all": 0.01571429,
+      "weight_scalar": 0.022
+    },
+    "source_url": "https://s3.amazonaws.com/openneuro.org/ds000105/sub-1/func/sub-1_task-objectviewing_run-01_bold.nii.gz",
+    "license_or_origin": "CC0 / PDDL (OpenNeuro)"
+  },
+  {
+    "name": "sdo_hmi_bvec_4d",
+    "group": "sdo_hmi",
+    "domain": "astrophysics",
+    "ndim": 4,
+    "shape": [
+      15,
+      3,
+      256,
+      256
+    ],
+    "axes": [
+      "time",
+      "component",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": 0.0,
+    "nodata_pct": 14.3,
+    "zero_pct": 0.0,
+    "nbytes": 11796480,
+    "unique_approx": 252449,
+    "p0": -2367.37353515625,
+    "p1": -164.88865127563477,
+    "p5": -109.60436058044434,
+    "p50": -0.02922022994607687,
+    "p95": 109.63622283935547,
+    "p99": 166.1723922729497,
+    "p100": 1742.5128173828125,
+    "rhos": [
+      0.3304,
+      -0.0963,
+      0.2202,
+      0.2249
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D solar vector magnetic field time series (15x3x256x256, [time, Bx/By/Bz, y, x], float32 Gauss): bipolar +-2367 G active sunspot regions on a zero-crossing quiet-Sun photosphere with circular off-limb 0.0 space.",
+    "source_name": "NASA HelioCloud SDOML v2 SDO/HMI Photospheric Vector Magnetogram (2014 Solar Max, AWS Open Data)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "astrophysics",
+      "heliophysics",
+      "magnetogram",
+      "zero_crossing",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p10) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/sdo_hmi_bvec_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        3,
+        1,
+        1
+      ],
+      "sigma_nbytes": 12,
+      "sigma_scalar": 55.02847672,
+      "sigma_p10": 14.95396233,
+      "sigma_p90": 57.2382164,
+      "data_sha256": "d58d8d69999c0749172fd6dac0fa9a065871734380b935e7bc979e9a03bccf40",
+      "npy_sha256": "65a99f70aaf016ea9fc8af73aa99253a4e349ebbcd75500bbaab1f8fcb7f512a",
+      "innovation_sigma": 47.81045002,
+      "vq_crossover_max_error": 110.05695344,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "optical_ir_solar_astro",
+      "stratum_label": "Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra",
+      "stratum_global_share": 0.03,
+      "weight_all": 0.005,
+      "weight_scalar": 0.005
+    },
+    "source_url": "https://gov-nasa-hdrl-data1.s3.amazonaws.com/contrib/fdl-sdoml/fdl-sdoml-v2/sdomlv2_hmi.zarr/2014/Bz/150.0.0",
+    "license_or_origin": "CC BY 4.0 / NASA SDO & FDL SDOML v2"
+  },
+  {
+    "name": "sentinel1_rtc_4d",
+    "group": "sentinel1_rtc",
+    "domain": "sits",
+    "ndim": 4,
+    "shape": [
+      32,
+      2,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "pol",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 4194304,
+    "unique_approx": 261475,
+    "p0": 0.0004436837916728109,
+    "p1": 0.0021097337012179196,
+    "p5": 0.0034221247769892216,
+    "p50": 0.037408649921417236,
+    "p95": 0.22427372634410858,
+    "p99": 0.3874668926000595,
+    "p100": 294.49334716796875,
+    "rhos": [
+      0.8964,
+      0.6902,
+      0.7771,
+      0.5749
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D 32-pass UTM-aligned dual-pol (VV, VH) SAR RTC backscatter time series (float32, speckle vs temporal stability).",
+    "source_name": "Copernicus Sentinel-1 RTC (Orbit 80, 32 x 12-day passes Aug 2023-Sep 2024, Planetary Computer)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "sar_speckle",
+      "high_entropy",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_multiplicative",
+      "error_model": "multiplicative",
+      "method": "Log-intensity homogeneous-patch (16x16 p20) 2D Immerkaer MAD (Oliver & Quegan 2004).",
+      "sigma_scalar": 0.068466,
+      "units_note": "dimensionless fractional 1-sigma relative standard error",
+      "innovation_sigma": 0.44048494,
+      "vq_crossover_max_error": 0.45,
+      "vq_crossover_sigma_mult": 6.5726
+    },
+    "global_volume": {
+      "stratum_id": "sar_backscatter_slc",
+      "stratum_label": "Spaceborne & Airborne SAR (SLC, RTC & Ice Velocity)",
+      "stratum_global_share": 0.16,
+      "weight_all": 0.05333333,
+      "weight_scalar": 0.08
+    },
+    "source_url": "https://planetarycomputer.microsoft.com/dataset/sentinel-1-rtc",
+    "license_or_origin": "Copernicus Sentinel-1 Open Data (via Planetary Computer)"
+  },
+  {
+    "name": "sentinel2_l2a_4d",
+    "group": "sentinel2",
+    "domain": "sits",
+    "ndim": 4,
+    "shape": [
+      32,
+      4,
+      128,
+      128
+    ],
+    "axes": [
+      "time",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "uint16",
+    "is_complex": false,
+    "nodata": 0,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 4194304,
+    "unique_approx": 6404,
+    "p0": 1.0,
+    "p1": 80.0,
+    "p5": 193.0,
+    "p50": 934.0,
+    "p95": 8864.0,
+    "p99": 11000.0,
+    "p100": 15128.0,
+    "rhos": [
+      0.317,
+      0.9282,
+      0.9981,
+      0.9983
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D 32-date 10m multispectral time series (B02,B03,B04,B08) in native uint16 via COG HTTP Range reads.",
+    "source_name": "Element84 Sentinel-2 L2A COGs (AWS Open Data, Tile 34VFM, 32 dates May-Jul 2024)",
+    "regime_tags": [
+      "4d",
+      "uint16",
+      "multispectral",
+      "heterogeneous_bands",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_per_slice",
+      "error_model": "additive",
+      "method": "Per-channel homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD (Immerkaer 1996; Pence et al. 2009).",
+      "units_note": "stored array units per channel/band",
+      "sigma_file": "sigma/sentinel2_l2a_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "sigma_nbytes": 16,
+      "sigma_scalar": 12.2376461,
+      "sigma_p10": 11.25789261,
+      "sigma_p90": 24.41722298,
+      "data_sha256": "dcc5d4184e709a88d33d315a9a0f5141aafabbf4506081a28e46edabbc1b69bf",
+      "npy_sha256": "30969e46f86bc5cf925e6142047a0e9d621c7d195f10f9be0414d488d41ed487",
+      "innovation_sigma": 71.16490649,
+      "vq_crossover_max_error": 106.74735973,
+      "vq_crossover_sigma_mult": 8.7229
+    },
+    "global_volume": {
+      "stratum_id": "optical_geostationary_eo",
+      "stratum_label": "Multispectral Optical & Geostationary Earth Imagers",
+      "stratum_global_share": 0.15,
+      "weight_all": 0.01666667,
+      "weight_scalar": 0.01666667
+    },
+    "source_url": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/34/V/FM/2024/5/S2A_34VFM_20240501_0_L2A/B02.tif",
+    "license_or_origin": "Copernicus Sentinel Data (Open Access)"
+  },
+  {
+    "name": "tessera_embeddings_4d",
+    "group": "tessera",
+    "domain": "embeddings",
+    "ndim": 4,
+    "shape": [
+      9,
+      64,
+      128,
+      128
+    ],
+    "axes": [
+      "year",
+      "y",
+      "x",
+      "channel"
+    ],
+    "dtype": "int8",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 0.88,
+    "nbytes": 9437184,
+    "unique_approx": 255,
+    "p0": -127.0,
+    "p1": -112.0,
+    "p5": -79.0,
+    "p50": 2.0,
+    "p95": 80.0,
+    "p99": 110.0,
+    "p100": 127.0,
+    "rhos": [
+      0.6903,
+      0.9394,
+      0.9455,
+      0.0324
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D annual 10m foundation-model embedding time series (int8, 128 orthogonal channels, strong spatial+temporal corr).",
+    "source_name": "Cambridge TESSERA v1 Annual Embeddings (grid_0.15_52.25, 2017-2025, source.coop)",
+    "regime_tags": [
+      "4d",
+      "int8",
+      "embeddings",
+      "uncorrelated_channel_axis",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "exact_discrete",
+      "error_model": "exact",
+      "method": "Already quantized to `int8` feature codes (`[-127, +127]`).",
+      "sigma_scalar": 0.0,
+      "units_note": "exact discrete / pre-quantized values",
+      "innovation_sigma": 11.86081775,
+      "vq_crossover_max_error": 17.79122662,
+      "vq_crossover_sigma_mult": 0.0
+    },
+    "global_volume": {
+      "stratum_id": "geospatial_embeddings",
+      "stratum_label": "Planetary Geospatial Foundation-Model Embeddings",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://data.source.coop/tessera/tessera/npy/v1/2025/grid_0.15_52.25/grid_0.15_52.25.npy",
+    "license_or_origin": "TESSERA Open Data (University of Cambridge / Source Cooperative)"
+  },
+  {
+    "name": "tessera_v2_matryoshka_4d",
+    "group": "tessera_v2",
+    "domain": "embeddings",
+    "ndim": 4,
+    "shape": [
+      4,
+      128,
+      64,
+      64
+    ],
+    "axes": [
+      "year",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 2.54,
+    "nbytes": 8388608,
+    "unique_approx": 134603,
+    "p0": -4.196156978607178,
+    "p1": -2.929862720966339,
+    "p5": -1.4504997909069062,
+    "p50": -0.06066561117768288,
+    "p95": 1.8374140381813047,
+    "p99": 3.365649740695953,
+    "p100": 6.002798557281494,
+    "rhos": [
+      0.8795,
+      -0.009,
+      0.9916,
+      0.9944
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "4D annual 10m TESSERA v2 Matryoshka float32 embeddings (`[year, band, y, x]`, nested prefixes K in {4, 16, 32, 64, 128}) paired with RMS-preserving Matryoshka-weighted sigma map.",
+    "source_name": "TESSERA v2 Large (`TESSERA-V-2.0-2B-L`) Matryoshka Embeddings (grid_0.15_52.25, 2021-2024, Source Cooperative)",
+    "regime_tags": [
+      "4d",
+      "float32",
+      "embeddings",
+      "matryoshka_hierarchy",
+      "heteroscedastic_sigma",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "matryoshka_weighted",
+      "error_model": "additive",
+      "method": "RMS-preserving Lagrangian Matryoshka prefix weighting across K=[4, 16, 32, 64, 128] (mu_b = mean_{K>b}(1/E_K), sigma_b = m_b * sigma_obs with split-half revisit sigma_obs=0.0912).",
+      "units_note": "LayerNorm(128) float32 Matryoshka embedding units",
+      "sigma_rms_unweighted": 0.0912,
+      "matryoshka_shells": [
+        {
+          "channels": "0:4",
+          "prefix_k": 4,
+          "prefix_mean_sq_norm": 11.8306,
+          "weight_vs_rms": 0.2915,
+          "sigma": 0.02658638
+        },
+        {
+          "channels": "4:16",
+          "prefix_k": 16,
+          "prefix_mean_sq_norm": 45.2959,
+          "weight_vs_rms": 0.4433,
+          "sigma": 0.04042668
+        },
+        {
+          "channels": "16:32",
+          "prefix_k": 32,
+          "prefix_mean_sq_norm": 54.7634,
+          "weight_vs_rms": 0.5468,
+          "sigma": 0.04986457
+        },
+        {
+          "channels": "32:64",
+          "prefix_k": 64,
+          "prefix_mean_sq_norm": 61.4692,
+          "weight_vs_rms": 0.725,
+          "sigma": 0.06612111
+        },
+        {
+          "channels": "64:128",
+          "prefix_k": 128,
+          "prefix_mean_sq_norm": 128.0091,
+          "weight_vs_rms": 1.2729,
+          "sigma": 0.11608898
+        }
+      ],
+      "sigma_file": "sigma/tessera_v2_matryoshka_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        128,
+        1,
+        1
+      ],
+      "sigma_nbytes": 512,
+      "sigma_scalar": 0.09110504,
+      "sigma_p10": 0.04042668,
+      "sigma_p90": 0.11608897,
+      "data_sha256": "527dfae6a33b6446bdfcd42b231c79fdfa627704649a1985912fc743ddd72ee8",
+      "npy_sha256": "caa5b9d23f300d0e7ac1f85f5b03bae1442931c5a11b15b997e586f4dee6ae4d",
+      "innovation_sigma": 0.06911566,
+      "vq_crossover_max_error": 0.18221008,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "geospatial_embeddings",
+      "stratum_label": "Planetary Geospatial Foundation-Model Embeddings",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://data.source.coop/tessera/tessera/npy/v2-2B-L~beta1/2024/grid_0.15_52.25/grid_0.15_52.25.npy",
+    "license_or_origin": "CC0-1.0 Public Domain (University of Cambridge / geotessera)"
+  },
+  {
+    "name": "tessera_v2_matryoshka_int8_4d",
+    "group": "tessera_v2",
+    "domain": "embeddings",
+    "ndim": 4,
+    "shape": [
+      4,
+      128,
+      64,
+      64
+    ],
+    "axes": [
+      "year",
+      "band",
+      "y",
+      "x"
+    ],
+    "dtype": "int8",
+    "is_complex": false,
+    "nodata": null,
+    "nodata_pct": 0.0,
+    "zero_pct": 2.54,
+    "nbytes": 2097152,
+    "unique_approx": 255,
+    "p0": -127.0,
+    "p1": -92.0,
+    "p5": -45.0,
+    "p50": -2.0,
+    "p95": 57.0,
+    "p99": 114.0,
+    "p100": 127.0,
+    "rhos": [
+      0.868,
+      0.0021,
+      0.9907,
+      0.9937
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": null,
+    "description": "4D annual 10m TESSERA v2 ADR-031 int8 Matryoshka codes (`[year, band, y, x]`) paired with Matryoshka-weighted int8 sigma map (mixed lossless inner prefixes + graded outer shells).",
+    "source_name": "TESSERA v2 Large (`TESSERA-V-2.0-2B-L`) Quantized int8 Matryoshka Codes (grid_0.15_52.25, 2021-2024, Source Cooperative)",
+    "regime_tags": [
+      "4d",
+      "int8",
+      "embeddings",
+      "matryoshka_hierarchy",
+      "heteroscedastic_sigma",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "matryoshka_weighted",
+      "error_model": "additive",
+      "method": "RMS-preserving Lagrangian Matryoshka prefix weighting across K=[4, 16, 32, 64, 128] (mu_b = mean_{K>b}(1/E_K), sigma_b = m_b * sigma_obs with split-half revisit sigma_obs=0.0912).",
+      "units_note": "quantized int8 Matryoshka codes (median scale = 0.03159)",
+      "sigma_rms_unweighted": 2.88659402,
+      "matryoshka_shells": [
+        {
+          "channels": "0:4",
+          "prefix_k": 4,
+          "prefix_mean_sq_norm": 11.8306,
+          "weight_vs_rms": 0.2915,
+          "sigma": 0.84149212
+        },
+        {
+          "channels": "4:16",
+          "prefix_k": 16,
+          "prefix_mean_sq_norm": 45.2959,
+          "weight_vs_rms": 0.4433,
+          "sigma": 1.2795552
+        },
+        {
+          "channels": "16:32",
+          "prefix_k": 32,
+          "prefix_mean_sq_norm": 54.7634,
+          "weight_vs_rms": 0.5468,
+          "sigma": 1.57827604
+        },
+        {
+          "channels": "32:64",
+          "prefix_k": 64,
+          "prefix_mean_sq_norm": 61.4692,
+          "weight_vs_rms": 0.725,
+          "sigma": 2.09281588
+        },
+        {
+          "channels": "64:128",
+          "prefix_k": 128,
+          "prefix_mean_sq_norm": 128.0091,
+          "weight_vs_rms": 1.2729,
+          "sigma": 3.67436075
+        }
+      ],
+      "sigma_file": "sigma/tessera_v2_matryoshka_int8_4d_sigma.npy",
+      "sigma_dtype": "float32",
+      "sigma_shape": [
+        128,
+        1,
+        1
+      ],
+      "sigma_nbytes": 512,
+      "sigma_scalar": 2.88358831,
+      "sigma_p10": 1.27955508,
+      "sigma_p90": 3.67436099,
+      "data_sha256": "cbd1bdcbef22a6e5641814d5da1eaeb395c7758e631018e3daa186bcfde352d8",
+      "npy_sha256": "2f417e736e9977a55ca070b234e7ab7ec3bfab907a421c9a6ce1cdd90edbf8d4",
+      "innovation_sigma": 1.48260222,
+      "vq_crossover_max_error": 5.76717662,
+      "vq_crossover_sigma_mult": 2.0
+    },
+    "global_volume": {
+      "stratum_id": "geospatial_embeddings",
+      "stratum_label": "Planetary Geospatial Foundation-Model Embeddings",
+      "stratum_global_share": 0.005,
+      "weight_all": 0.00125,
+      "weight_scalar": 0.00125
+    },
+    "source_url": "https://data.source.coop/tessera/tessera/npy/v2-2B-L~beta1/2024/grid_0.15_52.25/grid_0.15_52.25.npy",
+    "license_or_origin": "CC0-1.0 Public Domain (University of Cambridge / geotessera)"
+  },
+  {
+    "name": "wb2_ifs_ens_5d",
+    "group": "wb2_ifs_ens",
+    "domain": "eo",
+    "ndim": 5,
+    "shape": [
+      4,
+      8,
+      32,
+      64,
+      32
+    ],
+    "axes": [
+      "init_time",
+      "member",
+      "lead_time",
+      "lon",
+      "lat"
+    ],
+    "dtype": "float32",
+    "is_complex": false,
+    "nodata": "NaN",
+    "nodata_pct": 0.0,
+    "zero_pct": 0.0,
+    "nbytes": 8388608,
+    "unique_approx": 261696,
+    "p0": -21.453399658203125,
+    "p1": -10.292624845504761,
+    "p5": -7.9409356117248535,
+    "p50": -0.34399959444999695,
+    "p95": 9.146379280090333,
+    "p99": 13.217374887466429,
+    "p100": 24.15035629272461,
+    "rhos": [
+      0.8126,
+      0.8837,
+      0.952,
+      0.9234,
+      0.6432
+    ],
+    "rhos_im": null,
+    "rhos_abs": null,
+    "rhos_complex_abs": null,
+    "rhos_complex_deg": null,
+    "min_tz": 0,
+    "description": "5D ensemble forecast tensor (init=4, member=8, lead=32 x 6h, lon=64, lat=32) in zero-crossing float32.",
+    "source_name": "Google Cloud WeatherBench2 ECMWF IFS Ensemble (10m_u_component_of_wind, 32 x 6h leads)",
+    "regime_tags": [
+      "5d",
+      "float32",
+      "zero_crossing",
+      "ensemble_forecast",
+      "no_nodata",
+      "time_series"
+    ],
+    "standard_error": {
+      "kind": "empirical_scalar",
+      "error_model": "additive",
+      "method": "Initial-time (`lead = 0`) unbiased sample standard deviation across the 8 ECMWF IFS ensemble members.",
+      "sigma_scalar": 0.19296305,
+      "units_note": "m/s (10m eastward wind analysis spread)",
+      "innovation_sigma": 0.99660101,
+      "vq_crossover_max_error": 1.49490151,
+      "vq_crossover_sigma_mult": 7.7471
+    },
+    "global_volume": {
+      "stratum_id": "nwp_climate_ocean_grids",
+      "stratum_label": "Weather NWP, Climate Reanalysis & Ocean Grids",
+      "stratum_global_share": 0.28,
+      "weight_all": 0.02545455,
+      "weight_scalar": 0.02545455
+    },
+    "source_url": "https://storage.googleapis.com/weatherbench2/datasets/ifs_ens/2018-2022-64x32_equiangular_conservative.zarr/10m_u_component_of_wind/0.0.0.0.0",
+    "license_or_origin": "ECMWF / WeatherBench2 CC BY 4.0 (Google Cloud Public Data)"
+  }
+]
