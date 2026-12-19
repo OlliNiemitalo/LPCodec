@@ -45,6 +45,13 @@ pub(crate) struct LoadedSigmaMap {
     pub(crate) le_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GlobalVolumeMeta {
+    pub(crate) stratum_id: String,
+    pub(crate) stratum_label: String,
+    pub(crate) stratum_global_share: f64,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct DatasetEntry {
     pub(crate) name: String,
@@ -63,6 +70,43 @@ pub(crate) struct DatasetEntry {
     domain: String,
     #[serde(default)]
     pub(crate) standard_error: Option<StandardErrorMeta>,
+    #[serde(default)]
+    pub(crate) global_volume: Option<GlobalVolumeMeta>,
+}
+
+/// Compute normalized stratified global scientific volume weights `w[i]` (`sum(w) == 1.0`,
+/// `0.0` for `non_scientific_reference`) over the evaluated `datasets` slice.
+fn compute_global_volume_weights(datasets: &[LoadedDataset]) -> Vec<f64> {
+    let mut counts: std::collections::HashMap<String, (usize, f64)> =
+        std::collections::HashMap::new();
+    for ds in datasets {
+        if let Some(gv) = ds.meta.global_volume.as_ref()
+            && gv.stratum_global_share > 0.0
+        {
+            let entry = counts
+                .entry(gv.stratum_id.clone())
+                .or_insert((0usize, gv.stratum_global_share));
+            entry.0 += 1;
+        }
+    }
+    let present_share: f64 = counts.values().map(|&(_, sh)| sh).sum();
+    if present_share <= 0.0 {
+        return vec![0.0; datasets.len()];
+    }
+    datasets
+        .iter()
+        .map(|ds| {
+            if let Some(gv) = ds.meta.global_volume.as_ref()
+                && gv.stratum_global_share > 0.0
+                && let Some(&(cnt, sh)) = counts.get(&gv.stratum_id)
+                && cnt > 0
+            {
+                (sh / (cnt as f64)) / present_share
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 impl DatasetEntry {
@@ -1012,6 +1056,20 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     let mut decd_s = 0.0f64;
     let mut enc1_s = 0.0f64;
     let mut dec1_s = 0.0f64;
+    let gweights = compute_global_volume_weights(datasets);
+    let has_gvol = gweights.iter().any(|&w| w > 0.0);
+    let mut gv_cf_zstd = 0.0f64;
+    let mut gv_cf_bshf = 0.0f64;
+    let mut gv_cf_d = 0.0f64;
+    let mut gv_cf_1 = 0.0f64;
+    let mut gv_ln_zstd = 0.0f64;
+    let mut gv_ln_bshf = 0.0f64;
+    let mut gv_ln_d = 0.0f64;
+    let mut gv_ln_1 = 0.0f64;
+    let mut gv_pco_w = 0.0f64;
+    let mut gv_cf_pco = 0.0f64;
+    let mut gv_ln_pco = 0.0f64;
+
     let mut geo_zstd = 0.0f64;
     let mut geo_bshf = 0.0f64;
     let mut geo_pco = 0.0f64;
@@ -1022,9 +1080,10 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     let mut ties_d = 0usize;
     let mut losses_d = 0usize;
 
-    for ds in datasets {
+    for (di, ds) in datasets.iter().enumerate() {
         let raw_len = ds.arr.data.len();
         let bw = ds.arr.dtype.byte_width();
+        let gw = gweights[di];
 
         let r_zstd = bench_zstd_raw(&ds.arr.data, 3);
         let r_bshf = bench_zstd_byte_shuffle(&ds.arr.data, bw, 3);
@@ -1067,10 +1126,27 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
             sum_pco += p.bytes;
             geo_pco += rp.ln();
             pco_cnt += 1;
+            if gw > 0.0 {
+                gv_pco_w += gw;
+                gv_cf_pco += gw * (p.bytes as f64) / (raw_len.max(1) as f64);
+                gv_ln_pco += gw * rp.ln();
+            }
             format!("{rp:5.2}x")
         } else {
             "   n/a".into()
         };
+
+        if gw > 0.0 {
+            let rf = raw_len.max(1) as f64;
+            gv_cf_zstd += gw * (r_zstd.bytes as f64) / rf;
+            gv_cf_bshf += gw * (r_bshf.bytes as f64) / rf;
+            gv_cf_d += gw * (bd as f64) / rf;
+            gv_cf_1 += gw * (b1 as f64) / rf;
+            gv_ln_zstd += gw * rz.ln();
+            gv_ln_bshf += gw * rb.ln();
+            gv_ln_d += gw * rd.ln();
+            gv_ln_1 += gw * r1.ln();
+        }
 
         sum_raw += raw_len;
         sum_zstd += r_zstd.bytes;
@@ -1136,6 +1212,40 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         (geo_lpcodecd / n).exp(),
         (geo_lpcodec1 / n).exp(),
     );
+    if has_gvol {
+        let gv_pct = ((gv_cf_d - gv_cf_1) / gv_cf_1.max(1e-12)) * 100.0;
+        println!(
+            "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>7.2}x {:>7.2}x {:>+6.2}%",
+            "GLOBAL-VOL (storage)",
+            "",
+            "",
+            1.0 / gv_cf_zstd.max(1e-12),
+            1.0 / gv_cf_bshf.max(1e-12),
+            if gv_pco_w > 0.0 {
+                gv_pco_w / gv_cf_pco.max(1e-12)
+            } else {
+                0.0
+            },
+            1.0 / gv_cf_d.max(1e-12),
+            1.0 / gv_cf_1.max(1e-12),
+            gv_pct,
+        );
+        println!(
+            "{:32} {:7} {:>8} | {:>5.2}x {:>6.2}x {:>5.2}x | {:>7.2}x {:>7.2}x",
+            "GLOBAL-VOL (geomean)",
+            "",
+            "",
+            gv_ln_zstd.exp(),
+            gv_ln_bshf.exp(),
+            if gv_pco_w > 0.0 {
+                (gv_ln_pco / gv_pco_w).exp()
+            } else {
+                0.0
+            },
+            gv_ln_d.exp(),
+            gv_ln_1.exp(),
+        );
+    }
     println!(
         "LPCodecD vs LPCodec1 lossless: {sum_lpcodecd} B vs {sum_lpcodec1} B ({tot_pct:+.2}%), record {wins_d}W / {ties_d}T / {losses_d}L | LPCodec1 speed: {:.1} enc / {:.1} dec MB/s",
         (sum_raw as f64 / 1e6) / enc1_s.max(1e-9),
@@ -3627,9 +3737,12 @@ fn verify_and_time_vq_crossover_lpcodecd(ds: &LoadedDataset) -> (usize, f64, f64
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     let n_native = datasets.iter().filter(|d| is_native_sigma_dataset(d)).count();
+    let n_complex = datasets.iter().filter(|d| d.arr.is_complex).count();
     println!(
-        "\n=== STANDARD-ERROR & VQ-CROSSOVER TOLERANCE BENCHMARK: LPCodecD (Phase-1A) vs LPCodec1 ({} scalar / {} native-σ, {:.1} MB) ===",
+        "\n=== STANDARD-ERROR, VQ-CROSSOVER & GLOBAL-VOLUME BENCHMARK: LPCodecD vs LPCodec1 ({} arrays: {} scalar + {} complex, {} native-σ, {:.1} MB) ===",
         datasets.len(),
+        datasets.len() - n_complex,
+        n_complex,
         n_native,
         raw_mb_hdr
     );
@@ -3640,7 +3753,7 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         "Every element verified on BOTH codecs: exact nodata/NaN/Inf + strict |x_hat - x| <= e_max,i\n"
     );
     println!(
-        "{:30} {:7} {:13} | {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>5} {:>7}",
+        "{:31} {:7} {:13} | {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>5} {:>7}",
         "Dataset",
         "Dtype",
         "SigmaSource",
@@ -3657,7 +3770,7 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         "b/el",
         "Δ.25σ%"
     );
-    println!("{}", "-".repeat(156));
+    println!("{}", "-".repeat(157));
 
     let mut sum_raw = 0usize;
     let mut sum_elems = 0usize;
@@ -3687,12 +3800,25 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let mut ties_vq = 0usize;
     let mut losses_vq = 0usize;
 
+    let gweights = compute_global_volume_weights(datasets);
+    let has_gvol = gweights.iter().any(|&w| w > 0.0);
+    let mut gv_d_cf = [0.0f64; 5];
+    let mut gv_v1_cf = [0.0f64; 5];
+    let mut gv_d_ln = [0.0f64; 5];
+    let mut gv_v1_ln = [0.0f64; 5];
+    // Per-stratum `(label, share, count, d_cf[5], v1_cf[5])` ordered by global share descending.
+    let mut strata_acc: std::collections::HashMap<
+        String,
+        (String, f64, usize, [f64; 5], [f64; 5]),
+    > = std::collections::HashMap::new();
+
     let tols = [0.0f64, 0.25, 0.50, 1.00];
 
-    for ds in datasets {
+    for (di, ds) in datasets.iter().enumerate() {
         let raw_len = ds.arr.data.len();
         let n_el: usize = ds.arr.shape.iter().product();
         let src_lbl = sigma_source_label(ds);
+        let gw = gweights[di];
 
         let mut db = [0usize; 5];
         let mut vb = [0usize; 5];
@@ -3753,6 +3879,34 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             losses_vq += 1;
         }
 
+        if gw > 0.0 {
+            let rf = raw_len.max(1) as f64;
+            for ti in 0..5 {
+                let c_d = (db[ti] as f64) / rf;
+                let c_1 = (vb[ti] as f64) / rf;
+                gv_d_cf[ti] += gw * c_d;
+                gv_v1_cf[ti] += gw * c_1;
+                gv_d_ln[ti] += gw * ratio(raw_len, db[ti]).ln();
+                gv_v1_ln[ti] += gw * ratio(raw_len, vb[ti]).ln();
+            }
+            if let Some(gv) = ds.meta.global_volume.as_ref() {
+                let ent = strata_acc.entry(gv.stratum_id.clone()).or_insert_with(|| {
+                    (
+                        gv.stratum_label.clone(),
+                        gv.stratum_global_share,
+                        0usize,
+                        [0.0; 5],
+                        [0.0; 5],
+                    )
+                });
+                ent.2 += 1;
+                for ti in 0..5 {
+                    ent.3[ti] += (db[ti] as f64) / rf;
+                    ent.4[ti] += (vb[ti] as f64) / rf;
+                }
+            }
+        }
+
         if is_native_sigma_dataset(ds) {
             nat_raw += raw_len;
             for ti in 0..5 {
@@ -3764,12 +3918,21 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             nat_cnt += 1;
         }
 
+        let dt_lbl = if ds.arr.is_complex {
+            match ds.arr.dtype {
+                Dtype::F32 => "c64",
+                Dtype::F64 => "c128",
+                _ => ds.arr.dtype.name(),
+            }
+        } else {
+            ds.arr.dtype.name()
+        };
         let bpe_vq = (b_dvq as f64 * 8.0) / (n_el.max(1) as f64);
         let delta_025_pct = ((db[1] as f64 - vb[1] as f64) / (vb[1].max(1) as f64)) * 100.0;
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.1}%",
+            "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.1}%",
             ds.meta.name,
-            ds.arr.dtype.name(),
+            dt_lbl,
             src_lbl,
             ratio(raw_len, db[0]),
             ratio(raw_len, vb[0]),
@@ -3792,10 +3955,10 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let tot_dvq_pct = ((d_sum[4] as f64 - v1_sum[4] as f64) / (v1_sum[4].max(1) as f64)) * 100.0;
     let tot_bpe_vq = (d_sum[4] as f64 * 8.0) / (sum_elems.max(1) as f64);
     let cont_bpe_vq = (sum_vq_bytes as f64 * 8.0) / (sum_vq_elems.max(1) as f64);
-    println!("{}", "-".repeat(156));
+    println!("{}", "-".repeat(157));
     println!(
-        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.2}%",
-        "ALL SCALAR (weighted)",
+        "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2} {:>+6.2}%",
+        "CORPUS CROP-BYTES (weighted)",
         "",
         "",
         ratio(sum_raw, d_sum[0]),
@@ -3812,8 +3975,8 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         tot_d025_pct,
     );
     println!(
-        "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}",
-        "ALL SCALAR (geomean)",
+        "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}",
+        "EQUAL-ARRAY (geomean)",
         "",
         "",
         (d_geo[0] / n).exp(),
@@ -3828,12 +3991,49 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         (v1_geo[4] / n).exp(),
         cont_bpe_vq,
     );
+    if has_gvol {
+        let gv_d025_pct =
+            ((gv_d_cf[1] - gv_v1_cf[1]) / gv_v1_cf[1].max(1e-12)) * 100.0;
+        println!(
+            "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |       {:>+6.2}%",
+            "GLOBAL-VOL (storage)",
+            "",
+            "",
+            1.0 / gv_d_cf[0].max(1e-12),
+            1.0 / gv_v1_cf[0].max(1e-12),
+            1.0 / gv_d_cf[1].max(1e-12),
+            1.0 / gv_d_cf[2].max(1e-12),
+            1.0 / gv_d_cf[3].max(1e-12),
+            1.0 / gv_d_cf[4].max(1e-12),
+            1.0 / gv_v1_cf[1].max(1e-12),
+            1.0 / gv_v1_cf[2].max(1e-12),
+            1.0 / gv_v1_cf[3].max(1e-12),
+            1.0 / gv_v1_cf[4].max(1e-12),
+            gv_d025_pct,
+        );
+        println!(
+            "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |",
+            "GLOBAL-VOL (geomean)",
+            "",
+            "",
+            gv_d_ln[0].exp(),
+            gv_v1_ln[0].exp(),
+            gv_d_ln[1].exp(),
+            gv_d_ln[2].exp(),
+            gv_d_ln[3].exp(),
+            gv_d_ln[4].exp(),
+            gv_v1_ln[1].exp(),
+            gv_v1_ln[2].exp(),
+            gv_v1_ln[3].exp(),
+            gv_v1_ln[4].exp(),
+        );
+    }
     if nat_cnt > 0 {
         let nf = nat_cnt as f64;
         let nat_d025_pct =
             ((d_nat_sum[1] as f64 - v1_nat_sum[1] as f64) / (v1_nat_sum[1].max(1) as f64)) * 100.0;
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |       {:>+6.2}%",
+            "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |       {:>+6.2}%",
             format!("NATIVE-σ ({} arrays, wt)", nat_cnt),
             "",
             "",
@@ -3850,7 +4050,7 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
             nat_d025_pct,
         );
         println!(
-            "{:30} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |",
+            "{:31} {:7} {:13} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x |",
             format!("NATIVE-σ ({} arrays, gm)", nat_cnt),
             "",
             "",
@@ -3907,6 +4107,55 @@ fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
         mb / v1_enc_s[4].max(1e-9),
         mb / v1_dec_s[4].max(1e-9),
     );
+
+    if strata_acc.len() >= 2 {
+        let mut ordered_strata: Vec<_> = strata_acc.into_iter().collect();
+        ordered_strata.sort_by(|a, b| {
+            b.1.1
+                .partial_cmp(&a.1.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        println!("\n--- Stratified Global Scientific Array Volume Breakdown (12 Modalities) ---");
+        println!(
+            "{:52} {:>6} {:>4} | {:>6} {:>6} | {:>6} {:>6} {:>+7} | {:>6} {:>6}",
+            "Scientific Modality Stratum",
+            "Share",
+            "Arr",
+            "D:Loss",
+            "1:Loss",
+            "D:.25σ",
+            "1:.25σ",
+            "Δ.25σ%",
+            "D:VQXo",
+            "1:VQXo",
+        );
+        println!("{}", "-".repeat(118));
+        for (_sid, (lbl, share, cnt, d_cf_sum, v1_cf_sum)) in &ordered_strata {
+            let c = (*cnt).max(1) as f64;
+            let d0 = c / d_cf_sum[0].max(1e-12);
+            let v0 = c / v1_cf_sum[0].max(1e-12);
+            let d1 = c / d_cf_sum[1].max(1e-12);
+            let v1 = c / v1_cf_sum[1].max(1e-12);
+            let d4 = c / d_cf_sum[4].max(1e-12);
+            let v4 = c / v1_cf_sum[4].max(1e-12);
+            let dpct = ((d_cf_sum[1] - v1_cf_sum[1]) / v1_cf_sum[1].max(1e-12)) * 100.0;
+            let short_lbl: String = lbl.chars().take(52).collect();
+            println!(
+                "{:52} {:>5.1}% {:>4} | {:>5.2}x {:>5.2}x | {:>5.2}x {:>5.2}x {:>+6.1}% | {:>5.2}x {:>5.2}x",
+                short_lbl,
+                share * 100.0,
+                cnt,
+                d0,
+                v0,
+                d1,
+                v1,
+                dpct,
+                d4,
+                v4,
+            );
+        }
+    }
 }
 
 fn split_complex_planes(raw: &[u8], comp_bw: usize) -> (Vec<u8>, Vec<u8>) {
@@ -4641,7 +4890,22 @@ fn main() {
         "partition" => run_partition_ablation(&datasets),
         "pareto" => run_pareto_sweep(&datasets),
         "efforts" => run_efforts_matrix(&datasets, num_threads),
-        "tolerance" => run_tolerance_benchmark(&datasets),
+        "tolerance" => {
+            let mut all_tol = datasets;
+            let mut complex_tol =
+                load_datasets(&data_dir, &only, &domains, &ndims, true).unwrap_or_default();
+            for cds in &mut complex_tol {
+                cds.arr.shape.push(2);
+            }
+            all_tol.extend(complex_tol);
+            all_tol.sort_by(|a, b| {
+                a.meta
+                    .ndim
+                    .cmp(&b.meta.ndim)
+                    .then_with(|| a.meta.name.cmp(&b.meta.name))
+            });
+            run_tolerance_benchmark(&all_tol);
+        }
         "dither" => dither::run_dither_benchmark(&datasets),
         "dither-rng" => dither_rng_boundary::run_dither_rng_and_boundary_study(&datasets),
         "complex" => run_complex_benchmark(&datasets, num_threads),

@@ -404,8 +404,8 @@ def _estimate_standard_error_inner(
             "units_note": "per Re/Im component",
         }
 
-    # 2. Multiplicative speckle / positive scale arrays (`sigma_i = sigma_rel * |x_i|`)
-    if name in ("sentinel1_rtc_4d", "tessera_scales_3d"):
+    # 2. Multiplicative speckle / positive scale / cosmic overdensity arrays (`sigma_i = sigma_rel * |x_i|`)
+    if name in ("sentinel1_rtc_4d", "tessera_scales_3d", "nyx_baryon_density_3d"):
         pos_mask = vm & (arr > 0)
         log_arr = np.where(pos_mask, np.log(np.maximum(arr.astype(np.float64), 1e-30)), 0.0)
         sig_ln = _estimate_stack_immerkaer(log_arr, pos_mask, arr.ndim - 2, arr.ndim - 1, quantile=20.0)
@@ -573,7 +573,7 @@ def _estimate_standard_error_inner(
             "units_note": "stored array units",
         }
 
-    # 6. Zero-inflated precipitation grids: restrict Immerkaer 3x3 mask strictly to positive wet cells (`x > 0`)
+    # 6. Zero-inflated / rail-clamped grids: restrict Immerkaer 3x3 mask strictly to active interior cells
     if name in ("goes18_abi_rrqpe_3d", "era5_precip_6hr_3d"):
         wet_vm = vm & (arr > 0)
         sig = _estimate_stack_immerkaer(arr, wet_vm, arr.ndim - 2, arr.ndim - 1, quantile=20.0)
@@ -583,6 +583,38 @@ def _estimate_standard_error_inner(
             "method": "Positive wet-cell (`x > 0`) homogeneous-patch (16x16 p20) 2D Immerkaer Laplacian MAD.",
             "sigma_scalar": _fmt_scalar(sig),
             "units_note": "stored precipitation units on active rain cells",
+        }
+
+    if name == "medical_ct_abdo_3d":
+        # Clinical CT soft-tissue kernels low-pass filter 1-px Nyquist differences; estimate true quantum noise
+        # from homogeneous 8x8 soft-tissue ROIs in [-20, +100] HU (Christianson et al., Med. Phys. 42(9), 2015).
+        stds: List[float] = []
+        for z in range(0, arr.shape[0], 2):
+            sl = arr[z]
+            v_sl = vm[z] & (sl >= -20) & (sl <= 100)
+            for y0 in range(0, sl.shape[0] - 8, 8):
+                for x0 in range(0, sl.shape[1] - 8, 8):
+                    if np.all(v_sl[y0 : y0 + 8, x0 : x0 + 8]):
+                        stds.append(float(np.std(sl[y0 : y0 + 8, x0 : x0 + 8].astype(np.float64), ddof=1)))
+        sig = float(np.percentile(stds, 20.0)) if stds else _estimate_stack_immerkaer(arr, vm, 1, 2, quantile=20.0)
+        return {
+            "kind": "empirical_scalar",
+            "error_model": "additive",
+            "method": "Homogeneous 8x8 soft-tissue ROI ([-20, +100] HU, p20) sample standard deviation (Christianson et al., Med. Phys. 2015).",
+            "sigma_scalar": _fmt_scalar(sig),
+            "units_note": "Hounsfield units (HU)",
+        }
+
+    if name == "miranda_density_3d":
+        # Exclude unmixed pure-fluid slabs (`rho == 1.0` or `3.0`) so active turbulent boundary layers set mesh truncation scale.
+        mix_vm = vm & (arr > 1.005) & (arr < 2.995)
+        sig = _estimate_stack_immerkaer(arr, mix_vm, arr.ndim - 2, arr.ndim - 1, quantile=25.0)
+        return {
+            "kind": "empirical_scalar",
+            "error_model": "additive",
+            "method": "Active Rayleigh-Taylor mixing-layer (`1.005 < rho < 2.995`) homogeneous-patch 2D Immerkaer truncation MAD.",
+            "sigma_scalar": _fmt_scalar(sig),
+            "units_note": "dimensionless fluid density",
         }
 
     # 7. General 2D-5D continuous spatial grids (including ECMWF 5D ensemble at analysis time):

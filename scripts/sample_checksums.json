@@ -210,6 +210,18 @@
       "data_sha256": "3b5fa732e4ff397df92346820663effef540c4f74b398807bcb1d43e2adc64f7",
       "npy_sha256": "eee005d12093d3dfeb1825ee51f64ab3ba7885bf8cdc6b3ae45b5e00cc8e37a7"
     },
+    "exafel_diffraction_4d": {
+      "group": "exafel_detector",
+      "shape": [
+        4,
+        32,
+        185,
+        388
+      ],
+      "dtype": "uint16",
+      "data_sha256": "1c5f9f37a41ad144ddc7374d9f3e1cb6a40f53062b4a55670f81f14ccc7e3683",
+      "npy_sha256": "6db6b859390fbeb34640752f4dc2e96f9d6b138550b1a9730a9e170ab754cf6c"
+    },
     "goes18_abi_limb_3d": {
       "group": "goes18_limb",
       "shape": [
@@ -405,6 +417,37 @@
       "data_sha256": "358a495bf397359b033af3d3702cdd7672ce8e4812d6ae7577b96571ee92aeb7",
       "npy_sha256": "dcf48a83eec2115c92da063c22828a633407bdf2410724826adb176e7c5b982f"
     },
+    "mbari_hydrophone_1d": {
+      "group": "mbari_acoustics",
+      "shape": [
+        2097152
+      ],
+      "dtype": "int32",
+      "data_sha256": "1683b6f38163ee22d787792a6d9bcdbca79c7fdf81847f65ba42afa4b9df0bb8",
+      "npy_sha256": "e703d38fb368c9ef6a6fa05381e6f668108612fee735434ba58a40f625123196"
+    },
+    "medical_ct_abdo_3d": {
+      "group": "medical_ct",
+      "shape": [
+        256,
+        178,
+        255
+      ],
+      "dtype": "int16",
+      "data_sha256": "f7a4c0f71303f7cb6980aeb68b5cb76553bcdf3141d8af7abb967c2980bcd3be",
+      "npy_sha256": "f0a500275d4691a66c699d98ca47a47ce20885b4cbb1b7fa2cde27059992eabb"
+    },
+    "miranda_density_3d": {
+      "group": "sdrbench_hydro_dns",
+      "shape": [
+        12,
+        384,
+        384
+      ],
+      "dtype": "float64",
+      "data_sha256": "e4ebcea45af0e5f3e946fc78bfd89bc18da934695351a576eed9b385d55083e3",
+      "npy_sha256": "9cefacca4e03fba55126f6349e95b385b40a5fac809463d24d991bd022a05863"
+    },
     "mri_kspace_complex_3d": {
       "group": "complex_mri",
       "shape": [
@@ -437,6 +480,17 @@
       "dtype": "float64",
       "data_sha256": "99f3bbd3b636b523cd220c73381458306b6520d77245e85ba9321131b4073dc8",
       "npy_sha256": "393a5aa5915d984a8cab9866721ac9e748389f1adca6926ddafef7f7b3233466"
+    },
+    "nyx_baryon_density_3d": {
+      "group": "sdrbench_hydro_dns",
+      "shape": [
+        8,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "data_sha256": "10d5ab577d628393bfd499f4cb96ba602d99668ec7b7589cbd02abb8cee522e4",
+      "npy_sha256": "2fc92fa1fc9d0b2f9ed5d784d2d3d72300b3328e722a22e9916f15b64a9b48ab"
     },
     "openneuro_fmri_bold_4d": {
       "group": "medical_mri",
@@ -507,6 +561,16 @@
       "dtype": "int64",
       "data_sha256": "9f2827d0a1a9e0ce3c222abe82a2ac6937f01945aae9795b1e9177135e869a42",
       "npy_sha256": "45fca6bf79b858be363685023292557b1e3a34d97d86229d261d056ef00c3169"
+    },
+    "porotomo_das_2d": {
+      "group": "porotomo_das",
+      "shape": [
+        4096,
+        384
+      ],
+      "dtype": "float32",
+      "data_sha256": "f0c74db0c473ea742176a46bbf40240be26adaf8b71762acbaad6703e2112bb2",
+      "npy_sha256": "ede08bda9e1dd68e684c05f0590ac397a47603ea3fdcf062ec909e4515d69547"
     },
     "sdo_hmi_bvec_4d": {
       "group": "sdo_hmi",
@@ -820,6 +884,19 @@
       "dtype": "float32",
       "data_sha256": "fd2383648ce18b35a74dd92054999b46a647ccf26cbe4bf7500f64bbbc2108c6",
       "npy_sha256": "f0c64cacc9bca69110c5c10730eb07f990eb22aed59a879c14319b43883e0823"
+    },
+    "exafel_diffraction_4d": {
+      "group": "exafel_detector",
+      "file": "sigma/exafel_diffraction_4d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        32,
+        185,
+        388
+      ],
+      "dtype": "float32",
+      "data_sha256": "d6b943a7aa77c8b99725de1afd6e823983bc23fc715f7182f5c0b51ea260dc4d",
+      "npy_sha256": "a18ef47bd9e25c3a915784f3e98c30acf68d829c921f644308d40af752306c38"
     },
     "goes18_abi_radm_4d": {
       "group": "goes18_radm",

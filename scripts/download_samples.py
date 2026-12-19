@@ -59,6 +59,7 @@ from noise_estimation import (
     estimate_standard_error_good_practice,
     save_sigma_array,
 )
+from volume_weights import attach_normalized_volume_weights
 
 USER_AGENT = "lpcodec-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcodec)"
 DEFAULT_CHECKSUMS_PATH = Path(__file__).resolve().parent / "sample_checksums.json"
@@ -3344,6 +3345,235 @@ def build_cryoem_emdb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
         maybe_cleanup_raw(ctx, cleanup)
 
 
+MEDICAL_CT_ABDO_URL = "https://raw.githubusercontent.com/niivue/niivue-demo-images/main/CT_Abdo.nii.gz"
+POROTOMO_DASV_URL = "https://nrel-pds-porotomo.s3.amazonaws.com/DAS/H5/DASV/20160321/PoroTomo_iDAS025_160321000017.h5"
+MBARI_MARS_WAV_URL = "https://pacific-sound-256khz-2022.s3.amazonaws.com/01/MARS_20220101_000507.wav"
+SDRBENCH_NYX_URL = "https://huggingface.co/datasets/sdrbench/nyx/resolve/main/512x512x512/baryon_density.f32"
+SDRBENCH_MIRANDA_URL = "https://huggingface.co/datasets/sdrbench/miranda/resolve/main/256x384x384/density.d64"
+SDRBENCH_EXAFEL_RAW_URL = "https://huggingface.co/datasets/sdrbench/exafel/resolve/main/10x32x185x388/smd-cxif5315-r169-raw.u16"
+SDRBENCH_EXAFEL_DARK_URL = "https://huggingface.co/datasets/sdrbench/exafel/resolve/main/10x32x185x388/smd-cxif5315-r129-dark.u16"
+
+
+def build_medical_ct_3d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    raw_gz = ctx.raw_dir / "CT_Abdo.nii.gz"
+    download_to_file(MEDICAL_CT_ABDO_URL, raw_gz, timeout=max(ctx.timeout, 90.0))
+    try:
+        nii_bytes = gzip.decompress(raw_gz.read_bytes())
+        dims = struct.unpack_from("<8h", nii_bytes, 40)
+        datatype, _ = struct.unpack_from("<hh", nii_bytes, 70)
+        vox_offset = int(struct.unpack_from("<f", nii_bytes, 108)[0])
+        if datatype != 4:
+            raise RuntimeError(f"Expected int16 NIfTI datatype=4 in CT_Abdo.nii.gz, got {datatype}")
+        nx, ny, nz = int(dims[1]), int(dims[2]), int(dims[3])
+        n_vox = nx * ny * nz
+        ct_arr = np.frombuffer(nii_bytes, dtype="<i2", count=n_vox, offset=vox_offset).reshape((nz, ny, nx)).copy()
+        if not full:
+            ct_arr = np.ascontiguousarray(ct_arr)
+        return [
+            save_sample_array(
+                ctx,
+                name="medical_ct_abdo_3d",
+                arr=ct_arr,
+                axes=["z", "y", "x"],
+                nodata=-1024,
+                source_name="Clinical Abdominal X-Ray Computed Tomography (`CT_Abdo.nii.gz`, NiiVue / TCIA Open Data)",
+                source_url=MEDICAL_CT_ABDO_URL,
+                license_or_origin="BSD-2-Clause / Open Clinical Demo (niivue-demo-images)",
+                description=(
+                    f"3D clinical abdominal X-ray CT volume ({nz}x{ny}x{nx}, int16 Hounsfield units [-1024, +3302]): "
+                    "out-of-FOV -1024 padding, -1000 HU lung/bowel air, 0..+80 HU soft tissue, and dense vertebral bone."
+                ),
+                regime_tags=["3d", "int16", "medical", "ct_hounsfield", "sentinel_nodata"],
+            )
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, [raw_gz])
+
+
+def build_porotomo_das_2d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    import netCDF4
+
+    raw_h5 = ctx.raw_dir / "PoroTomo_iDAS025_160321000017.h5"
+    download_to_file(POROTOMO_DASV_URL, raw_h5, timeout=max(ctx.timeout, 120.0))
+    try:
+        with netCDF4.Dataset(str(raw_h5), "r") as ds:
+            n_t = 16384 if full else 4096
+            das = np.ascontiguousarray(ds.variables["das"][:n_t, :], dtype=np.float32)  # (time, channel)
+        return [
+            save_sample_array(
+                ctx,
+                name="porotomo_das_2d",
+                arr=das,
+                axes=["time", "channel"],
+                nodata=None,
+                source_name="DOE OEDI PoroTomo Natural Laboratory Borehole Fiber-Optic DAS (`iDAS025`, Brady Hot Springs NV)",
+                source_url=POROTOMO_DASV_URL,
+                license_or_origin="CC BY 4.0 / US DOE Open Energy Data Initiative (AWS Open Data)",
+                description=(
+                    f"2D vertical borehole fiber-optic Distributed Acoustic Sensing strain-rate array ({das.shape[0]}x{das.shape[1]}, "
+                    "float32, 1 kHz x 384 channels): propagating seismic waves + optical phase noise."
+                ),
+                regime_tags=["2d", "float32", "geophysics", "fiber_optic_das", "zero_crossing"],
+            )
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, [raw_h5])
+
+
+def build_mbari_acoustics_1d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    n_samples = 4_194_304 if full else 2_097_152  # 8.192 s @ 256 kHz (exact 24-bit signed PCM)
+    data_offset = 344
+    n_bytes = n_samples * 3
+    pcm24 = http_request(
+        MBARI_MARS_WAV_URL,
+        headers={"Range": f"bytes={data_offset}-{data_offset + n_bytes - 1}"},
+        timeout=max(ctx.timeout, 90.0),
+    )
+    if len(pcm24) != n_bytes:
+        raise RuntimeError(f"Expected {n_bytes} bytes from MBARI WAV Range request, got {len(pcm24)}")
+    u24 = np.frombuffer(pcm24, dtype=np.uint8).reshape((n_samples, 3))
+    s24 = (
+        u24[:, 0].astype(np.int32)
+        | (u24[:, 1].astype(np.int32) << 8)
+        | (u24[:, 2].astype(np.int32) << 16)
+    )
+    s24 = np.ascontiguousarray(np.where(s24 >= (1 << 23), s24 - (1 << 24), s24).astype(np.int32))
+    return [
+        save_sample_array(
+            ctx,
+            name="mbari_hydrophone_1d",
+            arr=s24,
+            axes=["sample"],
+            nodata=None,
+            source_name="MBARI MARS Deep-Ocean Cabled Observatory 256 kHz Passive Acoustic Hydrophone (AWS Open Data)",
+            source_url=MBARI_MARS_WAV_URL,
+            license_or_origin="CC BY 4.0 (Monterey Bay Aquarium Research Institute)",
+            description=(
+                f"1D 256 kHz 24-bit deep-sea cabled-observatory passive acoustic waveform ({n_samples} samples, int32): "
+                "Monterey Canyon ambient ocean acoustics, marine-mammal vocalizations, and transducer DC offset."
+            ),
+            regime_tags=["1d", "int32", "geophysics", "ocean_acoustics", "24bit_in_int32"],
+        )
+    ]
+
+
+def build_sdrbench_hydro_dns(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    # 1. LBNL NYX AMR cosmological hydrodynamics baryon overdensity (`512^3` float32, z=250..258 slab)
+    nz_nyx = 16 if full else 8
+    nyx_off = 250 * 512 * 512 * 4
+    nyx_len = nz_nyx * 512 * 512 * 4
+    nyx_bytes = http_request(
+        SDRBENCH_NYX_URL,
+        headers={"Range": f"bytes={nyx_off}-{nyx_off + nyx_len - 1}"},
+        timeout=max(ctx.timeout, 90.0),
+    )
+    if len(nyx_bytes) != nyx_len:
+        raise RuntimeError(f"Expected {nyx_len} bytes for NYX slab, got {len(nyx_bytes)}")
+    nyx_arr = np.frombuffer(nyx_bytes, dtype="<f4").reshape((nz_nyx, 512, 512)).copy()
+
+    # 2. LLNL Miranda Rayleigh-Taylor compressible hydrodynamics density (`256x384x384` float64, z=122..134 mixing zone)
+    nz_mir = 24 if full else 12
+    mir_off = 122 * 384 * 384 * 8
+    mir_len = nz_mir * 384 * 384 * 8
+    mir_bytes = http_request(
+        SDRBENCH_MIRANDA_URL,
+        headers={"Range": f"bytes={mir_off}-{mir_off + mir_len - 1}"},
+        timeout=max(ctx.timeout, 90.0),
+    )
+    if len(mir_bytes) != mir_len:
+        raise RuntimeError(f"Expected {mir_len} bytes for Miranda slab, got {len(mir_bytes)}")
+    mir_arr = np.frombuffer(mir_bytes, dtype="<f8").reshape((nz_mir, 384, 384)).copy()
+
+    return [
+        save_sample_array(
+            ctx,
+            name="nyx_baryon_density_3d",
+            arr=nyx_arr,
+            axes=["z", "y", "x"],
+            nodata=None,
+            source_name="DOE SDRBench LBNL NYX Cosmological Hydrodynamics (`baryon_density`, 512^3 AMR)",
+            source_url=SDRBENCH_NYX_URL,
+            license_or_origin="SDRBench Open Scientific Benchmark (LBNL / ANL)",
+            description=(
+                f"3D cosmological hydrodynamics baryon overdensity slab ({nz_nyx}x512x512, float32): "
+                "smooth cosmic voids (0.14) and filamentary sheets punctuated by 14,000x dense halo cores."
+            ),
+            regime_tags=["3d", "float32", "simulation", "cosmology_hydro", "positive_only", "high_dynamic_range"],
+        ),
+        save_sample_array(
+            ctx,
+            name="miranda_density_3d",
+            arr=mir_arr,
+            axes=["z", "y", "x"],
+            nodata=None,
+            source_name="DOE SDRBench LLNL Miranda Rayleigh-Taylor Instability DNS (`density`, float64)",
+            source_url=SDRBENCH_MIRANDA_URL,
+            license_or_origin="SDRBench Open Scientific Benchmark (LLNL / ANL)",
+            description=(
+                f"3D double-precision Rayleigh-Taylor turbulent mixing-zone fluid density ({nz_mir}x384x384, float64): "
+                "multi-scale Kelvin-Helmholtz roll-ups between rho=1.0 and rho=3.0 fluids."
+            ),
+            regime_tags=["3d", "float64", "simulation", "turbulence_dns", "smooth_pde"],
+        ),
+    ]
+
+
+def build_exafel_detector_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    n_ev = 8 if full else 4
+    ev_elems = 32 * 185 * 388
+    raw_len = n_ev * ev_elems * 2
+    dark_len = 10 * ev_elems * 2
+
+    raw_bytes = http_request(
+        SDRBENCH_EXAFEL_RAW_URL,
+        headers={"Range": f"bytes=0-{raw_len - 1}"},
+        timeout=max(ctx.timeout, 120.0),
+    )
+    dark_bytes = http_request(
+        SDRBENCH_EXAFEL_DARK_URL,
+        headers={"Range": f"bytes=0-{dark_len - 1}"},
+        timeout=max(ctx.timeout, 120.0),
+    )
+    if len(raw_bytes) != raw_len or len(dark_bytes) != dark_len:
+        raise RuntimeError(f"Unexpected ExaFEL byte lengths: raw={len(raw_bytes)}, dark={len(dark_bytes)}")
+
+    exa_arr = np.frombuffer(raw_bytes, dtype="<u2").reshape((n_ev, 32, 185, 388)).copy()
+    dark_arr = np.frombuffer(dark_bytes, dtype="<u2").reshape((10, 32, 185, 388))
+    dark_sigma = np.std(dark_arr.astype(np.float64), axis=0, ddof=1).astype(np.float32)
+
+    se = build_companion_standard_error(
+        ctx.out_dir,
+        name="exafel_diffraction_4d",
+        data_arr=exa_arr,
+        nodata=None,
+        sigma_arr=dark_sigma,
+        method=(
+            "Per-pixel sample standard deviation across the 10-event SLAC LCLS CXI CSPAD dark-pedestal calibration run "
+            "(`smd-cxif5315-r129-dark.u16`, shape 32x185x388)."
+        ),
+        units_note="detector ADU counts",
+        fill_missing_valid_with_median=True,
+    )
+    return [
+        save_sample_array(
+            ctx,
+            name="exafel_diffraction_4d",
+            arr=exa_arr,
+            axes=["event", "panel", "y", "x"],
+            nodata=None,
+            source_name="SLAC LCLS CXI 32-Panel CSPAD X-Ray Free-Electron Laser Diffraction (`cxif5315`, SDRBench)",
+            source_url=SDRBENCH_EXAFEL_RAW_URL,
+            license_or_origin="SDRBench Open Scientific Benchmark (SLAC LCLS / ANL)",
+            description=(
+                f"4D X-ray free-electron laser serial femtosecond crystallography detector frames ({n_ev}x32x185x388, uint16) "
+                "paired with per-pixel dark-pedestal detector noise map (`sigma/exafel_diffraction_4d_sigma.npy`)."
+            ),
+            regime_tags=["4d", "uint16", "microscopy", "xfel_diffraction", "spiky_peaks", "native_sigma"],
+            standard_error=se,
+        )
+    ]
+
+
 DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="jason3",
@@ -3950,6 +4180,81 @@ DATASET_SPECS: List[DatasetSpec] = [
         ],
         builder=build_cryoem_emdb,
     ),
+    DatasetSpec(
+        group="medical_ct",
+        domain="medical",
+        description="3D clinical abdominal X-ray Computed Tomography volume in calibrated int16 Hounsfield units ([-1024, +3302])",
+        source_name="NiiVue / Clinical CT Open Demo",
+        license_or_origin="BSD-2-Clause",
+        approx_download_mb=7.8,
+        recipe_inputs={"url": MEDICAL_CT_ABDO_URL},
+        outputs=[
+            {"name": "medical_ct_abdo_3d", "ndim": 3, "dtype": "int16"},
+        ],
+        builder=build_medical_ct_3d,
+    ),
+    DatasetSpec(
+        group="porotomo_das",
+        domain="geophysics",
+        description="2D vertical borehole fiber-optic Distributed Acoustic Sensing (DAS) 1 kHz x 384-channel strain-rate array",
+        source_name="DOE OEDI PoroTomo Natural Laboratory (AWS Open Data)",
+        license_or_origin="CC BY 4.0 / US DOE",
+        approx_download_mb=46.6,
+        recipe_inputs={"url": POROTOMO_DASV_URL, "n_t": 4096},
+        outputs=[
+            {"name": "porotomo_das_2d", "ndim": 2, "dtype": "float32"},
+        ],
+        builder=build_porotomo_das_2d,
+    ),
+    DatasetSpec(
+        group="mbari_acoustics",
+        domain="geophysics",
+        description="1D 256 kHz 24-bit deep-sea cabled-observatory passive acoustic hydrophone waveform (int32)",
+        source_name="MBARI MARS Pacific Sound (AWS Open Data)",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=6.3,
+        recipe_inputs={"url": MBARI_MARS_WAV_URL, "offset": 344, "samples": 2_097_152},
+        outputs=[
+            {"name": "mbari_hydrophone_1d", "ndim": 1, "dtype": "int32"},
+        ],
+        builder=build_mbari_acoustics_1d,
+    ),
+    DatasetSpec(
+        group="sdrbench_hydro_dns",
+        domain="simulation",
+        description="3D HPC simulations: LBNL NYX cosmology baryon density (float32) + LLNL Miranda Rayleigh-Taylor turbulence (float64)",
+        source_name="DOE SDRBench (LBNL NYX & LLNL Miranda)",
+        license_or_origin="SDRBench Open Benchmark",
+        approx_download_mb=22.6,
+        recipe_inputs={
+            "nyx_url": SDRBENCH_NYX_URL,
+            "nyx_z": [250, 8],
+            "miranda_url": SDRBENCH_MIRANDA_URL,
+            "miranda_z": [122, 12],
+        },
+        outputs=[
+            {"name": "nyx_baryon_density_3d", "ndim": 3, "dtype": "float32"},
+            {"name": "miranda_density_3d", "ndim": 3, "dtype": "float64"},
+        ],
+        builder=build_sdrbench_hydro_dns,
+    ),
+    DatasetSpec(
+        group="exafel_detector",
+        domain="microscopy",
+        description="4D SLAC LCLS CXI 32-panel X-ray Free-Electron Laser diffraction frames (uint16) + dark-run detector sigma map",
+        source_name="SLAC LCLS CXI / DOE SDRBench",
+        license_or_origin="SDRBench Open Benchmark",
+        approx_download_mb=64.3,
+        recipe_inputs={
+            "raw_url": SDRBENCH_EXAFEL_RAW_URL,
+            "dark_url": SDRBENCH_EXAFEL_DARK_URL,
+            "events": 4,
+        },
+        outputs=[
+            {"name": "exafel_diffraction_4d", "ndim": 4, "dtype": "uint16"},
+        ],
+        builder=build_exafel_detector_4d,
+    ),
 ]
 
 
@@ -3968,14 +4273,16 @@ def write_manifest_atomic(manifest_path: Path, entries: Dict[str, Dict[str, Any]
         [v for v in entries.values() if (out_dir / v["file"]).exists()],
         key=lambda e: (e["ndim"], e["name"]),
     )
+    volume_strata = attach_normalized_volume_weights(ordered)
     sigma_nbytes = sum(int(e.get("standard_error", {}).get("sigma_nbytes", 0)) for e in ordered)
     manifest = {
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_by": "scripts/download_samples.py",
         "full_mode": bool(full),
         "total_datasets": len(ordered),
         "total_nbytes": sum(e["nbytes"] for e in ordered),
         "total_sigma_nbytes": sigma_nbytes,
+        "volume_strata": volume_strata,
         "datasets": ordered,
     }
     tmp_path = manifest_path.with_suffix(".json.tmp")

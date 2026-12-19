@@ -1,8 +1,8 @@
-# `LPCodecD` Development Corpus: Guide & Visual Tour of the 65 Sample Datasets
+# `LPCodecD` Development Corpus: Guide, Visual Tour & Global Scientific Volume Weighting (`71` Arrays)
 
-This document introduces the **65-array (`39`-group, `509.1 MB` / `485.5 MiB` uncompressed across 8 domains, plus `29` companion `sigma/` standard-error arrays totaling `80.4 MB`)** development corpus used on the `lpcodec2` branch (`61` real-valued integer/floating-point arrays and `4` complex-valued arrays), downloaded by [scripts/download_samples.py](../scripts/download_samples.py), calibrated with native, Matryoshka-weighted, or statistically estimated standard errors via [scripts/noise_estimation.py](../scripts/noise_estimation.py), and verified against SHA-256 checksums in [scripts/sample_checksums.json](../scripts/sample_checksums.json). The corpus combines the 40 datasets from v1 development, all 16 primary datasets from `LPCodec1`'s former held-out evaluation, 7 observational datasets carrying native per-sample standard-error arrays across astronomy, oceanography, glaciology, and structural biology, and 2 nested-prefix **TESSERA v2 Matryoshka** Earth-embedding cubes (`float32` and `int8`) paired with prefix-weighted per-channel tolerance maps.
+This document introduces the **71-array (`44`-group, `587.9 MB` / `560.7 MiB` uncompressed across 10 domains, plus `30` companion `sigma/` standard-error arrays totaling `89.6 MB` / `85.4 MiB`)** development corpus used on the `lpcodec2` branch (`67` real-valued integer/floating-point arrays and `4` complex-valued arrays), downloaded by [scripts/download_samples.py](../scripts/download_samples.py), calibrated with native, Matryoshka-weighted, or statistically estimated standard errors via [scripts/noise_estimation.py](../scripts/noise_estimation.py), weighted by worldwide scientific archive shares via [scripts/volume_weights.py](../scripts/volume_weights.py), and verified against SHA-256 checksums in [scripts/sample_checksums.json](../scripts/sample_checksums.json).
 
-Because this corpus spans eight different fields — **Earth Observation (`EO`)**, **Satellite Image Time Series (`SITS`)**, **Learned Embeddings**, **Microscopy**, **Medical Imaging**, **Astrophysics**, **Tabular Sensor Logs**, and **Digital Audio** — each entry below explains what the physical measurement represents and why its structure matters for array compression, without assuming domain-specific background.
+Because this corpus spans ten domains — **Earth Observation (`EO`)**, **Satellite Image Time Series (`SITS`)**, **Learned Embeddings**, **Microscopy & Light-Source Detectors**, **Medical Imaging**, **Astrophysics**, **Geophysics & Ocean Acoustics**, **HPC Numerical Simulations**, **Tabular Sensor Logs**, and **Digital Audio** — each entry below explains what the physical measurement represents and why its structure matters for array compression, without assuming domain-specific background.
 
 ### How to Read the Diagnostic Figures & Summary Table
 
@@ -10,25 +10,25 @@ Because this corpus spans eight different fields — **Earth Observation (`EO`)*
 - **Right panel (top)**: Distribution of valid values (clipped to the 0.5–99.5th percentiles for readability, or plotted on a $\log_{10}$ scale when values span many orders of magnitude), noting the fraction of missing values (`nodata`), exact zeros (`Exact 0`), and shared trailing zero bits in floating-point significands (`min_tz`, which indicates data that was previously rounded to fewer binary digits).
 - **Right panel (bottom) & `Lag-1 ρ` column**: Neighbor-to-neighbor correlation ($\rho$, Pearson correlation between adjacent valid samples from `-1` to `+1`) along each array axis. Values near `1.00` indicate smooth, predictable variation along that axis; values near `0.00` indicate uncorrelated noise or unordered categories; for complex arrays, $|\rho_{\mathbb{C}}|$ measures correlation allowing a constant phase rotation angle.
 
-## Downloading & Verifying the 65-Array Development Corpus
+## Downloading & Verifying the 71-Array Development Corpus
 
-To support compression research, sub-chunking studies, and standard-error-calibrated lossy benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `int64`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](../scripts/download_samples.py) incrementally downloads all 65 development arrays into `./tmp/sample_data/` (gitignored) as little-endian C-contiguous NumPy `.npy` files, writes per-element or per-band standard-error maps into `./tmp/sample_data/sigma/`, and records complete provenance and noise metadata in `manifest.json`.
+To support compression research, sub-chunking studies, and standard-error-calibrated lossy benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `int64`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](../scripts/download_samples.py) incrementally downloads all 71 development arrays into `./tmp/sample_data/` (gitignored) as little-endian C-contiguous NumPy `.npy` files, writes per-element or per-band standard-error maps into `./tmp/sample_data/sigma/`, and records complete provenance, noise metadata, and 12-stratum global scientific volume weights in `manifest.json`.
 
-> **Post-Freeze Held-Out Isolation (`lpcodec_heldout_v2`):** All 65 arrays in this document (including the 16 folded `LPCodec1` holdout datasets, 7 native-standard-error expansion datasets, and 2 TESSERA v2 Matryoshka datasets) are open for `LPCodecD` prototyping, profiling, and ablation tuning. Final evaluation after format freeze will use a **new, strictly unseen `lpcodec_heldout_v2` suite**; never inspect or tune against `lpcodec_heldout_v2` candidates during development.
+> **Post-Freeze Held-Out Isolation (`lpcodec_heldout_v2`):** All 71 arrays in this document are open for `LPCodecD` prototyping, profiling, and ablation tuning. Final evaluation after format freeze will use a **new, strictly unseen `lpcodec_heldout_v2` suite**; never inspect or tune against `lpcodec_heldout_v2` candidates during development.
 
 ```sh
 # Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
 python3 scripts/download_samples.py --list
 
-# Incrementally download and verify the full 1D-5D suite (39 groups, 65 arrays, ~485.5 MiB / 509.1 MB uncompressed)
+# Incrementally download and verify the full 1D-5D suite (44 groups, 71 arrays, ~560.7 MiB / 587.9 MB uncompressed)
 python3 scripts/download_samples.py
 
-# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical/astrophysics/tabular/audio), or dimensionality
-python3 scripts/download_samples.py --domain sits embeddings microscopy medical astrophysics tabular audio
-python3 scripts/download_samples.py --only cloudnet tropomi_co jwst tess_lightcurve argo_profiles desi_spectra noaa_oisst itslive_glacier cryoem_emdb tessera_v2
+# Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical/astrophysics/geophysics/simulation/tabular/audio), or dimensionality
+python3 scripts/download_samples.py --domain geophysics simulation medical microscopy embeddings
+python3 scripts/download_samples.py --only medical_ct porotomo_das mbari_acoustics sdrbench_hydro_dns exafel_detector tessera_v2
 python3 scripts/download_samples.py --ndim 3 4 5
 
-# Verify all 65 primary arrays and all 29 companion sigma arrays against committed SHA-256 checksums
+# Verify all 71 primary arrays and all 30 companion sigma arrays against committed SHA-256 checksums
 python3 scripts/download_samples.py --verify
 ```
 
@@ -40,7 +40,7 @@ python3 scripts/download_samples.py --verify
 
 ---
 
-## Corpus Overview (`65` Arrays)
+## Corpus Overview (`71` Arrays)
 
 ![Corpus overview of sparsity and directional correlation](images/samples/corpus_overview.png)
 
@@ -90,7 +90,9 @@ python3 scripts/download_samples.py --verify
 | **Microscopy** | 3D | [`emdb_cryoem_map_3d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `128 × 128 × 128` | `float32` | 8.39 MB | 0.0% | 0.0% | `z=0.88, y=0.88, x=0.87` *(native `σ`)* |
 | **Microscopy** | 3D | [`janelia_fibsem_3d`](#janelia_fibsem_3d) | `128 × 128 × 128` | `uint8` | 2.10 MB | 0.0% | 0.0% | `z=0.73, y=0.77, x=0.73` |
 | **Microscopy** | 4D | [`cells3d_confocal_4d`](#cells3d_confocal_4d) | `60 × 2 × 128 × 128` | `uint16` | 3.93 MB | 0.0% | 0.0% | `z=0.95, channel=-0.21, y=0.94, x=0.94` |
+| **Microscopy** | 4D | [`exafel_diffraction_4d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `4 × 32 × 185 × 388` | `uint16` | 18.38 MB | 0.0% | 0.0% | `event=0.90, panel=0.20, y=0.31, x=0.29` *(native dark `σ`)* |
 | **Medical** | 2D | [`silesia_xray_2d`](#folded-v1-holdout-datasets-16-arrays) | `2230 × 1900` | `uint16` | 8.47 MB | 0.0% | 0.0% | `y=1.00, x=1.00` |
+| **Medical** | 3D | [`medical_ct_abdo_3d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `256 × 178 × 255` | `int16` | 23.24 MB | 46.9% | 0.2% | `z=0.96, y=0.91, x=0.93` *(Hounsfield units)* |
 | **Medical** | 3D | [`mri_kspace_complex_3d`](#mri_kspace_complex_3d) | `8 × 320 × 256` | `complex128` | 10.49 MB | 0.0% | 0.0% | `coil: \|ρ_C\|=0.18 (+55°); kx: Re=-0.17, \|ρ_C\|=0.53 (+107°), \|z\|=0.94; ky_line: \|ρ_C\|=0.51 (+50°), \|z\|=0.94` |
 | **Medical** | 3D | [`openneuro_mri_t1w_3d`](#openneuro_mri_t1w_3d) | `128 × 160 × 160` | `int16` | 6.55 MB | 12.2% | 0.0% | `z=0.94, y=0.94, x=0.96` |
 | **Medical** | 3D | [`openneuro_mri_t2star_complex_3d`](#openneuro_mri_t2star_complex_3d) | `28 × 256 × 256` | `complex64` | 14.68 MB | 0.0% | 6.0% | `z: \|ρ_C\|=0.82 (+4°); y: \|ρ_C\|=0.98 (-1°); x: \|ρ_C\|=0.98 (-0°)` |
@@ -105,6 +107,10 @@ python3 scripts/download_samples.py --verify
 | **Astrophysics** | 3D | [`jwst_stephans_quintet_ifu_3d`](#jwst_stephans_quintet_ifu_3d) | `1050 × 43 × 47` | `float32` | 8.48 MB | 44.8% | 0.0% | `wavelength=1.00, y=0.80, x=0.74` *(native `σ`)* |
 | **Astrophysics** | 4D | [`alma_antennae_vis_4d`](#alma_antennae_vis_4d) | `70 × 86 × 96 × 2` | `complex64` | 9.25 MB | 34.9% | 0.0% | `time: \|ρ_C\|=0.54, \|z\|=0.80; baseline: \|ρ_C\|=0.55; freq: \|ρ_C\|=0.41; pol: \|ρ_C\|=0.54` |
 | **Astrophysics** | 4D | [`sdo_hmi_bvec_4d`](#sdo_hmi_bvec_4d) | `15 × 3 × 256 × 256` | `float32` | 11.80 MB | 14.3% | 0.0% | `time=0.33, component=-0.10, y=0.22, x=0.22` |
+| **Geophysics** | 1D | [`mbari_hydrophone_1d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `2097152` | `int32` | 8.39 MB | 0.0% | 0.0% | `sample=0.99` *(24-bit @ 256 kHz)* |
+| **Geophysics** | 2D | [`porotomo_das_2d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `4096 × 384` | `float32` | 6.29 MB | 0.0% | 0.0% | `time=0.84, channel=0.97` *(borehole DAS)* |
+| **Simulation** | 3D | [`miranda_density_3d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `12 × 384 × 384` | `float64` | 14.16 MB | 0.0% | 0.0% | `z=1.00, y=0.99, x=0.99` *(Rayleigh–Taylor DNS)* |
+| **Simulation** | 3D | [`nyx_baryon_density_3d`](#92-corpus-omissions-added-from-the-global-checklist-6-arrays) | `8 × 512 × 512` | `float32` | 8.39 MB | 0.0% | 0.0% | `z=0.67, y=0.77, x=0.74` *(cosmology hydro)* |
 | **Tabular** | 1D | [`pco_airq_kafkats_1d`](#folded-v1-holdout-datasets-16-arrays) | `823743` | `int64` | 6.59 MB | 0.0% | 0.0% | `row=1.00` (`GCD = 10⁶`, trimodal cadence) |
 | **Tabular** | 1D | [`pco_airq_p03_1d`](#folded-v1-holdout-datasets-16-arrays) | `823743` | `int16` | 1.65 MB | 0.0% | 0.0% | `row=1.00` (`GCD = 3`) |
 | **Tabular** | 1D | [`pco_airq_pm25_1d`](#folded-v1-holdout-datasets-16-arrays) | `823743` | `int16` | 1.65 MB | 0.0% | 12.0% | `row=0.99` |
@@ -544,11 +550,50 @@ Alongside instrument-noise and Matryoshka-weighted tolerances (`±0.25σ`, `±0.
 - **Why predictive white-error coding and `VQ` cross over near ~`1 bit per value`:** When the allowed error is fine or comparable to measurement noise (`Lossless` through `±1.00σ`), a fixed dictionary would need astronomically many entries to honor strict per-sample error bounds, and `LPCodec` wins cleanly while keeping errors unbiased and uncorrelated from pixel to pixel. Conversely, once the allowed maximum error grows large enough that a neighbor-based predictor's typical step-to-step prediction jump $\sigma_{\text{innov}}$ is only about one-third of the rounding step $\Delta = 2 e_{\max}$ ($e_{\max} \approx 1.5\,\sigma_{\text{innov}}$), the theoretical information content of unbiased dithered steps drops to roughly **`0.7–1.1 bits per array value`** (Zamir & Feder, *IEEE Trans. Inf. Theory* 1992; empirically `~12–18 bytes/pixel` = `~0.75–1.1 bits/value` against 68-stage residual vector quantization on 128-channel `TESSERA` satellite embeddings in [tessera_v2_case_study.md](./experiments/tessera_v2_case_study.md)). Below `~1 bit per value`, coding one prediction error at a time hits a one-bit-per-value prefix-coding floor unless zero runs or multi-sample probabilities are grouped together, whereas dictionary-based `VQ` can spend a single 10-bit dictionary index across 16–128 values (`< 1 bit/value`) at the cost of pulling rare anomalies toward dictionary averages (*shrinkage bias*).
 - **Per-dataset calibration (`vq_crossover_max_error`, `vq_crossover_sigma_mult`):** [scripts/noise_estimation.py](../scripts/noise_estimation.py) measures each continuous array's outlier-resistant neighbor-difference innovation scale $\sigma_{\text{innov}}$ across its axes and sets
   $$e_{\text{VQ},i} \;=\; \max\!\left(2.0\,\sigma_i,\; 1.5\,\sigma_{\text{innov}}\cdot\frac{\sigma_i}{\sigma_{\text{med}}}\right)$$
-  (preserving per-pixel, per-band, and Matryoshka per-shell error weighting wherever `sigma/<name>_sigma.npy` exists, and activating coarse continuous quantization on `tessera_embeddings_4d` at `±17.79` `int8` units and `cmip6_ocean_thetao_bitround_4d` at `±0.0174 °C`, while keeping unordered categorical class maps `esa_worldcover_2d` / `hls_s30_fmask_3d` and exact server timestamps `pco_airq_*timestamp*` strictly lossless). Across all 61 scalar datasets, Phase-1A `LPCodecD` achieves **`12.30×` weighted / `15.21×` geometric-mean compression (`1.61 bits/value` across continuous arrays)** at `VQ-Xovr` versus `8.37×` / `11.17×` for `LPCodec1` (`-31.93%` compressed bytes, `54W / 0T / 7L`), providing a direct benchmark for Phase-1B sub-bit zero-run and range-coding improvements.
+  (preserving per-pixel, per-band, and Matryoshka per-shell error weighting wherever `sigma/<name>_sigma.npy` exists, and activating coarse continuous quantization on `tessera_embeddings_4d` at `±17.79` `int8` units and `cmip6_ocean_thetao_bitround_4d` at `±0.0174 °C`, while keeping unordered categorical class maps `esa_worldcover_2d` / `hls_s30_fmask_3d` and exact server timestamps `pco_airq_*timestamp*` strictly lossless). Across all 71 datasets (`587.9 MB`: `67` scalar + `4` complex), Phase-1A `LPCodecD` achieves **`15.24×` global-volume storage compression (`18.46×` global-volume geomean; `12.86×` crop-weighted / `15.89×` equal-array geomean, `1.61 bits/value` across continuous arrays)** at `VQ-Xovr` versus `8.99×` (`12.41×` gm) for `LPCodec1`, providing a direct benchmark for Phase-1B sub-bit zero-run and range-coding improvements.
 
 ---
 
-## 9. Upstream Provenance & License Attributions
+## 9. Stratified Global Scientific Array Volume Weighting (`GLOBAL-VOL`)
+
+Summing raw sample file bytes (`CORPUS CROP-BYTES`) or giving every `.npy` file an identical `1/N` vote (`EQUAL-ARRAY`) introduces large sampling distortions: for instance, airborne hyperspectral scenes (`~5–10 PB` worldwide) occupied `22.7%` of local sample bytes while spaceborne synthetic-aperture radar (`~100+ PB` worldwide) occupied only `1.1%` of scalar sample bytes. Conversely, assigning weights to individual datasets directly cannot cover the thousands of operational instruments and models worldwide.
+
+### 9.1 12-Stratum Worldwide Scientific Array Census (`scripts/volume_weights.py`)
+
+[scripts/volume_weights.py](../scripts/volume_weights.py) partitions **worldwide scientific regular multi-dimensional numerical array and waveform storage** (explicitly excluding non-array formats such as genomic `FASTQ`/`CRAM` nucleotide strings, sparse `ROOT` particle-event trees, unstructured meshes, and RGB-JPEG histopathology slides, as well as giving the `2` non-scientific film-soundtrack files `xiph_ed_audio_*` `0%` scientific weight) into **12 mutually exclusive modality strata**. Each stratum $s$ receives a literature-grounded global share $W_s$ ($\sum_{s=1}^{12} W_s = 1.00$), split equally across its $n_s$ representative corpus arrays ($w_i = W_{s(i)} / n_{s(i)}$) and applied to size-normalized compression fractions $c_i = \text{comp\_bytes}_i / \text{raw\_bytes}_i$ so arbitrary local crop sizes cancel out:
+
+- **`GLOBAL-VOL (storage)`** $= \big(\sum_i w_i \, c_i\big)^{-1}$: expected compressed petabytes per uncompressed petabyte of worldwide scientific arrays.
+- **`GLOBAL-VOL (geomean)`** $= \exp\!\big(\sum_i w_i \ln(1 / c_i)\big)$: global-volume-weighted geometric mean ratio.
+
+| # | Scientific Array Stratum | Share $W_s$ | Corpus Arrays | Published Global Archive & Annual Ingest Evidence |
+| :---: | :--- | :---: | :---: | :--- |
+| **1** | **Weather NWP, Climate Reanalysis & Ocean Grids** | **`28.0%`** | `11` | ECMWF MARS `>450 PB` primary / `700 PB` w/ backup, `+175 PB/yr` (2026); DestinE `>1 PB/day` prod; CMIP6 `~21 PB` (Cimadevilla et al., *GMD* 2025); NOAA NODD GFS/GEFS/HRRR `>7 PiB` (Willett et al., *Sci. Adv.* 2023); ERA5 `~5 PB` |
+| **2** | **Spaceborne & Airborne SAR (`SLC`, `RTC` & Ice Velocity)** | **`16.0%`** | `3` | NASA ESDIS `127.7 PB` FY24 $\to$ `400 PB` by 2030 led by ASF SAR + NISAR `80 TB/day` (`29.2 PB/yr`, NASA 2025); Copernicus CDSE Sentinel-1 `32.77 PB` (`+4.12 PB` published in 2025, CDSE Annual Report 2025) |
+| **3** | **Multispectral Optical & Geostationary Earth Imagers** | **`15.0%`** | `9` | CDSE Sentinel-2 `42.87 PB` (`+13.46 PB` in 2025), Sentinel-3 `4.62 PB`; USGS Landsat `>13.8 PB` (`+1.1 PB/yr`, 2025); NOAA GOES-16/18 `>4.7 PiB` |
+| **4** | **Medical Volumetric Radiology (`3D CT`, `3D/4D MRI`, X-Ray & `k`-Space)** | **`11.0%`** | `7` | UK Biobank `>30 PB` across 100,000 scanned participants (2025); NIH NCI Imaging Data Commons `99.9 TB` open CT/MRI (2026); NAKO (30k MRI); OpenNeuro; fastMRI; hospital research PACS |
+| **5** | **Radio Interferometry Visibilities & Dynamic Spectra** | **`9.0%`** | `2` | ASTRON LOFAR LTA `~60 PB` (2024); MWA `43 PB`; CSIRO ASKAP `~5 PB/yr` science-ready (`75 PB/yr` raw); NRAO ALMA/VLA `2.5 PB`; SKAO `>700 PB/yr` projected |
+| **6** | **HPC Direct Numerical Simulations (Turbulence, Cosmology Hydro & CFD)** | **`7.0%`** | `2` | Johns Hopkins Turbulence Database `>1 PB` (`0.5 PB` per $32768^3$ snapshot); FLAMINGO `>2.3 PB` (2026); AbacusSummit `2 PB`; IllustrisTNG `1.1 PB`; DOE ECP/SDRBench (`NYX`, `Miranda`, `XGC`) |
+| **7** | **Bioimaging, Volume EM, Cryo-EM & X-Ray Light-Source Detectors** | **`5.0%`** | `4` | EMBL-EBI EMPIAR `10.0 PiB` (`11.3 PB`, `+2.1 PB/yr`, 2026) & BioImage Archive ecosystem `>11 PB`; Brain Image Library `>6 PB`; MICrONS `2 PB`; H01 `1.4 PB`; IDR `416 TB`; SLAC LCLS XFEL & synchrotron micro-CT |
+| **8** | **Hyperspectral Imaging & Atmospheric Infrared/UV Sounders** | **`3.0%`** | `9` | CDSE Sentinel-5P TROPOMI `1.76 PB`; NOAA JPSS CrIS & EUMETSAT IASI; NASA EMIT / PACE / AVIRIS; DLR EnMAP (`~5–15 PB`) |
+| **9** | **Optical/IR/Solar Space & Ground Survey Cubes, Sky Maps & Spectra** | **`3.0%`** | `6` | Vera Rubin LSST `60 PB` 10-yr raw; NASA SDO/HMI `~10+ PB`; STScI MAST `>4 PB` (`JWST`, `HST`, `Roman`, `TESS`); DESI DR1 `270 TB`; SDSS `~850 TB`; Simons Observatory `~2 PB` |
+| **10** | **Geophysics: Seismology, Fiber-Optic `DAS`, Radar & Ocean Acoustics** | **`2.0%`** | `8` | EarthScope/IRIS `~882 TB–1.8 PB`; Fiber-Optic `DAS` `~1.7 TB/day/cable` (`PubDAS 90 TB`); NOAA NEXRAD `1.1 PB` compressed (`~10 PB` raw); MBARI/NOAA ocean acoustics `>0.5 PB`; GWOSC |
+| **11** | **Planetary Geospatial Foundation-Model Embeddings** | **`0.5%`** | `4` | Google AlphaEarth (`>1.4T` 10m vectors $\approx 90\text{ TB/yr}$ logical); TESSERA v1/v2 `2017–2025` global 10m cubes (`~0.5–2 PB`) |
+| **12** | **Environmental Station & Sensor Telemetry Columns** | **`0.5%`** | `4` | AmeriFlux, ICOS, NEON, WMO, and OpenAQ station time-series tables (`~0.5–1 PB`) |
+
+### 9.2 Corpus Omissions Added from the Global Checklist (`6` Arrays)
+
+Auditing the corpus against the 12 global strata above revealed four high-volume scientific modalities previously missing (`3D X-ray CT`, `3D/4D HPC PDE & turbulence simulations`, `X-ray free-electron laser diffraction detectors`, and `fiber-optic DAS + deep-ocean passive acoustics`), now included in [scripts/download_samples.py](../scripts/download_samples.py):
+
+1. **`medical_ct_abdo_3d`** (`medical`, `3D`, `256 × 178 × 255` `int16` = `23.24 MB`, `nodata = -1024`): Clinical abdominal X-ray computed tomography volume in calibrated Hounsfield units (`-1024` out-of-FOV padding, `-1000 HU` lung/bowel air, `0..+80 HU` organs/muscle, `+3302 HU` bone/contrast), with quantum noise $\sigma = 4.70\text{ HU}$ estimated from homogeneous `8×8` soft-tissue regions (Christianson et al., *Med. Phys.* 2015). `LPCodecD` achieves `7.07×` vs. `LPCodec1` `3.94×` (`-44.3%` bytes) at `±0.25σ`.
+2. **`nyx_baryon_density_3d`** (`simulation`, `3D`, `8 × 512 × 512` `float32` = `8.39 MB`): LBNL `NYX` adaptive-mesh cosmological hydrodynamics baryon overdensity slab (`SDRBench`), spanning five orders of magnitude from smooth cosmic voids (`0.14`) to dense galaxy-cluster halos (`14,130`), calibrated with fractional log-density error $\sigma_{\text{rel}} = 0.24\%$.
+3. **`miranda_density_3d`** (`simulation`, `3D`, `12 × 384 × 384` `float64` = `14.16 MB`): LLNL `Miranda` double-precision Rayleigh–Taylor instability direct numerical simulation (`SDRBench`) across the active Kelvin–Helmholtz turbulent mixing zone ($\rho \in [1.00, 2.95]$; `12.17×` at `±0.25σ`, `27.92×` at `VQ-Xovr`).
+4. **`exafel_diffraction_4d`** (`microscopy`, `4D`, `4 × 32 × 185 × 388` `uint16` = `18.38 MB`): SLAC Linac Coherent Light Source (`LCLS` CXI `cxif5315`, `SDRBench`) 32-panel CSPAD X-ray free-electron laser serial femtosecond crystallography frames, paired with **native per-pixel detector dark-run noise** `sigma/exafel_diffraction_4d_sigma.npy` (`32 × 185 × 388`, median $\sigma = 3.19\text{ ADU}$) computed from the 10-event dark pedestal run (`r129`).
+5. **`porotomo_das_2d`** (`geophysics`, `2D`, `4096 × 384` `float32` = `6.29 MB`): US DOE Open Energy Data Initiative PoroTomo Natural Laboratory vertical borehole fiber-optic Distributed Acoustic Sensing (`DASV`, `1,000 Hz` across `384` optical-fiber strain-rate channels at Brady Hot Springs, NV).
+6. **`mbari_hydrophone_1d`** (`geophysics`, `1D`, `2,097,152` `int32` = `8.39 MB`): MBARI Monterey Accelerated Research System (`MARS`) deep-ocean cabled-observatory passive acoustic hydrophone (`8.192 s` at `256 kHz`, exact 24-bit signed PCM stored in `int32`).
+
+---
+
+## 10. Upstream Provenance & License Attributions
 
 No dataset binaries are stored in git; [scripts/download_samples.py](../scripts/download_samples.py) fetches slices directly from public scientific open-data archives into `./tmp/sample_data/` and records `source_name`, `source_url`, and `license_or_origin` per array in `manifest.json`. Derived visualizations and published benchmarks acknowledge the following data providers and licenses:
 
@@ -556,9 +601,10 @@ No dataset binaries are stored in git; [scripts/download_samples.py](../scripts/
 - **NOAA / NASA Earth, Cryosphere & Space Science (`jason3_*`, `goes18_abi_*`, `noaa_ssh_sla_3d`, `noaa_oisst_3d`, `itslive_glacier_vel_3d`, `cris_fs_*`, `aviris_cuprite_3d`, `hsi_*_3d`, `tess_wasp18b_lc_1d`, `wmap_cmb_healpix_1d`, `jwst_*_3d`):** U.S. Government public-domain datasets courtesy of NOAA NESDIS/NCEI/CoastWatch (including Daily OISST v2.1), CNES/EUMETSAT (Jason-3), NASA JPL AVIRIS and MEaSUREs `ITS_LIVE v2`, NASA GSFC LAMBDA (WMAP DR5), and NASA/MIT/ESA/CSA/STScI MAST (TESS Sector 1 TIC `25155310` and JWST `jw02732`/`jw02736`), plus ROSIS-03 Pavia University courtesy Prof. Paolo Gamba (University of Pavia).
 - **ACTRIS / FMI Cloudnet (`cloudnet_lidar_beta_2d`, `cloudnet_radar_z_2d`):** Finnish Meteorological Institute / ACTRIS Cloudnet data portal (Hyytiälä station, **CC BY 4.0**).
 - **WCRP CMIP6 (`cmip6_ocean_thetao_4d`, `cmip6_ocean_thetao_bitround_4d`):** NASA Goddard Institute for Space Studies (`GISS-E2-1-G` historical `r1i1p1f1`, AWS Open Data `cmip6-pds`, **CC BY 4.0**).
-- **GeoTessera (`tessera_embeddings_4d`, `tessera_scales_3d`):** University of Cambridge Conservation Research Institute / Source Cooperative (`ucam-eo/geotessera`, **CC BY 4.0**).
-- **Microscopy & Structural Biology (`janelia_fibsem_3d`, `cells3d_confocal_4d`, `emdb_cryoem_map_3d`):** HHMI Janelia Research Campus OpenOrganelle (`jrc_hela-2` FIB-SEM, **CC BY 4.0**), Allen Institute for Cell Science (`cells3d`, **CC0**), and Electron Microscopy Data Bank / wwPDB entry `EMD-17000` half-maps (**CC0 1.0**).
-- **Medical Imaging (`openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t2star_complex_3d`, `mri_kspace_complex_3d`, `silesia_mr_3d`, `silesia_xray_2d`):** OpenNeuro public-domain neuroimaging archives (**CC0 1.0**), Zenodo `19086853` multi-coil breast MRI k-space (Isaieva et al., *Magn. Reson. Med.* 2023, **CC BY 4.0**), and the Silesia Compression Corpus (`mr`, `x-ray`, S. Deorowicz).
+- **GeoTessera (`tessera_embeddings_4d`, `tessera_scales_3d`, `tessera_v2_matryoshka_4d`, `tessera_v2_matryoshka_int8_4d`):** University of Cambridge Conservation Research Institute / Source Cooperative (`ucam-eo/geotessera`, **CC BY 4.0** / **CC0 1.0**).
+- **Microscopy, Structural Biology & Light-Source Detectors (`janelia_fibsem_3d`, `cells3d_confocal_4d`, `emdb_cryoem_map_3d`, `exafel_diffraction_4d`):** HHMI Janelia Research Campus OpenOrganelle (`jrc_hela-2` FIB-SEM, **CC BY 4.0**), Allen Institute for Cell Science (`cells3d`, **CC0**), Electron Microscopy Data Bank / wwPDB entry `EMD-17000` half-maps (**CC0 1.0**), and SLAC Linac Coherent Light Source (`LCLS` CXI `cxif5315`) via DOE `SDRBench` (Zhao et al., 2020).
+- **Medical Imaging (`medical_ct_abdo_3d`, `openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t2star_complex_3d`, `mri_kspace_complex_3d`, `silesia_mr_3d`, `silesia_xray_2d`):** NiiVue clinical abdominal CT open demo (**BSD-2-Clause**), OpenNeuro public-domain neuroimaging archives (**CC0 1.0**), Zenodo `19086853` multi-coil breast MRI k-space (Isaieva et al., *Magn. Reson. Med.* 2023, **CC BY 4.0**), and the Silesia Compression Corpus (`mr`, `x-ray`, S. Deorowicz).
+- **Geophysics, Ocean Acoustics & HPC Simulations (`porotomo_das_2d`, `mbari_hydrophone_1d`, `nyx_baryon_density_3d`, `miranda_density_3d`):** US DOE Open Energy Data Initiative PoroTomo Natural Laboratory Borehole DAS (**CC BY 4.0**), Monterey Bay Aquarium Research Institute (`MBARI` Pacific Sound `256 kHz`, **CC BY 4.0**), and LBNL `NYX` / LLNL `Miranda` simulation benchmarks via Argonne National Laboratory `SDRBench` (Zhao et al., 2020).
 - **Tabular Sensor Telemetry & Audio (`pco_airq_*_1d`, `xiph_ed_audio_*`):** Plantower PMS5003 Air Quality Parquet benchmark courtesy Devin R. Smith / PCodec (`pcodec/pcodec`, arXiv:2502.06112), and *Elephants Dream* 48 kHz 16-bit PCM soundtrack © 2006 Blender Foundation / Netherlands Media Art Institute / Xiph.org (**CC BY 2.5**).
 - **SAR & Astrophysics (`umbra_sar_slc_2d`, `ligo_gw150914_strain_1d`, `chime_frb_waterfall_2d`, `desi_galaxy_spectra_2d`, `sdo_hmi_bvec_4d`, `alma_antennae_vis_4d`):** © Umbra Lab Inc. Open Data Program (**CC BY 4.0**); Gravitational Wave Open Science Center (GWOSC) LIGO/Virgo `GW150914` (`doi:10.7935/K5MW2F23`, **CC BY 4.0**); CHIME/FRB Collaboration Catalog 1 (`FRB20180911A`, CANFAR DOI `10.11570/21.0007`); DESI Collaboration Early Data Release (`coadd-sv3-dark-25909`, **CC BY 4.0**); NASA SDO/HMI & FDL `SDOML v2` (**CC BY 4.0**); and ALMA / NRAO `XRADIO` MeasurementSet v4 public test archive (NGC 4038/4039 Band 7).
 
