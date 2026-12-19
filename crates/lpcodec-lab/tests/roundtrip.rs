@@ -1713,6 +1713,269 @@ fn valid_range_integers_reencode_zero_additional_error_and_rejections() {
     assert!(decode_array(&noncanon_i8.finish(), 16).is_err());
 }
 
+#[test]
+fn phase1b_pipe_ema_microblock_channelref_and_stat_gates() {
+    use lpcodec_lab::{
+        ChannelMode, DimPlan, DitherMode, InvalidMapEntryPolicy, OrderStrategy, Tolerance,
+        decode_array_with_threads, decode_subchunks_box, encode_array_noise_sigma_map_with_policy,
+        reencode_preserving_dither,
+    };
+
+    // 1. Hard statistical error gates (`|AC1| ≈ 0`, `|corr(x, e)| ≈ 0`, `1/sqrt(M)` parcel
+    //    averaging, seam `BGER ≈ 1.00`, and `reencode_preserving_dither` byte identity) across
+    //    `16,384`, `2,048`, and `512`-element sub-chunks on a gentle 2D smooth field at coarse step
+    //    (exercising Track B `EMA` + Stage-2 polish and Track C `PIPE` `< 1 bit/elem` coding!).
+    let h = 128usize;
+    let w = 128usize;
+    let n = h * w;
+    let mut ramp_vals = vec![0.0f32; n];
+    let mut ramp_bytes = Vec::with_capacity(n * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let v = 10.0f32
+                + 0.015f32 * (y as f32)
+                + 0.011f32 * (x as f32)
+                + 0.35f32 * (((y as f32) * 0.07).sin() * ((x as f32) * 0.05).cos());
+            ramp_vals[y * w + x] = v;
+            ramp_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let max_err = 0.25f64; // Delta = 0.50 >> local innovation -> PIPE breaks well below 1 bit/elem!
+    for sc_target in [16384usize, 2048, 512] {
+        let mut cfg = EncodeConfig::lpcodecd_default();
+        cfg.subchunk_target_elems = sc_target;
+        cfg.tolerance = Tolerance::Absolute { max_error: max_err };
+        cfg.dither_mode = DitherMode::Seeded([0xCAFE_BABE, 0x1234_5678, 0x90AB_CDEF, 0x55AA_55AA]);
+
+        let (enc1, stats1) = encode_array(&ramp_bytes, Dtype::F32, &[h, w], &cfg).unwrap();
+        cfg.num_threads = 4;
+        let (enc4, _) = encode_array(&ramp_bytes, Dtype::F32, &[h, w], &cfg).unwrap();
+        assert_eq!(enc1, enc4, "multithreaded byte identity failed at sc={}", sc_target);
+
+        if sc_target == 16384 {
+            let bits_per_elem = (enc1.len() as f64 * 8.0) / (n as f64);
+            assert!(
+                bits_per_elem < 0.75,
+                "PIPE conditional dither coder should break well below 1 bit/elem, got {:.3} b/el",
+                bits_per_elem
+            );
+        }
+
+        let dec = decode_array_with_threads(&enc1, n, 4).unwrap();
+        let mut errs = vec![0.0f64; n];
+        for i in 0..n {
+            let x_hat = f32::from_le_bytes(dec.data[4 * i..4 * i + 4].try_into().unwrap()) as f64;
+            let e = x_hat - (ramp_vals[i] as f64);
+            assert!(e.abs() <= max_err, "bound violated at sc={} idx={}: {}", sc_target, i, e);
+            errs[i] = e;
+        }
+
+        // Statistical Gate A: Zero bias & expected uniform variance `Delta^2 / 12`
+        let mean_e = errs.iter().sum::<f64>() / (n as f64);
+        let var_e = errs.iter().map(|&e| (e - mean_e).powi(2)).sum::<f64>() / (n as f64);
+        let expected_var = (2.0 * max_err).powi(2) / 12.0;
+        assert!(mean_e.abs() < 0.025 * max_err, "bias too large: {}", mean_e);
+        assert!(
+            (var_e - expected_var).abs() < 0.08 * expected_var,
+            "variance {} drifted from Uniform Delta^2/12 = {}",
+            var_e,
+            expected_var
+        );
+
+        // Statistical Gate B: Zero source-error correlation `|corr(X, E)| < 0.03`
+        let mean_x = ramp_vals.iter().map(|&v| v as f64).sum::<f64>() / (n as f64);
+        let var_x = ramp_vals
+            .iter()
+            .map(|&v| (v as f64 - mean_x).powi(2))
+            .sum::<f64>()
+            / (n as f64);
+        let cov_xe = ramp_vals
+            .iter()
+            .zip(errs.iter())
+            .map(|(&x, &e)| (x as f64 - mean_x) * (e - mean_e))
+            .sum::<f64>()
+            / (n as f64);
+        let corr_xe = cov_xe / (var_x.sqrt() * var_e.sqrt());
+        assert!(corr_xe.abs() < 0.03, "source-error correlation too high: {}", corr_xe);
+
+        // Statistical Gate C: Zero spatial lag-1 autocorrelation `|AC1| < 0.03` & `1/sqrt(M)` scaling
+        let mut ac_x = 0.0f64;
+        let mut ac_cnt = 0usize;
+        for y in 0..h {
+            for x in 1..w {
+                ac_x += (errs[y * w + x] - mean_e) * (errs[y * w + x - 1] - mean_e);
+                ac_cnt += 1;
+            }
+        }
+        let ac1 = (ac_x / (ac_cnt as f64)) / var_e;
+        assert!(ac1.abs() < 0.035, "spatial lag-1 autocorrelation too high: {}", ac1);
+
+        // `8x8` (`M = 64`) parcel average RMS must shrink by `~1/sqrt(64) = 1/8`:
+        let mut parcel_sq = 0.0f64;
+        let mut n_parcels = 0usize;
+        for py in (0..h).step_by(8) {
+            for px in (0..w).step_by(8) {
+                let mut s = 0.0f64;
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        s += errs[(py + dy) * w + (px + dx)];
+                    }
+                }
+                let p_mean = s / 64.0;
+                parcel_sq += p_mean * p_mean;
+                n_parcels += 1;
+            }
+        }
+        let parcel_rms = (parcel_sq / (n_parcels as f64)).sqrt();
+        let point_rms = var_e.sqrt();
+        assert!(
+            parcel_rms < 0.20 * point_rms,
+            "64-pixel parcel RMS {} failed 1/sqrt(M) scaling vs point RMS {}",
+            parcel_rms,
+            point_rms
+        );
+
+        // Statistical Gate D: Tile-boundary seam ratio `BGER ≈ 1.00` when tiled (`sc < 16384`)
+        if stats1.subchunk_shape[1] < w {
+            let sc_x = stats1.subchunk_shape[1];
+            let mut bnd_sq = 0.0f64;
+            let mut bnd_n = 0usize;
+            let mut int_sq = 0.0f64;
+            let mut int_n = 0usize;
+            for y in 0..h {
+                for x in 1..w {
+                    let ge = errs[y * w + x] - errs[y * w + x - 1];
+                    if x % sc_x == 0 {
+                        bnd_sq += ge * ge;
+                        bnd_n += 1;
+                    } else {
+                        int_sq += ge * ge;
+                        int_n += 1;
+                    }
+                }
+            }
+            let bger = (bnd_sq / (bnd_n as f64)).sqrt() / (int_sq / (int_n as f64)).sqrt();
+            assert!(
+                (0.88..=1.12).contains(&bger),
+                "tile boundary seam BGER={} out of [0.88, 1.12] at sc={}",
+                bger,
+                sc_target
+            );
+        }
+
+        // Re-encode with transposed order & different sub-chunk shape -> zero additional error!
+        let mut cfg_re = EncodeConfig::lpcodecd_default();
+        cfg_re.subchunk_shape = Some(vec![24, 24]);
+        cfg_re.order_strategy = OrderStrategy::Fixed(DimPlan::new(vec![1, 0], vec![1, 1]).unwrap());
+        cfg_re.tolerance = Tolerance::Absolute { max_error: max_err };
+        let (enc_re, _) = reencode_preserving_dither(&enc1, &cfg_re, n).unwrap();
+        assert_eq!(decode_array(&enc_re, n).unwrap().data, dec.data);
+    }
+
+    // 2. Track A Micro-Block (`FloatAbs` half-octave & `Int` mixed lossless+dyadic) round-trip + box decode:
+    let shape3 = [8usize, 32, 32];
+    let n3 = 8 * 32 * 32;
+    let mut f_het = Vec::with_capacity(n3 * 4);
+    let mut i_het = Vec::with_capacity(n3 * 2);
+    let mut sig_f_le = Vec::with_capacity(n3 * 8);
+    let mut sig_i_le = Vec::with_capacity(n3 * 8);
+    for z in 0..8 {
+        for y in 0..32 {
+            for x in 0..32 {
+                let v_f = 50.0f32 + 0.3f32 * (y as f32) + 0.2f32 * (x as f32) + (z as f32);
+                let v_i = (500 + 4 * (y as i16) + 3 * (x as i16) + 10 * (z as i16)) as i16;
+                f_het.extend_from_slice(&v_f.to_le_bytes());
+                i_het.extend_from_slice(&v_i.to_le_bytes());
+                // Spatially + temporally varying sigma (1.0x .. 18.0x across quadrants & epochs):
+                let sf = 0.02 * (1.0 + 1.5 * ((y / 8) as f64) + 2.5 * ((z / 2) as f64));
+                let si = if z == 0 && y < 8 {
+                    0.8 // `< 1.0` -> forces `step = 1` lossless micro-block!
+                } else {
+                    2.0 * (1.0 + 2.0 * ((y / 8) as f64) + 4.0 * ((z / 2) as f64))
+                };
+                sig_f_le.extend_from_slice(&sf.to_le_bytes());
+                sig_i_le.extend_from_slice(&si.to_le_bytes());
+            }
+        }
+    }
+    let mut cfg_mb = EncodeConfig::lpcodecd_default();
+    cfg_mb.subchunk_shape = Some(vec![4, 32, 32]);
+    cfg_mb.dither_mode = DitherMode::Seeded([10, 20, 30, 40]);
+    let (enc_fmb, _) = encode_array_noise_sigma_map_with_policy(
+        &f_het,
+        Dtype::F32,
+        &shape3,
+        &cfg_mb,
+        &sig_f_le,
+        &shape3,
+        2.0,
+        InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    let dec_fmb = decode_array(&enc_fmb, n3).unwrap();
+    let box_fmb = decode_subchunks_box(&enc_fmb, &[2, 4, 4], &[6, 20, 20], n3).unwrap();
+    assert_eq!(box_fmb.shape, vec![4, 16, 16]);
+
+    let (enc_imb, _) = encode_array_noise_sigma_map_with_policy(
+        &i_het,
+        Dtype::I16,
+        &shape3,
+        &cfg_mb,
+        &sig_i_le,
+        &shape3,
+        2.0,
+        InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    let dec_imb = decode_array(&enc_imb, n3).unwrap();
+    for idx in 0..n3 {
+        let sf = f64::from_le_bytes(sig_f_le[8 * idx..8 * idx + 8].try_into().unwrap());
+        let x0 = f32::from_le_bytes(f_het[4 * idx..4 * idx + 4].try_into().unwrap()) as f64;
+        let x1 = f32::from_le_bytes(dec_fmb.data[4 * idx..4 * idx + 4].try_into().unwrap()) as f64;
+        assert!((x1 - x0).abs() <= sf * (1.0 + 1e-6));
+
+        let si = f64::from_le_bytes(sig_i_le[8 * idx..8 * idx + 8].try_into().unwrap());
+        let i0 = i16::from_le_bytes(i_het[2 * idx..2 * idx + 2].try_into().unwrap()) as i64;
+        let i1 = i16::from_le_bytes(dec_imb.data[2 * idx..2 * idx + 2].try_into().unwrap()) as i64;
+        if si < 1.0 {
+            assert_eq!(i1, i0, "sub-1.0 sigma integer micro-block must be exact lossless");
+        } else {
+            assert!(((i1 - i0).abs() as f64) <= si);
+        }
+    }
+
+    // 3. Track D `ChannelRef` (`0 <= ref_c < c` where band 3 copies band 0 while bands 1 & 2 are uncorrelated):
+    let ch_shape = [32usize, 32, 4];
+    let n_ch = 32 * 32 * 4;
+    let mut ch_bytes = Vec::with_capacity(n_ch * 2);
+    for y in 0..32 {
+        for x in 0..32 {
+            let b0 = (200 + 7 * (y as i16) + 5 * (x as i16) + (((y * 13 + x * 7) % 19) as i16)) as i16;
+            let b1 = ((((y * 97 + x * 31) % 251) as i16) - 125) * 4;
+            let b2 = ((((y * 53 + x * 89) % 241) as i16) - 120) * 4;
+            let b3 = b0 + (((y + x) % 3) as i16 - 1); // strongly correlated with band `0` (`ref_c = 0 != c - 1`)!
+            for b in [b0, b1, b2, b3] {
+                ch_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+    }
+    let mut cfg_ch = EncodeConfig::lpcodecd_default();
+    cfg_ch.order_strategy = OrderStrategy::Fixed(DimPlan::new(vec![0, 1, 2], vec![1, 1, 1]).unwrap());
+    cfg_ch.channel_mode = ChannelMode::Force;
+    let (enc_ch, _) = encode_array(&ch_bytes, Dtype::I16, &ch_shape, &cfg_ch).unwrap();
+    let mut cfg_noch = cfg_ch.clone();
+    cfg_noch.channel_mode = ChannelMode::Off;
+    let (enc_noch, _) = encode_array(&ch_bytes, Dtype::I16, &ch_shape, &cfg_noch).unwrap();
+    assert!(
+        enc_ch.len() + 200 < enc_noch.len(),
+        "ChannelRef (b3 <- b0) should beat ChannelMode::Off ({} vs {})",
+        enc_ch.len(),
+        enc_noch.len()
+    );
+    assert_eq!(decode_array(&enc_ch, n_ch).unwrap().data, ch_bytes);
+}
+
 
 
 

@@ -16,7 +16,7 @@ use crate::lossy_subchunk::{
     decode_lossy_subchunk, extract_subchunk_max_err_perm, try_encode_lossy_subchunk,
 };
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
-use crate::ols::{Ar1Gram, Ar2Gram, fit_arma2_fibers, fit_cross_gain};
+use crate::ols::{Ar1Gram, Ar2Gram, fit_arma2_fibers, fit_cross_gain_and_r2};
 use crate::order::{
     DimPlan, OrderStrategy, compute_strides, permute_slice, select_order_greedy_corr,
     unpermute_slice,
@@ -39,7 +39,7 @@ use crate::subexp::{
 };
 
 pub const MAGIC: [u8; 8] = *b"LPCodecD";
-const MAX_CHANNEL_SLICES: usize = 16;
+const MAX_CHANNEL_SLICES: usize = 32;
 const MAX_PER_SLICE_K: usize = 256;
 
 const SC_MODE_ALL_NODATA: u64 = 0;
@@ -580,7 +580,8 @@ struct Layer {
 enum BodyPass {
     Identity,
     Homogeneous(Ar2Coefs, i32, Ma2Coefs),
-    Channel(Vec<i32>), // length = axis_len - 1, entry c-1 is d0[c]
+    /// Per-slice reference-band linear prediction `(ref_c, g)` for `c in 1..axis_len` (`0 <= ref_c < c`).
+    Channel(Vec<(usize, i32)>),
 }
 
 #[derive(Debug, Clone)]
@@ -1007,37 +1008,152 @@ fn fit_body_1lag_a1(layers: &[Layer], eff_shape: &[usize], p: usize, shift: u32)
     }
 }
 
-/// Fit per-slice cross-gain `d0[1..C]` on the last axis `p == m - 1` across `layers`.
-fn fit_channel_gains(layers: &[Layer], c_len: usize, shift: u32) -> Vec<i32> {
-    let mut gains = vec![0i32; c_len - 1];
-    let mut prev_v = Vec::new();
-    let mut prev_m = Vec::new();
-    let mut cur_v = Vec::new();
-    let mut cur_m = Vec::new();
-    for c in 1..c_len {
-        prev_v.clear();
-        prev_m.clear();
-        cur_v.clear();
-        cur_m.clear();
-        for layer in layers {
-            let outer = layer.vals.len() / c_len;
-            for o in 0..outer {
-                let base = o * c_len;
-                prev_v.push(layer.vals[base + c - 1]);
-                prev_m.push(layer.valid[base + c - 1]);
-                cur_v.push(layer.vals[base + c]);
-                cur_m.push(layer.valid[base + c]);
+#[inline]
+fn channel_ref_idx_bits(c: usize) -> u32 {
+    // Number of bits to index `0..(c - 1)` when `ref_c != c - 1` (`c >= 2`).
+    if c <= 2 {
+        0
+    } else {
+        usize::BITS - (c - 2).leading_zeros()
+    }
+}
+
+fn channel_hdr_bit_cost(refs: &[(usize, i32)], c_len: usize, shift: u32) -> u64 {
+    let has_non_adj = c_len >= 3
+        && refs
+            .iter()
+            .enumerate()
+            .any(|(idx, &(rc, g))| g != 0 && rc != idx);
+    let mut bits = if c_len >= 3 { 1u64 } else { 0u64 };
+    for (idx, &(rc, g)) in refs.iter().enumerate() {
+        let c = idx + 1;
+        if g == 0 {
+            bits += 1;
+        } else {
+            let d = signed_bit_depth(g as i64).min(shift + 3);
+            bits += 1 + crate::subexp::signed_subexp_len(d, shift, shift + 3) as u64;
+            if has_non_adj && c >= 2 {
+                bits += 1;
+                if rc != c - 1 {
+                    bits += channel_ref_idx_bits(c) as u64;
+                }
             }
         }
-        gains[c - 1] = fit_cross_gain(&prev_v, &prev_m, &cur_v, &cur_m, shift);
     }
-    gains
+    bits
+}
+
+fn write_channel_refs(writer: &mut BitWriter, refs: &[(usize, i32)], c_len: usize, shift: u32) {
+    let has_non_adj = c_len >= 3
+        && refs
+            .iter()
+            .enumerate()
+            .any(|(idx, &(rc, g))| g != 0 && rc != idx);
+    if c_len >= 3 {
+        writer.write_bit(has_non_adj);
+    }
+    for (idx, &(rc, g)) in refs.iter().enumerate() {
+        let c = idx + 1;
+        if g == 0 {
+            writer.write_bit(false);
+        } else {
+            writer.write_bit(true);
+            write_signed_subexp(writer, g as i64, shift, shift + 3);
+            if has_non_adj && c >= 2 {
+                let is_adj = rc == c - 1;
+                writer.write_bit(is_adj);
+                if !is_adj {
+                    let nbits = channel_ref_idx_bits(c);
+                    if nbits > 0 {
+                        writer.write_bits(rc as u64, nbits);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_channel_refs(
+    reader: &mut BitReader<'_>,
+    c_len: usize,
+    shift: u32,
+) -> Result<Vec<(usize, i32)>, LpcodecError> {
+    let has_non_adj = if c_len >= 3 {
+        reader.read_bit()?
+    } else {
+        false
+    };
+    let mut refs = Vec::with_capacity(c_len.saturating_sub(1));
+    for c in 1..c_len {
+        if !reader.read_bit()? {
+            refs.push((c - 1, 0));
+        } else {
+            let g = read_signed_subexp(reader, shift, shift + 3)? as i32;
+            let rc = if has_non_adj && c >= 2 {
+                if reader.read_bit()? {
+                    c - 1
+                } else {
+                    let nbits = channel_ref_idx_bits(c);
+                    let r = if nbits > 0 {
+                        reader.read_bits(nbits)? as usize
+                    } else {
+                        0
+                    };
+                    if r >= c - 1 {
+                        return Err(LpcodecError::InvalidHeader(
+                            "non-canonical or out-of-range channel ref_c",
+                        ));
+                    }
+                    r
+                }
+            } else {
+                c - 1
+            };
+            refs.push((rc, g));
+        }
+    }
+    Ok(refs)
+}
+
+/// Fit per-slice reference-band cross-gain `(ref_c, g)` (`0 <= ref_c < c`) on the last axis `p == m - 1`.
+fn fit_channel_gains(layers: &[Layer], c_len: usize, shift: u32) -> Vec<(usize, i32)> {
+    let total_outer: usize = layers.iter().map(|l| l.vals.len() / c_len).sum();
+    let mut slice_v = vec![Vec::with_capacity(total_outer); c_len];
+    let mut slice_m = vec![Vec::with_capacity(total_outer); c_len];
+    for layer in layers {
+        let outer = layer.vals.len() / c_len;
+        for o in 0..outer {
+            let base = o * c_len;
+            for c in 0..c_len {
+                slice_v[c].push(layer.vals[base + c]);
+                slice_m[c].push(layer.valid[base + c]);
+            }
+        }
+    }
+
+    let mut refs = Vec::with_capacity(c_len.saturating_sub(1));
+    for c in 1..c_len {
+        let (mut best_g, mut best_r2) =
+            fit_cross_gain_and_r2(&slice_v[c - 1], &slice_m[c - 1], &slice_v[c], &slice_m[c], shift);
+        let mut best_rc = c - 1;
+        for r in 0..(c - 1) {
+            let (gr, r2r) =
+                fit_cross_gain_and_r2(&slice_v[r], &slice_m[r], &slice_v[c], &slice_m[c], shift);
+            if gr != 0 && r2r > best_r2 + 0.03 {
+                best_rc = r;
+                best_g = gr;
+                best_r2 = r2r;
+            }
+        }
+        refs.push((best_rc, best_g));
+    }
+    refs
 }
 
 fn apply_channel_forward_layer(
     layer: &mut Layer,
     c_len: usize,
-    gains: &[i32],
+    refs: &[(usize, i32)],
     shift: u32,
     eff_width: u32,
 ) {
@@ -1045,9 +1161,9 @@ fn apply_channel_forward_layer(
     for o in 0..outer {
         let base = o * c_len;
         for c in (1..c_len).rev() {
-            let g = gains[c - 1];
-            if g != 0 && layer.valid[base + c] && layer.valid[base + c - 1] {
-                let pred = predict_gain(layer.vals[base + c - 1], g, shift, eff_width);
+            let (rc, g) = refs[c - 1];
+            if g != 0 && layer.valid[base + c] && layer.valid[base + rc] {
+                let pred = predict_gain(layer.vals[base + rc], g, shift, eff_width);
                 layer.vals[base + c] = wrap_sub(layer.vals[base + c], pred, eff_width);
             }
         }
@@ -1057,7 +1173,7 @@ fn apply_channel_forward_layer(
 fn apply_channel_inverse_layer(
     layer: &mut Layer,
     c_len: usize,
-    gains: &[i32],
+    refs: &[(usize, i32)],
     shift: u32,
     eff_width: u32,
 ) {
@@ -1065,9 +1181,9 @@ fn apply_channel_inverse_layer(
     for o in 0..outer {
         let base = o * c_len;
         for c in 1..c_len {
-            let g = gains[c - 1];
-            if g != 0 && layer.valid[base + c] && layer.valid[base + c - 1] {
-                let pred = predict_gain(layer.vals[base + c - 1], g, shift, eff_width);
+            let (rc, g) = refs[c - 1];
+            if g != 0 && layer.valid[base + c] && layer.valid[base + rc] {
+                let pred = predict_gain(layer.vals[base + rc], g, shift, eff_width);
                 layer.vals[base + c] = wrap_add(layer.vals[base + c], pred, eff_width);
             }
         }
@@ -2089,17 +2205,7 @@ fn encode_subchunk_lp_cascade_tail(
             for layer in &mut trial_c {
                 apply_channel_forward_layer(layer, axis_len, &gains, shift, eff_width);
             }
-            let gain_hdr: u64 = gains
-                .iter()
-                .map(|&g| {
-                    if g == 0 {
-                        1
-                    } else {
-                        let d = signed_bit_depth(g as i64).min(shift + 3);
-                        1 + crate::subexp::signed_subexp_len(d, shift, shift + 3) as u64
-                    }
-                })
-                .sum();
+            let gain_hdr = channel_hdr_bit_cost(&gains, axis_len, shift);
             let cost_c: u64 = gain_hdr
                 + trial_c
                     .iter()
@@ -2375,14 +2481,7 @@ fn encode_subchunk_lp_cascade_tail(
                     write_ma_coefs(writer, *ma, ma_order, shift);
                 }
                 BodyPass::Channel(gains) => {
-                    for &g in gains {
-                        if g == 0 {
-                            writer.write_bit(false);
-                        } else {
-                            writer.write_bit(true);
-                            write_signed_subexp(writer, g as i64, shift, shift + 3);
-                        }
-                    }
+                    write_channel_refs(writer, gains, hdr.axis_len, shift);
                 }
             }
         }
@@ -3106,12 +3205,7 @@ fn decode_subchunk_lp_cascade_tail(
 
         let body = if had_diff_before {
             if is_ch {
-                let mut gains = vec![0i32; axis_len - 1];
-                for g in &mut gains {
-                    if reader.read_bit()? {
-                        *g = read_signed_subexp(reader, shift, shift + 3)? as i32;
-                    }
-                }
+                let gains = read_channel_refs(reader, axis_len, shift)?;
                 BodyPass::Channel(gains)
             } else {
                 let c = read_ar2_coefs(reader, shift)?;
@@ -3883,10 +3977,17 @@ fn encode_one_subchunk(
         }
     }
 
-    // 2. CONSTANT mode (only when lossless or when exact constant raw already has 0 error!).
-    if num_valid > 0 {
+    // 2. CONSTANT mode (only when lossless/undithered, or when `preserve_zero_in_lossy` holds on an all-zero tile!).
+    if num_valid > 0 && (chunk_key.is_none() || config.preserve_zero_in_lossy) {
         let first_idx = valid.iter().position(|&v| v).unwrap();
-        let is_const = if dtype.is_float() && !config.float_mode.is_bit_exact() {
+        let first_is_zero = if dtype.is_float() {
+            canonicalize_float_zero_raw(dtype, raw_perm[first_idx]) == 0
+        } else {
+            (raw_perm[first_idx] & dtype.width_mask()) == 0
+        };
+        let allow_const = chunk_key.is_none() || first_is_zero;
+        let is_const = allow_const
+            && if dtype.is_float() && !config.float_mode.is_bit_exact() {
             let first_val = vals[first_idx];
             vals.iter()
                 .zip(valid.iter())

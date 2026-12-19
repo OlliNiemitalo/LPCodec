@@ -413,6 +413,43 @@ fn quantize_i32(v: f64) -> i32 {
     }
 }
 
+/// Fit 1-tap cross-slice gain `cur ≈ (d0 / 2^shift) * prev` over jointly valid pairs,
+/// returning `(quantized_gain, r_squared)`.
+pub fn fit_cross_gain_and_r2(
+    prev: &[i64],
+    prev_valid: &[bool],
+    cur: &[i64],
+    cur_valid: &[bool],
+    shift: u32,
+) -> (i32, f64) {
+    let mut xx = 0.0f64;
+    let mut xy = 0.0f64;
+    let mut yy = 0.0f64;
+    let mut cnt = 0u64;
+    for i in 0..prev.len().min(cur.len()) {
+        if prev_valid[i] && cur_valid[i] {
+            let x = prev[i] as f64;
+            let y = cur[i] as f64;
+            xx += x * x;
+            xy += x * y;
+            yy += y * y;
+            cnt += 1;
+        }
+    }
+    if cnt < 2 || !(xx > 0.0) || !xx.is_finite() {
+        return (0, 0.0);
+    }
+    let scale = (1u32 << shift) as f64;
+    let max_g = (1i32 << (shift + 2)) - 1; // up to +/- 4x gain
+    let g = quantize_i32((xy / xx) * scale).clamp(-max_g, max_g);
+    let r2 = if yy > 0.0 && yy.is_finite() {
+        ((xy * xy) / (xx * yy)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (g, r2)
+}
+
 /// Fit 1-tap cross-slice gain `cur ≈ (d0 / 2^shift) * prev` over jointly valid pairs.
 pub fn fit_cross_gain(
     prev: &[i64],
@@ -421,24 +458,7 @@ pub fn fit_cross_gain(
     cur_valid: &[bool],
     shift: u32,
 ) -> i32 {
-    let mut xx = 0.0f64;
-    let mut xy = 0.0f64;
-    let mut cnt = 0u64;
-    for i in 0..prev.len().min(cur.len()) {
-        if prev_valid[i] && cur_valid[i] {
-            let x = prev[i] as f64;
-            let y = cur[i] as f64;
-            xx += x * x;
-            xy += x * y;
-            cnt += 1;
-        }
-    }
-    if cnt < 2 || !(xx > 0.0) || !xx.is_finite() {
-        return 0;
-    }
-    let scale = (1u32 << shift) as f64;
-    let max_g = (1i32 << (shift + 2)) - 1; // up to +/- 4x gain
-    quantize_i32((xy / xx) * scale).clamp(-max_g, max_g)
+    fit_cross_gain_and_r2(prev, prev_valid, cur, cur_valid, shift).0
 }
 
 /// Solve a small symmetric positive-definite linear system `A x = b` (`dim <= 4`) with ridge.

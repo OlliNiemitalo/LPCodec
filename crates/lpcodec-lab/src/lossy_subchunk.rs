@@ -4,9 +4,9 @@
 
 use crate::bitstream::{BitReader, BitWriter};
 use crate::dither::{
-    decode_dither_cond_payload, dither_dyadic_odd, dither_int_mulhi64, encode_dither_cond_payload,
-    float_abs_dither_recon, float_rel_dither_recon, int_dither_recon, quantize_float_rel_dither,
-    quantize_int_odd_step, select_float_dither_scale,
+    decode_dither_cond_payload_scaled, dither_dyadic_odd, dither_int_mulhi64,
+    encode_dither_cond_payload_scaled, float_abs_dither_recon, float_rel_dither_recon,
+    int_dither_recon, quantize_float_rel_dither, quantize_int_odd_step, select_float_dither_scale,
 };
 use crate::dtype::{
     Dtype, NodataValue, int_raw_to_signed, int_signed_to_raw, raw_float_is_finite,
@@ -22,9 +22,13 @@ use crate::quant::{
     ResolvedValidRange, Tolerance, canonicalize_float_zero_raw, clamp_raw_to_valid_range,
     float_abs_elem_within_bound, int_odd_step_for_max_error,
 };
-use crate::subexp::{read_signed_subexp, signed_bit_depth, write_signed_subexp};
+use crate::subexp::{
+    read_signed_subexp, read_unsigned_subexp, signed_bit_depth, write_signed_subexp,
+    write_unsigned_subexp,
+};
 
 const MAX_FLOAT_ABS_Q: i64 = 1i64 << 44;
+const MICROBLOCK_LEN: usize = 64;
 
 const LOSSY_KIND_INT_UNIFORM: u64 = 0;
 const LOSSY_KIND_INT_PERSLICE: u64 = 1;
@@ -32,14 +36,17 @@ const LOSSY_KIND_FLOAT_ABS_UNIFORM: u64 = 2;
 const LOSSY_KIND_FLOAT_ABS_PERSLICE: u64 = 3;
 const LOSSY_KIND_FLOAT_REL: u64 = 4;
 const LOSSY_KIND_FLOAT_SHOT_COMPAND: u64 = 5;
+const LOSSY_KIND_FLOAT_ABS_MICROBLOCK: u64 = 6;
+const LOSSY_KIND_INT_MICROBLOCK: u64 = 7;
 
-/// Detect if `err_perm` (`eff_shape` layout) is constant within every slice along some axis `ax`
-/// (`2 <= eff_shape[ax] <= 256`) and takes at least 2 distinct values across slices.
+/// Detect the best heterogeneous slice axis `ax` (`2 <= eff_shape[ax] <= 256`, `n / c_len >= 16`)
+/// whose per-slice minimum valid tolerances `slice_errs[c]` vary across slices (`max / min > 1.20`
+/// or pure within-slice constant tolerances). Returns `(ax, slice_errs, is_exact_per_slice)`.
 fn detect_per_slice_max_errors(
     err_perm: &[f64],
     valid_perm: &[bool],
     eff_shape: &[usize],
-) -> Option<(usize, Vec<f64>)> {
+) -> Option<(usize, Vec<f64>, bool)> {
     let m = eff_shape.len();
     let n = err_perm.len();
     if m == 0 || n == 0 {
@@ -51,6 +58,8 @@ fn detect_per_slice_max_errors(
         strides[a] = strides[a + 1] * eff_shape[a + 1];
     }
 
+    let mut best_approx: Option<(usize, Vec<f64>, f64)> = None;
+
     for ax in 0..m {
         let c_len = eff_shape[ax];
         if !(2..=256).contains(&c_len) {
@@ -60,9 +69,11 @@ fn detect_per_slice_max_errors(
         let block = c_len * inner;
         let outer = n / block;
 
-        let mut slice_errs = vec![f64::NAN; c_len];
+        let mut slice_mins = vec![f64::INFINITY; c_len];
         let mut uniform_within_slices = true;
-        'outer_loop: for c in 0..c_len {
+        let mut any_pos = false;
+        for c in 0..c_len {
+            let mut first_val: Option<f64> = None;
             for o in 0..outer {
                 let base = o * block + c * inner;
                 for j in 0..inner {
@@ -71,36 +82,69 @@ fn detect_per_slice_max_errors(
                         continue;
                     }
                     let e = err_perm[idx];
-                    if !e.is_finite() || e <= 0.0 {
-                        // Treat <=0 / NaN as exact 0.0 (lossless slice).
-                        let norm_e = 0.0;
-                        if slice_errs[c].is_nan() {
-                            slice_errs[c] = norm_e;
-                        } else if slice_errs[c] != norm_e {
-                            uniform_within_slices = false;
-                            break 'outer_loop;
+                    let norm_e = if e.is_finite() && e > 0.0 {
+                        any_pos = true;
+                        e
+                    } else {
+                        0.0
+                    };
+                    slice_mins[c] = slice_mins[c].min(norm_e);
+                    match first_val {
+                        None => first_val = Some(norm_e),
+                        Some(fv) => {
+                            if (fv - norm_e).abs() > 1e-15 * fv.max(1.0) {
+                                uniform_within_slices = false;
+                            }
                         }
-                    } else if slice_errs[c].is_nan() {
-                        slice_errs[c] = e;
-                    } else if (slice_errs[c] - e).abs() > 1e-15 * e.max(1.0) {
-                        uniform_within_slices = false;
-                        break 'outer_loop;
                     }
                 }
             }
-            if slice_errs[c].is_nan() {
-                slice_errs[c] = 0.0;
+            if !slice_mins[c].is_finite() {
+                slice_mins[c] = 0.0;
             }
         }
 
+        if !any_pos {
+            continue;
+        }
         if uniform_within_slices {
-            let first = slice_errs[0];
-            if slice_errs.iter().any(|&v| (v - first).abs() > 1e-12 * first.max(1.0)) {
-                return Some((ax, slice_errs));
+            let first = slice_mins[0];
+            if slice_mins.iter().any(|&v| (v - first).abs() > 1e-12 * first.max(1.0)) {
+                return Some((ax, slice_mins, true));
+            }
+            continue;
+        }
+
+        // General heteroscedastic axis check (e.g. `itslive_glacier_vel_3d` time epochs `c_len = 18`!):
+        if n / c_len >= 16 {
+            let mut min_pos = f64::INFINITY;
+            let mut max_pos = 0.0f64;
+            let mut sum_log_gain = 0.0f64;
+            let mut cnt_pos = 0usize;
+            for &sm in &slice_mins {
+                if sm > 0.0 {
+                    min_pos = min_pos.min(sm);
+                    max_pos = max_pos.max(sm);
+                    cnt_pos += 1;
+                }
+            }
+            if cnt_pos >= 2 && max_pos > 1.35 * min_pos {
+                for &sm in &slice_mins {
+                    if sm > 0.0 {
+                        sum_log_gain += (sm / min_pos).ln();
+                    }
+                }
+                let mean_log_gain = sum_log_gain / (c_len as f64);
+                if mean_log_gain > 0.20
+                    && best_approx.as_ref().is_none_or(|b| mean_log_gain > b.2)
+                {
+                    best_approx = Some((ax, slice_mins, mean_log_gain));
+                }
             }
         }
     }
-    None
+
+    best_approx.map(|(ax, errs, _)| (ax, errs, false))
 }
 
 /// Choose up to two uniform step candidates `(min_pos_err, optional_p05_err_with_outlier_escape)`
@@ -368,10 +412,67 @@ fn choose_float_lattice_q(
     best_q
 }
 
-/// Encode `q_perm` via the smaller of:
-/// - `0`: closed-loop `Q8` N-D dither-conditioned predictor (`encode_dither_cond_payload`), vs.
-/// - `1`: LPCodec's integer cascade (`encode_cascade_q_fn`).
-fn encode_q_adaptive(
+fn write_microblock_shifts(writer: &mut BitWriter, shifts: &[u8]) {
+    if shifts.is_empty() {
+        return;
+    }
+    writer.write_bits((shifts[0] & 0x0F) as u64, 4);
+    for b in 1..shifts.len() {
+        let ds = (shifts[b] as i64) - (shifts[b - 1] as i64);
+        if ds == 0 {
+            writer.write_bit(false);
+        } else {
+            writer.write_bit(true);
+            write_signed_subexp(writer, ds, 1, 5);
+        }
+    }
+}
+
+fn read_microblock_shifts(
+    reader: &mut BitReader<'_>,
+    num_blocks: usize,
+) -> Result<Vec<u8>, LpcodecError> {
+    if num_blocks == 0 {
+        return Ok(Vec::new());
+    }
+    let mut shifts = Vec::with_capacity(num_blocks);
+    let s0 = reader.read_bits(4)? as u8;
+    shifts.push(s0);
+    for b in 1..num_blocks {
+        let changed = reader.read_bit()?;
+        if !changed {
+            shifts.push(shifts[b - 1]);
+        } else {
+            let ds = read_signed_subexp(reader, 1, 5)?;
+            let nxt = (shifts[b - 1] as i64) + ds;
+            if !(0..=15).contains(&nxt) {
+                return Err(LpcodecError::InvalidHeader(
+                    "microblock shift out of 0..=15 range",
+                ));
+            }
+            shifts.push(nxt as u8);
+        }
+    }
+    Ok(shifts)
+}
+
+#[inline]
+fn int_microblock_step(dtype: Dtype, base_half: u64, sb: u8) -> Result<u64, LpcodecError> {
+    if sb == 0 {
+        return Ok(1);
+    }
+    let half = base_half
+        .checked_shl((sb - 1) as u32)
+        .ok_or(LpcodecError::InvalidHeader("int microblock half_step overflow"))?;
+    let step = half
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(LpcodecError::InvalidHeader("int microblock step overflow"))?;
+    Ok(step.min(dtype.width_mask()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_q_adaptive_scaled(
     writer: &mut BitWriter,
     q_perm: &[i64],
     u_q8_perm: &[i64],
@@ -380,6 +481,7 @@ fn encode_q_adaptive(
     mask_coding: MaskCoding,
     enable_dither_cond: bool,
     has_active_dither: bool,
+    scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
     encode_cascade_q_fn: &dyn Fn(&mut BitWriter, &[i64], &[bool], u32),
 ) {
     let max_d = q_perm
@@ -396,16 +498,72 @@ fn encode_q_adaptive(
     w_casc.write_bits((q_width - 2) as u64, 6);
     encode_cascade_q_fn(&mut w_casc, q_perm, fg_valid, q_width);
 
-    if enable_dither_cond && has_active_dither {
+    if enable_dither_cond && (has_active_dither || scale_kind.is_some()) {
         let mut w_dc = BitWriter::new();
         w_dc.write_bit(true); // predictor_kind = 1 (closed-loop Q8 N-D dither-conditioned)
-        encode_dither_cond_payload(&mut w_dc, q_perm, u_q8_perm, fg_valid, eff_shape, mask_coding);
+        encode_dither_cond_payload_scaled(
+            &mut w_dc,
+            q_perm,
+            u_q8_perm,
+            fg_valid,
+            eff_shape,
+            mask_coding,
+            scale_kind,
+        );
         if w_dc.bit_len() < w_casc.bit_len() {
             writer.append_bitwriter(&w_dc);
             return;
         }
     }
     writer.append_bitwriter(&w_casc);
+}
+
+/// Encode `q_perm` via the smaller of:
+/// - `0`: closed-loop `Q8` N-D dither-conditioned predictor (`encode_dither_cond_payload`), vs.
+/// - `1`: LPCodec's integer cascade (`encode_cascade_q_fn`).
+fn encode_q_adaptive(
+    writer: &mut BitWriter,
+    q_perm: &[i64],
+    u_q8_perm: &[i64],
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    mask_coding: MaskCoding,
+    enable_dither_cond: bool,
+    has_active_dither: bool,
+    encode_cascade_q_fn: &dyn Fn(&mut BitWriter, &[i64], &[bool], u32),
+) {
+    encode_q_adaptive_scaled(
+        writer,
+        q_perm,
+        u_q8_perm,
+        fg_valid,
+        eff_shape,
+        mask_coding,
+        enable_dither_cond,
+        has_active_dither,
+        None,
+        encode_cascade_q_fn,
+    );
+}
+
+fn decode_q_adaptive_scaled(
+    reader: &mut BitReader<'_>,
+    u_q8_perm: &[i64],
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
+    decode_cascade_q_fn: &dyn Fn(&mut BitReader<'_>, &[bool], u32) -> Result<Vec<i64>, LpcodecError>,
+) -> Result<Vec<i64>, LpcodecError> {
+    let is_dither_cond = reader.read_bit()?;
+    if is_dither_cond {
+        decode_dither_cond_payload_scaled(reader, u_q8_perm, fg_valid, eff_shape, scale_kind)
+    } else {
+        let q_width = (reader.read_bits(6)? as u32) + 2;
+        if q_width > 64 {
+            return Err(LpcodecError::InvalidHeader("invalid lossy cascade q_width"));
+        }
+        decode_cascade_q_fn(reader, fg_valid, q_width)
+    }
 }
 
 fn decode_q_adaptive(
@@ -415,16 +573,14 @@ fn decode_q_adaptive(
     eff_shape: &[usize],
     decode_cascade_q_fn: &dyn Fn(&mut BitReader<'_>, &[bool], u32) -> Result<Vec<i64>, LpcodecError>,
 ) -> Result<Vec<i64>, LpcodecError> {
-    let is_dither_cond = reader.read_bit()?;
-    if is_dither_cond {
-        decode_dither_cond_payload(reader, u_q8_perm, fg_valid, eff_shape)
-    } else {
-        let q_width = (reader.read_bits(6)? as u32) + 2;
-        if q_width > 64 {
-            return Err(LpcodecError::InvalidHeader("invalid lossy cascade q_width"));
-        }
-        decode_cascade_q_fn(reader, fg_valid, q_width)
-    }
+    decode_q_adaptive_scaled(
+        reader,
+        u_q8_perm,
+        fg_valid,
+        eff_shape,
+        None,
+        decode_cascade_q_fn,
+    )
 }
 
 /// Choose optional background raw value for lossy sub-chunks:
@@ -438,6 +594,7 @@ fn select_lossy_background(
     dtype: Dtype,
     dominant_bg_enabled: bool,
     preserve_zero_in_lossy: bool,
+    has_active_dither: bool,
 ) -> Option<u64> {
     let mut n_valid = 0usize;
     let mut n_zero = 0usize;
@@ -471,12 +628,20 @@ fn select_lossy_background(
     if preserve_zero_in_lossy && n_zero > 0 && n_zero < n_valid {
         return Some(0);
     }
-    // Rail-clipped exact-zero background (`>= 8%` zeros on non-negative sub-chunks, e.g. MRI air or dry rain):
-    // separating exact `0` eliminates open-loop/boundary dither chatter AND protects exact zeros!
-    if dominant_bg_enabled && !has_neg && n_zero >= 16 && n_zero * 12 >= n_valid && n_zero < n_valid {
+    // On dithered floats without `preserve_zero_in_lossy`, avoid sub-50% `Some(0)` background
+    // bypassing so exact `reencode_preserving_dither` holds across arbitrary sub-chunk shapes;
+    // on non-negative integer arrays (e.g. `uint16` dry rainfall or `int16` sea-ice shelves),
+    // retain dominant background / rail-zero masking.
+    if dominant_bg_enabled
+        && !(has_active_dither && dtype.is_float())
+        && !has_neg
+        && n_zero >= 16
+        && n_zero * 12 >= n_valid
+        && n_zero < n_valid
+    {
         return Some(0);
     }
-    if dominant_bg_enabled {
+    if dominant_bg_enabled && !(has_active_dither && dtype.is_float()) {
         // Boyer-Moore >50% majority check for arbitrary non-zero plateau constant.
         let mut cand = 0u64;
         let mut vote = 0usize;
@@ -576,6 +741,7 @@ pub fn try_encode_lossy_subchunk(
             dtype,
             dominant_bg,
             preserve_zero_in_lossy,
+            use_rel_dither,
         );
         let encode_rel_with_bg = |bg_opt: Option<u64>| -> BitWriter {
             let fg_non_bg: Vec<bool> = (0..n)
@@ -774,9 +940,10 @@ pub fn try_encode_lossy_subchunk(
         }
     }
 
-    // 3. Per-Slice / Per-Band Heterogeneous Step Map (`goes18_abi_radm_4d`, `aviris`, `hsi_*`, `sentinel2`, `sdo_hmi`)!
+    // 3. Per-Slice / Per-Band / Per-Epoch Heterogeneous Step Map (`goes18_abi_radm_4d`, `tessera_v2`, `itslive_glacier_vel_3d`)!
+    let mut perslice_cand: Option<BitWriter> = None;
     if let Some(errs) = elem_max_err_perm
-        && let Some((band_ax, slice_errs)) =
+        && let Some((band_ax, slice_errs, is_exact_perslice)) =
             detect_per_slice_max_errors(errs, nodata_valid, eff_shape)
     {
         let c_len = eff_shape[band_ax];
@@ -798,6 +965,7 @@ pub fn try_encode_lossy_subchunk(
                     dtype,
                     dominant_bg,
                     preserve_zero_in_lossy,
+                    r64_perm.is_some(),
                 );
                 let build_int_perslice = |bg_opt: Option<u64>| -> BitWriter {
                     let fg_non_bg: Vec<bool> = (0..n)
@@ -861,9 +1029,13 @@ pub fn try_encode_lossy_subchunk(
                         best_w = wb;
                     }
                 }
-                return Some(best_w);
+                if is_exact_perslice {
+                    return Some(best_w);
+                }
+                perslice_cand = Some(best_w);
+            } else if is_exact_perslice {
+                return None;
             }
-            return None;
         } else {
             let scales: Vec<Option<(u64, u32, f64)>> = slice_errs
                 .iter()
@@ -876,6 +1048,7 @@ pub fn try_encode_lossy_subchunk(
                     dtype,
                     dominant_bg,
                     preserve_zero_in_lossy,
+                    r64_perm.is_some(),
                 );
                 let build_flt_perslice = |bg_opt: Option<u64>| -> BitWriter {
                     let fg_non_bg: Vec<bool> = (0..n)
@@ -990,7 +1163,10 @@ pub fn try_encode_lossy_subchunk(
                         best_w = wb;
                     }
                 }
-                return Some(best_w);
+                if is_exact_perslice {
+                    return Some(best_w);
+                }
+                perslice_cand = Some(best_w);
             }
         }
     }
@@ -998,7 +1174,7 @@ pub fn try_encode_lossy_subchunk(
     // 4. Uniform Sub-Chunk Step + Outlier Escape (`IntAbs` & `FloatAbs`).
     let err_cands = candidate_uniform_errors(raw_perm, nodata_valid, dtype, tol, elem_max_err_perm);
     if err_cands.is_empty() {
-        return None;
+        return perslice_cand;
     }
     let bg_cand = select_lossy_background(
         raw_perm,
@@ -1006,10 +1182,11 @@ pub fn try_encode_lossy_subchunk(
         dtype,
         dominant_bg,
         preserve_zero_in_lossy,
+        r64_perm.is_some(),
     );
 
     if !dtype.is_float() {
-        let mut best_opt: Option<BitWriter> = None;
+        let mut best_opt: Option<BitWriter> = perslice_cand;
         for &cand_e in &err_cands {
             let step = int_odd_step_for_max_error(cand_e, dtype);
             if step < 3 {
@@ -1101,9 +1278,173 @@ pub fn try_encode_lossy_subchunk(
                 }
             }
         }
+
+        // Track A: `64`-element integer micro-block dyadic odd-step scaling (`LOSSY_KIND_INT_MICROBLOCK`),
+        // seamlessly mixing `step = 1` lossless blocks (`sb = 0`) and `2 * (base_half << (sb - 1)) + 1` lossy blocks!
+        if let Some(errs) = elem_max_err_perm
+            && n >= 2 * MICROBLOCK_LEN
+            && dtype.bit_width() <= 48
+        {
+            let mut pos_halves: Vec<u64> = errs
+                .iter()
+                .zip(nodata_valid.iter())
+                .filter_map(|(&e, &ok)| {
+                    if ok && e.is_finite() && e >= 1.0 {
+                        Some((e.floor() as u64).min(dtype.width_mask() / 2))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !pos_halves.is_empty() {
+                pos_halves.sort_unstable();
+                let has_sub1 = errs
+                    .iter()
+                    .zip(nodata_valid.iter())
+                    .any(|(&e, &ok)| ok && (!e.is_finite() || e < 1.0));
+                let base_half = if has_sub1 {
+                    pos_halves[0].max(1)
+                } else {
+                    pos_halves[pos_halves.len() / 100].max(1)
+                };
+                let num_blocks = n.div_ceil(MICROBLOCK_LEN);
+                let mut shifts = Vec::with_capacity(num_blocks);
+                let mut prev_s = 0u8;
+                let max_half_dom = (dtype.width_mask() / 2).max(1);
+                let mut blk_es = Vec::with_capacity(MICROBLOCK_LEN);
+                for b in 0..num_blocks {
+                    let i0 = b * MICROBLOCK_LEN;
+                    let i1 = (i0 + MICROBLOCK_LEN).min(n);
+                    blk_es.clear();
+                    for i in i0..i1 {
+                        if nodata_valid[i] {
+                            let e = errs[i];
+                            blk_es.push(if e.is_finite() && e > 0.0 { e } else { 0.0 });
+                        }
+                    }
+                    if blk_es.is_empty() {
+                        shifts.push(prev_s);
+                        continue;
+                    }
+                    blk_es.sort_by(|a, b| a.total_cmp(b));
+                    let blk_e = if blk_es.len() >= 16 && blk_es[1] >= 2.0 * blk_es[0].max(0.5) {
+                        blk_es[1]
+                    } else {
+                        blk_es[0]
+                    };
+                    let sb = if blk_e < (base_half as f64) {
+                        0u8
+                    } else {
+                        let mut best_sb = 1u8;
+                        for cand_sb in 2..=15u8 {
+                            if let Some(hb) = base_half.checked_shl((cand_sb - 1) as u32)
+                                && hb <= max_half_dom
+                                && (hb as f64) <= blk_e
+                            {
+                                best_sb = cand_sb;
+                            } else {
+                                break;
+                            }
+                        }
+                        best_sb
+                    };
+                    prev_s = sb;
+                    shifts.push(sb);
+                }
+
+                if shifts.iter().any(|&s| s > 0) && shifts.iter().any(|&s| s != shifts[0]) {
+                    let block_steps: Vec<u64> = shifts
+                        .iter()
+                        .map(|&s| int_microblock_step(dtype, base_half, s).unwrap_or(1))
+                        .collect();
+                    let fg_non_bg: Vec<bool> = nodata_valid.to_vec();
+                    let mut q_perm = vec![0i64; n];
+                    let mut d_vec = vec![0i64; n];
+                    let mut u_q8_perm = vec![0i64; n];
+                    let mut outlier_mask = vec![false; n];
+                    let mut pt_words = Vec::new();
+                    for i in 0..n {
+                        if !fg_non_bg[i] {
+                            continue;
+                        }
+                        let r0 = raw_perm[i] & dtype.width_mask();
+                        let elem_e = errs[i];
+                        let st = block_steps[i >> 6];
+                        if !elem_e.is_finite() || (st > 1 && elem_e < 1.0) {
+                            outlier_mask[i] = true;
+                            pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
+                            continue;
+                        }
+                        if st <= 1 {
+                            q_perm[i] = int_raw_to_signed(dtype, r0);
+                        } else {
+                            let d = r64_perm.map_or(0, |a| dither_int_mulhi64(a[i], st));
+                            let qi = quantize_int_odd_step(dtype, r0, st, d);
+                            let r_hat = clamp_raw_to_valid_range(
+                                dtype,
+                                int_dither_recon(dtype, qi, st, d),
+                                valid_range,
+                            );
+                            let err_abs = if dtype.is_unsigned_int() {
+                                r_hat.abs_diff(r0) as f64
+                            } else {
+                                (int_raw_to_signed(dtype, r_hat) as i128
+                                    - int_raw_to_signed(dtype, r0) as i128)
+                                    .abs() as f64
+                            };
+                            if err_abs <= elem_e {
+                                q_perm[i] = qi;
+                                d_vec[i] = d;
+                                u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                            } else {
+                                outlier_mask[i] = true;
+                                pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
+                            }
+                        }
+                    }
+                    let fg_valid: Vec<bool> = (0..n)
+                        .map(|i| fg_non_bg[i] && !outlier_mask[i])
+                        .collect();
+                    let mut w_mb = BitWriter::new();
+                    w_mb.write_bits(LOSSY_KIND_INT_MICROBLOCK, 3);
+                    write_unsigned_subexp(&mut w_mb, base_half - 1, 2, 48);
+                    w_mb.write_bit(r64_perm.is_some());
+                    write_microblock_shifts(&mut w_mb, &shifts);
+                    write_lossy_masks_and_pt(
+                        &mut w_mb,
+                        nodata_valid,
+                        has_nodata,
+                        nan_payloads,
+                        None,
+                        &fg_non_bg,
+                        &outlier_mask,
+                        &pt_words,
+                        eff_shape,
+                        dtype,
+                        nodata,
+                        mask_coding,
+                    );
+                    encode_q_adaptive_scaled(
+                        &mut w_mb,
+                        &q_perm,
+                        &u_q8_perm,
+                        &fg_valid,
+                        eff_shape,
+                        mask_coding,
+                        enable_dither_cond,
+                        r64_perm.is_some(),
+                        Some((&shifts, Some((dtype, &block_steps, &d_vec)))),
+                        encode_cascade_q_fn,
+                    );
+                    if best_opt.as_ref().is_none_or(|b| w_mb.bit_len() < b.bit_len()) {
+                        best_opt = Some(w_mb);
+                    }
+                }
+            }
+        }
         best_opt
     } else {
-        let mut best_opt: Option<BitWriter> = None;
+        let mut best_opt: Option<BitWriter> = perslice_cand;
         for &cand_e in &err_cands {
             let Some((scale_sub_bits, b_bits, step)) = select_float_dither_scale(dtype, cand_e)
             else {
@@ -1208,6 +1549,220 @@ pub fn try_encode_lossy_subchunk(
                 }
                 if bg_cand.is_none() {
                     break;
+                }
+            }
+        }
+
+        // Track A: `64`-element float half-octave micro-block step scaling (`LOSSY_KIND_FLOAT_ABS_MICROBLOCK`),
+        // stepping in `~√2` (`0.5`-bit) increments via `(base_sbits, odd_sbits)` + `(sb >> 1) << mantissa_bits`!
+        if let Some(errs) = elem_max_err_perm
+            && n >= 2 * MICROBLOCK_LEN
+            && let Some(&min_cand_e) = err_cands.first()
+            && let Some((mut base_sbits, b_bits, mut base_step)) =
+                select_float_dither_scale(dtype, min_cand_e)
+        {
+            let m = dtype.mantissa_bits();
+            let exp_mask = (1u64 << dtype.exp_bits()) - 1;
+            let denom = (1u64 << (b_bits + 1)) as f64;
+            let build_odd_from_base = |bs_step: f64| -> Option<(u64, f64)> {
+                let target_odd_sub = (bs_step * (181.0 / 128.0)) / denom;
+                let mut os = crate::dtype::f64_to_raw_float_rne(dtype, target_odd_sub) & dtype.width_mask();
+                let oe = (os >> m) & exp_mask;
+                if oe == 0 || oe >= exp_mask {
+                    return None;
+                }
+                if raw_float_to_f64(dtype, os) * denom > bs_step * (181.0 / 128.0) {
+                    os -= 1;
+                    let oe2 = (os >> m) & exp_mask;
+                    if oe2 == 0 || oe2 >= exp_mask {
+                        return None;
+                    }
+                }
+                let ostep = raw_float_to_f64(dtype, os) * denom;
+                if ostep > bs_step {
+                    Some((os, ostep))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((mut odd_sbits, mut odd_step)) = build_odd_from_base(base_step) {
+                let base_exp = (base_sbits >> m) & exp_mask;
+                let odd_exp = (odd_sbits >> m) & exp_mask;
+                let max_oct = exp_mask
+                    .saturating_sub(2)
+                    .saturating_sub(base_exp.max(odd_exp))
+                    .min(7) as u8;
+                let max_sb = (2 * max_oct + 1).min(15);
+                if max_sb >= 1 {
+                    let step_for_sb = |sb: u8, b_st: f64, o_st: f64| -> f64 {
+                        let k = (sb >> 1) as u32;
+                        let st0 = if (sb & 1) == 0 { b_st } else { o_st };
+                        st0 * ((1u64 << k) as f64)
+                    };
+                    let num_blocks = n.div_ceil(MICROBLOCK_LEN);
+                    let mut shifts = Vec::with_capacity(num_blocks);
+                    let mut prev_s = 0u8;
+                    let mut blk_es = Vec::with_capacity(MICROBLOCK_LEN);
+                    for b in 0..num_blocks {
+                        let i0 = b * MICROBLOCK_LEN;
+                        let i1 = (i0 + MICROBLOCK_LEN).min(n);
+                        blk_es.clear();
+                        for i in i0..i1 {
+                            if nodata_valid[i]
+                                && raw_float_is_finite(dtype, raw_perm[i])
+                                && errs[i].is_finite()
+                                && errs[i] > 0.0
+                            {
+                                blk_es.push(errs[i]);
+                            }
+                        }
+                        if blk_es.is_empty() {
+                            shifts.push(prev_s);
+                            continue;
+                        }
+                        blk_es.sort_by(|a, b| a.total_cmp(b));
+                        let blk_e = if blk_es.len() >= 16 && blk_es[1] >= 1.5 * blk_es[0] {
+                            blk_es[1]
+                        } else {
+                            blk_es[0]
+                        };
+                        let mut best_sb = 0u8;
+                        for cand_sb in 1..=max_sb {
+                            let st = step_for_sb(cand_sb, base_step, odd_step);
+                            if st.is_finite() && st <= 2.0 * blk_e {
+                                best_sb = cand_sb;
+                            } else {
+                                break;
+                            }
+                        }
+                        prev_s = best_sb;
+                        shifts.push(best_sb);
+                    }
+
+                    // Normalize full-octave minimum (`min_sb / 2` octaves) into `base_sbits`/`odd_sbits`:
+                    if let Some(&min_sb) = shifts.iter().min() {
+                        let oct = min_sb >> 1;
+                        if oct > 0 {
+                            base_sbits += (oct as u64) << m;
+                            odd_sbits += (oct as u64) << m;
+                            let fac = (1u64 << oct) as f64;
+                            base_step *= fac;
+                            odd_step *= fac;
+                            for s in &mut shifts {
+                                *s -= 2 * oct;
+                            }
+                        }
+                    }
+
+                    if shifts.iter().any(|&s| s != shifts[0]) {
+                        let has_odd = shifts.iter().any(|&s| (s & 1) != 0);
+                        let two_b_f64 = (1u64 << b_bits) as f64;
+                        let fg_non_bg: Vec<bool> = nodata_valid.to_vec();
+                        let mut q_perm = vec![0i64; n];
+                        let mut u_q8_perm = vec![0i64; n];
+                        let mut outlier_mask = vec![false; n];
+                        let mut pt_words = Vec::new();
+
+                        for i in 0..n {
+                            if !fg_non_bg[i] {
+                                continue;
+                            }
+                            let r0 = raw_perm[i] & dtype.width_mask();
+                            let elem_e = errs[i];
+                            if !raw_float_is_finite(dtype, r0)
+                                || !elem_e.is_finite()
+                                || elem_e <= 0.0
+                            {
+                                outlier_mask[i] = true;
+                                pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
+                                continue;
+                            }
+                            let sb = shifts[i >> 6];
+                            let k = (sb >> 1) as u64;
+                            let sbits_b = (if (sb & 1) == 0 { base_sbits } else { odd_sbits }) + (k << m);
+                            let step_b = step_for_sb(sb, base_step, odd_step);
+                            let x = raw_float_to_f64(dtype, r0);
+                            let r64 = r64_perm.map_or(1u64 << (b_bits - 1), |a| a[i]);
+                            let u_odd = if r64_perm.is_some() {
+                                dither_dyadic_odd(r64, b_bits)
+                            } else {
+                                0
+                            };
+                            let qf = (x / step_b + (u_odd as f64) / (2.0 * two_b_f64)).round();
+                            if !qf.is_finite() || qf.abs() > (MAX_FLOAT_ABS_Q - 2) as f64 {
+                                outlier_mask[i] = true;
+                                pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
+                                continue;
+                            }
+                            let q0 = qf as i64;
+                            let chosen = choose_float_lattice_q(
+                                dtype,
+                                r0,
+                                x,
+                                q0,
+                                elem_e,
+                                valid_range,
+                                |cq| {
+                                    if r64_perm.is_some() {
+                                        float_abs_dither_recon(dtype, cq, sbits_b, b_bits, r64)
+                                    } else {
+                                        soft_ieee_mul_i64(cq << (b_bits + 1), sbits_b, dtype)
+                                    }
+                                },
+                            );
+                            if let Some(cq) = chosen {
+                                q_perm[i] = cq;
+                                u_q8_perm[i] = (u_odd * 128) >> b_bits;
+                            } else {
+                                outlier_mask[i] = true;
+                                pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
+                            }
+                        }
+
+                        let fg_valid: Vec<bool> = (0..n)
+                            .map(|i| fg_non_bg[i] && !outlier_mask[i])
+                            .collect();
+                        let mut w_mb = BitWriter::new();
+                        w_mb.write_bits(LOSSY_KIND_FLOAT_ABS_MICROBLOCK, 3);
+                        w_mb.write_bits(base_sbits, dtype.bit_width());
+                        w_mb.write_bit(has_odd);
+                        if has_odd {
+                            w_mb.write_bits(odd_sbits, dtype.bit_width());
+                        }
+                        w_mb.write_bits((b_bits - 1) as u64, 4);
+                        w_mb.write_bit(r64_perm.is_some());
+                        write_microblock_shifts(&mut w_mb, &shifts);
+                        write_lossy_masks_and_pt(
+                            &mut w_mb,
+                            nodata_valid,
+                            has_nodata,
+                            nan_payloads,
+                            None,
+                            &fg_non_bg,
+                            &outlier_mask,
+                            &pt_words,
+                            eff_shape,
+                            dtype,
+                            nodata,
+                            mask_coding,
+                        );
+                        encode_q_adaptive_scaled(
+                            &mut w_mb,
+                            &q_perm,
+                            &u_q8_perm,
+                            &fg_valid,
+                            eff_shape,
+                            mask_coding,
+                            enable_dither_cond,
+                            r64_perm.is_some(),
+                            Some((&shifts, None)),
+                            encode_cascade_q_fn,
+                        );
+                        if best_opt.as_ref().is_none_or(|b| w_mb.bit_len() < b.bit_len()) {
+                            best_opt = Some(w_mb);
+                        }
+                    }
                 }
             }
         }
@@ -1588,6 +2143,173 @@ pub fn decode_lossy_subchunk(
                         float_abs_dither_recon(dtype, q_perm[i], sb, bb, r64)
                     } else {
                         soft_ieee_mul_i64(q_perm[i] << (bb + 1), sb, dtype)
+                    }
+                },
+            )
+        }
+        LOSSY_KIND_FLOAT_ABS_MICROBLOCK => {
+            if !dtype.is_float() {
+                return Err(LpcodecError::InvalidHeader(
+                    "float_abs_microblock on integer dtype",
+                ));
+            }
+            let base_sbits = reader.read_bits(dtype.bit_width())? & dtype.width_mask();
+            let has_odd = reader.read_bit()?;
+            let odd_sbits = if has_odd {
+                reader.read_bits(dtype.bit_width())? & dtype.width_mask()
+            } else {
+                base_sbits
+            };
+            let b_bits = (reader.read_bits(4)? as u32) + 1;
+            let use_dither = reader.read_bit()?;
+            let num_blocks = n.div_ceil(MICROBLOCK_LEN);
+            let shifts = read_microblock_shifts(reader, num_blocks)?;
+
+            let m = dtype.mantissa_bits();
+            let exp_mask = (1u64 << dtype.exp_bits()) - 1;
+            let sign_bit = 1u64 << (dtype.bit_width() - 1);
+            let base_exp = (base_sbits >> m) & exp_mask;
+            let odd_exp = (odd_sbits >> m) & exp_mask;
+            if (base_sbits & sign_bit) != 0
+                || base_exp == 0
+                || base_exp >= exp_mask
+                || (odd_sbits & sign_bit) != 0
+                || odd_exp == 0
+                || odd_exp >= exp_mask
+            {
+                return Err(LpcodecError::InvalidHeader(
+                    "invalid float_abs_microblock base/odd scale",
+                ));
+            }
+            for &sb in &shifts {
+                if !has_odd && (sb & 1) != 0 {
+                    return Err(LpcodecError::InvalidHeader(
+                        "odd microblock shift without odd_sbits",
+                    ));
+                }
+                let e0 = if (sb & 1) == 0 { base_exp } else { odd_exp };
+                if e0 + ((sb >> 1) as u64) >= exp_mask {
+                    return Err(LpcodecError::InvalidHeader(
+                        "float_abs_microblock exponent overflow",
+                    ));
+                }
+            }
+
+            let (nodata_valid, all_canon, nan_payloads, bg_raw, fg_non_bg, outlier_mask, pt_words) =
+                read_lossy_masks_and_pt(reader, n, eff_shape, dtype, nodata)?;
+            let fg_valid: Vec<bool> = (0..n).map(|i| fg_non_bg[i] && !outlier_mask[i]).collect();
+
+            let mut u_q8_perm = vec![0i64; n];
+            if use_dither {
+                let r64s = r64_perm.ok_or(LpcodecError::InvalidHeader(
+                    "missing chunk_key for dithered float_abs_microblock subchunk",
+                ))?;
+                for i in 0..n {
+                    if fg_valid[i] {
+                        let u_odd = dither_dyadic_odd(r64s[i], b_bits);
+                        u_q8_perm[i] = (u_odd * 128) >> b_bits;
+                    }
+                }
+            }
+            let q_perm = decode_q_adaptive_scaled(
+                reader,
+                &u_q8_perm,
+                &fg_valid,
+                eff_shape,
+                Some((&shifts, None)),
+                decode_cascade_q_fn,
+            )?;
+            assemble_lossy_output(
+                n,
+                dtype,
+                nodata,
+                valid_range,
+                &nodata_valid,
+                all_canon,
+                &nan_payloads,
+                bg_raw,
+                &fg_non_bg,
+                &outlier_mask,
+                &pt_words,
+                |i| {
+                    let sb = shifts[i >> 6];
+                    let k = (sb >> 1) as u64;
+                    let sbits_b =
+                        (if (sb & 1) == 0 { base_sbits } else { odd_sbits }) + (k << m);
+                    if use_dither {
+                        let r64 = r64_perm.map_or(0, |a| a[i]);
+                        float_abs_dither_recon(dtype, q_perm[i], sbits_b, b_bits, r64)
+                    } else {
+                        soft_ieee_mul_i64(q_perm[i] << (b_bits + 1), sbits_b, dtype)
+                    }
+                },
+            )
+        }
+        LOSSY_KIND_INT_MICROBLOCK => {
+            if dtype.is_float() || dtype.bit_width() > 48 {
+                return Err(LpcodecError::InvalidHeader(
+                    "int_microblock on invalid dtype",
+                ));
+            }
+            let base_half_m1 = read_unsigned_subexp(reader, 2, 48)?;
+            let base_half = base_half_m1
+                .checked_add(1)
+                .ok_or(LpcodecError::InvalidHeader("int_microblock base_half overflow"))?;
+            let use_dither = reader.read_bit()?;
+            let num_blocks = n.div_ceil(MICROBLOCK_LEN);
+            let shifts = read_microblock_shifts(reader, num_blocks)?;
+            let mut block_steps = Vec::with_capacity(num_blocks);
+            for &s in &shifts {
+                block_steps.push(int_microblock_step(dtype, base_half, s)?);
+            }
+
+            let (nodata_valid, all_canon, nan_payloads, bg_raw, fg_non_bg, outlier_mask, pt_words) =
+                read_lossy_masks_and_pt(reader, n, eff_shape, dtype, nodata)?;
+            let fg_valid: Vec<bool> = (0..n).map(|i| fg_non_bg[i] && !outlier_mask[i]).collect();
+
+            let mut d_vec = vec![0i64; n];
+            let mut u_q8_perm = vec![0i64; n];
+            if use_dither {
+                let r64s = r64_perm.ok_or(LpcodecError::InvalidHeader(
+                    "missing chunk_key for dithered int_microblock subchunk",
+                ))?;
+                for i in 0..n {
+                    if fg_valid[i] {
+                        let st = block_steps[i >> 6];
+                        if st >= 3 {
+                            let d = dither_int_mulhi64(r64s[i], st);
+                            d_vec[i] = d;
+                            u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                        }
+                    }
+                }
+            }
+            let q_perm = decode_q_adaptive_scaled(
+                reader,
+                &u_q8_perm,
+                &fg_valid,
+                eff_shape,
+                Some((&shifts, Some((dtype, &block_steps, &d_vec)))),
+                decode_cascade_q_fn,
+            )?;
+            assemble_lossy_output(
+                n,
+                dtype,
+                nodata,
+                valid_range,
+                &nodata_valid,
+                all_canon,
+                &nan_payloads,
+                bg_raw,
+                &fg_non_bg,
+                &outlier_mask,
+                &pt_words,
+                |i| {
+                    let st = block_steps[i >> 6];
+                    if st <= 1 {
+                        int_signed_to_raw(dtype, q_perm[i])
+                    } else {
+                        int_dither_recon(dtype, q_perm[i], st, d_vec[i])
                     }
                 },
             )

@@ -19,8 +19,9 @@ use crate::quant::{
     int_odd_step_for_max_error,
 };
 use crate::subexp::{
-    DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
-    signed_bit_depth, write_rice_esc, write_signed_subexp,
+    DualEntropyHist, best_signed_subexp_k, best_unsigned_subexp_k, k_header_bits, read_rice_esc,
+    read_signed_subexp, read_unsigned_subexp, signed_bit_depth, unsigned_bit_depth, write_rice_esc,
+    write_signed_subexp, write_unsigned_subexp,
 };
 
 const DOMAIN_CHUNK_COORD: u32 = 0x4C50_4332; // "LPC2"
@@ -643,7 +644,59 @@ pub fn quantize_float_rel_dither(
 
 // =========================================================================
 // Closed-Loop `Q8` Single-Pass N-D Tensor-Product Dither-Conditioned Codec
+// (Track B: `AR(2)` + Shift-Add `EMA(1..3)` + Stage-2 Bit-Count Polish;
+//  Track C: Zero-Table `PIPE` 3-Band Dither-Distance RLC + Sign Orientation;
+//  Track A: Common-Scale `64`-Element Micro-Block Step Support)
 // =========================================================================
+
+const PIPE_RUN_WIDTH: u32 = 20;
+
+/// Per-axis closed-loop dither-conditioned predictor mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DitherAxisPred {
+    #[default]
+    Zero,
+    /// Stabilized `Q4` 2-tap `AR(2)` with `StepDownLut31B` 1-lag boundary startup.
+    Ar2(Ar2Coefs),
+    /// 1-register shift-add `IMA(1,1)` / steady-state Kalman exponential moving average
+    /// (`m_shift in 1..=3`, smoothing window `~3..15` noisy samples with `0` multiplies).
+    Ema(u8),
+}
+
+/// Scale model mapping quantized indices `q[i]` to common physical `Q8` predictor units and back.
+#[derive(Clone, Copy)]
+pub enum DitherScaleModel<'a> {
+    /// Uniform or per-band `Q8` grid (`y_tilde = (q << 8) - u_q8`).
+    UniformQ8,
+    /// Float `64`-element half-octave micro-blocks (`shifts[i >> 6] in 0..=15`,
+    /// `step_b / base_step ≈ 2^{s_b / 2}` via integer `181/128` odd half-octaves, centered by `fine_dc`).
+    FloatMicroblock { shifts: &'a [u8], fine_dc: i64 },
+    /// Integer `64`-element micro-blocks (`steps[i >> 6] >= 1`, `d_vec[i]` integer dither, `W <= 48`).
+    IntMicroblock {
+        dtype: Dtype,
+        steps: &'a [u64],
+        d_vec: &'a [i64],
+        x_dc: i64,
+    },
+}
+
+struct DitherCondWorkspace {
+    stages: Vec<i64>,
+    res: Vec<i64>,
+    d_bound: Vec<u8>,
+    flip_neg: Vec<bool>,
+}
+
+impl DitherCondWorkspace {
+    fn new(n: usize, ndim: usize) -> Self {
+        Self {
+            stages: vec![0i64; n * ndim.max(1)],
+            res: vec![0i64; n],
+            d_bound: vec![128u8; n],
+            flip_neg: vec![false; n],
+        }
+    }
+}
 
 #[inline]
 fn eval_axis_q4_at(
@@ -674,28 +727,145 @@ fn eval_axis_q4_at(
     }
 }
 
+#[inline]
+fn int_microblock_recon_math(dtype: Dtype, qi: i64, step: u64, d: i64) -> i64 {
+    if step <= 1 {
+        if dtype.is_unsigned_int() {
+            int_signed_to_raw(dtype, qi) as i64
+        } else {
+            qi
+        }
+    } else {
+        let r = int_dither_recon(dtype, qi, step, d);
+        if dtype.is_unsigned_int() {
+            r as i64
+        } else {
+            int_raw_to_signed(dtype, r)
+        }
+    }
+}
+
+#[inline]
+fn int_microblock_predict_q(
+    dtype: Dtype,
+    y_hat_q8: i64,
+    x_dc: i64,
+    step: u64,
+    d: i64,
+) -> (i64, u8, bool) {
+    let x_cont_q8 = (x_dc as i128) * 256 + (y_hat_q8 as i128);
+    let w = dtype.bit_width();
+    let (dom_lo, dom_hi): (i128, i128) = if dtype.is_unsigned_int() {
+        (0, dtype.width_mask() as i128)
+    } else {
+        let half = 1i128 << (w - 1);
+        (-half, half - 1)
+    };
+    let x_hat = ((x_cont_q8 + 128) >> 8).clamp(dom_lo, dom_hi);
+    let raw_pred = if dtype.is_unsigned_int() {
+        x_hat as u64
+    } else {
+        int_signed_to_raw(dtype, x_hat as i64)
+    };
+    let q_hat = quantize_int_odd_step(dtype, raw_pred, step, d);
+    if step <= 1 {
+        return (q_hat, 128, false);
+    }
+    let center_math = int_dither_recon_wide(dtype, q_hat, step, d);
+    let diff_q8 = x_cont_q8 - center_math * 256;
+    let f_q8 = (diff_q8 / (step as i128)).clamp(-128, 127) as i64;
+    let d_b = (128 - f_q8.abs()) as u8;
+    (q_hat, d_b, f_q8 < 0)
+}
+
+#[inline]
+fn half_octave_mul_q7(sb: u8) -> i128 {
+    // `sb = 2*k` -> `128 << k`; `sb = 2*k + 1` -> `181 << k` (`181 / 128 = 1.4140625 ≈ √2`).
+    let k = (sb >> 1) as u32;
+    let base: i128 = if (sb & 1) == 0 { 128 } else { 181 };
+    base << k
+}
+
+#[inline]
+fn eval_scale_predict_q(
+    scale: DitherScaleModel<'_>,
+    idx: usize,
+    y_hat_q8: i64,
+    u_q8_i: i64,
+) -> (i64, u8, bool) {
+    match scale {
+        DitherScaleModel::UniformQ8 => {
+            let s_q8 = y_hat_q8.saturating_add(u_q8_i);
+            let q_hat = s_q8.saturating_add(128) >> 8;
+            let f_q8 = (s_q8 - (q_hat << 8)).clamp(-128, 127);
+            ((q_hat), (128 - f_q8.abs()) as u8, f_q8 < 0)
+        }
+        DitherScaleModel::FloatMicroblock { shifts, fine_dc } => {
+            let mul_q7 = half_octave_mul_q7(shifts[idx >> 6]);
+            let fine_q8 = (fine_dc as i128) * 256 + (y_hat_q8 as i128);
+            // Convert common fine `Q8` back to local block `Q8`: `round(fine_q8 * 128 / mul_q7)`.
+            let num = fine_q8 * 128;
+            let y_loc = if num >= 0 {
+                (num + mul_q7 / 2) / mul_q7
+            } else {
+                -((-num + mul_q7 / 2) / mul_q7)
+            }
+            .clamp(i64::MIN as i128 / 2, i64::MAX as i128 / 2) as i64;
+            let s_q8 = y_loc.saturating_add(u_q8_i);
+            let q_hat = s_q8.saturating_add(128) >> 8;
+            let f_q8 = (s_q8 - (q_hat << 8)).clamp(-128, 127);
+            (q_hat, (128 - f_q8.abs()) as u8, f_q8 < 0)
+        }
+        DitherScaleModel::IntMicroblock {
+            dtype,
+            steps,
+            d_vec,
+            x_dc,
+        } => int_microblock_predict_q(dtype, y_hat_q8, x_dc, steps[idx >> 6], d_vec[idx]),
+    }
+}
+
+#[inline]
+fn eval_scale_recon_y_q8(scale: DitherScaleModel<'_>, idx: usize, qi: i64, u_q8_i: i64) -> i64 {
+    match scale {
+        DitherScaleModel::UniformQ8 => (qi << 8).saturating_sub(u_q8_i),
+        DitherScaleModel::FloatMicroblock { shifts, fine_dc } => {
+            let mul_q7 = half_octave_mul_q7(shifts[idx >> 6]);
+            let loc_q8 = ((qi as i128) * 256) - (u_q8_i as i128);
+            let fine_q8 = ((loc_q8 * mul_q7) >> 7) - (fine_dc as i128) * 256;
+            fine_q8.clamp(i64::MIN as i128 / 2, i64::MAX as i128 / 2) as i64
+        }
+        DitherScaleModel::IntMicroblock {
+            dtype,
+            steps,
+            d_vec,
+            x_dc,
+        } => {
+            let xm = int_microblock_recon_math(dtype, qi, steps[idx >> 6], d_vec[idx]);
+            xm.saturating_sub(x_dc).saturating_mul(256)
+        }
+    }
+}
+
 /// Fit stabilized `Q4` axis predictors `(c1[a], c2[a])` on the exact `Q8` dither-subtracted
-/// trajectory `y_tilde[i] = 256 * q[i] - u_q8[i]`, attenuated cleanly by quantization noise.
+/// trajectory `y_tilde[i]`.
 fn fit_nd_product_q4_coefs(
     y_tilde: &[i64],
     valid: &[bool],
     eff_shape: &[usize],
-) -> Vec<Ar2Coefs> {
+) -> Vec<DitherAxisPred> {
     let m = eff_shape.len();
     let n = y_tilde.len();
     let mut stage = y_tilde.to_vec();
     let mut next_stage = vec![0i64; n];
-    let mut out_coefs = Vec::with_capacity(m);
+    let mut out_preds = Vec::with_capacity(m);
 
-    let mut strides = vec![1usize; m];
-    for a in (0..m.saturating_sub(1)).rev() {
-        strides[a] = strides[a + 1] * eff_shape[a + 1];
-    }
+    let strides = compute_axis_strides(eff_shape);
 
     for a in 0..m {
         let axis_len = eff_shape[a];
         if axis_len < 2 {
-            out_coefs.push(Ar2Coefs::default());
+            out_preds.push(DitherAxisPred::Zero);
             continue;
         }
         let inner = strides[a];
@@ -733,7 +903,11 @@ fn fit_nd_product_q4_coefs(
         };
         let coefs = sanitize_ar2(raw_c.c1, raw_c.c2, 4);
         let a1 = stepdown_ar2_for_mode(coefs, 4, StartupMode::StepDownLut31B);
-        out_coefs.push(coefs);
+        out_preds.push(if coefs.c1 == 0 && coefs.c2 == 0 {
+            DitherAxisPred::Zero
+        } else {
+            DitherAxisPred::Ar2(coefs)
+        });
 
         if a + 1 < m {
             for o in 0..outer {
@@ -753,58 +927,93 @@ fn fit_nd_product_q4_coefs(
             core::mem::swap(&mut stage, &mut next_stage);
         }
     }
-    out_coefs
+    out_preds
 }
 
-/// Forward closed-loop `Q8` single-pass N-D product residual computation:
-/// `q_hat[idx] = round_q8(sum_a A_a(R_a)[idx] + u_q8[idx])`, `r[idx] = q[idx] - q_hat[idx]`.
-fn forward_dither_cond_residuals(
+/// Forward closed-loop `Q8` single-pass N-D product residual computation into reusable `ws`.
+fn forward_dither_cond_ws(
     q_vals: &[i64],
     u_q8: &[i64],
     valid: &[bool],
     eff_shape: &[usize],
-    coefs: &[Ar2Coefs],
-) -> Vec<i64> {
+    preds: &[DitherAxisPred],
+    scale: DitherScaleModel<'_>,
+    ws: &mut DitherCondWorkspace,
+) {
     let n = q_vals.len();
     let m = eff_shape.len();
     if m == 0 || n == 0 {
-        return q_vals.to_vec();
+        ws.res.copy_from_slice(q_vals);
+        return;
     }
 
-    let mut strides = vec![1usize; m];
-    for a in (0..m.saturating_sub(1)).rev() {
-        strides[a] = strides[a + 1] * eff_shape[a + 1];
+    let strides = compute_axis_strides(eff_shape);
+    let mut a1s = [0i32; 16];
+    for (a, &pr) in preds.iter().enumerate() {
+        if let DitherAxisPred::Ar2(c) = pr {
+            a1s[a] = stepdown_ar2_for_mode(c, 4, StartupMode::StepDownLut31B);
+        }
     }
-    let a1s: Vec<i32> = coefs
-        .iter()
-        .map(|&c| stepdown_ar2_for_mode(c, 4, StartupMode::StepDownLut31B))
-        .collect();
-    let mut stages = vec![vec![0i64; n]; m];
-    let mut residuals = vec![0i64; n];
-    let mut coord = vec![0usize; m];
+    let mut coord = [0usize; 16];
 
     for idx in 0..n {
         if valid[idx] {
             let mut y_hat_q8 = 0i64;
             let mut stage_preds = [0i64; 16];
             for a in 0..m {
-                let p_a = if eff_shape[a] >= 2 {
-                    eval_axis_q4_at(&stages[a], valid, idx, coord[a], strides[a], coefs[a], a1s[a])
-                } else {
+                let a_off = a * n;
+                let p_a = if eff_shape[a] < 2 {
                     0
+                } else {
+                    match preds[a] {
+                        DitherAxisPred::Zero => 0,
+                        DitherAxisPred::Ar2(c) => eval_axis_q4_at(
+                            &ws.stages[a_off..a_off + n],
+                            valid,
+                            idx,
+                            coord[a],
+                            strides[a],
+                            c,
+                            a1s[a],
+                        ),
+                        DitherAxisPred::Ema(_) => {
+                            if coord[a] >= 1 && valid[idx - strides[a]] {
+                                ws.stages[a_off + idx - strides[a]]
+                            } else {
+                                0
+                            }
+                        }
+                    }
                 };
                 stage_preds[a] = p_a;
                 y_hat_q8 = y_hat_q8.saturating_add(p_a);
             }
-            let q_hat = (y_hat_q8.saturating_add(u_q8[idx]).saturating_add(128)) >> 8;
-            residuals[idx] = q_vals[idx].wrapping_sub(q_hat);
+            let (q_hat, d_b, fn_b) = eval_scale_predict_q(scale, idx, y_hat_q8, u_q8[idx]);
+            ws.res[idx] = q_vals[idx].wrapping_sub(q_hat);
+            ws.d_bound[idx] = d_b;
+            ws.flip_neg[idx] = fn_b;
 
-            let mut cur_r = (q_vals[idx] << 8).saturating_sub(u_q8[idx]);
-            stages[0][idx] = cur_r;
-            for a in 0..(m - 1) {
-                cur_r = cur_r.saturating_sub(stage_preds[a]);
-                stages[a + 1][idx] = cur_r;
+            let mut cur_r = eval_scale_recon_y_q8(scale, idx, q_vals[idx], u_q8[idx]);
+            for a in 0..m {
+                let a_off = a * n;
+                ws.stages[a_off + idx] = match preds[a] {
+                    DitherAxisPred::Ema(m_sh) if coord[a] >= 1 && valid[idx - strides[a]] => {
+                        let prev_s = stage_preds[a];
+                        let round_half = 1i64 << (m_sh - 1);
+                        prev_s.saturating_add(
+                            cur_r.saturating_sub(prev_s).saturating_add(round_half) >> m_sh,
+                        )
+                    }
+                    _ => cur_r,
+                };
+                if a + 1 < m {
+                    cur_r = cur_r.saturating_sub(stage_preds[a]);
+                }
             }
+        } else {
+            ws.res[idx] = 0;
+            ws.d_bound[idx] = 128;
+            ws.flip_neg[idx] = false;
         }
         for a in (0..m).rev() {
             coord[a] += 1;
@@ -814,10 +1023,9 @@ fn forward_dither_cond_residuals(
             coord[a] = 0;
         }
     }
-    residuals
 }
 
-/// Exact integer inverse of `forward_dither_cond_residuals`: reconstructs `q_vals` bit-for-bit.
+/// Public exact integer inverse of `forward_dither_cond_ws` for `AR(2)` coefficients (`UniformQ8`).
 pub fn inverse_dither_cond_residuals(
     residuals: &[i64],
     u_q8: &[i64],
@@ -825,46 +1033,111 @@ pub fn inverse_dither_cond_residuals(
     eff_shape: &[usize],
     coefs: &[Ar2Coefs],
 ) -> Vec<i64> {
-    let n = residuals.len();
+    let preds: Vec<DitherAxisPred> = coefs
+        .iter()
+        .map(|&c| {
+            if c.c1 == 0 && c.c2 == 0 {
+                DitherAxisPred::Zero
+            } else {
+                DitherAxisPred::Ar2(c)
+            }
+        })
+        .collect();
+    inverse_dither_cond_with_preds(
+        u_q8,
+        valid,
+        eff_shape,
+        &preds,
+        DitherScaleModel::UniformQ8,
+        |idx, _, _| Ok(residuals[idx]),
+    )
+    .unwrap_or_default()
+}
+
+fn inverse_dither_cond_with_preds(
+    u_q8: &[i64],
+    valid: &[bool],
+    eff_shape: &[usize],
+    preds: &[DitherAxisPred],
+    scale: DitherScaleModel<'_>,
+    mut next_residual: impl FnMut(usize, u8, bool) -> Result<i64, LpcodecError>,
+) -> Result<Vec<i64>, LpcodecError> {
+    let n = u_q8.len();
     let m = eff_shape.len();
     if m == 0 || n == 0 {
-        return residuals.to_vec();
+        let mut out = vec![0i64; n];
+        for (idx, v) in out.iter_mut().enumerate() {
+            if valid[idx] {
+                *v = next_residual(idx, 128, false)?;
+            }
+        }
+        return Ok(out);
     }
 
-    let mut strides = vec![1usize; m];
-    for a in (0..m.saturating_sub(1)).rev() {
-        strides[a] = strides[a + 1] * eff_shape[a + 1];
+    let strides = compute_axis_strides(eff_shape);
+    let mut a1s = [0i32; 16];
+    for (a, &pr) in preds.iter().enumerate() {
+        if let DitherAxisPred::Ar2(c) = pr {
+            a1s[a] = stepdown_ar2_for_mode(c, 4, StartupMode::StepDownLut31B);
+        }
     }
-    let a1s: Vec<i32> = coefs
-        .iter()
-        .map(|&c| stepdown_ar2_for_mode(c, 4, StartupMode::StepDownLut31B))
-        .collect();
-    let mut stages = vec![vec![0i64; n]; m];
+    let mut stages = vec![0i64; n * m];
     let mut q_vals = vec![0i64; n];
-    let mut coord = vec![0usize; m];
+    let mut coord = [0usize; 16];
 
     for idx in 0..n {
         if valid[idx] {
             let mut y_hat_q8 = 0i64;
             let mut stage_preds = [0i64; 16];
             for a in 0..m {
-                let p_a = if eff_shape[a] >= 2 {
-                    eval_axis_q4_at(&stages[a], valid, idx, coord[a], strides[a], coefs[a], a1s[a])
-                } else {
+                let a_off = a * n;
+                let p_a = if eff_shape[a] < 2 {
                     0
+                } else {
+                    match preds[a] {
+                        DitherAxisPred::Zero => 0,
+                        DitherAxisPred::Ar2(c) => eval_axis_q4_at(
+                            &stages[a_off..a_off + n],
+                            valid,
+                            idx,
+                            coord[a],
+                            strides[a],
+                            c,
+                            a1s[a],
+                        ),
+                        DitherAxisPred::Ema(_) => {
+                            if coord[a] >= 1 && valid[idx - strides[a]] {
+                                stages[a_off + idx - strides[a]]
+                            } else {
+                                0
+                            }
+                        }
+                    }
                 };
                 stage_preds[a] = p_a;
                 y_hat_q8 = y_hat_q8.saturating_add(p_a);
             }
-            let q_hat = (y_hat_q8.saturating_add(u_q8[idx]).saturating_add(128)) >> 8;
-            let qi = q_hat.wrapping_add(residuals[idx]);
+            let (q_hat, d_b, fn_b) = eval_scale_predict_q(scale, idx, y_hat_q8, u_q8[idx]);
+            let r_i = next_residual(idx, d_b, fn_b)?;
+            let qi = q_hat.wrapping_add(r_i);
             q_vals[idx] = qi;
 
-            let mut cur_r = (qi << 8).saturating_sub(u_q8[idx]);
-            stages[0][idx] = cur_r;
-            for a in 0..(m - 1) {
-                cur_r = cur_r.saturating_sub(stage_preds[a]);
-                stages[a + 1][idx] = cur_r;
+            let mut cur_r = eval_scale_recon_y_q8(scale, idx, qi, u_q8[idx]);
+            for a in 0..m {
+                let a_off = a * n;
+                stages[a_off + idx] = match preds[a] {
+                    DitherAxisPred::Ema(m_sh) if coord[a] >= 1 && valid[idx - strides[a]] => {
+                        let prev_s = stage_preds[a];
+                        let round_half = 1i64 << (m_sh - 1);
+                        prev_s.saturating_add(
+                            cur_r.saturating_sub(prev_s).saturating_add(round_half) >> m_sh,
+                        )
+                    }
+                    _ => cur_r,
+                };
+                if a + 1 < m {
+                    cur_r = cur_r.saturating_sub(stage_preds[a]);
+                }
             }
         }
         for a in (0..m).rev() {
@@ -875,7 +1148,7 @@ pub fn inverse_dither_cond_residuals(
             coord[a] = 0;
         }
     }
-    q_vals
+    Ok(q_vals)
 }
 
 fn compute_axis_strides(shape: &[usize]) -> Vec<usize> {
@@ -887,171 +1160,738 @@ fn compute_axis_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-fn encode_dither_cond_with_dc_mode(
+#[inline]
+fn pipe_band_index(d_bound: u8) -> usize {
+    if d_bound <= 8 {
+        0
+    } else if d_bound <= 32 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Encode one `PIPE` distance-band sequence of boundary-oriented residuals (`+1` dominant).
+/// Returns an empty `BitWriter` (`0` bits!) when all residuals in this band are zero.
+fn encode_pipe_band_stream(vals: &[i64], orig_vals: &[i64], eff_w: u32, k_hdr: u32) -> BitWriter {
+    if vals.is_empty() || vals.iter().all(|&v| v == 0) {
+        return BitWriter::new();
+    }
+
+    // Candidate A: Run-length sparse (`is_rlc = true`):
+    // `num_nz - 1` (`Subexp(3, 24)`) + `k_run` (`5` bits) + `all_plus_one` (`1` bit) + runs & nonzeros.
+    let mut runs_and_nz: Vec<(u64, i64)> = Vec::new();
+    let mut cur_run = 0u64;
+    let mut all_plus_one = true;
+    let max_run = (1u64 << PIPE_RUN_WIDTH) - 1;
+    let mut rlc_valid = true;
+    for &v in vals {
+        if v == 0 {
+            cur_run += 1;
+        } else {
+            if cur_run > max_run {
+                rlc_valid = false;
+                break;
+            }
+            if v != 1 {
+                all_plus_one = false;
+            }
+            runs_and_nz.push((cur_run, v));
+            cur_run = 0;
+        }
+    }
+
+    let mut best_w: Option<BitWriter> = None;
+    if rlc_valid && !runs_and_nz.is_empty() {
+        let mut rcnt = [0u64; (PIPE_RUN_WIDTH as usize) + 1];
+        let mut mcnt = [0u64; 65];
+        for &(rn, v) in &runs_and_nz {
+            rcnt[unsigned_bit_depth(rn).min(PIPE_RUN_WIDTH) as usize] += 1;
+            if !all_plus_one {
+                let ev = if v > 0 { v - 1 } else { v };
+                mcnt[signed_bit_depth(ev).min(eff_w) as usize] += 1;
+            }
+        }
+        let (k_run, _) = best_unsigned_subexp_k(&rcnt, PIPE_RUN_WIDTH, 0);
+        let (k_mag, _) = if all_plus_one {
+            (0, 0)
+        } else {
+            best_signed_subexp_k(&mcnt, eff_w, 0)
+        };
+        let mut wr = BitWriter::new();
+        wr.write_bit(true); // is_rlc = 1
+        write_unsigned_subexp(&mut wr, (runs_and_nz.len() - 1) as u64, 3, 24);
+        wr.write_bits(k_run as u64, 5);
+        wr.write_bit(all_plus_one);
+        if !all_plus_one {
+            wr.write_bits(k_mag as u64, k_hdr);
+        }
+        for &(rn, v) in &runs_and_nz {
+            write_unsigned_subexp(&mut wr, rn, k_run, PIPE_RUN_WIDTH);
+            if !all_plus_one {
+                let ev = if v > 0 { v - 1 } else { v };
+                write_signed_subexp(&mut wr, ev, k_mag, eff_w);
+            }
+        }
+        best_w = Some(wr);
+    }
+
+    // Candidate B: Dense (`is_rlc = false`), choosing between oriented (`vals`) and unoriented (`orig_vals`).
+    for (orient, src) in [(true, vals), (false, orig_vals)] {
+        let mut hist = DualEntropyHist::new(eff_w);
+        for &v in src {
+            hist.push(v);
+        }
+        let ((sk, sb), (rk, rb)) = hist.solve_both(0);
+        let (use_r, kd) = if rb < sb { (true, rk) } else { (false, sk) };
+        let mut wd = BitWriter::new();
+        wd.write_bit(false); // is_rlc = 0
+        wd.write_bit(orient);
+        wd.write_bit(use_r);
+        wd.write_bits(kd as u64, k_hdr);
+        for &v in src {
+            if use_r {
+                write_rice_esc(&mut wd, v, kd, eff_w);
+            } else {
+                write_signed_subexp(&mut wd, v, kd, eff_w);
+            }
+        }
+        if best_w.as_ref().is_none_or(|b| wd.bit_len() < b.bit_len()) {
+            best_w = Some(wd);
+        }
+    }
+
+    best_w.unwrap_or_default()
+}
+
+fn extract_substream_bytes(
+    reader: &mut BitReader<'_>,
+    bit_len: usize,
+) -> Result<Vec<u8>, LpcodecError> {
+    if bit_len == 0 {
+        return Ok(Vec::new());
+    }
+    if bit_len > reader.bits_remaining() {
+        return Err(LpcodecError::TruncatedInput);
+    }
+    let mut bw = BitWriter::with_capacity_bytes(bit_len.div_ceil(8));
+    let mut rem = bit_len;
+    while rem >= 32 {
+        bw.write_bits(reader.read_bits(32)?, 32);
+        rem -= 32;
+    }
+    if rem > 0 {
+        bw.write_bits(reader.read_bits(rem as u32)?, rem as u32);
+    }
+    Ok(bw.finish())
+}
+
+enum PipeBandDecoder<'a> {
+    AllZero,
+    Rlc {
+        reader: BitReader<'a>,
+        bit_limit: usize,
+        rem_after_pending: usize,
+        zero_rem: u64,
+        has_pending: bool,
+        pending_nz: i64,
+        k_run: u32,
+        all_plus_one: bool,
+        k_mag: u32,
+        eff_w: u32,
+    },
+    Dense {
+        reader: BitReader<'a>,
+        bit_limit: usize,
+        orient: bool,
+        use_rice: bool,
+        k_dense: u32,
+        eff_w: u32,
+    },
+}
+
+impl<'a> PipeBandDecoder<'a> {
+    fn new(slice: &'a [u8], bit_limit: usize, eff_w: u32, k_hdr: u32) -> Result<Self, LpcodecError> {
+        if bit_limit == 0 {
+            return Ok(Self::AllZero);
+        }
+        let mut reader = BitReader::new(slice);
+        let is_rlc = reader.read_bit()?;
+        if is_rlc {
+            let num_nz_m1 = read_unsigned_subexp(&mut reader, 3, 24)? as usize;
+            let k_run = reader.read_bits(5)? as u32;
+            if k_run >= PIPE_RUN_WIDTH {
+                return Err(LpcodecError::InvalidHeader("pipe k_run out of range"));
+            }
+            let all_plus_one = reader.read_bit()?;
+            let k_mag = if all_plus_one {
+                0
+            } else {
+                let km = reader.read_bits(k_hdr)? as u32;
+                if km >= eff_w {
+                    return Err(LpcodecError::InvalidHeader("pipe k_mag out of range"));
+                }
+                km
+            };
+            let first_run = read_unsigned_subexp(&mut reader, k_run, PIPE_RUN_WIDTH)?;
+            let first_val = if all_plus_one {
+                1
+            } else {
+                let ev = read_signed_subexp(&mut reader, k_mag, eff_w)?;
+                if ev >= 0 {
+                    ev.checked_add(1)
+                        .ok_or(LpcodecError::InvalidHeader("pipe nonzero overflow"))?
+                } else {
+                    ev
+                }
+            };
+            if reader.bits_read() > bit_limit {
+                return Err(LpcodecError::TruncatedInput);
+            }
+            Ok(Self::Rlc {
+                reader,
+                bit_limit,
+                rem_after_pending: num_nz_m1,
+                zero_rem: first_run,
+                has_pending: true,
+                pending_nz: first_val,
+                k_run,
+                all_plus_one,
+                k_mag,
+                eff_w,
+            })
+        } else {
+            let orient = reader.read_bit()?;
+            let use_rice = reader.read_bit()?;
+            let k_dense = reader.read_bits(k_hdr)? as u32;
+            if k_dense >= eff_w {
+                return Err(LpcodecError::InvalidHeader("pipe k_dense out of range"));
+            }
+            if reader.bits_read() > bit_limit {
+                return Err(LpcodecError::TruncatedInput);
+            }
+            Ok(Self::Dense {
+                reader,
+                bit_limit,
+                orient,
+                use_rice,
+                k_dense,
+                eff_w,
+            })
+        }
+    }
+
+    #[inline]
+    fn next_residual(&mut self, flip_neg: bool) -> Result<i64, LpcodecError> {
+        match self {
+            Self::AllZero => Ok(0),
+            Self::Rlc {
+                reader,
+                bit_limit,
+                rem_after_pending,
+                zero_rem,
+                has_pending,
+                pending_nz,
+                k_run,
+                all_plus_one,
+                k_mag,
+                eff_w,
+            } => {
+                if !*has_pending {
+                    return Ok(0);
+                }
+                if *zero_rem > 0 {
+                    *zero_rem -= 1;
+                    return Ok(0);
+                }
+                let v_ori = *pending_nz;
+                if *rem_after_pending > 0 {
+                    *rem_after_pending -= 1;
+                    *zero_rem = read_unsigned_subexp(reader, *k_run, PIPE_RUN_WIDTH)?;
+                    *pending_nz = if *all_plus_one {
+                        1
+                    } else {
+                        let ev = read_signed_subexp(reader, *k_mag, *eff_w)?;
+                        if ev >= 0 {
+                            ev.checked_add(1)
+                                .ok_or(LpcodecError::InvalidHeader("pipe nonzero overflow"))?
+                        } else {
+                            ev
+                        }
+                    };
+                    if reader.bits_read() > *bit_limit {
+                        return Err(LpcodecError::TruncatedInput);
+                    }
+                } else {
+                    *has_pending = false;
+                }
+                Ok(if flip_neg {
+                    v_ori.wrapping_neg()
+                } else {
+                    v_ori
+                })
+            }
+            Self::Dense {
+                reader,
+                bit_limit,
+                orient,
+                use_rice,
+                k_dense,
+                eff_w,
+            } => {
+                let v = if *use_rice {
+                    read_rice_esc(reader, *k_dense, *eff_w)?
+                } else {
+                    read_signed_subexp(reader, *k_dense, *eff_w)?
+                };
+                if reader.bits_read() > *bit_limit {
+                    return Err(LpcodecError::TruncatedInput);
+                }
+                Ok(if *orient && flip_neg {
+                    v.wrapping_neg()
+                } else {
+                    v
+                })
+            }
+        }
+    }
+
+    fn finish_exact(self) -> Result<(), LpcodecError> {
+        match self {
+            Self::AllZero => Ok(()),
+            Self::Rlc {
+                reader,
+                bit_limit,
+                rem_after_pending,
+                zero_rem,
+                has_pending,
+                ..
+            } => {
+                if has_pending || rem_after_pending != 0 || zero_rem != 0 {
+                    return Err(LpcodecError::InvalidHeader(
+                        "unconsumed non-zero symbols in PIPE band stream",
+                    ));
+                }
+                if reader.bits_read() != bit_limit {
+                    return Err(LpcodecError::InvalidHeader(
+                        "trailing bits in PIPE RLC band stream",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Dense {
+                reader, bit_limit, ..
+            } => {
+                if reader.bits_read() != bit_limit {
+                    return Err(LpcodecError::InvalidHeader(
+                        "trailing bits in PIPE dense band stream",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Exact fast bit-cost evaluator used during Stage-2 predictor selection.
+fn price_dither_candidate(
+    ws: &DitherCondWorkspace,
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    mask_coding: MaskCoding,
+    preds: &[DitherAxisPred],
+) -> u64 {
+    let has_ema = preds.iter().any(|p| matches!(p, DitherAxisPred::Ema(_)));
+    let mut hdr_bits = 17u64;
+    for &p in preds {
+        hdr_bits += match p {
+            DitherAxisPred::Zero => 1,
+            DitherAxisPred::Ar2(_) => if has_ema { 10 } else { 9 },
+            DitherAxisPred::Ema(_) => 4,
+        };
+    }
+
+    let mut max_d = 0u32;
+    let mut n_val = 0usize;
+    let mut n_zero = 0usize;
+    let mut tau = 0u8;
+    for (i, &ok) in fg_valid.iter().enumerate() {
+        if ok {
+            n_val += 1;
+            let v = ws.res[i];
+            if v == 0 {
+                n_zero += 1;
+            } else {
+                max_d = max_d.max(signed_bit_depth(v));
+                tau = tau.max(ws.d_bound[i]);
+            }
+        }
+    }
+    if n_val == 0 || n_zero == n_val {
+        return hdr_bits + 2;
+    }
+    let eff_w = (max_d + 1).clamp(2, 64);
+    let mut hist = DualEntropyHist::new(eff_w);
+    for (i, &ok) in fg_valid.iter().enumerate() {
+        if ok {
+            hist.push(ws.res[i]);
+        }
+    }
+    let ((_, sb), (_, rb)) = hist.solve_both(0);
+    let mut best = hdr_bits + 8 + sb.min(rb);
+
+    if n_zero * 2 > n_val && n_val >= 16 {
+        let nz_mask: Vec<bool> = ws
+            .res
+            .iter()
+            .zip(fg_valid.iter())
+            .map(|(&v, &ok)| ok && v != 0)
+            .collect();
+        let mut m_trial = BitWriter::new();
+        encode_mask(&mut m_trial, &nz_mask, eff_shape, mask_coding);
+        let mut cnt = [0u64; 65];
+        for (&v, &is_nz) in ws.res.iter().zip(nz_mask.iter()) {
+            if is_nz {
+                let ev = if v > 0 { v - 1 } else { v };
+                cnt[signed_bit_depth(ev).min(eff_w) as usize] += 1;
+            }
+        }
+        let (_, nz_b) = best_signed_subexp_k(&cnt, eff_w, 0);
+        best = best.min(hdr_bits + 11 + m_trial.bit_len() as u64 + nz_b);
+    }
+
+    if n_val >= 32 && (tau < 120 || n_zero * 5 > n_val * 2) {
+        let mut b_hists = [
+            DualEntropyHist::new(eff_w),
+            DualEntropyHist::new(eff_w),
+            DualEntropyHist::new(eff_w),
+        ];
+        let mut b_nz = [0u64; 3];
+        let mut b_all_p1 = [true; 3];
+        let mut b_mcnt = [[0u64; 65]; 3];
+        for (i, &ok) in fg_valid.iter().enumerate() {
+            if ok {
+                let db = ws.d_bound[i];
+                if db <= tau {
+                    let bi = pipe_band_index(db);
+                    let r = ws.res[i];
+                    let r_ori = if ws.flip_neg[i] { r.wrapping_neg() } else { r };
+                    b_hists[bi].push(r_ori);
+                    if r_ori != 0 {
+                        b_nz[bi] += 1;
+                        if r_ori != 1 {
+                            b_all_p1[bi] = false;
+                        }
+                        let ev = if r_ori > 0 { r_ori - 1 } else { r_ori };
+                        b_mcnt[bi][signed_bit_depth(ev).min(eff_w) as usize] += 1;
+                    }
+                }
+            }
+        }
+        let mut pipe_est = hdr_bits + 34;
+        for bi in 0..3 {
+            let tot = b_hists[bi].total();
+            let nz = b_nz[bi];
+            if nz == 0 {
+                continue;
+            }
+            let ((_, b_sb), (_, b_rb)) = b_hists[bi].solve_both(0);
+            let dense_b = 8 + b_sb.min(b_rb);
+            let avg_run = (tot - nz) / nz;
+            let run_b = (unsigned_bit_depth(avg_run) + 1) as u64;
+            let mag_b = if b_all_p1[bi] {
+                0
+            } else {
+                best_signed_subexp_k(&b_mcnt[bi], eff_w, 0).1
+            };
+            let rlc_b = 18 + nz * run_b + mag_b;
+            pipe_est += dense_b.min(rlc_b);
+        }
+        best = best.min(pipe_est);
+    }
+
+    best
+}
+
+fn encode_dither_cond_core(
     q_perm: &[i64],
     u_q8_perm: &[i64],
     fg_valid: &[bool],
     eff_shape: &[usize],
     mask_coding: MaskCoding,
     dc_axis: Option<usize>,
+    scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
 ) -> BitWriter {
     let mut writer = BitWriter::new();
     let n = q_perm.len();
+    let m = eff_shape.len();
     let strides = compute_axis_strides(eff_shape);
 
-    let (q_centered, scalar_dc, slice_dcs): (Vec<i64>, i64, Vec<i64>) = if let Some(ax) = dc_axis {
-        let c_len = eff_shape[ax];
-        let inner = strides[ax];
-        let mut sums = vec![0i128; c_len];
-        let mut cnts = vec![0i128; c_len];
-        for i in 0..n {
-            if fg_valid[i] {
-                let c = (i / inner) % c_len;
-                sums[c] += q_perm[i] as i128;
-                cnts[c] += 1;
+    // Determine DC centering:
+    // - For `IntMicroblock` / `FloatMicroblock`: compute scalar `dc` in common fine physical units
+    //   so non-zero signal means never jump across micro-block shift boundaries!
+    // - For `UniformQ8`: compute scalar `q_dc` or per-slice `slice_dcs`.
+    let (q_centered, scalar_dc, slice_dcs, scale): (Vec<i64>, i64, Vec<i64>, DitherScaleModel<'_>) =
+        if let Some((_, Some((dt, steps, d_vec)))) = scale_kind {
+            let mut sum_x: i128 = 0;
+            let mut cnt_x: i128 = 0;
+            for i in 0..n {
+                if fg_valid[i] {
+                    sum_x += int_microblock_recon_math(dt, q_perm[i], steps[i >> 6], d_vec[i]) as i128;
+                    cnt_x += 1;
+                }
             }
-        }
-        let mut dcs = vec![0i64; c_len];
-        let mut prev = 0i64;
-        for c in 0..c_len {
-            if cnts[c] > 0 {
-                prev = (sums[c] / cnts[c]).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64;
+            let x_dc = if cnt_x > 0 {
+                (sum_x / cnt_x).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64
+            } else {
+                0
+            };
+            (
+                q_perm.to_vec(),
+                x_dc,
+                Vec::new(),
+                DitherScaleModel::IntMicroblock {
+                    dtype: dt,
+                    steps,
+                    d_vec,
+                    x_dc,
+                },
+            )
+        } else if let Some((shifts, None)) = scale_kind {
+            let mut sum_f: i128 = 0;
+            let mut cnt_f: i128 = 0;
+            for i in 0..n {
+                if fg_valid[i] {
+                    let mul_q7 = half_octave_mul_q7(shifts[i >> 6]);
+                    let loc_q8 = ((q_perm[i] as i128) * 256) - (u_q8_perm[i] as i128);
+                    sum_f += ((loc_q8 * mul_q7) >> 7) >> 8;
+                    cnt_f += 1;
+                }
             }
-            dcs[c] = prev;
-        }
-        let qc: Vec<i64> = (0..n)
-            .map(|i| {
+            let fine_dc = if cnt_f > 0 {
+                (sum_f / cnt_f).clamp(i64::MIN as i128 / 512, i64::MAX as i128 / 512) as i64
+            } else {
+                0
+            };
+            (
+                q_perm.to_vec(),
+                fine_dc,
+                Vec::new(),
+                DitherScaleModel::FloatMicroblock { shifts, fine_dc },
+            )
+        } else if let Some(ax) = dc_axis {
+            let c_len = eff_shape[ax];
+            let inner = strides[ax];
+            let mut sums = vec![0i128; c_len];
+            let mut cnts = vec![0i128; c_len];
+            for i in 0..n {
                 if fg_valid[i] {
                     let c = (i / inner) % c_len;
-                    q_perm[i].wrapping_sub(dcs[c])
-                } else {
-                    0
+                    sums[c] += q_perm[i] as i128;
+                    cnts[c] += 1;
                 }
-            })
-            .collect();
-        (qc, 0, dcs)
-    } else {
-        let mut sum_q: i128 = 0;
-        let mut cnt_q: i128 = 0;
-        for (&q, &ok) in q_perm.iter().zip(fg_valid.iter()) {
-            if ok {
-                sum_q += q as i128;
-                cnt_q += 1;
             }
-        }
-        let q_dc: i64 = if cnt_q > 0 {
-            (sum_q / cnt_q).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64
+            let mut dcs = vec![0i64; c_len];
+            let mut prev = 0i64;
+            for c in 0..c_len {
+                if cnts[c] > 0 {
+                    prev = (sums[c] / cnts[c]).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64;
+                }
+                dcs[c] = prev;
+            }
+            let qc: Vec<i64> = (0..n)
+                .map(|i| {
+                    if fg_valid[i] {
+                        let c = (i / inner) % c_len;
+                        q_perm[i].wrapping_sub(dcs[c])
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            (qc, 0, dcs, DitherScaleModel::UniformQ8)
         } else {
-            0
+            let mut sum_q: i128 = 0;
+            let mut cnt_q: i128 = 0;
+            for (&q, &ok) in q_perm.iter().zip(fg_valid.iter()) {
+                if ok {
+                    sum_q += q as i128;
+                    cnt_q += 1;
+                }
+            }
+            let q_dc: i64 = if cnt_q > 0 {
+                (sum_q / cnt_q).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64
+            } else {
+                0
+            };
+            let qc: Vec<i64> = q_perm
+                .iter()
+                .zip(fg_valid.iter())
+                .map(|(&q, &ok)| if ok { q.wrapping_sub(q_dc) } else { 0 })
+                .collect();
+            (qc, q_dc, Vec::new(), DitherScaleModel::UniformQ8)
         };
-        let qc: Vec<i64> = q_perm
-            .iter()
-            .zip(fg_valid.iter())
-            .map(|(&q, &ok)| if ok { q.wrapping_sub(q_dc) } else { 0 })
-            .collect();
-        (qc, q_dc, Vec::new())
-    };
 
     let y_tilde: Vec<i64> = (0..n)
         .map(|i| {
             if fg_valid[i] {
-                (q_centered[i] << 8).saturating_sub(u_q8_perm[i])
+                eval_scale_recon_y_q8(scale, i, q_centered[i], u_q8_perm[i])
             } else {
                 0
             }
         })
         .collect();
-    let mut coefs = fit_nd_product_q4_coefs(&y_tilde, fg_valid, eff_shape);
+    let mut best_preds = fit_nd_product_q4_coefs(&y_tilde, fg_valid, eff_shape);
 
-    let price_residuals = |res: &[i64]| -> u64 {
-        let max_d = res
-            .iter()
-            .zip(fg_valid.iter())
-            .filter(|&(_, &ok)| ok)
-            .map(|(&v, _)| signed_bit_depth(v))
-            .max()
-            .unwrap_or(0);
-        let eff_w = (max_d + 1).clamp(2, 64);
-        let mut hist = DualEntropyHist::new(eff_w);
-        let mut n_val = 0usize;
-        let mut n_zero = 0usize;
-        for (&v, &ok) in res.iter().zip(fg_valid.iter()) {
-            if ok {
-                n_val += 1;
-                if v == 0 {
-                    n_zero += 1;
-                }
-                hist.push(v);
-            }
+    let mut ws = DitherCondWorkspace::new(n, m);
+    let mut best_ws = DitherCondWorkspace::new(n, m);
+    forward_dither_cond_ws(
+        &q_centered,
+        u_q8_perm,
+        fg_valid,
+        eff_shape,
+        &best_preds,
+        scale,
+        &mut best_ws,
+    );
+    let mut best_proxy =
+        price_dither_candidate(&best_ws, fg_valid, eff_shape, mask_coding, &best_preds);
+
+    let init_preds = best_preds.clone();
+    let eval_cand = |cand: Vec<DitherAxisPred>,
+                     best_p: &mut Vec<DitherAxisPred>,
+                         best_pr: &mut u64,
+                         b_ws: &mut DitherCondWorkspace,
+                         tmp_ws: &mut DitherCondWorkspace| {
+        if cand == *best_p {
+            return;
         }
-        if n_val == 0 || n_zero == n_val {
-            return 8;
-        }
-        let ((_, sb), (_, rb)) = hist.solve_both(0);
-        let dense = sb.min(rb) + 8;
-        if n_zero * 2 > n_val && n_val >= 16 {
-            let nz_mask: Vec<bool> = res
-                .iter()
-                .zip(fg_valid.iter())
-                .map(|(&v, &ok)| ok && v != 0)
-                .collect();
-            let mut m_trial = BitWriter::new();
-            encode_mask(&mut m_trial, &nz_mask, eff_shape, mask_coding);
-            let mut cnt = [0u64; 65];
-            for (&v, &is_nz) in res.iter().zip(nz_mask.iter()) {
-                if is_nz {
-                    let ev = if v > 0 { v - 1 } else { v };
-                    cnt[signed_bit_depth(ev).min(eff_w) as usize] += 1;
-                }
-            }
-            let (_, nz_b) = best_signed_subexp_k(&cnt, eff_w, 0);
-            dense.min(m_trial.bit_len() as u64 + nz_b + 10)
+        forward_dither_cond_ws(&q_centered, u_q8_perm, fg_valid, eff_shape, &cand, scale, tmp_ws);
+        let cost = price_dither_candidate(tmp_ws, fg_valid, eff_shape, mask_coding, &cand);
+        let wins = if cand.iter().all(|&p| p == DitherAxisPred::Zero) {
+            cost <= *best_pr
         } else {
-            dense
+            cost < *best_pr
+        };
+        if wins {
+            *best_p = cand;
+            *best_pr = cost;
+            core::mem::swap(b_ws, tmp_ws);
         }
     };
 
-    // Stage 2 discrete bit-count check against zero-predictor `(0, 0)` and attenuated `coefs / 2`.
-    let mut best_res =
-        forward_dither_cond_residuals(&q_centered, u_q8_perm, fg_valid, eff_shape, &coefs);
-    let mut best_cost = price_residuals(&best_res);
-    if coefs.iter().any(|c| c.c1 != 0 || c.c2 != 0) {
-        let zero_coefs = vec![Ar2Coefs::default(); eff_shape.len()];
-        let zero_res = forward_dither_cond_residuals(
-            &q_centered,
-            u_q8_perm,
-            fg_valid,
-            eff_shape,
-            &zero_coefs,
+    // Stage 2 (Track B): compare against Zero, attenuated `AR(2)/2`, shift-add `EMA(2)` (`α=1/4`),
+    // and `c1 ± 1` discrete bit-count polish on the longest active axis.
+    if init_preds.iter().any(|&p| p != DitherAxisPred::Zero) {
+        eval_cand(
+            vec![DitherAxisPred::Zero; m],
+            &mut best_preds,
+            &mut best_proxy,
+            &mut best_ws,
+            &mut ws,
         );
-        let z_cost = price_residuals(&zero_res);
-        if z_cost <= best_cost {
-            coefs = zero_coefs;
-            best_res = zero_res;
-            best_cost = z_cost;
-        }
-        let half_coefs: Vec<Ar2Coefs> = coefs
+        let half_preds: Vec<DitherAxisPred> = init_preds
             .iter()
-            .map(|&c| sanitize_ar2((c.c1 + (c.c1 >> 31)) / 2, (c.c2 + (c.c2 >> 31)) / 2, 4))
+            .map(|&p| match p {
+                DitherAxisPred::Ar2(c) => {
+                    let hc = sanitize_ar2((c.c1 + (c.c1 >> 31)) / 2, (c.c2 + (c.c2 >> 31)) / 2, 4);
+                    if hc.c1 == 0 && hc.c2 == 0 {
+                        DitherAxisPred::Zero
+                    } else {
+                        DitherAxisPred::Ar2(hc)
+                    }
+                }
+                other => other,
+            })
             .collect();
-        if half_coefs != coefs && half_coefs.iter().any(|c| c.c1 != 0 || c.c2 != 0) {
-            let h_res = forward_dither_cond_residuals(
-                &q_centered,
-                u_q8_perm,
-                fg_valid,
-                eff_shape,
-                &half_coefs,
-            );
-            let h_cost = price_residuals(&h_res);
-            if h_cost < best_cost {
-                coefs = half_coefs;
-                best_res = h_res;
+        eval_cand(
+            half_preds,
+            &mut best_preds,
+            &mut best_proxy,
+            &mut best_ws,
+            &mut ws,
+        );
+    }
+
+    // Test shift-add `EMA(2)` (`α = 1/4`, 7-sample smoothing) across active axes (`len >= 4`):
+    if eff_shape.iter().any(|&l| l >= 4) {
+        let ema2_preds: Vec<DitherAxisPred> = eff_shape
+            .iter()
+            .zip(init_preds.iter())
+            .map(|(&l, &cur)| {
+                if l >= 4 && cur != DitherAxisPred::Zero {
+                    DitherAxisPred::Ema(2)
+                } else {
+                    cur
+                }
+            })
+            .collect();
+        eval_cand(
+            ema2_preds,
+            &mut best_preds,
+            &mut best_proxy,
+            &mut best_ws,
+            &mut ws,
+        );
+
+        // If `EMA(2)` won, also check `EMA(1)` (`α = 1/2`) and `EMA(3)` (`α = 1/8`):
+        if best_preds.contains(&DitherAxisPred::Ema(2)) {
+            let snap = best_preds.clone();
+            for m_sh in [1u8, 3u8] {
+                let ema_m: Vec<DitherAxisPred> = snap
+                    .iter()
+                    .map(|&p| {
+                        if p == DitherAxisPred::Ema(2) {
+                            DitherAxisPred::Ema(m_sh)
+                        } else {
+                            p
+                        }
+                    })
+                    .collect();
+                eval_cand(
+                    ema_m,
+                    &mut best_preds,
+                    &mut best_proxy,
+                    &mut best_ws,
+                    &mut ws,
+                );
+            }
+        }
+    }
+
+    // Coordinate `c1 ± 1` bit-count polish on the longest `Ar2` axis:
+    let dom_opt = eff_shape
+        .iter()
+        .enumerate()
+        .filter(|&(a, &l)| l >= 4 && matches!(best_preds[a], DitherAxisPred::Ar2(_)))
+        .max_by_key(|&(_, &l)| l)
+        .map(|(a, _)| (a, best_preds[a]));
+    if let Some((dom_ax, DitherAxisPred::Ar2(dom_c))) = dom_opt {
+        let base_p = best_preds.clone();
+        for dc1 in [-1i32, 1i32] {
+            let nc = sanitize_ar2(dom_c.c1 + dc1, dom_c.c2, 4);
+            if nc != dom_c {
+                let mut cand = base_p.clone();
+                cand[dom_ax] = if nc.c1 == 0 && nc.c2 == 0 {
+                    DitherAxisPred::Zero
+                } else {
+                    DitherAxisPred::Ar2(nc)
+                };
+                eval_cand(
+                    cand,
+                    &mut best_preds,
+                    &mut best_proxy,
+                    &mut best_ws,
+                    &mut ws,
+                );
             }
         }
     }
 
     // 1. Emit DC header (`0`: scalar `q_dc`; `1`: per-slice `q_dc[0..c_len]` along `dc_ax`).
-    if let Some(ax) = dc_axis {
+    if let Some(ax) = dc_axis
+        && !slice_dcs.is_empty()
+    {
         writer.write_bit(true);
         writer.write_bits(ax as u64, 4);
         write_signed_subexp(&mut writer, slice_dcs[0], 4, 64);
@@ -1064,19 +1904,31 @@ fn encode_dither_cond_with_dc_mode(
         write_signed_subexp(&mut writer, scalar_dc, 4, 64);
     }
 
-    // 2. Emit per-axis `Q4` coefficients (`axis_len >= 2` only).
+    // 2. Emit per-axis predictors (`axis_len >= 2` only), gated by 1-bit `has_any_ema`:
+    let has_any_ema = best_preds.iter().any(|p| matches!(p, DitherAxisPred::Ema(_)));
+    writer.write_bit(has_any_ema);
     for (a, &ax_len) in eff_shape.iter().enumerate() {
         if ax_len >= 2 {
-            let c = coefs[a];
-            let is_zero = c.c1 == 0 && c.c2 == 0;
-            writer.write_bit(!is_zero);
-            if !is_zero {
-                write_signed_subexp(&mut writer, c.c1 as i64, 2, 6);
-                write_signed_subexp(&mut writer, c.c2 as i64, 2, 6);
+            match best_preds[a] {
+                DitherAxisPred::Zero => writer.write_bit(false),
+                DitherAxisPred::Ar2(c) => {
+                    writer.write_bit(true);
+                    if has_any_ema {
+                        writer.write_bit(false);
+                    }
+                    write_signed_subexp(&mut writer, c.c1 as i64, 2, 6);
+                    write_signed_subexp(&mut writer, c.c2 as i64, 2, 6);
+                }
+                DitherAxisPred::Ema(m_sh) => {
+                    writer.write_bit(true);
+                    writer.write_bit(true);
+                    writer.write_bits((m_sh - 1) as u64, 2);
+                }
             }
         }
     }
 
+    let best_res = &best_ws.res;
     let max_d = best_res
         .iter()
         .zip(fg_valid.iter())
@@ -1090,11 +1942,15 @@ fn encode_dither_cond_with_dc_mode(
     let mut n_val = 0usize;
     let mut n_zero = 0usize;
     let mut hist = DualEntropyHist::new(eff_w);
-    for (&v, &ok) in best_res.iter().zip(fg_valid.iter()) {
+    let mut tau_max = 0u8;
+    for (i, &ok) in fg_valid.iter().enumerate() {
         if ok {
+            let v = best_res[i];
             n_val += 1;
             if v == 0 {
                 n_zero += 1;
+            } else {
+                tau_max = tau_max.max(best_ws.d_bound[i]);
             }
             hist.push(v);
         }
@@ -1107,24 +1963,31 @@ fn encode_dither_cond_with_dc_mode(
 
     let k_hdr = k_header_bits(eff_w, 0);
     let ((sk, sb), (rk, rb)) = hist.solve_both(0);
-    let (use_rice_dense, k_dense, dense_body) = if rb < sb {
-        (true, rk, rb)
-    } else {
-        (false, sk, sb)
-    };
-    let mut best_mode = 2u64;
-    let mut best_body_bits = 2u64 + 1u64 + (k_hdr as u64) + dense_body;
+    let (use_rice_dense, k_dense) = if rb < sb { (true, rk) } else { (false, sk) };
 
-    // Candidate mode 1: sparse-zero RLC + shifted nonzero subexp.
-    let mut sparse_opt: Option<(Vec<bool>, u32)> = None;
+    // Build Candidate Mode 2 (dense Subexp / Rice+Esc16):
+    let mut w_dense = writer.clone();
+    w_dense.write_bits(2, 2);
+    w_dense.write_bit(use_rice_dense);
+    w_dense.write_bits(k_dense as u64, k_hdr);
+    for (&v, &ok) in best_res.iter().zip(fg_valid.iter()) {
+        if ok {
+            if use_rice_dense {
+                write_rice_esc(&mut w_dense, v, k_dense, eff_w);
+            } else {
+                write_signed_subexp(&mut w_dense, v, k_dense, eff_w);
+            }
+        }
+    }
+    let mut best_out = w_dense;
+
+    // Candidate Mode 1a (`1` + `0`): classic N-D `encode_mask` sparse-zero + shifted nonzero Subexp.
     if n_zero * 2 > n_val && n_val >= 16 {
         let nz_mask: Vec<bool> = best_res
             .iter()
             .zip(fg_valid.iter())
             .map(|(&v, &ok)| ok && v != 0)
             .collect();
-        let mut m_trial = BitWriter::new();
-        encode_mask(&mut m_trial, &nz_mask, eff_shape, mask_coding);
         let mut cnt = [0u64; 65];
         for (&v, &is_nz) in best_res.iter().zip(nz_mask.iter()) {
             if is_nz {
@@ -1132,17 +1995,74 @@ fn encode_dither_cond_with_dc_mode(
                 cnt[signed_bit_depth(ev).min(eff_w) as usize] += 1;
             }
         }
-        let (k_nz, nz_body) = best_signed_subexp_k(&cnt, eff_w, 0);
-        let sparse_total = 2u64 + (m_trial.bit_len() as u64) + (k_hdr as u64) + nz_body;
-        if sparse_total < best_body_bits {
-            best_mode = 1;
-            best_body_bits = sparse_total;
-            sparse_opt = Some((nz_mask, k_nz));
+        let (k_nz, _) = best_signed_subexp_k(&cnt, eff_w, 0);
+        let mut w_sp = writer.clone();
+        w_sp.write_bits(1, 2);
+        w_sp.write_bit(false); // submode 0 = classic N-D mask sparse-zero
+        encode_mask(&mut w_sp, &nz_mask, eff_shape, mask_coding);
+        w_sp.write_bits(k_nz as u64, k_hdr);
+        for (&v, &is_nz) in best_res.iter().zip(nz_mask.iter()) {
+            if is_nz {
+                let ev = if v > 0 { v - 1 } else { v };
+                write_signed_subexp(&mut w_sp, ev, k_nz, eff_w);
+            }
+        }
+        if w_sp.bit_len() < best_out.bit_len() {
+            best_out = w_sp;
         }
     }
 
-    // Candidate mode 3: per-slice delta-coded `k[0..c_len]` along a heterogeneous band/Matryoshka axis (`eff_w >= 3`).
-    let mut perslice_k_opt: Option<(usize, bool, Vec<u32>)> = None;
+    // Candidate Mode 1b (`1` + `1`): Track C zero-table `PIPE` 3-band dither-distance conditional
+    // coder (`tau` zero-skip gate + nearest-boundary sign orientation + 3 byte-framed band streams).
+    if n_val >= 32 && (tau_max < 120 || n_zero * 5 > n_val * 2) {
+        let mut band_ori = [Vec::new(), Vec::new(), Vec::new()];
+        let mut band_raw = [Vec::new(), Vec::new(), Vec::new()];
+        let mut max_ori_d = 0u32;
+        for i in 0..n {
+            if fg_valid[i] {
+                let db = best_ws.d_bound[i];
+                if db <= tau_max {
+                    let bi = pipe_band_index(db);
+                    let r = best_res[i];
+                    let r_ori = if best_ws.flip_neg[i] {
+                        r.wrapping_neg()
+                    } else {
+                        r
+                    };
+                    max_ori_d = max_ori_d.max(signed_bit_depth(r_ori));
+                    band_ori[bi].push(r_ori);
+                    band_raw[bi].push(r);
+                }
+            }
+        }
+        let pipe_eff_w = eff_w.max((max_ori_d + 1).clamp(2, 64));
+        let pipe_khdr = k_header_bits(pipe_eff_w, 0);
+        let b0 = encode_pipe_band_stream(&band_ori[0], &band_raw[0], pipe_eff_w, pipe_khdr);
+        let b1 = encode_pipe_band_stream(&band_ori[1], &band_raw[1], pipe_eff_w, pipe_khdr);
+        let b2 = encode_pipe_band_stream(&band_ori[2], &band_raw[2], pipe_eff_w, pipe_khdr);
+
+        let mut w_pipe = writer.clone();
+        w_pipe.write_bits(1, 2);
+        w_pipe.write_bit(true); // submode 1 = PIPE 3-band dither-distance conditional coder
+        if pipe_eff_w != eff_w {
+            w_pipe.write_bit(true);
+            w_pipe.write_bits((pipe_eff_w - 2) as u64, 6);
+        } else {
+            w_pipe.write_bit(false);
+        }
+        w_pipe.write_bits(tau_max as u64, 8);
+        write_unsigned_subexp(&mut w_pipe, b0.bit_len() as u64, 6, 28);
+        write_unsigned_subexp(&mut w_pipe, b1.bit_len() as u64, 6, 28);
+        write_unsigned_subexp(&mut w_pipe, b2.bit_len() as u64, 6, 28);
+        w_pipe.append_bitwriter(&b0);
+        w_pipe.append_bitwriter(&b1);
+        w_pipe.append_bitwriter(&b2);
+        if w_pipe.bit_len() < best_out.bit_len() {
+            best_out = w_pipe;
+        }
+    }
+
+    // Candidate Mode 3: per-slice delta-coded `k[0..c_len]` along a heterogeneous band/Matryoshka axis (`eff_w >= 3`).
     if eff_w >= 3 && k_hdr > 0 && eff_shape.len() >= 2 {
         let mut cand_axes = Vec::with_capacity(3);
         if let Some(ax) = dc_axis {
@@ -1154,6 +2074,7 @@ fn encode_dither_cond_with_dc_mode(
             }
         }
         let dk_w = (k_hdr + 1).max(2);
+        let mut best_ps: Option<(usize, bool, Vec<u32>, u64)> = None;
         for ax in cand_axes {
             let c_len = eff_shape[ax];
             if !(2..=256).contains(&c_len) || n / c_len < 16 {
@@ -1204,73 +2125,48 @@ fn encode_dither_cond_with_dc_mode(
                     }
                 }
                 let tot = hdr_b + body;
-                if tot < best_body_bits {
-                    best_mode = 3;
-                    best_body_bits = tot;
-                    perslice_k_opt = Some((ax, is_r, ks));
+                if best_ps.as_ref().is_none_or(|b| tot < b.3) {
+                    best_ps = Some((ax, is_r, ks, tot));
                 }
             }
         }
-    }
-
-    match best_mode {
-        1 => {
-            let (nz_mask, k_nz) = sparse_opt.expect("mode 1 payload");
-            writer.write_bits(1, 2);
-            encode_mask(&mut writer, &nz_mask, eff_shape, mask_coding);
-            writer.write_bits(k_nz as u64, k_hdr);
-            for (&v, &is_nz) in best_res.iter().zip(nz_mask.iter()) {
-                if is_nz {
-                    let ev = if v > 0 { v - 1 } else { v };
-                    write_signed_subexp(&mut writer, ev, k_nz, eff_w);
-                }
-            }
-        }
-        3 => {
-            let (ax, is_r, ks) = perslice_k_opt.expect("mode 3 payload");
+        if let Some((ax, is_r, ks, tot)) = best_ps
+            && (writer.bit_len() as u64 + tot) < (best_out.bit_len() as u64)
+        {
             let c_len = eff_shape[ax];
             let inner = strides[ax];
             let dk_w = (k_hdr + 1).max(2);
-            writer.write_bits(3, 2);
-            writer.write_bits(ax as u64, 4);
-            writer.write_bit(is_r);
-            writer.write_bits(ks[0] as u64, k_hdr);
+            let mut w_ps = writer;
+            w_ps.write_bits(3, 2);
+            w_ps.write_bits(ax as u64, 4);
+            w_ps.write_bit(is_r);
+            w_ps.write_bits(ks[0] as u64, k_hdr);
             for c in 1..c_len {
                 let dk = (ks[c] as i64) - (ks[c - 1] as i64);
                 if dk == 0 {
-                    writer.write_bit(false);
+                    w_ps.write_bit(false);
                 } else {
-                    writer.write_bit(true);
-                    write_signed_subexp(&mut writer, dk, 1, dk_w);
+                    w_ps.write_bit(true);
+                    write_signed_subexp(&mut w_ps, dk, 1, dk_w);
                 }
             }
             for i in 0..n {
                 if fg_valid[i] {
                     let kc = ks[(i / inner) % c_len];
                     if is_r {
-                        write_rice_esc(&mut writer, best_res[i], kc, eff_w);
+                        write_rice_esc(&mut w_ps, best_res[i], kc, eff_w);
                     } else {
-                        write_signed_subexp(&mut writer, best_res[i], kc, eff_w);
+                        write_signed_subexp(&mut w_ps, best_res[i], kc, eff_w);
                     }
                 }
             }
-        }
-        _ => {
-            writer.write_bits(2, 2);
-            writer.write_bit(use_rice_dense);
-            writer.write_bits(k_dense as u64, k_hdr);
-            for (&v, &ok) in best_res.iter().zip(fg_valid.iter()) {
-                if ok {
-                    if use_rice_dense {
-                        write_rice_esc(&mut writer, v, k_dense, eff_w);
-                    } else {
-                        write_signed_subexp(&mut writer, v, k_dense, eff_w);
-                    }
-                }
+            if w_ps.bit_len() < best_out.bit_len() {
+                best_out = w_ps;
             }
         }
     }
-    writer
+
+    best_out
 }
 
 /// Encode a dither-conditioned integer lattice `(q_perm, u_q8_perm, fg_valid)` into `writer`.
@@ -1282,8 +2178,8 @@ pub fn encode_dither_cond_payload(
     eff_shape: &[usize],
     mask_coding: MaskCoding,
 ) {
-    let n = q_perm.len();
-    let mut best_w = encode_dither_cond_with_dc_mode(
+    encode_dither_cond_payload_scaled(
+        writer,
         q_perm,
         u_q8_perm,
         fg_valid,
@@ -1291,10 +2187,33 @@ pub fn encode_dither_cond_payload(
         mask_coding,
         None,
     );
+}
+
+/// Encode a dither-conditioned integer lattice with optional 64-element micro-block scale shifts.
+pub fn encode_dither_cond_payload_scaled(
+    writer: &mut BitWriter,
+    q_perm: &[i64],
+    u_q8_perm: &[i64],
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    mask_coding: MaskCoding,
+    scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
+) {
+    let n = q_perm.len();
+    let mut best_w = encode_dither_cond_core(
+        q_perm,
+        u_q8_perm,
+        fg_valid,
+        eff_shape,
+        mask_coding,
+        None,
+        scale_kind,
+    );
 
     // Check if slices along any heterogeneous axis (`2 <= len <= 256`, `n / len >= 32`) have
-    // materially different integer DC offsets (e.g. Matryoshka or multispectral bands).
-    if eff_shape.len() >= 2 {
+    // materially different integer DC offsets (for `UniformQ8`).
+    let allow_slice_dc = scale_kind.is_none();
+    if allow_slice_dc && eff_shape.len() >= 2 {
         let strides = compute_axis_strides(eff_shape);
         let mut best_dc_ax: Option<(usize, i64)> = None;
         for (ax, &c_len) in eff_shape.iter().enumerate() {
@@ -1332,13 +2251,14 @@ pub fn encode_dither_cond_payload(
             }
         }
         if let Some((ax, _)) = best_dc_ax {
-            let cand_w = encode_dither_cond_with_dc_mode(
+            let cand_w = encode_dither_cond_core(
                 q_perm,
                 u_q8_perm,
                 fg_valid,
                 eff_shape,
                 mask_coding,
                 Some(ax),
+                scale_kind,
             );
             if cand_w.bit_len() < best_w.bit_len() {
                 best_w = cand_w;
@@ -1356,11 +2276,27 @@ pub fn decode_dither_cond_payload(
     fg_valid: &[bool],
     eff_shape: &[usize],
 ) -> Result<Vec<i64>, LpcodecError> {
+    decode_dither_cond_payload_scaled(reader, u_q8_perm, fg_valid, eff_shape, None)
+}
+
+/// Decode `encode_dither_cond_payload_scaled` with optional 64-element micro-block scale shifts.
+pub fn decode_dither_cond_payload_scaled(
+    reader: &mut BitReader<'_>,
+    u_q8_perm: &[i64],
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
+) -> Result<Vec<i64>, LpcodecError> {
     let n = u_q8_perm.len();
     let strides = compute_axis_strides(eff_shape);
 
     let dc_is_perslice = reader.read_bit()?;
     let (scalar_dc, dc_slice_info): (i64, Option<(usize, Vec<i64>)>) = if dc_is_perslice {
+        if scale_kind.is_some() {
+            return Err(LpcodecError::InvalidHeader(
+                "per-slice DC invalid on micro-block scale",
+            ));
+        }
         let ax = reader.read_bits(4)? as usize;
         if ax >= eff_shape.len() || !(2..=256).contains(&eff_shape[ax]) {
             return Err(LpcodecError::InvalidHeader("invalid per-slice DC axis"));
@@ -1381,25 +2317,39 @@ pub fn decode_dither_cond_payload(
         (read_signed_subexp(reader, 4, 64)?, None)
     };
 
-    let mut coefs = Vec::with_capacity(eff_shape.len());
+    let has_any_ema = reader.read_bit()?;
+    let mut preds = Vec::with_capacity(eff_shape.len());
     for &ax_len in eff_shape {
         if ax_len >= 2 {
             let active = reader.read_bit()?;
             if active {
-                let c1 = read_signed_subexp(reader, 2, 6)? as i32;
-                let c2 = read_signed_subexp(reader, 2, 6)? as i32;
-                let s = sanitize_ar2(c1, c2, 4);
-                if s.c1 != c1 || s.c2 != c2 {
-                    return Err(LpcodecError::InvalidHeader(
-                        "unstable dither-conditioned Q4 coefs",
-                    ));
+                let is_ema = if has_any_ema {
+                    reader.read_bit()?
+                } else {
+                    false
+                };
+                if is_ema {
+                    let m_sh = (reader.read_bits(2)? as u8) + 1;
+                    if m_sh > 3 {
+                        return Err(LpcodecError::InvalidHeader("invalid EMA shift"));
+                    }
+                    preds.push(DitherAxisPred::Ema(m_sh));
+                } else {
+                    let c1 = read_signed_subexp(reader, 2, 6)? as i32;
+                    let c2 = read_signed_subexp(reader, 2, 6)? as i32;
+                    let s = sanitize_ar2(c1, c2, 4);
+                    if s.c1 != c1 || s.c2 != c2 {
+                        return Err(LpcodecError::InvalidHeader(
+                            "unstable dither-conditioned Q4 coefs",
+                        ));
+                    }
+                    preds.push(DitherAxisPred::Ar2(s));
                 }
-                coefs.push(s);
             } else {
-                coefs.push(Ar2Coefs::default());
+                preds.push(DitherAxisPred::Zero);
             }
         } else {
-            coefs.push(Ar2Coefs::default());
+            preds.push(DitherAxisPred::Zero);
         }
     }
 
@@ -1409,106 +2359,183 @@ pub fn decode_dither_cond_payload(
     }
     let k_hdr = k_header_bits(eff_w, 0);
     let r_mode = reader.read_bits(2)?;
-    let mut res = vec![0i64; n];
-    match r_mode {
-        0 => {}
-        1 => {
-            let nz_mask = decode_mask(reader, n, eff_shape)?;
-            if nz_mask.len() != n {
-                return Err(LpcodecError::InvalidHeader("sparse dither mask mismatch"));
+
+    let (scale, is_microblock) = match scale_kind {
+        Some((_, Some((dt, steps, d_vec)))) => (
+            DitherScaleModel::IntMicroblock {
+                dtype: dt,
+                steps,
+                d_vec,
+                x_dc: scalar_dc,
+            },
+            true,
+        ),
+        Some((shifts, None)) => (
+            DitherScaleModel::FloatMicroblock {
+                shifts,
+                fine_dc: scalar_dc,
+            },
+            true,
+        ),
+        None => (DitherScaleModel::UniformQ8, false),
+    };
+
+    let mut q_vals = if r_mode == 1 && reader.read_bit()? {
+        // Submode 1b: causal 3-band `PIPE` dither-distance conditional decoder!
+        let has_override_w = reader.read_bit()?;
+        let pipe_eff_w = if has_override_w {
+            let pw = (reader.read_bits(6)? as u32) + 2;
+            if pw > 64 {
+                return Err(LpcodecError::InvalidHeader("invalid PIPE eff_w"));
             }
-            let k_nz = reader.read_bits(k_hdr)? as u32;
-            if k_nz >= eff_w {
-                return Err(LpcodecError::InvalidHeader("k_nz out of range"));
-            }
-            for i in 0..n {
-                if fg_valid[i] && nz_mask[i] {
-                    let ev = read_signed_subexp(reader, k_nz, eff_w)?;
-                    res[i] = if ev >= 0 {
-                        ev.checked_add(1)
-                            .ok_or(LpcodecError::InvalidHeader("nonzero residual overflow"))?
-                    } else {
-                        ev
-                    };
+            pw
+        } else {
+            eff_w
+        };
+        let pipe_khdr = k_header_bits(pipe_eff_w, 0);
+        let tau = reader.read_bits(8)? as u8;
+        if tau > 128 {
+            return Err(LpcodecError::InvalidHeader("PIPE tau > 128"));
+        }
+        let bit_len0 = read_unsigned_subexp(reader, 6, 28)? as usize;
+        let bit_len1 = read_unsigned_subexp(reader, 6, 28)? as usize;
+        let bit_len2 = read_unsigned_subexp(reader, 6, 28)? as usize;
+        let s0 = extract_substream_bytes(reader, bit_len0)?;
+        let s1 = extract_substream_bytes(reader, bit_len1)?;
+        let s2 = extract_substream_bytes(reader, bit_len2)?;
+        let mut decs = [
+            PipeBandDecoder::new(&s0, bit_len0, pipe_eff_w, pipe_khdr)?,
+            PipeBandDecoder::new(&s1, bit_len1, pipe_eff_w, pipe_khdr)?,
+            PipeBandDecoder::new(&s2, bit_len2, pipe_eff_w, pipe_khdr)?,
+        ];
+        let qv = inverse_dither_cond_with_preds(
+            u_q8_perm,
+            fg_valid,
+            eff_shape,
+            &preds,
+            scale,
+            |_idx, d_b, fn_b| {
+                if d_b > tau {
+                    Ok(0)
+                } else {
+                    decs[pipe_band_index(d_b)].next_residual(fn_b)
+                }
+            },
+        )?;
+        let [d0, d1, d2] = decs;
+        d0.finish_exact()?;
+        d1.finish_exact()?;
+        d2.finish_exact()?;
+        qv
+    } else {
+        let mut res = vec![0i64; n];
+        match r_mode {
+            0 => {}
+            1 => {
+                // Note: the `0` submode bit (`is_pipe == false`) was already consumed above!
+                let nz_mask = decode_mask(reader, n, eff_shape)?;
+                if nz_mask.len() != n {
+                    return Err(LpcodecError::InvalidHeader("sparse dither mask mismatch"));
+                }
+                let k_nz = reader.read_bits(k_hdr)? as u32;
+                if k_nz >= eff_w {
+                    return Err(LpcodecError::InvalidHeader("k_nz out of range"));
+                }
+                for i in 0..n {
+                    if fg_valid[i] && nz_mask[i] {
+                        let ev = read_signed_subexp(reader, k_nz, eff_w)?;
+                        res[i] = if ev >= 0 {
+                            ev.checked_add(1)
+                                .ok_or(LpcodecError::InvalidHeader("nonzero residual overflow"))?
+                        } else {
+                            ev
+                        };
+                    }
                 }
             }
-        }
-        2 => {
-            let use_rice = reader.read_bit()?;
-            let k_dense = reader.read_bits(k_hdr)? as u32;
-            if k_dense >= eff_w {
-                return Err(LpcodecError::InvalidHeader("k_dense out of range"));
-            }
-            for i in 0..n {
-                if fg_valid[i] {
-                    res[i] = if use_rice {
-                        read_rice_esc(reader, k_dense, eff_w)?
-                    } else {
-                        read_signed_subexp(reader, k_dense, eff_w)?
-                    };
+            2 => {
+                let use_rice = reader.read_bit()?;
+                let k_dense = reader.read_bits(k_hdr)? as u32;
+                if k_dense >= eff_w {
+                    return Err(LpcodecError::InvalidHeader("k_dense out of range"));
+                }
+                for i in 0..n {
+                    if fg_valid[i] {
+                        res[i] = if use_rice {
+                            read_rice_esc(reader, k_dense, eff_w)?
+                        } else {
+                            read_signed_subexp(reader, k_dense, eff_w)?
+                        };
+                    }
                 }
             }
+            3 => {
+                if k_hdr == 0 {
+                    return Err(LpcodecError::InvalidHeader("per-slice k invalid at eff_w=2"));
+                }
+                let ax = reader.read_bits(4)? as usize;
+                if ax >= eff_shape.len() || !(2..=256).contains(&eff_shape[ax]) {
+                    return Err(LpcodecError::InvalidHeader("invalid per-slice k axis"));
+                }
+                let c_len = eff_shape[ax];
+                let inner = strides[ax];
+                let is_r = reader.read_bit()?;
+                let dk_w = (k_hdr + 1).max(2);
+                let k0 = reader.read_bits(k_hdr)? as u32;
+                if k0 >= eff_w {
+                    return Err(LpcodecError::InvalidHeader("per-slice k0 out of range"));
+                }
+                let mut ks = Vec::with_capacity(c_len);
+                ks.push(k0);
+                for c in 1..c_len {
+                    let changed = reader.read_bit()?;
+                    let kc = if !changed {
+                        ks[c - 1]
+                    } else {
+                        let dk = read_signed_subexp(reader, 1, dk_w)?;
+                        let nxt = (ks[c - 1] as i64) + dk;
+                        if nxt < 0 || nxt >= (eff_w as i64) {
+                            return Err(LpcodecError::InvalidHeader(
+                                "per-slice k delta out of range",
+                            ));
+                        }
+                        nxt as u32
+                    };
+                    ks.push(kc);
+                }
+                for i in 0..n {
+                    if fg_valid[i] {
+                        let kc = ks[(i / inner) % c_len];
+                        res[i] = if is_r {
+                            read_rice_esc(reader, kc, eff_w)?
+                        } else {
+                            read_signed_subexp(reader, kc, eff_w)?
+                        };
+                    }
+                }
+            }
+            _ => unreachable!(),
         }
-        3 => {
-            if k_hdr == 0 {
-                return Err(LpcodecError::InvalidHeader("per-slice k invalid at eff_w=2"));
-            }
-            let ax = reader.read_bits(4)? as usize;
-            if ax >= eff_shape.len() || !(2..=256).contains(&eff_shape[ax]) {
-                return Err(LpcodecError::InvalidHeader("invalid per-slice k axis"));
-            }
+        inverse_dither_cond_with_preds(u_q8_perm, fg_valid, eff_shape, &preds, scale, |idx, _, _| {
+            Ok(res[idx])
+        })?
+    };
+
+    if !is_microblock {
+        if let Some((ax, dcs)) = dc_slice_info {
             let c_len = eff_shape[ax];
             let inner = strides[ax];
-            let is_r = reader.read_bit()?;
-            let dk_w = (k_hdr + 1).max(2);
-            let k0 = reader.read_bits(k_hdr)? as u32;
-            if k0 >= eff_w {
-                return Err(LpcodecError::InvalidHeader("per-slice k0 out of range"));
-            }
-            let mut ks = Vec::with_capacity(c_len);
-            ks.push(k0);
-            for c in 1..c_len {
-                let changed = reader.read_bit()?;
-                let kc = if !changed {
-                    ks[c - 1]
-                } else {
-                    let dk = read_signed_subexp(reader, 1, dk_w)?;
-                    let nxt = (ks[c - 1] as i64) + dk;
-                    if nxt < 0 || nxt >= (eff_w as i64) {
-                        return Err(LpcodecError::InvalidHeader("per-slice k delta out of range"));
-                    }
-                    nxt as u32
-                };
-                ks.push(kc);
-            }
             for i in 0..n {
                 if fg_valid[i] {
-                    let kc = ks[(i / inner) % c_len];
-                    res[i] = if is_r {
-                        read_rice_esc(reader, kc, eff_w)?
-                    } else {
-                        read_signed_subexp(reader, kc, eff_w)?
-                    };
+                    let c = (i / inner) % c_len;
+                    q_vals[i] = q_vals[i].wrapping_add(dcs[c]);
                 }
             }
-        }
-        _ => unreachable!(),
-    }
-
-    let mut q_vals = inverse_dither_cond_residuals(&res, u_q8_perm, fg_valid, eff_shape, &coefs);
-    if let Some((ax, dcs)) = dc_slice_info {
-        let c_len = eff_shape[ax];
-        let inner = strides[ax];
-        for i in 0..n {
-            if fg_valid[i] {
-                let c = (i / inner) % c_len;
-                q_vals[i] = q_vals[i].wrapping_add(dcs[c]);
-            }
-        }
-    } else if scalar_dc != 0 {
-        for (q, &ok) in q_vals.iter_mut().zip(fg_valid.iter()) {
-            if ok {
-                *q = q.wrapping_add(scalar_dc);
+        } else if scalar_dc != 0 {
+            for (q, &ok) in q_vals.iter_mut().zip(fg_valid.iter()) {
+                if ok {
+                    *q = q.wrapping_add(scalar_dc);
+                }
             }
         }
     }
