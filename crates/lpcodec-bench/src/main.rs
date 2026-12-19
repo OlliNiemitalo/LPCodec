@@ -1542,6 +1542,314 @@ fn run_profile(datasets: &[LoadedDataset], num_threads: usize) {
     );
 }
 
+fn run_profile_d(datasets: &[LoadedDataset], num_threads: usize, lossy: bool) {
+    let eff_threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    };
+    println!(
+        "\n=== LPCODECD PROFILE ({}, threads={}, {} datasets) ===",
+        if lossy { "±0.25σ lossy" } else { "Lossless" },
+        eff_threads,
+        datasets.len()
+    );
+    let mut tot_raw = 0usize;
+    let mut tot_enc = 0usize;
+    let mut tot_enc_s = 0.0f64;
+    let mut tot_dec_s = 0.0f64;
+    for ds in datasets {
+        let raw_len = ds.arr.data.len();
+        let n_elems: usize = ds.arr.shape.iter().product();
+        let mut cfg = EncodeConfig::lpcodecd_with_threads(eff_threads);
+        cfg.nodata = ds.nodata;
+
+        let t0 = Instant::now();
+        let (enc, stats) = if !lossy {
+            encode_array(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                .expect("LPCodecD profile encode failed")
+        } else if let Some(map) = ds.sigma_map.as_ref() {
+            lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+                &ds.arr.data,
+                ds.arr.dtype,
+                &ds.arr.shape,
+                &cfg,
+                &map.le_bytes,
+                &map.shape,
+                0.5,
+                lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+            )
+            .expect("LPCodecD profile sigma-map encode failed")
+        } else {
+            let sig = ds
+                .meta
+                .standard_error
+                .as_ref()
+                .and_then(|s| s.sigma_scalar)
+                .unwrap_or(1.0);
+            cfg.tolerance = lpcodec_lab::Tolerance::from_noise_sigma(sig, 0.5);
+            encode_array(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                .expect("LPCodecD profile tol encode failed")
+        };
+        let ed = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let dec = lpcodec_lab::decode_array_with_threads(&enc, n_elems, eff_threads)
+            .expect("LPCodecD profile decode failed");
+        let dd = t1.elapsed().as_secs_f64();
+        if !lossy {
+            assert_eq!(dec.data, ds.arr.data);
+        } else {
+            assert_eq!(dec.data.len(), ds.arr.data.len());
+        }
+
+        tot_raw += raw_len;
+        tot_enc += enc.len();
+        tot_enc_s += ed;
+        tot_dec_s += dd;
+        println!(
+            "{:32} {:7} {:>8.1} KB | {:>6.2}x | {:>6.1} enc {:>6.1} dec MB/s | {}",
+            ds.meta.name,
+            ds.arr.dtype.name(),
+            raw_len as f64 / 1024.0,
+            ratio(raw_len, enc.len()),
+            (raw_len as f64 / 1e6) / ed.max(1e-9),
+            (raw_len as f64 / 1e6) / dd.max(1e-9),
+            stats.chosen_plan.label(),
+        );
+    }
+    println!(
+        "TOTAL: {:.1} MB -> {} bytes ({:.2}x) | {:.1} enc / {:.1} dec MB/s",
+        tot_raw as f64 / 1e6,
+        tot_enc,
+        ratio(tot_raw, tot_enc),
+        (tot_raw as f64 / 1e6) / tot_enc_s.max(1e-9),
+        (tot_raw as f64 / 1e6) / tot_dec_s.max(1e-9),
+    );
+}
+
+fn run_efforts_d(datasets: &[LoadedDataset]) {
+    let mt_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let gweights = compute_global_volume_weights(datasets);
+    let has_gvol = gweights.iter().any(|&w| w > 0.0);
+
+    for lossy in [false, true] {
+        println!(
+            "\n=== LPCODECD EFFORT PRESETS ({}, {} datasets, MT={} threads) ===",
+            if lossy { "±0.25σ Lossy" } else { "Lossless" },
+            datasets.len(),
+            mt_threads
+        );
+        println!(
+            "{:16} {:>7} | {:>12} {:>8} {:>9} | {:>10} {:>10}",
+            "Preset", "Threads", "Comp Bytes", "Pool CR", "GVol CR", "Enc MB/s", "Dec MB/s"
+        );
+        println!("{}", "-".repeat(82));
+
+        let configs = [
+            ("Fast (1T)", lpcodec_lab::Effort::Fast, 1usize),
+            ("Default (1T)", lpcodec_lab::Effort::Default, 1usize),
+            ("Best (1T)", lpcodec_lab::Effort::Best, 1usize),
+            ("Fast (MT)", lpcodec_lab::Effort::Fast, mt_threads),
+            ("Default (MT)", lpcodec_lab::Effort::Default, mt_threads),
+            ("Best (MT)", lpcodec_lab::Effort::Best, mt_threads),
+        ];
+
+        for (label, effort, th) in configs {
+            let mut tot_raw = 0usize;
+            let mut tot_enc = 0usize;
+            let mut tot_es = 0.0f64;
+            let mut tot_ds = 0.0f64;
+            let mut gv_cf = 0.0f64;
+
+            for (di, ds) in datasets.iter().enumerate() {
+                let raw_len = ds.arr.data.len();
+                let n_elems: usize = ds.arr.shape.iter().product();
+                let mut cfg = match effort {
+                    lpcodec_lab::Effort::Fast => EncodeConfig::lpcodecd_fast(),
+                    lpcodec_lab::Effort::Default => EncodeConfig::lpcodecd_default(),
+                    lpcodec_lab::Effort::Best => EncodeConfig::lpcodecd_best(),
+                };
+                cfg.num_threads = th;
+                cfg.nodata = ds.nodata;
+                if lossy {
+                    cfg.dither_mode = lpcodec_lab::DitherMode::Seeded([
+                        0x4C50_4344,
+                        di as u32,
+                        0x2026_0001,
+                        0,
+                    ]);
+                }
+
+                let t0 = Instant::now();
+                let (enc, _) = if !lossy {
+                    encode_array(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                        .expect("efforts-d lossless encode failed")
+                } else if let Some(map) = ds.sigma_map.as_ref() {
+                    lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+                        &ds.arr.data,
+                        ds.arr.dtype,
+                        &ds.arr.shape,
+                        &cfg,
+                        &map.le_bytes,
+                        &map.shape,
+                        0.5,
+                        lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+                    )
+                    .expect("efforts-d sigma-map encode failed")
+                } else {
+                    let sig = ds
+                        .meta
+                        .standard_error
+                        .as_ref()
+                        .and_then(|s| s.sigma_scalar)
+                        .unwrap_or(1.0);
+                    cfg.tolerance = lpcodec_lab::Tolerance::from_noise_sigma(sig, 0.5);
+                    encode_array(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                        .expect("efforts-d tol encode failed")
+                };
+                let ed = t0.elapsed().as_secs_f64();
+
+                let t1 = Instant::now();
+                let dec = lpcodec_lab::decode_array_with_threads(&enc, n_elems, th)
+                    .expect("efforts-d decode failed");
+                let dd = t1.elapsed().as_secs_f64();
+                if !lossy {
+                    assert_eq!(dec.data, ds.arr.data);
+                } else {
+                    assert_eq!(dec.data.len(), ds.arr.data.len());
+                }
+
+                tot_raw += raw_len;
+                tot_enc += enc.len();
+                tot_es += ed;
+                tot_ds += dd;
+                if has_gvol && raw_len > 0 {
+                    gv_cf += gweights[di] * (enc.len() as f64 / raw_len as f64);
+                }
+            }
+
+            let gv_cr = if has_gvol && gv_cf > 0.0 {
+                1.0 / gv_cf
+            } else {
+                ratio(tot_raw, tot_enc)
+            };
+            println!(
+                "{:16} {:>7} | {:>12} {:>7.2}x {:>8.2}x | {:>10.1} {:>10.1}",
+                label,
+                th,
+                tot_enc,
+                ratio(tot_raw, tot_enc),
+                gv_cr,
+                (tot_raw as f64 / 1e6) / tot_es.max(1e-9),
+                (tot_raw as f64 / 1e6) / tot_ds.max(1e-9),
+            );
+        }
+    }
+}
+
+fn run_pipe_bound(datasets: &[LoadedDataset]) {
+    let mt_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!(
+        "\n=== TRACK C AUDIT: ZERO-TABLE `PIPE` vs 1-BIT-GATED `KT-Rng16` & ORACLE H(R|d_bound) ({} datasets, {}T) ===",
+        datasets.len(),
+        mt_threads
+    );
+    println!(
+        "{:14} {:>8} | {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} | {:>9}",
+        "Regime",
+        "Subchunk",
+        "PIPE%",
+        "KTWin%",
+        "Uncond H",
+        "LPCodecD",
+        "+KT-Rng16",
+        "+OracleH",
+        "ChunkSav%"
+    );
+    println!("{}", "-".repeat(106));
+
+    for &(label, step_over_sigma) in &[
+        ("±0.25σ (0.5σ)", 0.5f64),
+        ("±0.50σ (1.0σ)", 1.0f64),
+        ("±1.00σ (2.0σ)", 2.0f64),
+        ("±2.00σ (4.0σ)", 4.0f64),
+        ("±4.00σ (8.0σ)", 8.0f64),
+    ] {
+        for &sc_target in &[16384usize, 2048usize, 512usize] {
+            let mut tot_chunk_bits = 0u64;
+            let (_, audit) = lpcodec_lab::with_pipe_entropy_audit(|| {
+                for (di, ds) in datasets.iter().enumerate() {
+                    let mut cfg = EncodeConfig::lpcodecd_with_threads(mt_threads);
+                    cfg.subchunk_target_elems = sc_target;
+                    cfg.nodata = ds.nodata;
+                    cfg.dither_mode = lpcodec_lab::DitherMode::Seeded([
+                        0x5049_5045,
+                        di as u32,
+                        sc_target as u32,
+                        0,
+                    ]);
+                    let (enc, _) = if let Some(map) = ds.sigma_map.as_ref() {
+                        lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+                            &ds.arr.data,
+                            ds.arr.dtype,
+                            &ds.arr.shape,
+                            &cfg,
+                            &map.le_bytes,
+                            &map.shape,
+                            step_over_sigma,
+                            lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+                        )
+                        .expect("pipe-bound sigma-map encode failed")
+                    } else {
+                        let sig = ds
+                            .meta
+                            .standard_error
+                            .as_ref()
+                            .and_then(|s| s.sigma_scalar)
+                            .unwrap_or(1.0);
+                        cfg.tolerance =
+                            lpcodec_lab::Tolerance::from_noise_sigma(sig, step_over_sigma);
+                        encode_array(&ds.arr.data, ds.arr.dtype, &ds.arr.shape, &cfg)
+                            .expect("pipe-bound tol encode failed")
+                    };
+                    tot_chunk_bits += (enc.len() as u64) * 8;
+                }
+            });
+
+            let ve = (audit.valid_elems.max(1)) as f64;
+            let sc_cnt = (audit.subchunks.max(1)) as f64;
+            let pipe_pct = 100.0 * (audit.pipe_chosen_tiles as f64) / sc_cnt;
+            let kt_pct = 100.0 * (audit.kt_won_tiles as f64) / sc_cnt;
+            let uncond_bpe = audit.uncond_shannon_res_bits / ve;
+            let actual_bpe = (audit.actual_res_bits as f64) / ve;
+            let kt_bpe = audit.gated_kt_res_bits / ve;
+            let oracle_bpe = audit.gated_oracle_res_bits / ve;
+            let net_res_sav_bits = (audit.actual_res_bits as f64) - audit.gated_kt_res_bits;
+            let chunk_sav_pct = 100.0 * net_res_sav_bits / (tot_chunk_bits.max(1) as f64);
+
+            println!(
+                "{:14} {:>8} | {:>6.1}% {:>6.1}% {:>8.3}b {:>8.3}b {:>8.3}b {:>8.3}b | {:>+8.2}%",
+                label,
+                sc_target,
+                pipe_pct,
+                kt_pct,
+                uncond_bpe,
+                actual_bpe,
+                kt_bpe,
+                oracle_bpe,
+                chunk_sav_pct,
+            );
+        }
+    }
+}
+
 fn run_header_audit(datasets: &[LoadedDataset]) {
     for &sc_target in &[16384usize, 4096usize] {
         println!(
@@ -4918,6 +5226,10 @@ fn main() {
             run_release_summary(&datasets, &complex_datasets, markdown_out.as_deref());
         }
         "profile" => run_profile(&datasets, num_threads),
+        "profile-d" => run_profile_d(&datasets, num_threads, false),
+        "profile-d-lossy" => run_profile_d(&datasets, num_threads, true),
+        "efforts-d" => run_efforts_d(&datasets),
+        "pipe-bound" => run_pipe_bound(&datasets),
         "baselines" => run_baselines(&datasets),
         "order" => run_order_ablation(&datasets),
         "flatten" => run_flatten_ablation(&datasets),

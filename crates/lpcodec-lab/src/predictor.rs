@@ -329,11 +329,23 @@ fn sat_add(a: i64, b: i64, width: u32) -> i64 {
 }
 
 /// Fixed-point AR(2) prediction (rounding half-up) for valid samples.
-#[inline]
+#[inline(always)]
 pub fn predict_ar2(d1: i64, d2: i64, coefs: Ar2Coefs, shift: u32, width: u32) -> i64 {
-    let half = 1i128 << (shift - 1);
-    let num = (coefs.c1 as i128) * (d1 as i128) + (coefs.c2 as i128) * (d2 as i128) + half;
-    sat_signed(num >> shift, width)
+    if width + shift <= 28 {
+        let half = 1i32 << (shift - 1);
+        let num = coefs.c1 * (d1 as i32) + coefs.c2 * (d2 as i32) + half;
+        let half_w = 1i32 << (width - 1);
+        (num >> shift).clamp(-half_w, half_w - 1) as i64
+    } else if width + shift <= 58 {
+        let half = 1i64 << (shift - 1);
+        let num = (coefs.c1 as i64) * d1 + (coefs.c2 as i64) * d2 + half;
+        let half_w = 1i64 << (width - 1);
+        (num >> shift).clamp(-half_w, half_w - 1)
+    } else {
+        let half = 1i128 << (shift - 1);
+        let num = (coefs.c1 as i128) * (d1 as i128) + (coefs.c2 as i128) * (d2 as i128) + half;
+        sat_signed(num >> shift, width)
+    }
 }
 
 /// Fixed-point steady-state Kalman / ARMA(2,2) prediction (rounding half-up) for valid samples.
@@ -376,11 +388,23 @@ pub fn predict_ar2_trunc(d1: i64, d2: i64, coefs: Ar2Coefs, shift: u32, width: u
 }
 
 /// Fixed-point 1-tap cross-slice prediction.
-#[inline]
+#[inline(always)]
 pub fn predict_gain(prev: i64, d0: i32, shift: u32, width: u32) -> i64 {
-    let half = 1i128 << (shift - 1);
-    let num = (d0 as i128) * (prev as i128) + half;
-    sat_signed(num >> shift, width)
+    if width + shift <= 27 {
+        let half = 1i32 << (shift - 1);
+        let num = d0 * (prev as i32) + half;
+        let half_w = 1i32 << (width - 1);
+        (num >> shift).clamp(-half_w, half_w - 1) as i64
+    } else if width + shift <= 57 {
+        let half = 1i64 << (shift - 1);
+        let num = (d0 as i64) * prev + half;
+        let half_w = 1i64 << (width - 1);
+        (num >> shift).clamp(-half_w, half_w - 1)
+    } else {
+        let half = 1i128 << (shift - 1);
+        let num = (d0 as i128) * (prev as i128) + half;
+        sat_signed(num >> shift, width)
+    }
 }
 
 /// Shared deterministic state for Anchor + Delta + ARMA(2,2) (steady-state Kalman) along one fiber.

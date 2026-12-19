@@ -14,7 +14,10 @@ pub mod pretransform;
 pub mod quant;
 pub mod subexp;
 
-pub use dither::{DitherMode, derive_chunk_key, fill_subchunk_global_r64, threefry4x32_12};
+pub use dither::{
+    DitherMode, PipeEntropyAudit, derive_chunk_key, fill_subchunk_global_r64, threefry4x32_12,
+    with_pipe_entropy_audit,
+};
 pub use dtype::{
     Dtype, NodataValue, f64_to_raw_float_rne, int_raw_to_signed, int_signed_to_raw,
     pack_int_elements, pack_raw_elements, raw_elem_cmp, raw_float_is_finite, raw_float_is_nan,
@@ -28,9 +31,9 @@ pub use entropy_eval::{
     EntropyTotals, PARTITION_BLOCK_SIZES, PairTotals, PartitionTotals, evaluate_pair_group,
 };
 pub use nd::{
-    BitBreakdown, ChannelMode, DecodedArray, DeltaPolicy, EncodeConfig, EncodeStats, KalmanMaMode,
-    MAGIC, SubchunkPolicy, compute_subchunk_shape, compute_subchunk_shape_corr_aware, decode_array,
-    decode_array_with_threads, decode_subchunks_box, encode_array,
+    BitBreakdown, ChannelMode, DecodedArray, DeltaPolicy, Effort, EncodeConfig, EncodeStats,
+    KalmanMaMode, MAGIC, SubchunkPolicy, compute_subchunk_shape, compute_subchunk_shape_corr_aware,
+    decode_array, decode_array_with_threads, decode_subchunks_box, encode_array,
     encode_array_max_error_map_with_policy, encode_array_noise_sigma_map_with_policy,
     evaluate_entropy_coders, evaluate_pair_coders, evaluate_partition_coders,
     inspect_chunk_dither_key, inspect_chunk_valid_range, reencode_preserving_dither,

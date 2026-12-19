@@ -1,8 +1,8 @@
 use crate::error::LpcodecError;
 
-/// LSB-first 64-bit buffered bitstream writer.
+/// LSB-first 64-bit word-buffered bitstream writer.
 ///
-/// Invariant: `self.nacc < 8` and `self.acc >> self.nacc == 0`.
+/// Invariant: `self.nacc < 64` and `(self.acc >> self.nacc) == 0`.
 #[derive(Debug, Clone, Default)]
 pub struct BitWriter {
     out: Vec<u8>,
@@ -34,14 +34,7 @@ impl BitWriter {
     }
 
     #[inline]
-    fn write_bits_le56(&mut self, value: u64, nbits: u32) {
-        debug_assert!(nbits <= 56);
-        if nbits == 0 {
-            return;
-        }
-        let mask = (1u64 << nbits) - 1;
-        self.acc |= (value & mask) << self.nacc;
-        self.nacc += nbits;
+    fn flush_full_bytes(&mut self) {
         while self.nacc >= 8 {
             self.out.push((self.acc & 0xff) as u8);
             self.acc >>= 8;
@@ -49,36 +42,59 @@ impl BitWriter {
         }
     }
 
-    /// Write the low `nbits` (0..=64) of `value`, LSB first.
-    #[inline]
+    /// Write the low `nbits` (0..=64) of `value`, LSB first, flushing 8-byte words on overflow.
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u64, nbits: u32) {
         debug_assert!(nbits <= 64);
-        if nbits <= 56 {
-            self.write_bits_le56(value, nbits);
+        if nbits == 0 {
+            return;
+        }
+        let v = if nbits == 64 {
+            value
         } else {
-            self.write_bits_le56(value, 32);
-            self.write_bits_le56(value >> 32, nbits - 32);
+            value & ((1u64 << nbits) - 1)
+        };
+        if self.nacc + nbits < 64 {
+            self.acc |= v << self.nacc;
+            self.nacc += nbits;
+        } else {
+            let word = if self.nacc == 0 {
+                v
+            } else {
+                self.acc | (v << self.nacc)
+            };
+            self.out.extend_from_slice(&word.to_le_bytes());
+            let new_nacc = self.nacc + nbits - 64;
+            self.acc = if new_nacc == 0 {
+                0
+            } else {
+                v >> (64 - self.nacc)
+            };
+            self.nacc = new_nacc;
         }
     }
 
     /// Write `count` consecutive 1-bits.
     #[inline]
     pub fn write_ones(&mut self, mut count: u32) {
-        while count > 0 {
-            let chunk = count.min(56);
-            self.write_bits((1u64 << chunk) - 1, chunk);
-            count -= chunk;
+        while count >= 64 {
+            self.write_bits(u64::MAX, 64);
+            count -= 64;
+        }
+        if count > 0 {
+            self.write_bits((1u64 << count) - 1, count);
         }
     }
 
     /// Write a single bit (`false` => 0, `true` => 1).
-    #[inline]
+    #[inline(always)]
     pub fn write_bit(&mut self, bit: bool) {
         self.write_bits(bit as u64, 1);
     }
 
     /// Pad the final partial byte with zero bits and return the encoded buffer.
     pub fn finish(mut self) -> Vec<u8> {
+        self.flush_full_bytes();
         if self.nacc > 0 {
             self.out.push((self.acc & 0xff) as u8);
             self.acc = 0;
@@ -89,6 +105,7 @@ impl BitWriter {
 
     /// Write an aligned byte slice (flushing any partial byte with zero-padding first).
     pub fn write_aligned_bytes(&mut self, bytes: &[u8]) {
+        self.flush_full_bytes();
         if self.nacc > 0 {
             self.out.push((self.acc & 0xff) as u8);
             self.acc = 0;
@@ -100,15 +117,19 @@ impl BitWriter {
     /// Append all bits written to `other` without cloning or consuming `other`.
     pub fn append_bitwriter(&mut self, other: &BitWriter) {
         let mut i = 0usize;
-        while i + 4 <= other.out.len() {
-            let w = u32::from_le_bytes([
+        while i + 8 <= other.out.len() {
+            let w = u64::from_le_bytes([
                 other.out[i],
                 other.out[i + 1],
                 other.out[i + 2],
                 other.out[i + 3],
+                other.out[i + 4],
+                other.out[i + 5],
+                other.out[i + 6],
+                other.out[i + 7],
             ]);
-            self.write_bits(w as u64, 32);
-            i += 4;
+            self.write_bits(w, 64);
+            i += 8;
         }
         while i < other.out.len() {
             self.write_bits(other.out[i] as u64, 8);
@@ -120,9 +141,9 @@ impl BitWriter {
     }
 }
 
-/// LSB-first 64-bit buffered bitstream reader with strict bounds checks.
+/// LSB-first 64-bit buffered bitstream reader with strict bounds checks and lazy word refills.
 ///
-/// Invariant: `self.nacc <= 63`.
+/// Invariant: `self.nacc <= 64` and `(self.nacc == 64 || (self.acc >> self.nacc) == 0)`.
 #[derive(Debug, Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
@@ -153,9 +174,78 @@ impl<'a> BitReader<'a> {
         self.data.len() * 8 - self.bits_read
     }
 
+    #[inline(always)]
+    pub fn peek_acc(&self) -> u64 {
+        self.acc
+    }
+
+    #[inline(always)]
+    pub fn avail_bits(&self) -> u32 {
+        self.nacc
+    }
+
+    #[inline(always)]
+    pub fn consume_avail(&mut self, nbits: u32) {
+        debug_assert!(nbits <= self.nacc);
+        if nbits == 64 {
+            self.acc = 0;
+        } else {
+            self.acc >>= nbits;
+        }
+        self.nacc -= nbits;
+        self.bits_read += nbits as usize;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_cold(&mut self) {
+        self.refill();
+    }
+
+    #[inline(always)]
+    pub fn ensure_refill_min(&mut self, min_bits: u32) {
+        if self.nacc < min_bits {
+            if self.byte_pos + 8 <= self.data.len() && self.nacc <= 56 {
+                let s = &self.data[self.byte_pos..self.byte_pos + 8];
+                let word = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                if self.nacc == 0 {
+                    self.acc = word;
+                    self.byte_pos += 8;
+                    self.nacc = 64;
+                } else {
+                    let take = ((64 - self.nacc) >> 3) as usize;
+                    let take_bits = (take * 8) as u32;
+                    let masked = word & ((1u64 << take_bits) - 1);
+                    self.acc |= masked << self.nacc;
+                    self.byte_pos += take;
+                    self.nacc += take_bits;
+                }
+            } else {
+                self.refill_cold();
+            }
+        }
+    }
+
     #[inline]
     fn refill(&mut self) {
-        while self.nacc <= 55 && self.byte_pos < self.data.len() {
+        if self.byte_pos + 8 <= self.data.len() && self.nacc <= 56 {
+            let s = &self.data[self.byte_pos..self.byte_pos + 8];
+            let word = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            if self.nacc == 0 {
+                self.acc = word;
+                self.byte_pos += 8;
+                self.nacc = 64;
+                return;
+            }
+            let take = ((64 - self.nacc) >> 3) as usize;
+            let take_bits = (take * 8) as u32;
+            let masked = word & ((1u64 << take_bits) - 1);
+            self.acc |= masked << self.nacc;
+            self.byte_pos += take;
+            self.nacc += take_bits;
+            return;
+        }
+        while self.nacc <= 56 && self.byte_pos < self.data.len() {
             self.acc |= (self.data[self.byte_pos] as u64) << self.nacc;
             self.nacc += 8;
             self.byte_pos += 1;
@@ -216,15 +306,23 @@ impl<'a> BitReader<'a> {
             }
             let avail = self.nacc.min(max_ones - ones);
             let t = self.acc.trailing_ones().min(avail);
+            let consume = t + 1;
             if t < avail {
-                // Consume `t` ones plus the terminating `0` bit.
-                let consume = t + 1;
-                self.acc >>= consume;
+                // Consume `t` ones plus the terminating `0` bit (`t < avail <= 64 ==> consume <= 64`).
+                if consume == 64 {
+                    self.acc = 0;
+                } else {
+                    self.acc >>= consume;
+                }
                 self.nacc -= consume;
                 self.bits_read += consume as usize;
                 return Ok(ones + t);
             }
-            self.acc >>= avail;
+            if avail == 64 {
+                self.acc = 0;
+            } else {
+                self.acc >>= avail;
+            }
             self.nacc -= avail;
             self.bits_read += avail as usize;
             ones += avail;

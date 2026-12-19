@@ -57,34 +57,60 @@ pub fn signed_subexp_len(d: u32, k: u32, width: u32) -> u32 {
 }
 
 /// Encode a `width`-bit signed integer using bounded signed Howard & Vitter subexponential code.
-#[inline]
+#[inline(always)]
 pub fn write_signed_subexp(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
     debug_assert!((1..=64).contains(&width));
     debug_assert!(k < width);
     let d = signed_bit_depth(value).min(width);
     if d <= k {
-        writer.write_bit(false);
-        writer.write_bits(value as u64, k);
+        if k < 63 {
+            let v_mask = if k == 0 { 0 } else { (value as u64) & ((1u64 << k) - 1) };
+            writer.write_bits(v_mask << 1, k + 1);
+        } else {
+            writer.write_bit(false);
+            writer.write_bits(value as u64, k);
+        }
     } else if d == width {
-        // Truncated unary prefix (no terminating 0 bit).
-        writer.write_ones(width - k);
-        writer.write_bits(value as u64, width - 1);
+        let tot = 2 * width - k - 1;
+        let u = width - k;
+        if tot <= 64 && u < 64 {
+            let ones = (1u64 << u) - 1;
+            let suf = if width == 1 {
+                0
+            } else {
+                (value as u64) & ((1u64 << (width - 1)) - 1)
+            };
+            writer.write_bits(ones | (suf << u), tot);
+        } else {
+            writer.write_ones(u);
+            writer.write_bits(value as u64, width - 1);
+        }
     } else {
-        writer.write_ones(d - k);
-        writer.write_bit(false);
-        writer.write_bits(value as u64, d - 1);
+        let tot = 2 * d - k;
+        let u = d - k;
+        if tot <= 64 && u < 63 {
+            let ones = (1u64 << u) - 1;
+            let suf = if d == 1 {
+                0
+            } else {
+                (value as u64) & ((1u64 << (d - 1)) - 1)
+            };
+            writer.write_bits(ones | (suf << (u + 1)), tot);
+        } else {
+            writer.write_ones(u);
+            writer.write_bit(false);
+            writer.write_bits(value as u64, d - 1);
+        }
     }
 }
 
-/// Decode a `width`-bit signed integer encoded with `write_signed_subexp`.
-#[inline]
-pub fn read_signed_subexp(
+#[cold]
+#[inline(never)]
+fn read_signed_subexp_slow(
     reader: &mut BitReader<'_>,
     k: u32,
     width: u32,
 ) -> Result<i64, LpcodecError> {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
     let max_ones = width - k;
     let u = reader.read_unary_ones_capped(max_ones)?;
     if u == 0 {
@@ -103,6 +129,51 @@ pub fn read_signed_subexp(
         let full = suffix | (sign_bit << (d - 1));
         Ok(sign_extend(full, d))
     }
+}
+
+/// Decode a `width`-bit signed integer encoded with `write_signed_subexp`.
+#[inline(always)]
+pub fn read_signed_subexp(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> Result<i64, LpcodecError> {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    if k < 28 {
+        reader.ensure_refill_min(32);
+        let acc = reader.peek_acc();
+        let avail = reader.avail_bits();
+        let u_fast = acc.trailing_ones();
+        if u_fast == 0 {
+            if k + 1 <= avail {
+                reader.consume_avail(k + 1);
+                if k == 0 {
+                    return Ok(0);
+                }
+                let raw = (acc >> 1) & ((1u64 << k) - 1);
+                return Ok(sign_extend(raw, k));
+            }
+        } else {
+            let max_ones = width - k;
+            if u_fast < max_ones {
+                let d = k + u_fast;
+                let tot = u_fast + d;
+                if tot <= avail {
+                    reader.consume_avail(tot);
+                    if d == 1 {
+                        return Ok(-1);
+                    }
+                    let suf_bits = d - 1;
+                    let suffix = (acc >> (u_fast + 1)) & ((1u64 << suf_bits) - 1);
+                    let sign_bit = ((suffix >> (d - 2)) & 1) ^ 1;
+                    let full = suffix | (sign_bit << (d - 1));
+                    return Ok(sign_extend(full, d));
+                }
+            }
+        }
+    }
+    read_signed_subexp_slow(reader, k, width)
 }
 
 /// Exact O(width - k_min) convex minimization for optimal signed subexponential parameter `k`.
@@ -231,7 +302,7 @@ pub const fn zigzag_decode(z: u64) -> i64 {
 }
 
 /// Encode a `width`-bit signed integer with escape-bounded Golomb-Rice (`k in 0..width`).
-#[inline]
+#[inline(always)]
 pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
     debug_assert!((1..=64).contains(&width));
     debug_assert!(k < width);
@@ -239,26 +310,35 @@ pub fn write_rice_esc(writer: &mut BitWriter, value: i64, k: u32, width: u32) {
     let q = z >> k;
     if q < RICE_ESCAPE_CAP as u64 {
         let q32 = q as u32;
-        if q32 > 0 {
-            writer.write_ones(q32);
+        let tot = q32 + 1 + k;
+        if tot <= 64 {
+            let ones = (1u64 << q32) - 1;
+            let rem = if k == 0 { 0 } else { z & ((1u64 << k) - 1) };
+            writer.write_bits(ones | (rem << (q32 + 1)), tot);
+        } else {
+            if q32 > 0 {
+                writer.write_ones(q32);
+            }
+            writer.write_bit(false);
+            writer.write_bits(z, k);
         }
-        writer.write_bit(false);
-        writer.write_bits(z, k);
+    } else if RICE_ESCAPE_CAP + width <= 64 {
+        let ones = (1u64 << RICE_ESCAPE_CAP) - 1;
+        let zm = if width == 64 { z } else { z & ((1u64 << width) - 1) };
+        writer.write_bits(ones | (zm << RICE_ESCAPE_CAP), RICE_ESCAPE_CAP + width);
     } else {
         writer.write_ones(RICE_ESCAPE_CAP);
         writer.write_bits(z, width);
     }
 }
 
-/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
-#[inline]
-pub fn read_rice_esc(
+#[cold]
+#[inline(never)]
+fn read_rice_esc_slow(
     reader: &mut BitReader<'_>,
     k: u32,
     width: u32,
 ) -> Result<i64, LpcodecError> {
-    debug_assert!((1..=64).contains(&width));
-    debug_assert!(k < width);
     let u = reader.read_unary_ones_capped(RICE_ESCAPE_CAP)?;
     let z = if u < RICE_ESCAPE_CAP {
         let rem = reader.read_bits(k)?;
@@ -273,6 +353,39 @@ pub fn read_rice_esc(
     Ok(zigzag_decode(z))
 }
 
+/// Decode a `width`-bit signed integer encoded with `write_rice_esc`.
+#[inline(always)]
+pub fn read_rice_esc(
+    reader: &mut BitReader<'_>,
+    k: u32,
+    width: u32,
+) -> Result<i64, LpcodecError> {
+    debug_assert!((1..=64).contains(&width));
+    debug_assert!(k < width);
+    if k <= 15 {
+        reader.ensure_refill_min(32);
+        let acc = reader.peek_acc();
+        let avail = reader.avail_bits();
+        let u_fast = acc.trailing_ones();
+        if u_fast < RICE_ESCAPE_CAP {
+            let tot = u_fast + 1 + k;
+            if tot <= avail {
+                let rem = if k == 0 {
+                    0
+                } else {
+                    (acc >> (u_fast + 1)) & ((1u64 << k) - 1)
+                };
+                let z = ((u_fast as u64) << k) | rem;
+                if width == 64 || z < (1u64 << width) {
+                    reader.consume_avail(tot);
+                    return Ok(zigzag_decode(z));
+                }
+            }
+        }
+    }
+    read_rice_esc_slow(reader, k, width)
+}
+
 /// Maximum bin count of the exact `(exponent, 3-bit mantissa)` histogram (`W <= 64`: `8 + 61*8 = 496`).
 pub const MANTISSA_HIST_MAX_BINS: usize = 496;
 
@@ -285,23 +398,51 @@ pub const fn mantissa_hist_len(width: u32) -> usize {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub const fn mantissa_bin(z: u64) -> usize {
-    if z < 8 {
-        z as usize
-    } else {
-        let b = 63 - z.leading_zeros();
-        let m = ((z >> (b - 3)) & 7) as usize;
-        ((b as usize - 2) << 3) | m
+    let s = 60 - (z | 8).leading_zeros();
+    ((s as usize) << 3) + ((z >> s) as usize)
+}
+
+#[derive(Clone)]
+enum HistBins {
+    Inline([u64; 64]),
+    Heap(Vec<u64>),
+}
+
+impl HistBins {
+    #[inline(always)]
+    fn new(active_len: usize) -> Self {
+        if active_len <= 64 {
+            Self::Inline([0u64; 64])
+        } else {
+            Self::Heap(vec![0u64; active_len])
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(a) => a,
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(a) => a,
+            Self::Heap(v) => v,
+        }
     }
 }
 
 /// Single-pass `(exponent, 3-bit mantissa)` histogram yielding exact optimal `k` and bit counts
 /// for both `Subexp(k)` and `Rice(k)+Esc16` across `k in k_min..width`.
+#[derive(Clone)]
 pub struct DualEntropyHist {
-    bins: [u64; MANTISSA_HIST_MAX_BINS],
+    bins: HistBins,
     active_len: usize,
-    max_bin: usize,
     width: u32,
     total: u64,
 }
@@ -309,10 +450,10 @@ pub struct DualEntropyHist {
 impl DualEntropyHist {
     #[inline]
     pub fn new(width: u32) -> Self {
+        let active_len = mantissa_hist_len(width);
         Self {
-            bins: [0u64; MANTISSA_HIST_MAX_BINS],
-            active_len: mantissa_hist_len(width),
-            max_bin: 0,
+            bins: HistBins::new(active_len),
+            active_len,
             width,
             total: 0,
         }
@@ -320,24 +461,47 @@ impl DualEntropyHist {
 
     #[inline]
     pub fn reset(&mut self, width: u32) {
-        for b in &mut self.bins[..=self.max_bin] {
-            *b = 0;
+        let new_len = mantissa_hist_len(width);
+        match &mut self.bins {
+            HistBins::Inline(a) => {
+                if new_len <= 64 {
+                    a[..self.active_len.max(new_len).min(64)].fill(0);
+                } else {
+                    self.bins = HistBins::Heap(vec![0u64; new_len]);
+                }
+            }
+            HistBins::Heap(v) => {
+                if new_len > v.len() {
+                    v.fill(0);
+                    v.resize(new_len, 0);
+                } else {
+                    v[..self.active_len.max(new_len)].fill(0);
+                }
+            }
         }
-        self.active_len = mantissa_hist_len(width);
-        self.max_bin = 0;
+        self.active_len = new_len;
         self.width = width;
         self.total = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, value: i64) {
         let z = zigzag_encode(value);
         let bin = mantissa_bin(z).min(self.active_len.saturating_sub(1));
-        self.bins[bin] += 1;
-        if bin > self.max_bin {
-            self.max_bin = bin;
-        }
+        self.bins.as_mut_slice()[bin] += 1;
         self.total += 1;
+    }
+
+    #[inline]
+    pub fn push_slice(&mut self, vals: &[i64]) {
+        let max_idx = self.active_len.saturating_sub(1);
+        let slice = self.bins.as_mut_slice();
+        for &v in vals {
+            let z = zigzag_encode(v);
+            let bin = mantissa_bin(z).min(max_idx);
+            slice[bin] += 1;
+        }
+        self.total += vals.len() as u64;
     }
 
     #[inline]
@@ -353,17 +517,19 @@ impl DualEntropyHist {
             return ((k_min_eff, 0), (k_min_eff, 0));
         }
 
+        let bins = &self.bins.as_slice()[..self.active_len];
+        let max_bin = bins.iter().rposition(|&c| c != 0).unwrap_or(0);
         let wu = w as usize;
-        let max_d = if self.max_bin == 0 {
+        let max_d = if max_bin == 0 {
             0usize
-        } else if self.max_bin == 1 {
+        } else if max_bin == 1 {
             1
-        } else if self.max_bin < 4 {
+        } else if max_bin < 4 {
             2
-        } else if self.max_bin < 8 {
+        } else if max_bin < 8 {
             3
         } else {
-            ((self.max_bin >> 3) + 3).min(wu)
+            ((max_bin >> 3) + 3).min(wu)
         };
 
         let mut dcounts = [0u64; 65];
@@ -371,19 +537,19 @@ impl DualEntropyHist {
         let mut s4 = [0u64; 64];
         let mut s8 = [0u64; 64];
 
-        dcounts[0] = self.bins[0];
+        dcounts[0] = bins[0];
         if max_d >= 1 {
-            dcounts[1] = self.bins[1];
+            dcounts[1] = bins[1];
         }
         if max_d >= 2 {
-            dcounts[2] = self.bins[2] + self.bins[3];
-            s2[1] = 2 * self.bins[2] + 3 * self.bins[3];
+            dcounts[2] = bins[2] + bins[3];
+            s2[1] = 2 * bins[2] + 3 * bins[3];
         }
         if max_d >= 3 {
-            let c4 = self.bins[4];
-            let c5 = self.bins[5];
-            let c6 = self.bins[6];
-            let c7 = self.bins[7];
+            let c4 = bins[4];
+            let c5 = bins[5];
+            let c6 = bins[6];
+            let c7 = bins[7];
             dcounts[3] = c4 + c5 + c6 + c7;
             s2[2] = 2 * (c4 + c5) + 3 * (c6 + c7);
             s4[2] = 4 * c4 + 5 * c5 + 6 * c6 + 7 * c7;
@@ -391,14 +557,14 @@ impl DualEntropyHist {
         let mut b = 3usize;
         while b < max_d {
             let base = (b - 2) << 3;
-            let c0 = self.bins[base];
-            let c1 = self.bins[base + 1];
-            let c2 = self.bins[base + 2];
-            let c3 = self.bins[base + 3];
-            let c4 = self.bins[base + 4];
-            let c5 = self.bins[base + 5];
-            let c6 = self.bins[base + 6];
-            let c7 = self.bins[base + 7];
+            let c0 = bins[base];
+            let c1 = bins[base + 1];
+            let c2 = bins[base + 2];
+            let c3 = bins[base + 3];
+            let c4 = bins[base + 4];
+            let c5 = bins[base + 5];
+            let c6 = bins[base + 6];
+            let c7 = bins[base + 7];
             let lo4 = c0 + c1 + c2 + c3;
             let hi4 = c4 + c5 + c6 + c7;
             dcounts[b + 1] = lo4 + hi4;

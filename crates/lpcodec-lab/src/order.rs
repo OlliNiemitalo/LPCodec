@@ -192,63 +192,105 @@ pub fn compute_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// Permute a C-contiguous buffer of `T` from `src_shape` into axis order `perm`.
+/// Permute a C-contiguous buffer of `T` from `src_shape` into axis order `perm` (row-batched).
 pub fn permute_slice<T: Copy + Default>(src: &[T], src_shape: &[usize], perm: &[usize]) -> Vec<T> {
     let ndim = src_shape.len();
-    if ndim <= 1 || perm.iter().enumerate().all(|(i, &p)| i == p) {
+    let total = src.len();
+    if ndim <= 1 || total == 0 || perm.iter().enumerate().all(|(i, &p)| i == p) {
         return src.to_vec();
     }
-    let total = src.len();
     let mut dst = vec![T::default(); total];
     let src_strides = compute_strides(src_shape);
     let dst_shape: Vec<usize> = perm.iter().map(|&p| src_shape[p]).collect();
     let perm_src_strides: Vec<usize> = perm.iter().map(|&p| src_strides[p]).collect();
 
-    let mut coord = vec![0usize; ndim];
-    let mut src_idx = 0usize;
-    for dst_idx in 0..total {
-        dst[dst_idx] = src[src_idx];
-        // Increment multi-index in dst order.
-        for d in (0..ndim).rev() {
+    let row_len = dst_shape[ndim - 1];
+    let inner_step = perm_src_strides[ndim - 1];
+    let outer_rows = total / row_len;
+    let outer_ndim = ndim - 1;
+    let mut coord = [0usize; 16];
+    let mut src_row_base = 0usize;
+
+    for r in 0..outer_rows {
+        let dst_off = r * row_len;
+        if inner_step == 1 {
+            dst[dst_off..dst_off + row_len]
+                .copy_from_slice(&src[src_row_base..src_row_base + row_len]);
+        } else {
+            let mut s = src_row_base;
+            for slot in &mut dst[dst_off..dst_off + row_len] {
+                *slot = src[s];
+                s += inner_step;
+            }
+        }
+        for d in (0..outer_ndim).rev() {
             coord[d] += 1;
-            src_idx += perm_src_strides[d];
+            src_row_base += perm_src_strides[d];
             if coord[d] < dst_shape[d] {
                 break;
             }
-            src_idx -= coord[d] * perm_src_strides[d];
+            src_row_base -= coord[d] * perm_src_strides[d];
             coord[d] = 0;
         }
     }
     dst
 }
 
-/// Inverse of `permute_slice`: map a buffer in `perm` order back to `orig_shape`.
+/// Zero-copy owned inverse permutation when `perm` is identity; row-batched scatter otherwise.
+pub fn unpermute_slice_owned<T: Copy + Default>(
+    src: Vec<T>,
+    orig_shape: &[usize],
+    perm: &[usize],
+) -> Vec<T> {
+    let ndim = orig_shape.len();
+    if ndim <= 1 || src.is_empty() || perm.iter().enumerate().all(|(i, &p)| i == p) {
+        return src;
+    }
+    unpermute_slice(&src, orig_shape, perm)
+}
+
+/// Inverse of `permute_slice`: map a buffer in `perm` order back to `orig_shape` (row-batched).
 pub fn unpermute_slice<T: Copy + Default>(
     src: &[T],
     orig_shape: &[usize],
     perm: &[usize],
 ) -> Vec<T> {
     let ndim = orig_shape.len();
-    if ndim <= 1 || perm.iter().enumerate().all(|(i, &p)| i == p) {
+    let total = src.len();
+    if ndim <= 1 || total == 0 || perm.iter().enumerate().all(|(i, &p)| i == p) {
         return src.to_vec();
     }
-    let total = src.len();
     let mut dst = vec![T::default(); total];
     let orig_strides = compute_strides(orig_shape);
     let perm_shape: Vec<usize> = perm.iter().map(|&p| orig_shape[p]).collect();
     let perm_dst_strides: Vec<usize> = perm.iter().map(|&p| orig_strides[p]).collect();
 
-    let mut coord = vec![0usize; ndim];
-    let mut dst_idx = 0usize;
-    for src_idx in 0..total {
-        dst[dst_idx] = src[src_idx];
-        for d in (0..ndim).rev() {
+    let row_len = perm_shape[ndim - 1];
+    let inner_step = perm_dst_strides[ndim - 1];
+    let outer_rows = total / row_len;
+    let outer_ndim = ndim - 1;
+    let mut coord = [0usize; 16];
+    let mut dst_row_base = 0usize;
+
+    for r in 0..outer_rows {
+        let src_off = r * row_len;
+        if inner_step == 1 {
+            dst[dst_row_base..dst_row_base + row_len]
+                .copy_from_slice(&src[src_off..src_off + row_len]);
+        } else {
+            let mut d_idx = dst_row_base;
+            for &val in &src[src_off..src_off + row_len] {
+                dst[d_idx] = val;
+                d_idx += inner_step;
+            }
+        }
+        for d in (0..outer_ndim).rev() {
             coord[d] += 1;
-            dst_idx += perm_dst_strides[d];
+            dst_row_base += perm_dst_strides[d];
             if coord[d] < perm_shape[d] {
                 break;
             }
-            dst_idx -= coord[d] * perm_dst_strides[d];
+            dst_row_base -= coord[d] * perm_dst_strides[d];
             coord[d] = 0;
         }
     }

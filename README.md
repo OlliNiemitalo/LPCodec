@@ -85,10 +85,11 @@ During active exploration on `lpcodec2`, **[crates/lpcodec-lab](crates/lpcodec-l
 python3 scripts/check_release_versions.py
 cargo test --workspace --locked
 
-# Benchmark LPCodecD / LPCodec1 lossless & standard-error-calibrated (±0.25σ, ±0.50σ, ±1.00σ) modes
+# Benchmark LPCodecD / LPCodec1 lossless, standard-error (±0.25σ..±1.00σ, VQ-Xovr), and Effort presets
 cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode prod
 cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode tolerance
-cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode lp2
+cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode efforts-d
+cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode pipe-bound
 
 # Build and check the standalone paper PDF
 ./scripts/build-paper

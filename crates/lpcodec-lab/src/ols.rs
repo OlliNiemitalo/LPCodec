@@ -27,8 +27,22 @@ impl Ar2Gram {
         Self::default()
     }
 
-    /// Accumulate a single complete valid triple `(y_t2, y_t1, y_t)`.
-    #[inline]
+    /// Accumulate a single complete valid triple `(y_t2, y_t1, y_t)` without robust division.
+    #[inline(always)]
+    pub fn push_unweighted(&mut self, y_t2: i64, y_t1: i64, y_t: i64) {
+        let x1 = y_t1 as f64;
+        let x2 = y_t2 as f64;
+        let y = y_t as f64;
+        self.g11 += x1 * x1;
+        self.g12 += x1 * x2;
+        self.g22 += x2 * x2;
+        self.b1 += x1 * y;
+        self.b2 += x2 * y;
+        self.count += 1;
+    }
+
+    /// Accumulate a single complete valid triple `(y_t2, y_t1, y_t)` (with Cauchy robust weight).
+    #[inline(always)]
     pub fn push(&mut self, y_t2: i64, y_t1: i64, y_t: i64) {
         let x1 = y_t1 as f64;
         let x2 = y_t2 as f64;
@@ -52,6 +66,69 @@ impl Ar2Gram {
         self.count += 1;
     }
 
+    /// Unit-stride `all_valid` block Gram accumulation over `vals[base .. base + axis_len * inner]`.
+    pub fn push_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        base: usize,
+        axis_len: usize,
+        inner: usize,
+        calc_robust: bool,
+    ) {
+        if axis_len < 3 || inner == 0 {
+            return;
+        }
+        for t in 2..axis_len {
+            let r2 = &vals[base + (t - 2) * inner..base + (t - 1) * inner];
+            let r1 = &vals[base + (t - 1) * inner..base + t * inner];
+            let r0 = &vals[base + t * inner..base + (t + 1) * inner];
+            if calc_robust {
+                for j in 0..inner {
+                    self.push(r2[j], r1[j], r0[j]);
+                }
+            } else {
+                for j in 0..inner {
+                    self.push_unweighted(r2[j], r1[j], r0[j]);
+                }
+            }
+        }
+    }
+
+    /// Unit-stride `all_valid` delta-block Gram accumulation over `vals[0 .. axis_len * tail_len]`.
+    pub fn push_delta_block_all_valid(
+        &mut self,
+        vals: &[i64],
+        axis_len: usize,
+        tail_len: usize,
+        width: u32,
+        calc_robust: bool,
+    ) {
+        if axis_len < 4 || tail_len == 0 {
+            return;
+        }
+        for t in 3..axis_len {
+            let v3 = &vals[(t - 3) * tail_len..(t - 2) * tail_len];
+            let v2 = &vals[(t - 2) * tail_len..(t - 1) * tail_len];
+            let v1 = &vals[(t - 1) * tail_len..t * tail_len];
+            let v0 = &vals[t * tail_len..(t + 1) * tail_len];
+            if calc_robust {
+                for j in 0..tail_len {
+                    let d2 = crate::subexp::wrap_sub(v2[j], v3[j], width);
+                    let d1 = crate::subexp::wrap_sub(v1[j], v2[j], width);
+                    let d0 = crate::subexp::wrap_sub(v0[j], v1[j], width);
+                    self.push(d2, d1, d0);
+                }
+            } else {
+                for j in 0..tail_len {
+                    let d2 = crate::subexp::wrap_sub(v2[j], v3[j], width);
+                    let d1 = crate::subexp::wrap_sub(v1[j], v2[j], width);
+                    let d0 = crate::subexp::wrap_sub(v0[j], v1[j], width);
+                    self.push_unweighted(d2, d1, d0);
+                }
+            }
+        }
+    }
+
     /// Accumulate valid triples from a 1D fiber with validity mask.
     ///
     /// When `interp_1gap` is true and a single isolated invalid sample sits between two valid
@@ -61,7 +138,7 @@ impl Ar2Gram {
         if n < 3 {
             return;
         }
-        if !interp_1gap {
+        if !interp_1gap || valid.iter().all(|&v| v) {
             for t in 2..n {
                 if valid[t - 2] && valid[t - 1] && valid[t] {
                     self.push(vals[t - 2], vals[t - 1], vals[t]);

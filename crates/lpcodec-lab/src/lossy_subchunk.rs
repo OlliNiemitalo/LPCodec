@@ -17,6 +17,7 @@ use crate::float_map::{
     bitround_raw, canonical_nan_bits, read_nan_payloads, soft_ieee_mul_i64, write_nan_payloads,
 };
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
+use crate::nd::Effort;
 use crate::order::permute_slice;
 use crate::quant::{
     ResolvedValidRange, Tolerance, canonicalize_float_zero_raw, clamp_raw_to_valid_range,
@@ -147,6 +148,15 @@ fn detect_per_slice_max_errors(
     best_approx.map(|(ax, errs, _)| (ax, errs, false))
 }
 
+#[inline(always)]
+fn d_to_u_q8(d: i64, step: u64) -> i64 {
+    if step <= (1u64 << 54) {
+        (d * 256) / (step as i64)
+    } else {
+        (((d as i128) * 256) / (step as i128)) as i64
+    }
+}
+
 /// Choose up to two uniform step candidates `(min_pos_err, optional_p05_err_with_outlier_escape)`
 /// over positive finite per-element error bounds in a sub-chunk.
 fn candidate_uniform_errors(
@@ -155,6 +165,7 @@ fn candidate_uniform_errors(
     dtype: Dtype,
     tol: Tolerance,
     err_perm: Option<&[f64]>,
+    effort: Effort,
 ) -> Vec<f64> {
     if let Some(errs) = err_perm {
         let mut pos: Vec<f64> = errs
@@ -175,7 +186,7 @@ fn candidate_uniform_errors(
         pos.sort_by(|a, b| a.total_cmp(b));
         let min_e = pos[0];
         let mut out = vec![min_e];
-        if pos.len() >= 64 {
+        if effort != Effort::Fast && pos.len() >= 64 {
             let p05 = pos[pos.len() / 20];
             if p05 > 2.0 * min_e {
                 out.push(p05);
@@ -481,22 +492,22 @@ fn encode_q_adaptive_scaled(
     mask_coding: MaskCoding,
     enable_dither_cond: bool,
     has_active_dither: bool,
+    effort: Effort,
     scale_kind: Option<(&[u8], Option<(Dtype, &[u64], &[i64])>)>,
     encode_cascade_q_fn: &dyn Fn(&mut BitWriter, &[i64], &[bool], u32),
 ) {
-    let max_d = q_perm
-        .iter()
-        .zip(fg_valid.iter())
-        .filter(|&(_, &ok)| ok)
-        .map(|(&v, _)| signed_bit_depth(v))
-        .max()
-        .unwrap_or(0);
+    let mut max_d = 0u32;
+    let mut n_val = 0usize;
+    for (&v, &ok) in q_perm.iter().zip(fg_valid.iter()) {
+        if ok {
+            n_val += 1;
+            let d = signed_bit_depth(v);
+            if d > max_d {
+                max_d = d;
+            }
+        }
+    }
     let q_width = (max_d + 1).clamp(2, 64);
-
-    let mut w_casc = BitWriter::new();
-    w_casc.write_bit(false); // predictor_kind = 0 (integer LP cascade)
-    w_casc.write_bits((q_width - 2) as u64, 6);
-    encode_cascade_q_fn(&mut w_casc, q_perm, fg_valid, q_width);
 
     if enable_dither_cond && (has_active_dither || scale_kind.is_some()) {
         let mut w_dc = BitWriter::new();
@@ -508,19 +519,45 @@ fn encode_q_adaptive_scaled(
             fg_valid,
             eff_shape,
             mask_coding,
+            effort,
             scale_kind,
         );
-        if w_dc.bit_len() < w_casc.bit_len() {
+        let skip_casc = match effort {
+            Effort::Fast => true,
+            Effort::Default => {
+                scale_kind.is_some()
+                    || q_width <= 8
+                    || (n_val > 0 && w_dc.bit_len() <= n_val * 4)
+            }
+            Effort::Best => false,
+        };
+        if skip_casc {
             writer.append_bitwriter(&w_dc);
             return;
         }
+        let mut w_casc = BitWriter::new();
+        w_casc.write_bit(false); // predictor_kind = 0 (integer LP cascade)
+        w_casc.write_bits((q_width - 2) as u64, 6);
+        encode_cascade_q_fn(&mut w_casc, q_perm, fg_valid, q_width);
+        if w_dc.bit_len() <= w_casc.bit_len() {
+            writer.append_bitwriter(&w_dc);
+        } else {
+            writer.append_bitwriter(&w_casc);
+        }
+        return;
     }
+
+    let mut w_casc = BitWriter::new();
+    w_casc.write_bit(false); // predictor_kind = 0 (integer LP cascade)
+    w_casc.write_bits((q_width - 2) as u64, 6);
+    encode_cascade_q_fn(&mut w_casc, q_perm, fg_valid, q_width);
     writer.append_bitwriter(&w_casc);
 }
 
 /// Encode `q_perm` via the smaller of:
 /// - `0`: closed-loop `Q8` N-D dither-conditioned predictor (`encode_dither_cond_payload`), vs.
 /// - `1`: LPCodec's integer cascade (`encode_cascade_q_fn`).
+#[allow(clippy::too_many_arguments)]
 fn encode_q_adaptive(
     writer: &mut BitWriter,
     q_perm: &[i64],
@@ -530,6 +567,7 @@ fn encode_q_adaptive(
     mask_coding: MaskCoding,
     enable_dither_cond: bool,
     has_active_dither: bool,
+    effort: Effort,
     encode_cascade_q_fn: &dyn Fn(&mut BitWriter, &[i64], &[bool], u32),
 ) {
     encode_q_adaptive_scaled(
@@ -541,6 +579,7 @@ fn encode_q_adaptive(
         mask_coding,
         enable_dither_cond,
         has_active_dither,
+        effort,
         None,
         encode_cascade_q_fn,
     );
@@ -692,6 +731,7 @@ pub fn try_encode_lossy_subchunk(
     dominant_bg: bool,
     preserve_zero_in_lossy: bool,
     enable_dither_cond: bool,
+    effort: Effort,
     encode_cascade_q_fn: &dyn Fn(&mut BitWriter, &[i64], &[bool], u32),
 ) -> Option<BitWriter> {
     let n = raw_perm.len();
@@ -854,6 +894,7 @@ pub fn try_encode_lossy_subchunk(
                 dominant_bg,
                 preserve_zero_in_lossy,
                 enable_dither_cond,
+                effort,
                 encode_cascade_q_fn,
             );
         }
@@ -934,6 +975,7 @@ pub fn try_encode_lossy_subchunk(
                 mask_coding,
                 enable_dither_cond,
                 r64_perm.is_some(),
+                effort,
                 encode_cascade_q_fn,
             );
             return Some(w);
@@ -984,7 +1026,7 @@ pub fn try_encode_lossy_subchunk(
                         } else {
                             let d = r64_perm.map_or(0, |a| dither_int_mulhi64(a[i], st));
                             q_perm[i] = quantize_int_odd_step(dtype, raw_perm[i], st, d);
-                            u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                            u_q8_perm[i] = d_to_u_q8(d, st);
                         }
                     }
                     let mut w = BitWriter::new();
@@ -1018,6 +1060,7 @@ pub fn try_encode_lossy_subchunk(
                         mask_coding,
                         enable_dither_cond,
                         r64_perm.is_some(),
+                        effort,
                         encode_cascade_q_fn,
                     );
                     w
@@ -1152,6 +1195,7 @@ pub fn try_encode_lossy_subchunk(
                         mask_coding,
                         enable_dither_cond,
                         r64_perm.is_some(),
+                        effort,
                         encode_cascade_q_fn,
                     );
                     w
@@ -1172,7 +1216,8 @@ pub fn try_encode_lossy_subchunk(
     }
 
     // 4. Uniform Sub-Chunk Step + Outlier Escape (`IntAbs` & `FloatAbs`).
-    let err_cands = candidate_uniform_errors(raw_perm, nodata_valid, dtype, tol, elem_max_err_perm);
+    let err_cands =
+        candidate_uniform_errors(raw_perm, nodata_valid, dtype, tol, elem_max_err_perm, effort);
     if err_cands.is_empty() {
         return perslice_cand;
     }
@@ -1231,7 +1276,7 @@ pub fn try_encode_lossy_subchunk(
                     };
                     if err_abs <= elem_e {
                         q_perm[i] = qi;
-                        u_q8_perm[i] = (((d as i128) * 256) / (step as i128)) as i64;
+                        u_q8_perm[i] = d_to_u_q8(d, step);
                     } else {
                         outlier_mask[i] = true;
                         pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
@@ -1268,6 +1313,7 @@ pub fn try_encode_lossy_subchunk(
                     mask_coding,
                     enable_dither_cond,
                     r64_perm.is_some(),
+                    effort,
                     encode_cascade_q_fn,
                 );
                 if best_opt.as_ref().is_none_or(|b| w.bit_len() < b.bit_len()) {
@@ -1395,7 +1441,7 @@ pub fn try_encode_lossy_subchunk(
                             if err_abs <= elem_e {
                                 q_perm[i] = qi;
                                 d_vec[i] = d;
-                                u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                                u_q8_perm[i] = d_to_u_q8(d, st);
                             } else {
                                 outlier_mask[i] = true;
                                 pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
@@ -1433,6 +1479,7 @@ pub fn try_encode_lossy_subchunk(
                         mask_coding,
                         enable_dither_cond,
                         r64_perm.is_some(),
+                        effort,
                         Some((&shifts, Some((dtype, &block_steps, &d_vec)))),
                         encode_cascade_q_fn,
                     );
@@ -1542,6 +1589,7 @@ pub fn try_encode_lossy_subchunk(
                     mask_coding,
                     enable_dither_cond,
                     r64_perm.is_some(),
+                    effort,
                     encode_cascade_q_fn,
                 );
                 if best_opt.as_ref().is_none_or(|b| w.bit_len() < b.bit_len()) {
@@ -1756,6 +1804,7 @@ pub fn try_encode_lossy_subchunk(
                             mask_coding,
                             enable_dither_cond,
                             r64_perm.is_some(),
+                            effort,
                             Some((&shifts, None)),
                             encode_cascade_q_fn,
                         );
@@ -1910,7 +1959,7 @@ pub fn decode_lossy_subchunk(
                     if fg_valid[i] {
                         let d = dither_int_mulhi64(r64s[i], step);
                         d_vec[i] = d;
-                        u_q8_perm[i] = (((d as i128) * 256) / (step as i128)) as i64;
+                        u_q8_perm[i] = d_to_u_q8(d, step);
                     }
                 }
             }
@@ -1985,7 +2034,7 @@ pub fn decode_lossy_subchunk(
                         if st >= 3 {
                             let d = dither_int_mulhi64(r64s[i], st);
                             d_vec[i] = d;
-                            u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                            u_q8_perm[i] = d_to_u_q8(d, st);
                         }
                     }
                 }
@@ -2279,7 +2328,7 @@ pub fn decode_lossy_subchunk(
                         if st >= 3 {
                             let d = dither_int_mulhi64(r64s[i], st);
                             d_vec[i] = d;
-                            u_q8_perm[i] = (((d as i128) * 256) / (st as i128)) as i64;
+                            u_q8_perm[i] = d_to_u_q8(d, st);
                         }
                     }
                 }
@@ -2343,30 +2392,54 @@ pub fn extract_subchunk_max_err_perm(
         return Vec::new();
     }
     let mut out_orig = Vec::with_capacity(n);
-    let mut coord = vec![0usize; ndim];
-    for _ in 0..n {
-        let mut m_idx = 0usize;
-        for d in 0..ndim {
+    if ndim == 0 {
+        let raw_v = f64::from_le_bytes([
+            map_le[0], map_le[1], map_le[2], map_le[3], map_le[4], map_le[5], map_le[6], map_le[7],
+        ]);
+        out_orig.push(raw_v * scale);
+        return out_orig;
+    }
+
+    let row_len = sc_shape[ndim - 1];
+    let outer_rows = n / row_len;
+    let outer_ndim = ndim - 1;
+    let last_varies = m_rank > 0 && map_shape[m_rank - 1] > 1;
+    let last_orig = origin[ndim - 1];
+    let mut coord = [0usize; 16];
+
+    for _ in 0..outer_rows {
+        let mut base_m_idx = 0usize;
+        for d in 0..outer_ndim {
             if d >= offset_rank {
                 let ma = d - offset_rank;
                 if map_shape[ma] > 1 {
-                    m_idx += (origin[d] + coord[d]) * map_strides[ma];
+                    base_m_idx += (origin[d] + coord[d]) * map_strides[ma];
                 }
             }
         }
-        let b_off = m_idx * 8;
-        let raw_v = f64::from_le_bytes([
-            map_le[b_off],
-            map_le[b_off + 1],
-            map_le[b_off + 2],
-            map_le[b_off + 3],
-            map_le[b_off + 4],
-            map_le[b_off + 5],
-            map_le[b_off + 6],
-            map_le[b_off + 7],
-        ]);
-        out_orig.push(raw_v * scale);
-        for d in (0..ndim).rev() {
+        if last_varies {
+            let b0 = (base_m_idx + last_orig) * 8;
+            for ch in map_le[b0..b0 + row_len * 8].chunks_exact(8) {
+                let raw_v = f64::from_le_bytes([
+                    ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
+                ]);
+                out_orig.push(raw_v * scale);
+            }
+        } else {
+            let b0 = base_m_idx * 8;
+            let val = f64::from_le_bytes([
+                map_le[b0],
+                map_le[b0 + 1],
+                map_le[b0 + 2],
+                map_le[b0 + 3],
+                map_le[b0 + 4],
+                map_le[b0 + 5],
+                map_le[b0 + 6],
+                map_le[b0 + 7],
+            ]) * scale;
+            out_orig.resize(out_orig.len() + row_len, val);
+        }
+        for d in (0..outer_ndim).rev() {
             coord[d] += 1;
             if coord[d] < sc_shape[d] {
                 break;

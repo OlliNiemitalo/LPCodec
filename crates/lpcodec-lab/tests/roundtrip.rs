@@ -1976,6 +1976,112 @@ fn phase1b_pipe_ema_microblock_channelref_and_stat_gates() {
     assert_eq!(decode_array(&enc_ch, n_ch).unwrap().data, ch_bytes);
 }
 
+#[test]
+fn phase1c_effort_presets_mt_byte_identity_and_partial_box_equivalence() {
+    use lpcodec_lab::{
+        DitherMode, Effort, InvalidMapEntryPolicy, ValidRange, decode_array_with_threads,
+        decode_subchunks_box,
+    };
+
+    let shape = [6usize, 48, 48];
+    let n = 6 * 48 * 48;
+    let mut raw_f32 = Vec::with_capacity(n * 4);
+    let mut sigma_le = Vec::with_capacity(n * 8);
+    for t in 0..6 {
+        for y in 0..48 {
+            for x in 0..48 {
+                let is_land = y < 8 && x < 10; // continental mask (`gap >= 3`)
+                let is_speckle = y == 25 && (x == 17 || x == 18); // 2-pixel isolated speckle (`gap == 2`)
+                let val = if is_land || is_speckle {
+                    f32::NAN
+                } else {
+                    10.0 + 0.25 * (y as f32) + 0.15 * (x as f32) + 0.4 * ((t + y) as f32).sin()
+                };
+                raw_f32.extend_from_slice(&val.to_le_bytes());
+                let sig = if y < 24 { 0.05f64 } else { 0.40f64 };
+                sigma_le.extend_from_slice(&sig.to_le_bytes());
+            }
+        }
+    }
+
+    for effort in [Effort::Fast, Effort::Default, Effort::Best] {
+        // 1. Lossless 1T == 4T byte identity & round-trip:
+        let mut cfg_1t = EncodeConfig::lpcodecd_default().with_effort(effort);
+        cfg_1t.nodata = NodataValue::FloatNaN;
+        cfg_1t.subchunk_target_elems = 1024;
+        let mut cfg_4t = cfg_1t.clone();
+        cfg_4t.num_threads = 4;
+
+        let (enc_1t, _) = encode_array(&raw_f32, Dtype::F32, &shape, &cfg_1t).unwrap();
+        let (enc_4t, _) = encode_array(&raw_f32, Dtype::F32, &shape, &cfg_4t).unwrap();
+        assert_eq!(enc_1t, enc_4t, "lossless 1T != 4T under {effort:?}");
+        let dec_1t = decode_array(&enc_1t, n).unwrap();
+        let dec_4t = decode_array_with_threads(&enc_1t, n, 4).unwrap();
+        assert_eq!(dec_1t.data, raw_f32);
+        assert_eq!(dec_4t.data, raw_f32);
+
+        // Partial N-D bounding-box decode matches full decode:
+        let box_start = [1usize, 10, 12];
+        let box_end = [4usize, 30, 30];
+        let box_shape = [3usize, 20, 18];
+        let sub = decode_subchunks_box(&enc_1t, &box_start, &box_end, n).unwrap();
+        for bt in 0..box_shape[0] {
+            for by in 0..box_shape[1] {
+                for bx in 0..box_shape[2] {
+                    let gi = ((box_start[0] + bt) * 48 + (box_start[1] + by)) * 48 + (box_start[2] + bx);
+                    let bi = (bt * box_shape[1] + by) * box_shape[2] + bx;
+                    assert_eq!(&sub.data[4 * bi..4 * bi + 4], &dec_1t.data[4 * gi..4 * gi + 4]);
+                }
+            }
+        }
+
+        // 2. Heteroscedastic lossy (`FloatMicroblock` + `ValidRange::NonNegative`) 1T == 4T byte identity:
+        let mut lcfg_1t = cfg_1t.clone();
+        lcfg_1t.valid_range = ValidRange::NonNegative;
+        lcfg_1t.dither_mode = DitherMode::Seeded([0x1122_3344, 0x5566_7788, 99, 0]);
+        let mut lcfg_4t = lcfg_1t.clone();
+        lcfg_4t.num_threads = 4;
+
+        let (lenc_1t, _) = lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+            &raw_f32,
+            Dtype::F32,
+            &shape,
+            &lcfg_1t,
+            &sigma_le,
+            &shape,
+            1.0,
+            InvalidMapEntryPolicy::Lossless,
+        )
+        .unwrap();
+        let (lenc_4t, _) = lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+            &raw_f32,
+            Dtype::F32,
+            &shape,
+            &lcfg_4t,
+            &sigma_le,
+            &shape,
+            1.0,
+            InvalidMapEntryPolicy::Lossless,
+        )
+        .unwrap();
+        assert_eq!(lenc_1t, lenc_4t, "lossy 1T != 4T under {effort:?}");
+        let ldec_1t = decode_array(&lenc_1t, n).unwrap();
+        let ldec_4t = decode_array_with_threads(&lenc_1t, n, 4).unwrap();
+        assert_eq!(ldec_1t.data, ldec_4t.data);
+        for i in 0..n {
+            let x0 = f32::from_le_bytes(raw_f32[4 * i..4 * i + 4].try_into().unwrap());
+            let x1 = f32::from_le_bytes(ldec_1t.data[4 * i..4 * i + 4].try_into().unwrap());
+            if x0.is_nan() {
+                assert!(x1.is_nan());
+            } else {
+                let bound = 0.5 * f64::from_le_bytes(sigma_le[8 * i..8 * i + 8].try_into().unwrap());
+                assert!(x1 >= 0.0 && ((x1 - x0).abs() as f64) <= bound + 1e-6);
+            }
+        }
+    }
+}
+
+
 
 
 
