@@ -4,6 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Parameterized LPCodec0 research and ablation engine (kept outside production lpcodec TCB)"
+description = "Parameterized LPCodecD living development and ablation engine (kept outside verified lpcodec TCB)"
 
 [dependencies]

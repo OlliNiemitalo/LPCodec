@@ -42,7 +42,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import netCDF4
+try:
+    import netCDF4  # type: ignore[import-not-found]
+except ImportError:
+    netCDF4 = None  # type: ignore[assignment]
 import numpy as np
 
 USER_AGENT = "lpcodec-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcodec)"
@@ -1887,6 +1890,544 @@ def build_alma_msv4(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     ]
 
 
+# ---------------------------------------------------------------------------
+# Former LPCodec1 held-out datasets (now folded into LPCodec2 dev corpus)
+# ---------------------------------------------------------------------------
+
+V1_HOLDOUT_SRC = PINNED_SOURCES["v1_holdout_folded"]
+LEGACY_HELDOUT_RAW_DIR = Path("tmp/heldout_raw")
+
+
+def read_mat5_array(data: bytes, var_name: str) -> np.ndarray:
+    """Pure-Python MATLAB Level 5 (.mat) numeric array reader (supports zlib miCOMPRESSED)."""
+    if len(data) < 128:
+        raise RuntimeError("Truncated MATLAB v5 header")
+    endian = "<" if data[126:128] == b"IM" else ">"
+    pos = 128
+    dt_map = {
+        1: "i1", 2: "u1", 3: "i2", 4: "u2",
+        5: "i4", 6: "u4", 7: "f4", 9: "f8",
+        12: "i8", 13: "u8",
+    }
+    while pos < len(data):
+        dtype_tag, nbytes = struct.unpack_from(endian + "II", data, pos)
+        if dtype_tag & 0xFFFF0000:
+            nbytes = dtype_tag >> 16
+            dtype_tag &= 0xFFFF
+            payload = data[pos + 4 : pos + 4 + nbytes]
+            pos += 8
+        else:
+            payload = data[pos + 8 : pos + 8 + nbytes]
+            pos += 8 + ((nbytes + 7) & ~7)
+        if dtype_tag == 15:  # miCOMPRESSED
+            payload = zlib.decompress(payload)
+            dtype_tag, mb = struct.unpack_from(endian + "II", payload, 0)
+            payload = payload[8 : 8 + mb]
+        if dtype_tag != 14:  # miMATRIX
+            continue
+        sub = 0
+        subs: List[Tuple[int, bytes]] = []
+        while sub < len(payload):
+            st, sb = struct.unpack_from(endian + "II", payload, sub)
+            if st & 0xFFFF0000:
+                sb = st >> 16
+                st &= 0xFFFF
+                sp = payload[sub + 4 : sub + 4 + sb]
+                sub += 8
+            else:
+                sp = payload[sub + 8 : sub + 8 + sb]
+                sub += 8 + ((sb + 7) & ~7)
+            subs.append((st, sp))
+        if len(subs) < 4:
+            continue
+        name = subs[2][1].decode("ascii", errors="ignore").rstrip("\x00")
+        if name != var_name:
+            continue
+        dims = struct.unpack(f"{endian}{len(subs[1][1]) // 4}i", subs[1][1])
+        dt_tag, raw_arr = subs[3]
+        if dt_tag not in dt_map:
+            raise RuntimeError(f"Unsupported MATLAB v5 element type {dt_tag} for {var_name}")
+        return np.frombuffer(raw_arr, dtype=np.dtype(endian + dt_map[dt_tag])).reshape(dims, order="F")
+    raise KeyError(f"Variable {var_name!r} not found in MATLAB v5 file")
+
+
+def read_parquet_plain_zstd_col(
+    chunk: bytes, phys_dtype: str, out_dtype: str, expected_rows: int
+) -> np.ndarray:
+    """Pure-Python reader for single-column ZSTD-compressed PLAIN Parquet v1 data pages."""
+    pos = 0
+    parts: List[np.ndarray] = []
+    zstd_magic = b"\x28\xb5\x2f\xfd"
+    itemsize = np.dtype(phys_dtype).itemsize
+
+    def r_varint(p: int) -> Tuple[int, int]:
+        s = 0
+        r = 0
+        while True:
+            b = chunk[p]
+            p += 1
+            r |= (b & 0x7F) << s
+            if not (b & 0x80):
+                return r, p
+            s += 7
+
+    def zz(n: int) -> int:
+        return (n >> 1) ^ -(n & 1)
+
+    while pos < len(chunk):
+        if chunk[pos] != 0x15:
+            raise RuntimeError(f"Unexpected Parquet PageHeader byte 0x{chunk[pos]:02x} at {pos}")
+        ptype_zz, p = r_varint(pos + 1)
+        if zz(ptype_zz) != 0:
+            raise RuntimeError(f"Unsupported Parquet page type {zz(ptype_zz)}")
+        uncomp_zz, p = r_varint(p + 1)
+        uncomp_sz = zz(uncomp_zz)
+        comp_zz, p = r_varint(p + 1)
+        comp_sz = zz(comp_zz)
+        if chunk[p] == 0x15:  # optional page crc
+            _, p = r_varint(p + 1)
+        if chunk[p] not in (0x1C, 0x2C):
+            raise RuntimeError(f"Unexpected Parquet DataPageHeader tag 0x{chunk[p]:02x}")
+        p += 1
+        if chunk[p] != 0x15:
+            raise RuntimeError(f"Unexpected Parquet num_values tag 0x{chunk[p]:02x}")
+        nval_zz, p = r_varint(p + 1)
+        nvals = zz(nval_zz)
+        zpos = chunk.find(zstd_magic, p, p + 64)
+        if zpos < 0:
+            raise RuntimeError("Could not locate Zstd frame magic after Parquet PageHeader")
+        raw_page = zstd_decompress(chunk[zpos : zpos + comp_sz])
+        if len(raw_page) != uncomp_sz:
+            raise RuntimeError(f"Parquet page size mismatch: {len(raw_page)} != {uncomp_sz}")
+        val_bytes = nvals * itemsize
+        parts.append(np.frombuffer(raw_page[uncomp_sz - val_bytes :], dtype=phys_dtype))
+        pos = zpos + comp_sz
+
+    arr = np.concatenate(parts)
+    if arr.shape != (expected_rows,):
+        raise RuntimeError(f"Parquet row count mismatch: got {arr.shape}, expected ({expected_rows},)")
+    return np.ascontiguousarray(arr, dtype=out_dtype)
+
+
+def decode_flac_int16_stereo(flac_bytes: bytes, total_frames_needed: int) -> np.ndarray:
+    """Decode a 16-bit stereo FLAC byte buffer using soundfile, system libsndfile, flac, or ffmpeg."""
+    try:
+        import soundfile as sf  # type: ignore[import-not-found]
+
+        audio, _sr = sf.read(io.BytesIO(flac_bytes), frames=total_frames_needed, dtype="int16")
+        return np.ascontiguousarray(audio, dtype="<i2")
+    except ImportError:
+        pass
+
+    import ctypes
+    import ctypes.util
+    import tempfile
+
+    libname = ctypes.util.find_library("sndfile")
+    if libname:
+        class _SfInfo(ctypes.Structure):
+            _fields_ = [
+                ("frames", ctypes.c_int64),
+                ("samplerate", ctypes.c_int),
+                ("channels", ctypes.c_int),
+                ("format", ctypes.c_int),
+                ("sections", ctypes.c_int),
+                ("seekable", ctypes.c_int),
+            ]
+
+        lib = ctypes.CDLL(libname)
+        lib.sf_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(_SfInfo)]
+        lib.sf_open.restype = ctypes.c_void_p
+        lib.sf_readf_short.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16), ctypes.c_int64]
+        lib.sf_readf_short.restype = ctypes.c_int64
+        lib.sf_close.argtypes = [ctypes.c_void_p]
+        with tempfile.NamedTemporaryFile(suffix=".flac") as tf:
+            tf.write(flac_bytes)
+            tf.flush()
+            info = _SfInfo()
+            snd = lib.sf_open(tf.name.encode("utf-8"), 0x10, ctypes.byref(info))
+            if not snd:
+                raise RuntimeError("libsndfile sf_open failed on FLAC buffer")
+            try:
+                buf = np.empty((total_frames_needed, 2), dtype="<i2")
+                got = lib.sf_readf_short(
+                    snd,
+                    buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                    total_frames_needed,
+                )
+                if got != total_frames_needed:
+                    raise RuntimeError(f"libsndfile short read: got {got}, expected {total_frames_needed}")
+                return buf
+            finally:
+                lib.sf_close(snd)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        res = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"],
+            input=flac_bytes,
+            capture_output=True,
+            check=True,
+        )
+        raw_pcm = res.stdout[: total_frames_needed * 4]
+        return np.ascontiguousarray(np.frombuffer(raw_pcm, dtype="<i2").reshape(total_frames_needed, 2))
+
+    flac_bin = shutil.which("flac")
+    if flac_bin:
+        res = subprocess.run(
+            [flac_bin, "-d", "-s", "-c", "--force-raw-format", "--endian=little", "--sign=signed", "-"],
+            input=flac_bytes,
+            capture_output=True,
+            check=True,
+        )
+        raw_pcm = res.stdout[: total_frames_needed * 4]
+        return np.ascontiguousarray(np.frombuffer(raw_pcm, dtype="<i2").reshape(total_frames_needed, 2))
+
+    raise RuntimeError(
+        "Decoding Xiph FLAC audio requires `pip install soundfile`, system `libsndfile`, `ffmpeg`, or `flac`."
+    )
+
+
+def _load_or_download_raw(ctx: DownloadContext, filename: str, url: str, *, timeout: float) -> Tuple[Path, bool]:
+    """Return `(path, should_cleanup)` reusing `tmp/heldout_raw/<filename>` if cached locally."""
+    legacy = LEGACY_HELDOUT_RAW_DIR / filename
+    if not ctx.force and legacy.exists() and legacy.stat().st_size > 0:
+        return legacy, False
+    dest = ctx.raw_dir / filename
+    download_to_file(url, dest, timeout=timeout)
+    return dest, True
+
+
+def build_hsi_benchmark(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    specs = [
+        (
+            "hsi_indian_pines_3d",
+            "indian_pines_corrected.mat",
+            "indian_pines_corrected",
+            V1_HOLDOUT_SRC["hsi_indian_pines_url"],
+            "AVIRIS Indian Pines (Purdue / mhaut HSI-datasets, BSQ uint16, 14-bit range)",
+            "Public Research Benchmark (NASA JPL AVIRIS / Purdue)",
+            "3D AVIRIS Indian Pines hyperspectral cube (200x145x145, BSQ uint16, 200 water-absorption-filtered bands).",
+            ["3d", "uint16", "hyperspectral", "bsq", "ccsds123_suite", "v1_holdout"],
+        ),
+        (
+            "hsi_salinas_3d",
+            "salinas_corrected.mat",
+            "salinas_corrected",
+            V1_HOLDOUT_SRC["hsi_salinas_url"],
+            "AVIRIS Salinas Valley (mhaut HSI-datasets, BSQ int16, 14-bit range)",
+            "Public Research Benchmark (NASA JPL AVIRIS)",
+            "3D AVIRIS Salinas Valley agricultural hyperspectral cube (204x512x217, BSQ int16, 3.7 m spatial resolution).",
+            ["3d", "int16", "hyperspectral", "bsq", "ccsds123_suite", "v1_holdout"],
+        ),
+        (
+            "hsi_paviau_3d",
+            "paviaU.mat",
+            "paviaU",
+            V1_HOLDOUT_SRC["hsi_paviau_url"],
+            "ROSIS-03 Pavia University (Prof. P. Gamba / mhaut HSI-datasets, BSQ uint16, 13-bit range)",
+            "Academic Research Benchmark (University of Pavia)",
+            "3D ROSIS-03 Pavia University urban hyperspectral cube (103x610x340, BSQ uint16, 1.3 m resolution).",
+            ["3d", "uint16", "hyperspectral", "bsq", "ccsds123_suite", "v1_holdout"],
+        ),
+    ]
+    cleanup_paths: List[Path] = []
+    out: List[Dict[str, Any]] = []
+    try:
+        for name, fn, var_name, url, sname, lic, desc, tags in specs:
+            p, clean = _load_or_download_raw(ctx, fn, url, timeout=max(ctx.timeout, 120.0))
+            if clean:
+                cleanup_paths.append(p)
+            mat = read_mat5_array(p.read_bytes(), var_name)
+            cube = np.transpose(mat, (2, 0, 1))
+            out.append(
+                save_sample_array(
+                    ctx,
+                    name=name,
+                    arr=cube,
+                    axes=["band", "y", "x"],
+                    nodata=None,
+                    source_name=sname,
+                    source_url=url,
+                    license_or_origin=lic,
+                    description=desc,
+                    regime_tags=tags,
+                )
+            )
+        return out
+    finally:
+        maybe_cleanup_raw(ctx, cleanup_paths)
+
+
+def build_silesia_medical(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = V1_HOLDOUT_SRC["silesia_zip_url"]
+    zip_path, clean = _load_or_download_raw(ctx, "silesia.zip", url, timeout=max(ctx.timeout, 180.0))
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            mr_raw = zf.read("mr")
+            mr_idx = mr_raw.find(b"\xe0\x7f\x10\x00")
+            if mr_idx < 0:
+                raise RuntimeError("DICOM pixel tag not found in Silesia `mr`")
+            mr_arr = np.frombuffer(mr_raw[mr_idx + 8 :], dtype="<u2").reshape(19, 512, 512)
+
+            xr_raw = zf.read("x-ray")
+            xr_arr = np.frombuffer(xr_raw[240 : 240 + 2230 * 1900 * 2], dtype="<u2").reshape(2230, 1900)
+
+        return [
+            save_sample_array(
+                ctx,
+                name="silesia_mr_3d",
+                arr=mr_arr,
+                axes=["z", "y", "x"],
+                nodata=None,
+                source_name="Silesia Compression Corpus `mr` DICOM 16-bit Cranial MRI (S. Deorowicz)",
+                source_url=url,
+                license_or_origin="Public Compression Benchmark Corpus (Silesia Corpus)",
+                description=(
+                    "3D DICOM 16-bit cranial MRI volume (19x512x512, uint16): ~28.1% exact-zero air background "
+                    "surrounding smooth anatomical tissue."
+                ),
+                regime_tags=["3d", "uint16", "medical_imaging", "mri", "dominant_zero_bg", "silesia_suite", "v1_holdout"],
+            ),
+            save_sample_array(
+                ctx,
+                name="silesia_xray_2d",
+                arr=xr_arr,
+                axes=["y", "x"],
+                nodata=None,
+                source_name="Silesia Compression Corpus `x-ray` 16-bit Medical X-Ray (S. Deorowicz)",
+                source_url=url,
+                license_or_origin="Public Compression Benchmark Corpus (Silesia Corpus)",
+                description="2D high-resolution 16-bit medical X-ray radiograph (2230x1900, uint16, 12-bit dynamic range).",
+                regime_tags=["2d", "uint16", "medical_imaging", "xray", "silesia_suite", "v1_holdout"],
+            ),
+        ]
+    finally:
+        if clean:
+            maybe_cleanup_raw(ctx, [zip_path])
+
+
+def build_arco_era5(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    base = V1_HOLDOUT_SRC["arco_era5_base"]
+    n_chunks = int(V1_HOLDOUT_SRC["arco_era5_n_chunks"])
+    descriptions = {
+        "era5_mslp_3d": (
+            "3D ARCO-ERA5 global mean sea-level pressure (32x512x256, 6-hourly float32 Pa): "
+            "smooth synoptic pressure field inside a narrow binary exponent band.",
+            ["3d", "float32", "reanalysis", "pressure", "blosc2_suite", "v1_holdout"],
+        ),
+        "era5_u10_wind_3d": (
+            "3D ARCO-ERA5 global 10 m eastward wind component (32x512x256, 6-hourly float32 m/s): "
+            "turbulent zero-crossing atmospheric velocity field.",
+            ["3d", "float32", "reanalysis", "zero_crossing", "blosc2_suite", "v1_holdout"],
+        ),
+        "era5_precip_6hr_3d": (
+            "3D ARCO-ERA5 global 6-hour total precipitation (32x512x256, float32 m): "
+            "6.25% NaN plus 8.1% exact-0.0f dry cells alongside skewed convective rain bands.",
+            ["3d", "float32", "reanalysis", "precipitation", "sparse_zero_float", "blosc2_suite", "v1_holdout"],
+        ),
+        "era5_sst_3d": (
+            "3D ARCO-ERA5 global sea-surface temperature (32x512x256, 6-hourly float32 K): "
+            "30.55% continental land NaNs with non-canonical negative-NaN sign bit (0xffc00000).",
+            ["3d", "float32", "reanalysis", "sst", "noncanonical_nan", "blosc2_suite", "v1_holdout"],
+        ),
+    }
+    out: List[Dict[str, Any]] = []
+    for spec in V1_HOLDOUT_SRC["arco_era5_vars"]:
+        ds_name = spec["name"]
+        var_name = spec["var"]
+        nodata = spec["nodata"]
+        slabs: List[np.ndarray] = []
+        for c in range(n_chunks):
+            legacy_chunk = LEGACY_HELDOUT_RAW_DIR / f"era5_{var_name}_{c}.0.0.blosc"
+            if not ctx.force and legacy_chunk.exists() and legacy_chunk.stat().st_size > 0:
+                comp_bytes = legacy_chunk.read_bytes()
+            else:
+                comp_bytes = http_request(f"{base}/{var_name}/{c}.0.0", timeout=max(ctx.timeout, 90.0))
+            raw = blosc_lz4_decompress(comp_bytes)
+            slabs.append(np.frombuffer(raw, dtype="<f4").reshape(8, 512, 256))
+        arr = np.ascontiguousarray(np.concatenate(slabs, axis=0), dtype="<f4")
+        desc, tags = descriptions[ds_name]
+        out.append(
+            save_sample_array(
+                ctx,
+                name=ds_name,
+                arr=arr,
+                axes=["time", "lon", "lat"],
+                nodata=nodata,
+                source_name=f"Copernicus C3S / Google ARCO-ERA5 `{var_name}` (Blosc2 Zarr benchmark)",
+                source_url=f"{base}/{var_name}/0.0.0",
+                license_or_origin="Copernicus C3S License (ECMWF ERA5 / Google Public Data)",
+                description=desc,
+                regime_tags=tags,
+            )
+        )
+    return out
+
+
+def build_pco_air_quality(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = V1_HOLDOUT_SRC["pco_air_quality_url"]
+    nrows = int(V1_HOLDOUT_SRC["pco_air_quality_rows"])
+    legacy_pq = LEGACY_HELDOUT_RAW_DIR / "air_quality.parquet"
+    pq_full: Optional[bytes] = None
+    if not ctx.force and legacy_pq.exists() and legacy_pq.stat().st_size > 0:
+        pq_full = legacy_pq.read_bytes()
+
+    col_notes = {
+        "pco_airq_timestamp_1d": (
+            "1D Plantower PMS5003 sensor event timestamp column (823,743 int64 ns; exact 1,000-ns microsecond multiples).",
+            ["1d", "int64", "tabular", "timestamps", "gcd_scaled", "pcodec_suite", "v1_holdout"],
+        ),
+        "pco_airq_kafkats_1d": (
+            "1D Kafka broker ingestion timestamp column (823,743 int64 ns; exact 1,000,000-ns millisecond multiples, trimodal ~871 ms cadence).",
+            ["1d", "int64", "tabular", "timestamps", "gcd_scaled", "multimodal_delta", "pcodec_suite", "v1_holdout"],
+        ),
+        "pco_airq_pm25_1d": (
+            "1D Plantower PMS5003 PM2.5 particulate concentration time series (823,743 int16 ug/m^3; 12% exact zero).",
+            ["1d", "int16", "tabular", "iot_sensor", "time_series", "pcodec_suite", "v1_holdout"],
+        ),
+        "pco_airq_p03_1d": (
+            "1D Plantower PMS5003 >=0.3 um particle count time series (823,743 int16 counts/0.1L; exact multiples of 3).",
+            ["1d", "int16", "tabular", "iot_sensor", "gcd_scaled", "pcodec_suite", "v1_holdout"],
+        ),
+    }
+    out: List[Dict[str, Any]] = []
+    for cspec in V1_HOLDOUT_SRC["pco_air_quality_cols"]:
+        off = int(cspec["offset"])
+        ln = int(cspec["length"])
+        if pq_full is not None:
+            chunk = pq_full[off : off + ln]
+        else:
+            chunk = http_request(
+                url,
+                headers={"Range": f"bytes={off}-{off + ln - 1}"},
+                timeout=max(ctx.timeout, 90.0),
+            )
+        arr = read_parquet_plain_zstd_col(chunk, cspec["phys_dtype"], cspec["out_dtype"], nrows)
+        desc, tags = col_notes[cspec["name"]]
+        out.append(
+            save_sample_array(
+                ctx,
+                name=cspec["name"],
+                arr=arr,
+                axes=["row"],
+                nodata=None,
+                source_name=f"Devin R. Smith / PCodec Air Quality Parquet `{cspec['col']}`",
+                source_url=url,
+                license_or_origin="Public Benchmark Dataset (pcodec/pcodec, arXiv:2502.06112)",
+                description=desc,
+                regime_tags=tags,
+            )
+        )
+    return out
+
+
+def build_xiph_audio(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = V1_HOLDOUT_SRC["xiph_ed_flac_url"]
+    hdr_end = int(V1_HOLDOUT_SRC["xiph_ed_flac_header_end"])
+    f0, f1 = [int(v) for v in V1_HOLDOUT_SRC["xiph_ed_flac_frame_range"]]
+    seek_smp = int(V1_HOLDOUT_SRC["xiph_ed_flac_seek_sample"])
+    start_smp = int(V1_HOLDOUT_SRC["xiph_ed_flac_start_sample"])
+    num_smp = int(V1_HOLDOUT_SRC["xiph_ed_flac_num_samples"])
+
+    legacy_flac = LEGACY_HELDOUT_RAW_DIR / "ED-CM-St-16bit.flac"
+    if not ctx.force and legacy_flac.exists() and legacy_flac.stat().st_size >= f1:
+        with open(legacy_flac, "rb") as f:
+            hdr_bytes = f.read(hdr_end)
+            f.seek(f0)
+            frame_bytes = f.read(f1 - f0)
+    else:
+        hdr_bytes = http_request(url, headers={"Range": f"bytes=0-{hdr_end - 1}"}, timeout=max(ctx.timeout, 60.0))
+        frame_bytes = http_request(url, headers={"Range": f"bytes={f0}-{f1 - 1}"}, timeout=max(ctx.timeout, 120.0))
+
+    si = bytearray(hdr_bytes[8:42])
+    si[13] &= 0xF0
+    si[14:34] = b"\x00" * 20
+    mini_flac = b"fLaC" + bytes([0x80, 0, 0, 34]) + bytes(si) + frame_bytes
+
+    skip = start_smp - seek_smp
+    decoded = decode_flac_int16_stereo(mini_flac, skip + num_smp)
+    stereo = np.ascontiguousarray(decoded[skip : skip + num_smp], dtype="<i2")
+    mono = np.ascontiguousarray(stereo[:, 0], dtype="<i2")
+
+    return [
+        save_sample_array(
+            ctx,
+            name="xiph_ed_audio_stereo_2d",
+            arr=stereo,
+            axes=["sample", "channel"],
+            nodata=None,
+            source_name="Xiph.org Elephants Dream 48 kHz 16-bit Stereo PCM (`t = 120s..180s`)",
+            source_url=url,
+            license_or_origin="CC BY 2.5 (Blender Foundation / Xiph.org Test Media)",
+            description="2D 60-second 48 kHz 16-bit stereo PCM audio soundtrack (2,880,000x2, int16).",
+            regime_tags=["2d", "int16", "audio", "pcm_48khz", "stereo", "flac_suite", "v1_holdout"],
+        ),
+        save_sample_array(
+            ctx,
+            name="xiph_ed_audio_mono_1d",
+            arr=mono,
+            axes=["sample"],
+            nodata=None,
+            source_name="Xiph.org Elephants Dream 48 kHz 16-bit Left-Channel Mono PCM (`t = 120s..180s`)",
+            source_url=url,
+            license_or_origin="CC BY 2.5 (Blender Foundation / Xiph.org Test Media)",
+            description="1D 60-second 48 kHz 16-bit mono PCM audio waveform (2,880,000 int16 samples).",
+            regime_tags=["1d", "int16", "audio", "pcm_48khz", "mono", "flac_suite", "v1_holdout"],
+        ),
+    ]
+
+
+def build_esa_worldcover(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = V1_HOLDOUT_SRC["esa_worldcover_url"]
+    row0, col0, height, width = [int(v) for v in V1_HOLDOUT_SRC["esa_worldcover_window"]]
+    legacy_tif = LEGACY_HELDOUT_RAW_DIR / "ESA_WorldCover_10m_2021_v200_N60E024_Map.tif"
+    if not ctx.force and legacy_tif.exists() and legacy_tif.stat().st_size > 0:
+        wc_bytes = legacy_tif.read_bytes()
+        endian, tags, _hdr, read_int_array = _parse_classic_tiff_ifd(wc_bytes)
+        offsets = read_int_array(324)
+        counts = read_int_array(325)
+        img_w = tags[256][2]
+        tile_w = tags[322][2]
+        tile_h = tags[323][2]
+        pred = tags.get(317, (3, 1, 1))[2]
+        tiles_across = (img_w + tile_w - 1) // tile_w
+        crop = np.empty((height, width), dtype=np.uint8)
+        for ty in range(row0 // tile_h, (row0 + height - 1) // tile_h + 1):
+            for tx in range(col0 // tile_w, (col0 + width - 1) // tile_w + 1):
+                ti = ty * tiles_across + tx
+                tile = _decode_tiff_tile_bytes(
+                    zlib.decompress(wc_bytes[offsets[ti] : offsets[ti] + counts[ti]]),
+                    endian=endian,
+                    sample_fmt=1,
+                    bits=8,
+                    predictor=pred,
+                    tile_h=tile_h,
+                    tile_w=tile_w,
+                )
+                crop[(ty * tile_h - row0) : (ty + 1) * tile_h - row0, (tx * tile_w - col0) : (tx + 1) * tile_w - col0] = tile
+    else:
+        crop = read_cog_window(url, row0, col0, height, width, timeout=max(ctx.timeout, 90.0))
+
+    return [
+        save_sample_array(
+            ctx,
+            name="esa_worldcover_2d",
+            arr=crop,
+            axes=["y", "x"],
+            nodata=None,
+            source_name="ESA WorldCover 10 m 2021 v200 Land Cover Classification (`N60E024`, Southern Finland)",
+            source_url=url,
+            license_or_origin="CC BY 4.0 (ESA WorldCover 2021 / Modified Copernicus Sentinel data)",
+            description=(
+                f"2D 10 m categorical land-cover map ({height}x{width}, uint8): 9 unordered nominal class codes "
+                "(10 tree cover, 40 cropland, 30 grassland, 50 built-up, 80 water, 90 wetland, shrub/bare/moss)."
+            ),
+            regime_tags=["2d", "uint8", "categorical", "land_cover", "nominal_classes", "v1_holdout"],
+        )
+    ]
+
+
 DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="jason3",
@@ -2260,6 +2801,114 @@ DATASET_SPECS: List[DatasetSpec] = [
         ],
         builder=build_alma_msv4,
     ),
+    DatasetSpec(
+        group="hsi_benchmark",
+        domain="eo",
+        description="3D CCSDS 123.0-B-2 hyperspectral cubes: AVIRIS Indian Pines (u16), Salinas (i16) & ROSIS PaviaU (u16)",
+        source_name="mhaut/HSI-datasets (NASA AVIRIS & ROSIS-03)",
+        license_or_origin="Public Research Benchmarks",
+        approx_download_mb=67.3,
+        recipe_inputs={
+            "indian_pines": V1_HOLDOUT_SRC["hsi_indian_pines_url"],
+            "salinas": V1_HOLDOUT_SRC["hsi_salinas_url"],
+            "paviau": V1_HOLDOUT_SRC["hsi_paviau_url"],
+        },
+        outputs=[
+            {"name": "hsi_indian_pines_3d", "ndim": 3, "dtype": "uint16"},
+            {"name": "hsi_salinas_3d", "ndim": 3, "dtype": "int16"},
+            {"name": "hsi_paviau_3d", "ndim": 3, "dtype": "uint16"},
+        ],
+        builder=build_hsi_benchmark,
+    ),
+    DatasetSpec(
+        group="silesia_medical",
+        domain="medical",
+        description="Silesia Corpus 16-bit medical arrays: 3D DICOM cranial MRI (`mr`, u16) & 2D X-ray (`x-ray`, u16)",
+        source_name="Silesia Compression Corpus (S. Deorowicz)",
+        license_or_origin="Public Benchmark Corpus",
+        approx_download_mb=68.2,
+        recipe_inputs={"url": V1_HOLDOUT_SRC["silesia_zip_url"]},
+        outputs=[
+            {"name": "silesia_mr_3d", "ndim": 3, "dtype": "uint16"},
+            {"name": "silesia_xray_2d", "ndim": 2, "dtype": "uint16"},
+        ],
+        builder=build_silesia_medical,
+    ),
+    DatasetSpec(
+        group="arco_era5",
+        domain="eo",
+        description="3D ARCO-ERA5 6-hourly climate slabs (32x512x256 float32: mslp, u10_wind, precip_6hr, sst)",
+        source_name="Copernicus C3S / Google ARCO-ERA5 (Blosc2 suite)",
+        license_or_origin="Copernicus C3S License",
+        approx_download_mb=43.2,
+        recipe_inputs={
+            "base": V1_HOLDOUT_SRC["arco_era5_base"],
+            "n_chunks": V1_HOLDOUT_SRC["arco_era5_n_chunks"],
+            "vars": [v["var"] for v in V1_HOLDOUT_SRC["arco_era5_vars"]],
+        },
+        outputs=[
+            {"name": "era5_mslp_3d", "ndim": 3, "dtype": "float32"},
+            {"name": "era5_u10_wind_3d", "ndim": 3, "dtype": "float32"},
+            {"name": "era5_precip_6hr_3d", "ndim": 3, "dtype": "float32"},
+            {"name": "era5_sst_3d", "ndim": 3, "dtype": "float32"},
+        ],
+        builder=build_arco_era5,
+    ),
+    DatasetSpec(
+        group="pco_air_quality",
+        domain="tabular",
+        description="1D PCodec Air Quality Parquet columns (823,743 rows: timestamp i64, KafkaTimestamp i64, pm_2_5 i16, p_0_3 i16)",
+        source_name="Devin R. Smith / PCodec Air Quality Parquet",
+        license_or_origin="Public Benchmark Dataset",
+        approx_download_mb=11.3,
+        recipe_inputs={
+            "url": V1_HOLDOUT_SRC["pco_air_quality_url"],
+            "rows": V1_HOLDOUT_SRC["pco_air_quality_rows"],
+            "cols": [c["col"] for c in V1_HOLDOUT_SRC["pco_air_quality_cols"]],
+        },
+        outputs=[
+            {"name": "pco_airq_timestamp_1d", "ndim": 1, "dtype": "int64"},
+            {"name": "pco_airq_kafkats_1d", "ndim": 1, "dtype": "int64"},
+            {"name": "pco_airq_pm25_1d", "ndim": 1, "dtype": "int16"},
+            {"name": "pco_airq_p03_1d", "ndim": 1, "dtype": "int16"},
+        ],
+        builder=build_pco_air_quality,
+    ),
+    DatasetSpec(
+        group="xiph_audio",
+        domain="audio",
+        description="60s Xiph.org Elephants Dream 48 kHz 16-bit PCM audio (`t=120s..180s`, 2D stereo & 1D mono int16)",
+        source_name="Xiph.org / Blender Foundation Elephants Dream",
+        license_or_origin="CC BY 2.5",
+        approx_download_mb=7.4,
+        recipe_inputs={
+            "url": V1_HOLDOUT_SRC["xiph_ed_flac_url"],
+            "frame_range": V1_HOLDOUT_SRC["xiph_ed_flac_frame_range"],
+            "start_sample": V1_HOLDOUT_SRC["xiph_ed_flac_start_sample"],
+            "num_samples": V1_HOLDOUT_SRC["xiph_ed_flac_num_samples"],
+        },
+        outputs=[
+            {"name": "xiph_ed_audio_stereo_2d", "ndim": 2, "dtype": "int16"},
+            {"name": "xiph_ed_audio_mono_1d", "ndim": 1, "dtype": "int16"},
+        ],
+        builder=build_xiph_audio,
+    ),
+    DatasetSpec(
+        group="esa_worldcover",
+        domain="eo",
+        description="2D ESA WorldCover 10 m categorical land-cover classification crop (`N60E024`, 4096x4096 uint8, 9 classes)",
+        source_name="ESA WorldCover 2021 v200 (AWS Open Data)",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=0.7,
+        recipe_inputs={
+            "url": V1_HOLDOUT_SRC["esa_worldcover_url"],
+            "window": V1_HOLDOUT_SRC["esa_worldcover_window"],
+        },
+        outputs=[
+            {"name": "esa_worldcover_2d", "ndim": 2, "dtype": "uint8"},
+        ],
+        builder=build_esa_worldcover,
+    ),
 ]
 
 
@@ -2393,7 +3042,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--domain",
         nargs="+",
-        choices=["eo", "sits", "embeddings", "microscopy", "medical", "astrophysics"],
+        choices=["eo", "sits", "embeddings", "microscopy", "medical", "astrophysics", "tabular", "audio"],
         help="Select only dataset groups in the specified domain(s).",
     )
     parser.add_argument(

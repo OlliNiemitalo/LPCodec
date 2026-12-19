@@ -501,5 +501,35 @@
     "alma_antennae_prefix": "Antennae_fld1_casa_lsrk.ps.zarr/Antennae_fld1_casa_lsrk_0",
     "alma_antennae_shape": [70, 86, 166, 2],
     "alma_antennae_freq_slice": [35, 131]
+  },
+  "v1_holdout_folded": {
+    "hsi_indian_pines_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/indian_pines_corrected.mat",
+    "hsi_salinas_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/salinas_corrected.mat",
+    "hsi_paviau_url": "https://raw.githubusercontent.com/mhaut/HSI-datasets/master/Classification/paviaU.mat",
+    "silesia_zip_url": "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip",
+    "arco_era5_base": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-6h-512x256_equiangular_conservative.zarr",
+    "arco_era5_n_chunks": 4,
+    "arco_era5_vars": [
+      {"name": "era5_mslp_3d", "var": "mean_sea_level_pressure", "nodata": null},
+      {"name": "era5_u10_wind_3d", "var": "10m_u_component_of_wind", "nodata": null},
+      {"name": "era5_precip_6hr_3d", "var": "total_precipitation_6hr", "nodata": "NaN"},
+      {"name": "era5_sst_3d", "var": "sea_surface_temperature", "nodata": "NaN"}
+    ],
+    "pco_air_quality_url": "https://pcodec-public.s3.amazonaws.com/devinrsmith-air-quality.20220714.zstd.parquet",
+    "pco_air_quality_rows": 823743,
+    "pco_air_quality_cols": [
+      {"name": "pco_airq_timestamp_1d", "col": "timestamp", "offset": 5366494, "length": 5518246, "phys_dtype": "<i8", "out_dtype": "<i8"},
+      {"name": "pco_airq_kafkats_1d", "col": "KafkaTimestamp", "offset": 874202, "length": 4492292, "phys_dtype": "<i8", "out_dtype": "<i8"},
+      {"name": "pco_airq_pm25_1d", "col": "pm_2_5", "offset": 11146947, "length": 316708, "phys_dtype": "<i4", "out_dtype": "<i2"},
+      {"name": "pco_airq_p03_1d", "col": "p_0_3", "offset": 12716528, "length": 965453, "phys_dtype": "<i4", "out_dtype": "<i2"}
+    ],
+    "xiph_ed_flac_url": "https://media.xiph.org/ED/ED-CM-St-16bit.flac",
+    "xiph_ed_flac_header_end": 42,
+    "xiph_ed_flac_frame_range": [9035446, 16388240],
+    "xiph_ed_flac_seek_sample": 5345280,
+    "xiph_ed_flac_start_sample": 5760000,
+    "xiph_ed_flac_num_samples": 2880000,
+    "esa_worldcover_url": "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_N60E024_Map.tif",
+    "esa_worldcover_window": [24576, 8192, 4096, 4096]
   }
 }

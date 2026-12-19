@@ -1,6 +1,6 @@
-//! Systematic `LPCodec2` predictor-startup, division-free LUT / reduced-precision table,
+//! Systematic `LPCodecD` predictor-startup, division-free LUT / reduced-precision table,
 //! short-axis AR(1), multi-axis 0-lag warmup-margin `k`, adaptive `ShortGapKalman`, and
-//! low-cardinality palette study across the 40-array development corpus (`tmp/sample_data`).
+//! low-cardinality palette study across the development corpus (`tmp/sample_data`).
 //!
 //! Run via:
 //!   cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode lp2
@@ -535,10 +535,14 @@ pub(crate) fn run_lp2_study(
     complex_datasets: &[LoadedDataset],
     host: String,
 ) {
-    // 1. Default 16,384-element sub-chunks on all 36 scalar + 4 complex arrays.
     let (scalar_aggs, mut ds_rows) = evaluate_suite(scalar_datasets, false, 16384, &VARIANTS);
+    let scalar_mb = scalar_datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
     print_aggregates(
-        "PART 1A: 36 SCALAR DEV DATASETS (200.6 MB, sc_target=16384)",
+        &format!(
+            "PART 1A: {} SCALAR DEV DATASETS ({:.1} MB, sc_target=16384)",
+            scalar_datasets.len(),
+            scalar_mb
+        ),
         &scalar_aggs,
         scalar_datasets.len(),
     );
@@ -646,8 +650,11 @@ pub(crate) fn run_lp2_study(
     let asg_dbits = asg_bits as i64 - asg_base_bits as i64;
     let asg_dpct = 100.0 * (asg_dbits as f64) / (asg_base_bits.max(1) as f64);
     println!(
-        "\nIsolated Palette-Only across 36 scalar datasets: {:+} bits ({:+.3}%), movers: {:?}",
-        iso_aggs[1].delta_subchunk_bits, iso_aggs[1].delta_pct_vs_lp1_base, pal_movers
+        "\nIsolated Palette-Only across {} scalar datasets: {:+} bits ({:+.3}%), movers: {:?}",
+        scalar_datasets.len(),
+        iso_aggs[1].delta_subchunk_bits,
+        iso_aggs[1].delta_pct_vs_lp1_base,
+        pal_movers
     );
     println!(
         "Isolated AdaptiveShortGap-Only across {} real nodata datasets: {:+} bits ({:+.4}%)",

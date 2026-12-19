@@ -881,7 +881,7 @@ fn host_specs_summary() -> String {
 
 fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
     println!(
-        "\n=== PRODUCTION LPCodec1 (`lpcodec`) vs LPCodec0 (`lpcodec-lab`) & BASELINES (threads={}, bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
+        "\n=== LPCodec1 (`lpcodec` baseline) vs LPCodecD (`lpcodec-lab`) & BASELINES (threads={}, bit-exact verified) ===\n{:32} {:7} {:>8} | {:>6} {:>7} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6} {:12}",
         num_threads,
         "Dataset",
         "Dtype",
@@ -889,7 +889,7 @@ fn run_prod(datasets: &[LoadedDataset], num_threads: usize) {
         "Zstd3",
         "BShf+Z",
         "Pco8",
-        "LPCodec0",
+        "LPCodecD",
         "LPCodec1",
         "b/el",
         "EncMBs",
@@ -2720,7 +2720,26 @@ pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::T
     use lpcodec::Tolerance;
     match name {
         // Categorical / already noise-matched / already bit-groomed: keep Lossless at 0.5σ!
-        "hls_s30_fmask_3d" => ("Cat(mask)", Tolerance::Lossless, Tolerance::Lossless),
+        "hls_s30_fmask_3d" | "esa_worldcover_2d" => (
+            "Cat(mask)",
+            Tolerance::Lossless,
+            Tolerance::Lossless,
+        ),
+        "pco_airq_timestamp_1d" | "pco_airq_kafkats_1d" => (
+            "Clock(exact)",
+            Tolerance::Lossless,
+            Tolerance::Lossless,
+        ),
+        "pco_airq_pm25_1d" | "pco_airq_p03_1d" => (
+            "Count(i16)",
+            Tolerance::Lossless,
+            Tolerance::Absolute { max_error: 1.0 },
+        ),
+        "xiph_ed_audio_stereo_2d" | "xiph_ed_audio_mono_1d" => (
+            "PCM16(dither)",
+            Tolerance::Lossless,
+            Tolerance::Absolute { max_error: 1.0 },
+        ),
         "jason3_altitude_1d" => ("Matched(0.6)", Tolerance::Lossless, Tolerance::Lossless),
         "cmip6_ocean_thetao_bitround_4d" => (
             "Groomed(BR11)",
@@ -2748,10 +2767,15 @@ pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::T
             Tolerance::from_noise_sigma(15.0, 0.5),
             Tolerance::from_noise_sigma(15.0, 1.0),
         ),
-        "aviris_cuprite_3d" => (
+        "aviris_cuprite_3d" | "hsi_indian_pines_3d" | "hsi_salinas_3d" | "hsi_paviau_3d" => (
             "Add(σ=14.5)",
             Tolerance::from_noise_sigma(14.5, 0.5),
             Tolerance::from_noise_sigma(14.5, 1.0),
+        ),
+        "silesia_mr_3d" | "silesia_xray_2d" => (
+            "Add(σ=8.0)",
+            Tolerance::from_noise_sigma(8.0, 0.5),
+            Tolerance::from_noise_sigma(8.0, 1.0),
         ),
         "goes18_abi_limb_3d" => (
             "Add(σ=258)",
@@ -2824,10 +2848,25 @@ pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::T
             Tolerance::from_noise_sigma(0.0084, 0.5),
             Tolerance::from_noise_sigma(0.0084, 1.0),
         ),
-        "wb2_ifs_ens_5d" => (
+        "wb2_ifs_ens_5d" | "era5_u10_wind_3d" => (
             "Add(0.1m/s)",
             Tolerance::from_noise_sigma(0.1, 0.5),
             Tolerance::from_noise_sigma(0.1, 1.0),
+        ),
+        "era5_mslp_3d" => (
+            "Add(2.0Pa)",
+            Tolerance::from_noise_sigma(2.0, 0.5),
+            Tolerance::from_noise_sigma(2.0, 1.0),
+        ),
+        "era5_sst_3d" => (
+            "Add(0.02K)",
+            Tolerance::from_noise_sigma(0.02, 0.5),
+            Tolerance::from_noise_sigma(0.02, 1.0),
+        ),
+        "era5_precip_6hr_3d" => (
+            "Add(1e-4m)",
+            Tolerance::from_noise_sigma(1e-4, 0.5),
+            Tolerance::from_noise_sigma(1e-4, 1.0),
         ),
         // Astrophysics observatories (in-file ERR / radiometer / Zeeman / shot noise)
         "ligo_gw150914_strain_1d" => (

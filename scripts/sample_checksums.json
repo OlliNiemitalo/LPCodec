@@ -115,6 +115,60 @@
       "data_sha256": "c3285256c11fbed840281a903f0761a70a8ad9e59b90b621c8bc770850f6c542",
       "npy_sha256": "db898652d58d2c86b57cc0f34d31327a462b297961c7a9ee9dc6344d3405c819"
     },
+    "era5_mslp_3d": {
+      "group": "arco_era5",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "ca5562430deb6554556b5b4f5b7e6e32c3a9b5e0c000b8b7f69653d27ff1bfb4",
+      "npy_sha256": "8761d6c7c41c68c246c3e3d42370f99ba09b4ff6b595930382cac5bc1bd89195"
+    },
+    "era5_precip_6hr_3d": {
+      "group": "arco_era5",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "ac0276ee6b75545da86a1eda1aeff516e84ae896b5ce37075839231e11f2e0d3",
+      "npy_sha256": "ab301f599b581089d08d99ea7073abe1efd5ce0ef930bd188433b9cf0d23d344"
+    },
+    "era5_sst_3d": {
+      "group": "arco_era5",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "769545db7047d40b629f58f84f74546e9dc41f87d749a6902687e148dadc9580",
+      "npy_sha256": "5541c5d9b3a2a3dd004f4639dcfb95fb7973c366ae96506f25750737f6e327a7"
+    },
+    "era5_u10_wind_3d": {
+      "group": "arco_era5",
+      "shape": [
+        32,
+        512,
+        256
+      ],
+      "dtype": "float32",
+      "data_sha256": "fa8dd22dad451faf0a10521fb60043d4e465fd6117d2f3e3351b8990e907512e",
+      "npy_sha256": "bcdecadbb82a8e0334967cd28afe80e9e1e3301121b17f9dd282d3f2de2dbc61"
+    },
+    "esa_worldcover_2d": {
+      "group": "esa_worldcover",
+      "shape": [
+        4096,
+        4096
+      ],
+      "dtype": "uint8",
+      "data_sha256": "3b5fa732e4ff397df92346820663effef540c4f74b398807bcb1d43e2adc64f7",
+      "npy_sha256": "eee005d12093d3dfeb1825ee51f64ab3ba7885bf8cdc6b3ae45b5e00cc8e37a7"
+    },
     "goes18_abi_limb_3d": {
       "group": "goes18_limb",
       "shape": [
@@ -195,6 +249,39 @@
       "dtype": "int16",
       "data_sha256": "ab0e93774a350d781b65265470098d0e834a4363be664463cddb336949850ce0",
       "npy_sha256": "5a8db3f051c764f317d0d2a8d78cb74c80e76b99018a61c25b543f9fc13cab49"
+    },
+    "hsi_indian_pines_3d": {
+      "group": "hsi_benchmark",
+      "shape": [
+        200,
+        145,
+        145
+      ],
+      "dtype": "uint16",
+      "data_sha256": "c7673a8224773dbbbedd1de537ae37272e77543d4d572adf40ed3934c96dc662",
+      "npy_sha256": "e6838f386189f453505a3cc17a554941cb11d641a7927d2df45edf1f8c65eb3b"
+    },
+    "hsi_paviau_3d": {
+      "group": "hsi_benchmark",
+      "shape": [
+        103,
+        610,
+        340
+      ],
+      "dtype": "uint16",
+      "data_sha256": "1e7710506c7f3e76950e5f5aff978592ec16ce79cdfdb85669a7199cf37bca25",
+      "npy_sha256": "4a0cf6f5e337350f5253dd34eb907f268cdda3df83a404c11eff306664eb3ad8"
+    },
+    "hsi_salinas_3d": {
+      "group": "hsi_benchmark",
+      "shape": [
+        204,
+        512,
+        217
+      ],
+      "dtype": "int16",
+      "data_sha256": "46f4a80be6b712a2f319c78d24a1c262a22d67f9e6526487723c8d84f7c0f0e0",
+      "npy_sha256": "d83de1f18403d377ee1bb7af800af20ea92b2dfdae468d6a55f7f26efbbe095d"
     },
     "janelia_fibsem_3d": {
       "group": "microscopy",
@@ -322,6 +409,42 @@
       "data_sha256": "ea2c44ddb2775f690dec253ddba508fbfb6e7c2141787f17bf147252ba544362",
       "npy_sha256": "fe47418658237343c3644abb6bc4f27dcda8af289d0aa7500564e0d50882a98e"
     },
+    "pco_airq_kafkats_1d": {
+      "group": "pco_air_quality",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "data_sha256": "ca93714b2bafdfc20cb0d6a529fc1c020fd4958e78752fe00bccab266eeb109b",
+      "npy_sha256": "6a1ce7e882123717c95af6b26bf6a420dfca85e1ba49b622107b7f684d1d937d"
+    },
+    "pco_airq_p03_1d": {
+      "group": "pco_air_quality",
+      "shape": [
+        823743
+      ],
+      "dtype": "int16",
+      "data_sha256": "22a890872741b2b004d04f548506e4fee26bf1bba36ff62992be2d1234547389",
+      "npy_sha256": "b008f85198811c436d655ca6367333fa1e6ee34658ac2d70ebee2908c484089a"
+    },
+    "pco_airq_pm25_1d": {
+      "group": "pco_air_quality",
+      "shape": [
+        823743
+      ],
+      "dtype": "int16",
+      "data_sha256": "3b573deff4d293bcca605252db5a31df773bdafd25e07c1098cb00bf7d799756",
+      "npy_sha256": "4d4947f7429b95d254dc7d96a7fc6e065385475dc699c4412ed58a3b3b91739c"
+    },
+    "pco_airq_timestamp_1d": {
+      "group": "pco_air_quality",
+      "shape": [
+        823743
+      ],
+      "dtype": "int64",
+      "data_sha256": "9f2827d0a1a9e0ce3c222abe82a2ac6937f01945aae9795b1e9177135e869a42",
+      "npy_sha256": "45fca6bf79b858be363685023292557b1e3a34d97d86229d261d056ef00c3169"
+    },
     "sdo_hmi_bvec_4d": {
       "group": "sdo_hmi",
       "shape": [
@@ -357,6 +480,27 @@
       "dtype": "uint16",
       "data_sha256": "5a5e1e4a98541f5f1ebbbad43eaad4200f94626ac582d502191fc2b6df02a842",
       "npy_sha256": "d397ba51fef2bfa103aafd750f4d38fb966da78ac41e6ab08c46f84f0f5151be"
+    },
+    "silesia_mr_3d": {
+      "group": "silesia_medical",
+      "shape": [
+        19,
+        512,
+        512
+      ],
+      "dtype": "uint16",
+      "data_sha256": "53cb9ce85c44350ec9967434c7dab29b3c1b20976dbc878f9131ca94950b8cb3",
+      "npy_sha256": "23ad635e9918de4d9ad9eded3c47f35edda501fa1c15170e936a87eae0f3737c"
+    },
+    "silesia_xray_2d": {
+      "group": "silesia_medical",
+      "shape": [
+        2230,
+        1900
+      ],
+      "dtype": "uint16",
+      "data_sha256": "9faffb20f5f9970095cfe389b0373fdbec4704cce8ec9a2d490c8fb8b6ef7e2a",
+      "npy_sha256": "c091f6cf49ae419082bb114257c95cda9a50fdc0f0bc56de58117b6cb56f4219"
     },
     "tessera_embeddings_4d": {
       "group": "tessera",
@@ -443,6 +587,25 @@
       "dtype": "float32",
       "data_sha256": "7ae44da75f82291c9b2dea3226d9c9d4c55a1ae67da6ecb192de06b03bc05cef",
       "npy_sha256": "62ebb739ea713bd2aca60b1d348466a209e0dd22bb0cfd58a8eeac2d2de5c816"
+    },
+    "xiph_ed_audio_mono_1d": {
+      "group": "xiph_audio",
+      "shape": [
+        2880000
+      ],
+      "dtype": "int16",
+      "data_sha256": "a9f953e89ec0c643a34d77a69fd74437469acd8cec804f89320984306edcc29f",
+      "npy_sha256": "bf18e23545d555658ae7acc18e1891760071ce48d53cec1f3c5aec7e0469c9b4"
+    },
+    "xiph_ed_audio_stereo_2d": {
+      "group": "xiph_audio",
+      "shape": [
+        2880000,
+        2
+      ],
+      "dtype": "int16",
+      "data_sha256": "89cfb7eb7e291bddd1c6df1c79802db2ea11762e20d459d2c29d9aaa486349db",
+      "npy_sha256": "c33dba2511b119d92173d9f4e5228355266487ba88e7fabe4755093ea19d906c"
     }
   }
 }

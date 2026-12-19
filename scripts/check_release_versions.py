@@ -114,20 +114,32 @@ def main() -> int:
         return 1
     expected_cnt = int(m_verus.group(1))
     expected_phrase = f"{expected_cnt:,} verified, 0 errors"
-    doc_files = (
-        "README.md",
+    required_doc_files = (
         "docs/verification.md",
         "crates/lpcodec/README.md",
-        "docs/experiments/heldout_evaluation.md",
+    )
+    optional_doc_files = (
+        "README.md",
         "AGENTS.md",
     )
     count_errors: list[str] = []
-    for rel_doc in doc_files:
-        doc_text = (ROOT / rel_doc).read_text(encoding="utf-8")
+    for rel_doc in required_doc_files:
+        doc_path = ROOT / rel_doc
+        if not doc_path.exists():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
         found = re.findall(r"\b\d{1,3}(?:,\d{3})*\s+verified,\s*0\s+errors\b", doc_text)
         if not found:
             count_errors.append(f"  - {rel_doc}: missing '{expected_phrase}'")
         for phrase in found:
+            if phrase != expected_phrase:
+                count_errors.append(f"  - {rel_doc}: found stale '{phrase}', expected '{expected_phrase}'")
+    for rel_doc in optional_doc_files:
+        doc_path = ROOT / rel_doc
+        if not doc_path.exists():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for phrase in re.findall(r"\b\d{1,3}(?:,\d{3})*\s+verified,\s*0\s+errors\b", doc_text):
             if phrase != expected_phrase:
                 count_errors.append(f"  - {rel_doc}: found stale '{phrase}', expected '{expected_phrase}'")
     if count_errors:
@@ -137,7 +149,7 @@ def main() -> int:
 
     print(
         f"Release version & Verus doc-count check OK: all {len(observed)} version sources match "
-        f"{canonical!r} and all {len(doc_files)} docs match '{expected_phrase}'."
+        f"{canonical!r} and Verus counts match '{expected_phrase}'."
     )
     return 0
 

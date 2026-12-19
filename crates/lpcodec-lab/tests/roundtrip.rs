@@ -447,9 +447,11 @@ fn smooth_quadratic_curve_with_jump_and_nodata() {
 
 #[test]
 fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
+    assert_eq!(&lpcodec_lab::MAGIC, b"LPCodecD");
+
     // 1. Zero-dimension with huge trailing dims must NOT overflow stride computation.
     let mut w = BitWriter::new();
-    w.write_aligned_bytes(b"LPCodec0");
+    w.write_aligned_bytes(&lpcodec_lab::MAGIC);
     w.write_bits(Dtype::I16.to_id() as u64, 4);
     w.write_bits(4, 4); // ndim = 4
     w.write_bits(0, 2); // nodata = None
@@ -483,7 +485,7 @@ fn audit_regressions_zero_dim_overflow_tile_dos_and_bitround_max() {
 
     // 2. Crafted tile-bomb: shape = [100_000], sc_shape = [1], truncated payload -> immediate Err.
     let mut w2 = BitWriter::new();
-    w2.write_aligned_bytes(b"LPCodec0");
+    w2.write_aligned_bytes(&lpcodec_lab::MAGIC);
     w2.write_bits(Dtype::U8.to_id() as u64, 4);
     w2.write_bits(1, 4);
     w2.write_bits(0, 2);

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Benchmark and ablation harness for LPCodec (production v1 and LPCodec0 research lab)"
+description = "Benchmark and ablation harness for LPCodec (LPCodecD development lab and pinned LPCodec1 baseline)"
 
 [dependencies]
 lpcodec = { path = "../lpcodec" }

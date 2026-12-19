@@ -1,5 +1,7 @@
 # `LPCodec1` Bitstream Specification (Frozen v1)
 
+> **Branch Note (`lpcodec2`):** On the `lpcodec2` branch, this file temporarily documents the pinned `LPCodec1` baseline retained in `crates/lpcodec` for benchmark comparison while `LPCodecD` (`b"LPCodecD"`) is developed. At v2 format freeze, `LPCodec1` format support will be deprecated and removed; for long-term `LPCodec1` evaluation support, refer to commit [`7d9fe95fb8fd2be2cdaf255e55f33503fce1348f`](https://github.com/OlliNiemitalo/LPCodec/commit/7d9fe95fb8fd2be2cdaf255e55f33503fce1348f).
+>
 > **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
 >
 > **Status: Frozen (v1).** `LPCodec1` is the frozen, formally verified v1 bitstream format implemented by [crates/lpcodec](../crates/lpcodec). Every decoder rule below corresponds 1-to-1 to the pure, total, FPU-free Verus specification (`spec_decode_array` / `spec_decode_one_subchunk_seq` in `crates/lpcodec/src/`). Backward-incompatible wire changes require a new magic identifier (`LPCodec2`, etc.).

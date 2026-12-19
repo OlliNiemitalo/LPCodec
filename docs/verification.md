@@ -1,5 +1,7 @@
 # Formal Verification & Trust Model
 
+> **Branch Note (`lpcodec2`):** While `LPCodecD` (`b"LPCodecD"`) is prototyped in `crates/lpcodec-lab`, `crates/lpcodec` temporarily retains the verified `LPCodec1` baseline (`3,243 verified, 0 errors`, final standalone `LPCodec1` commit [`7d9fe95fb8fd2be2cdaf255e55f33503fce1348f`](https://github.com/OlliNiemitalo/LPCodec/commit/7d9fe95fb8fd2be2cdaf255e55f33503fce1348f)). Once `LPCodecD` converges and moves into `crates/lpcodec` for format freeze, `LPCodec1` format support will be deprecated/removed and this document will be rewritten from scratch for the frozen v2 verification inventory (including the stronger invariants in §0.3).
+
 The core production crate ([crates/lpcodec](../crates/lpcodec)) is formally verified with [Verus](https://github.com/verus-lang/verus) (Z3 SMT) while compiling cleanly under stable `rustc` with zero runtime dependencies (build-time `vstd` proof annotations erase completely).
 
 Current verification baseline: **`3,243 verified, 0 errors`**, zero `assume`, `admit`, `unsafe`, `uninterp`, or `axiom`, zero decoder-logic `external_body` (only the minimal safe-Rust `par::run` `std::thread::scope` dispatcher is pinned in the TCB), and **100% of `pub fn` and `pub const fn` items (`52` public entry points) inside `verus!` with empty `requires`**.

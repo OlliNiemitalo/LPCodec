@@ -19,7 +19,7 @@ pub use entropy_eval::{
 };
 pub use nd::{
     BitBreakdown, ChannelMode, DecodedArray, DeltaPolicy, EncodeConfig, EncodeStats, KalmanMaMode,
-    SubchunkPolicy, compute_subchunk_shape, compute_subchunk_shape_corr_aware, decode_array,
+    MAGIC, SubchunkPolicy, compute_subchunk_shape, compute_subchunk_shape_corr_aware, decode_array,
     encode_array, evaluate_entropy_coders, evaluate_pair_coders, evaluate_partition_coders,
 };
 pub use order::{DimPlan, OrderStrategy};

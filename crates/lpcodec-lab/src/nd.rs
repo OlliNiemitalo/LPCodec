@@ -24,7 +24,7 @@ use crate::subexp::{
     sign_extend, signed_bit_depth, wrap_add, wrap_sub, write_rice_esc, write_signed_subexp,
 };
 
-const MAGIC: [u8; 8] = *b"LPCodec0";
+pub const MAGIC: [u8; 8] = *b"LPCodecD";
 const MAX_CHANNEL_SLICES: usize = 16;
 const MAX_PER_SLICE_K: usize = 256;
 
@@ -133,7 +133,7 @@ pub struct EncodeConfig {
     /// Number of representative sub-chunks sampled by `GreedyCorr` / `GreedyForward` / `Exhaustive`.
     /// Set to `0` to evaluate on ALL sub-chunks.
     pub order_sample_subchunks: usize,
-    /// `LPCodec2` 1-lag predictor startup / gap-reentry coefficient rule.
+    /// `LPCodecD` 1-lag predictor startup / gap-reentry coefficient rule.
     pub startup_mode: StartupMode,
     /// Fit 1-tap AR(1) `(c1, 0)` on short axes (`axis_len == 2` body / `axis_len == 3` delta) or sparse triples.
     pub short_axis_ar1: bool,
