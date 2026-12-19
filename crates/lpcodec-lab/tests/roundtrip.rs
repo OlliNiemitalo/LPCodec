@@ -1114,5 +1114,135 @@ fn phase1a_chunk_global_dither_retiling_cond_pred_and_sigma_outliers() {
     );
 }
 
+#[test]
+fn matryoshka_multiband_subchunk_sigma_map_roundtrip() {
+    // 4D `[year=2, band=128, y=16, x=16]` with 5-shell Matryoshka-graded `(128, 1, 1)` sigma map
+    // encoded using multi-band sub-chunks `[1, 32, 16, 16]` (exercising per-slice DC + mode-3 `k[c]`).
+    let shape = [2usize, 128, 16, 16];
+    let n: usize = shape.iter().product();
+    let tier_sigma_f32 = |b: usize| -> f64 {
+        if b < 4 {
+            0.0266
+        } else if b < 16 {
+            0.0404
+        } else if b < 32 {
+            0.0499
+        } else if b < 64 {
+            0.0661
+        } else {
+            0.1161
+        }
+    };
+
+    let mut sig_f32_le = Vec::with_capacity(128 * 8);
+    let mut sig_i8_le = Vec::with_capacity(128 * 8);
+    for b in 0..128 {
+        let sf = tier_sigma_f32(b);
+        sig_f32_le.extend_from_slice(&sf.to_le_bytes());
+        sig_i8_le.extend_from_slice(&(sf / 0.0316).to_le_bytes());
+    }
+
+    let mut f32_bytes = Vec::with_capacity(n * 4);
+    let mut i8_bytes = Vec::with_capacity(n);
+    for t in 0..shape[0] {
+        for b in 0..shape[1] {
+            let bias = ((b as f32) * 0.137).sin() * 1.1;
+            for y in 0..shape[2] {
+                for x in 0..shape[3] {
+                    if y < 2 && x < 2 {
+                        f32_bytes.extend_from_slice(&f32::NAN.to_bits().to_le_bytes());
+                        i8_bytes.push(0u8);
+                    } else {
+                        let smooth = ((y as f32) * 0.21 + (x as f32) * 0.17 + (t as f32) * 0.1).cos()
+                            * if b < 16 { 0.65 } else { 0.28 };
+                        let val = bias + smooth;
+                        f32_bytes.extend_from_slice(&val.to_le_bytes());
+                        let qi = (val / 0.0316).round().clamp(-127.0, 127.0) as i8;
+                        i8_bytes.push(qi as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cfg_f32 = EncodeConfig::lpcodecd_default();
+    cfg_f32.nodata = NodataValue::FloatNaN;
+    cfg_f32.subchunk_shape = Some(vec![1, 32, 16, 16]);
+
+    let (enc_f32, _) = lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+        &f32_bytes,
+        Dtype::F32,
+        &shape,
+        &cfg_f32,
+        &sig_f32_le,
+        &[128, 1, 1],
+        1.0, // +-0.50 sigma_Matryoshka
+        lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    let dec_f32 = decode_array(&enc_f32, n).unwrap();
+    for i in 0..n {
+        let b = (i / (16 * 16)) % 128;
+        let x0 = f32::from_le_bytes(f32_bytes[4 * i..4 * i + 4].try_into().unwrap());
+        let x1 = f32::from_le_bytes(dec_f32.data[4 * i..4 * i + 4].try_into().unwrap());
+        if x0.is_nan() {
+            assert!(x1.is_nan());
+        } else {
+            let bound = 0.5 * tier_sigma_f32(b);
+            assert!(
+                ((x1 - x0) as f64).abs() <= bound * (1.0 + 1e-6),
+                "f32 band={} err={} > {}",
+                b,
+                (x1 - x0).abs(),
+                bound
+            );
+        }
+    }
+
+    // Verify `K = 16` Matryoshka prefix partial box read matches full decode bit-for-bit!
+    let k16_box = lpcodec_lab::decode_subchunks_box(
+        &enc_f32,
+        &[0, 0, 0, 0],
+        &[1, 16, 16, 16],
+        16 * 16 * 16,
+    )
+    .unwrap();
+    assert_eq!(k16_box.data, &dec_f32.data[..16 * 16 * 16 * 4]);
+
+    // Mixed lossless (`band < 4`, `0.84 < 1.0`) + graded lossy (`band >= 4`) `int8` sub-chunks:
+    let mut cfg_i8 = EncodeConfig::lpcodecd_default();
+    cfg_i8.subchunk_shape = Some(vec![1, 32, 16, 16]);
+    let (enc_i8, _) = lpcodec_lab::encode_array_noise_sigma_map_with_policy(
+        &i8_bytes,
+        Dtype::I8,
+        &shape,
+        &cfg_i8,
+        &sig_i8_le,
+        &[128, 1, 1],
+        2.0, // +-1.00 sigma_Matryoshka: band[0:4] exact lossless, outer shells step 3/5/7!
+        lpcodec_lab::InvalidMapEntryPolicy::Lossless,
+    )
+    .unwrap();
+    let dec_i8 = decode_array(&enc_i8, n).unwrap();
+    for i in 0..n {
+        let b = (i / (16 * 16)) % 128;
+        let v0 = i8_bytes[i] as i8 as i32;
+        let v1 = dec_i8.data[i] as i8 as i32;
+        let bound = tier_sigma_f32(b) / 0.0316;
+        if b < 4 {
+            assert_eq!(v1, v0, "d4 prefix band={} must remain lossless at +-1.00s", b);
+        } else {
+            assert!(
+                (v1 - v0).abs() as f64 <= bound * (1.0 + 1e-9),
+                "i8 band={} err={} > {}",
+                b,
+                (v1 - v0).abs(),
+                bound
+            );
+        }
+    }
+}
+
+
 
 

@@ -597,6 +597,30 @@
       "data_sha256": "bfad0d8cdca279de55b7011b22b7875fdedcf3d267e83982c1e3fb756f993a05",
       "npy_sha256": "2b1130a53e99626a51cd9edf26388279875010d159d1ff40f9a4527639ef537f"
     },
+    "tessera_v2_matryoshka_4d": {
+      "group": "tessera_v2",
+      "shape": [
+        4,
+        128,
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "data_sha256": "e1f4d10366c5e28fdce7d4bea148548fdca880ac281219c0cd98f29d000e22c8",
+      "npy_sha256": "d0fa61f9950d7099b6dd1f398cf19a2a5dc08524780b60e5579a0525e9ad30f3"
+    },
+    "tessera_v2_matryoshka_int8_4d": {
+      "group": "tessera_v2",
+      "shape": [
+        4,
+        128,
+        64,
+        64
+      ],
+      "dtype": "int8",
+      "data_sha256": "aa98a23ee9f296baab3dd31a244ad00410e2bbeb6f8def36a281bd92303e04d2",
+      "npy_sha256": "0fd32a17f7675321351f462a5cdcb250ebbd283442d730aa0f75a0b1d83464aa"
+    },
     "tropomi_co_2d": {
       "group": "tropomi_co",
       "shape": [
@@ -993,6 +1017,32 @@
       "dtype": "float32",
       "data_sha256": "6c6963708def652b96d00fe8c38266ea9b4e04c6938d057b1263f6ba57a3d330",
       "npy_sha256": "133d47b41f4e76cf41a0c5164690bad74ef9bb0af27c4e45c7ae67e95a7f7e49"
+    },
+    "tessera_v2_matryoshka_4d": {
+      "group": "tessera_v2",
+      "file": "sigma/tessera_v2_matryoshka_4d_sigma.npy",
+      "kind": "matryoshka_weighted",
+      "shape": [
+        128,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "527dfae6a33b6446bdfcd42b231c79fdfa627704649a1985912fc743ddd72ee8",
+      "npy_sha256": "caa5b9d23f300d0e7ac1f85f5b03bae1442931c5a11b15b997e586f4dee6ae4d"
+    },
+    "tessera_v2_matryoshka_int8_4d": {
+      "group": "tessera_v2",
+      "file": "sigma/tessera_v2_matryoshka_int8_4d_sigma.npy",
+      "kind": "matryoshka_weighted",
+      "shape": [
+        128,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "cbd1bdcbef22a6e5641814d5da1eaeb395c7758e631018e3daa186bcfde352d8",
+      "npy_sha256": "2f417e736e9977a55ca070b234e7ab7ec3bfab907a421c9a6ce1cdd90edbf8d4"
     },
     "tropomi_co_2d": {
       "group": "tropomi_co",

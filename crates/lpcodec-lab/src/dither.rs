@@ -894,36 +894,79 @@ pub fn inverse_dither_cond_residuals(
     q_vals
 }
 
-/// Encode a dither-conditioned integer lattice `(q_perm, u_q8_perm, fg_valid)` into `writer`.
-pub fn encode_dither_cond_payload(
-    writer: &mut BitWriter,
+fn compute_axis_strides(shape: &[usize]) -> Vec<usize> {
+    let m = shape.len();
+    let mut strides = vec![1usize; m];
+    for a in (0..m.saturating_sub(1)).rev() {
+        strides[a] = strides[a + 1] * shape[a + 1];
+    }
+    strides
+}
+
+fn encode_dither_cond_with_dc_mode(
     q_perm: &[i64],
     u_q8_perm: &[i64],
     fg_valid: &[bool],
     eff_shape: &[usize],
     mask_coding: MaskCoding,
-) {
+    dc_axis: Option<usize>,
+) -> BitWriter {
+    let mut writer = BitWriter::new();
     let n = q_perm.len();
-    // Center `q_perm` around its valid integer mean `q_dc` so strictly-contracting `Q4` (`|c1+c2| <= 15/16`)
-    // predictors never leak 1/16th of a large DC offset on positive-mean scientific fields!
-    let mut sum_q: i128 = 0;
-    let mut cnt_q: i128 = 0;
-    for (&q, &ok) in q_perm.iter().zip(fg_valid.iter()) {
-        if ok {
-            sum_q += q as i128;
-            cnt_q += 1;
+    let strides = compute_axis_strides(eff_shape);
+
+    let (q_centered, scalar_dc, slice_dcs): (Vec<i64>, i64, Vec<i64>) = if let Some(ax) = dc_axis {
+        let c_len = eff_shape[ax];
+        let inner = strides[ax];
+        let mut sums = vec![0i128; c_len];
+        let mut cnts = vec![0i128; c_len];
+        for i in 0..n {
+            if fg_valid[i] {
+                let c = (i / inner) % c_len;
+                sums[c] += q_perm[i] as i128;
+                cnts[c] += 1;
+            }
         }
-    }
-    let q_dc: i64 = if cnt_q > 0 {
-        (sum_q / cnt_q).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64
+        let mut dcs = vec![0i64; c_len];
+        let mut prev = 0i64;
+        for c in 0..c_len {
+            if cnts[c] > 0 {
+                prev = (sums[c] / cnts[c]).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64;
+            }
+            dcs[c] = prev;
+        }
+        let qc: Vec<i64> = (0..n)
+            .map(|i| {
+                if fg_valid[i] {
+                    let c = (i / inner) % c_len;
+                    q_perm[i].wrapping_sub(dcs[c])
+                } else {
+                    0
+                }
+            })
+            .collect();
+        (qc, 0, dcs)
     } else {
-        0
+        let mut sum_q: i128 = 0;
+        let mut cnt_q: i128 = 0;
+        for (&q, &ok) in q_perm.iter().zip(fg_valid.iter()) {
+            if ok {
+                sum_q += q as i128;
+                cnt_q += 1;
+            }
+        }
+        let q_dc: i64 = if cnt_q > 0 {
+            (sum_q / cnt_q).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64
+        } else {
+            0
+        };
+        let qc: Vec<i64> = q_perm
+            .iter()
+            .zip(fg_valid.iter())
+            .map(|(&q, &ok)| if ok { q.wrapping_sub(q_dc) } else { 0 })
+            .collect();
+        (qc, q_dc, Vec::new())
     };
-    let q_centered: Vec<i64> = q_perm
-        .iter()
-        .zip(fg_valid.iter())
-        .map(|(&q, &ok)| if ok { q.wrapping_sub(q_dc) } else { 0 })
-        .collect();
 
     let y_tilde: Vec<i64> = (0..n)
         .map(|i| {
@@ -984,7 +1027,7 @@ pub fn encode_dither_cond_payload(
         }
     };
 
-    // Stage 2 discrete bit-count check against zero-predictor `(0, 0)` (prevents noisy overfitting at very coarse steps).
+    // Stage 2 discrete bit-count check against zero-predictor `(0, 0)` and attenuated `coefs / 2`.
     let mut best_res =
         forward_dither_cond_residuals(&q_centered, u_q8_perm, fg_valid, eff_shape, &coefs);
     let mut best_cost = price_residuals(&best_res);
@@ -1023,17 +1066,29 @@ pub fn encode_dither_cond_payload(
         }
     }
 
-    write_signed_subexp(writer, q_dc, 4, 64);
+    // 1. Emit DC header (`0`: scalar `q_dc`; `1`: per-slice `q_dc[0..c_len]` along `dc_ax`).
+    if let Some(ax) = dc_axis {
+        writer.write_bit(true);
+        writer.write_bits(ax as u64, 4);
+        write_signed_subexp(&mut writer, slice_dcs[0], 4, 64);
+        for c in 1..slice_dcs.len() {
+            let dq = slice_dcs[c].saturating_sub(slice_dcs[c - 1]);
+            write_signed_subexp(&mut writer, dq, 2, 64);
+        }
+    } else {
+        writer.write_bit(false);
+        write_signed_subexp(&mut writer, scalar_dc, 4, 64);
+    }
 
-    // Emit per-axis `Q4` coefficients (`axis_len >= 2` only).
+    // 2. Emit per-axis `Q4` coefficients (`axis_len >= 2` only).
     for (a, &ax_len) in eff_shape.iter().enumerate() {
         if ax_len >= 2 {
             let c = coefs[a];
             let is_zero = c.c1 == 0 && c.c2 == 0;
             writer.write_bit(!is_zero);
             if !is_zero {
-                write_signed_subexp(writer, c.c1 as i64, 2, 6);
-                write_signed_subexp(writer, c.c2 as i64, 2, 6);
+                write_signed_subexp(&mut writer, c.c1 as i64, 2, 6);
+                write_signed_subexp(&mut writer, c.c2 as i64, 2, 6);
             }
         }
     }
@@ -1063,18 +1118,21 @@ pub fn encode_dither_cond_payload(
 
     if n_val == 0 || n_zero == n_val {
         writer.write_bits(0, 2); // mode 0: all-zero residuals
-        return;
+        return writer;
     }
 
     let k_hdr = k_header_bits(eff_w, 0);
     let ((sk, sb), (rk, rb)) = hist.solve_both(0);
-    let (use_rice, k_dense, dense_body) = if rb < sb {
+    let (use_rice_dense, k_dense, dense_body) = if rb < sb {
         (true, rk, rb)
     } else {
         (false, sk, sb)
     };
-    let dense_total = 2u64 + 1u64 + (k_hdr as u64) + dense_body;
+    let mut best_mode = 2u64;
+    let mut best_body_bits = 2u64 + 1u64 + (k_hdr as u64) + dense_body;
 
+    // Candidate mode 1: sparse-zero RLC + shifted nonzero subexp.
+    let mut sparse_opt: Option<(Vec<bool>, u32)> = None;
     if n_zero * 2 > n_val && n_val >= 16 {
         let nz_mask: Vec<bool> = best_res
             .iter()
@@ -1092,32 +1150,219 @@ pub fn encode_dither_cond_payload(
         }
         let (k_nz, nz_body) = best_signed_subexp_k(&cnt, eff_w, 0);
         let sparse_total = 2u64 + (m_trial.bit_len() as u64) + (k_hdr as u64) + nz_body;
-        if sparse_total < dense_total {
-            writer.write_bits(1, 2); // mode 1: sparse-zero RLC + shifted nonzero subexp
-            encode_mask(writer, &nz_mask, eff_shape, mask_coding);
+        if sparse_total < best_body_bits {
+            best_mode = 1;
+            best_body_bits = sparse_total;
+            sparse_opt = Some((nz_mask, k_nz));
+        }
+    }
+
+    // Candidate mode 3: per-slice delta-coded `k[0..c_len]` along a heterogeneous band/Matryoshka axis (`eff_w >= 3`).
+    let mut perslice_k_opt: Option<(usize, bool, Vec<u32>)> = None;
+    if eff_w >= 3 && k_hdr > 0 && eff_shape.len() >= 2 {
+        let mut cand_axes = Vec::with_capacity(3);
+        if let Some(ax) = dc_axis {
+            cand_axes.push(ax);
+        }
+        for ax in [0usize, eff_shape.len() - 1] {
+            if !cand_axes.contains(&ax) {
+                cand_axes.push(ax);
+            }
+        }
+        let dk_w = (k_hdr + 1).max(2);
+        for ax in cand_axes {
+            let c_len = eff_shape[ax];
+            if !(2..=256).contains(&c_len) || n / c_len < 16 {
+                continue;
+            }
+            let inner = strides[ax];
+            let outer = n / (c_len * inner);
+            let mut sub_ks = vec![0u32; c_len];
+            let mut rice_ks = vec![0u32; c_len];
+            let mut sub_body = 0u64;
+            let mut rice_body = 0u64;
+            let mut s_hist = DualEntropyHist::new(eff_w);
+            let mut prev_sk = 0u32;
+            let mut prev_rk = 0u32;
+            for c in 0..c_len {
+                s_hist.reset(eff_w);
+                for o in 0..outer {
+                    let base = o * c_len * inner + c * inner;
+                    for j in 0..inner {
+                        let idx = base + j;
+                        if fg_valid[idx] {
+                            s_hist.push(best_res[idx]);
+                        }
+                    }
+                }
+                if s_hist.total() > 0 {
+                    let ((ck_s, cb_s), (ck_r, cb_r)) = s_hist.solve_both(0);
+                    sub_ks[c] = ck_s;
+                    rice_ks[c] = ck_r;
+                    prev_sk = ck_s;
+                    prev_rk = ck_r;
+                    sub_body += cb_s;
+                    rice_body += cb_r;
+                } else {
+                    sub_ks[c] = prev_sk;
+                    rice_ks[c] = prev_rk;
+                }
+            }
+            for (is_r, ks, body) in [(false, sub_ks, sub_body), (true, rice_ks, rice_body)] {
+                let mut hdr_b = 2u64 + 4u64 + 1u64 + (k_hdr as u64);
+                for c in 1..c_len {
+                    let dk = (ks[c] as i64) - (ks[c - 1] as i64);
+                    if dk == 0 {
+                        hdr_b += 1;
+                    } else {
+                        let d = signed_bit_depth(dk).min(dk_w);
+                        hdr_b += 1 + (crate::subexp::signed_subexp_len(d, 1, dk_w) as u64);
+                    }
+                }
+                let tot = hdr_b + body;
+                if tot < best_body_bits {
+                    best_mode = 3;
+                    best_body_bits = tot;
+                    perslice_k_opt = Some((ax, is_r, ks));
+                }
+            }
+        }
+    }
+
+    match best_mode {
+        1 => {
+            let (nz_mask, k_nz) = sparse_opt.expect("mode 1 payload");
+            writer.write_bits(1, 2);
+            encode_mask(&mut writer, &nz_mask, eff_shape, mask_coding);
             writer.write_bits(k_nz as u64, k_hdr);
             for (&v, &is_nz) in best_res.iter().zip(nz_mask.iter()) {
                 if is_nz {
                     let ev = if v > 0 { v - 1 } else { v };
-                    write_signed_subexp(writer, ev, k_nz, eff_w);
+                    write_signed_subexp(&mut writer, ev, k_nz, eff_w);
                 }
             }
-            return;
+        }
+        3 => {
+            let (ax, is_r, ks) = perslice_k_opt.expect("mode 3 payload");
+            let c_len = eff_shape[ax];
+            let inner = strides[ax];
+            let dk_w = (k_hdr + 1).max(2);
+            writer.write_bits(3, 2);
+            writer.write_bits(ax as u64, 4);
+            writer.write_bit(is_r);
+            writer.write_bits(ks[0] as u64, k_hdr);
+            for c in 1..c_len {
+                let dk = (ks[c] as i64) - (ks[c - 1] as i64);
+                if dk == 0 {
+                    writer.write_bit(false);
+                } else {
+                    writer.write_bit(true);
+                    write_signed_subexp(&mut writer, dk, 1, dk_w);
+                }
+            }
+            for i in 0..n {
+                if fg_valid[i] {
+                    let kc = ks[(i / inner) % c_len];
+                    if is_r {
+                        write_rice_esc(&mut writer, best_res[i], kc, eff_w);
+                    } else {
+                        write_signed_subexp(&mut writer, best_res[i], kc, eff_w);
+                    }
+                }
+            }
+        }
+        _ => {
+            writer.write_bits(2, 2);
+            writer.write_bit(use_rice_dense);
+            writer.write_bits(k_dense as u64, k_hdr);
+            for (&v, &ok) in best_res.iter().zip(fg_valid.iter()) {
+                if ok {
+                    if use_rice_dense {
+                        write_rice_esc(&mut writer, v, k_dense, eff_w);
+                    } else {
+                        write_signed_subexp(&mut writer, v, k_dense, eff_w);
+                    }
+                }
+            }
+        }
+    }
+    writer
+}
+
+/// Encode a dither-conditioned integer lattice `(q_perm, u_q8_perm, fg_valid)` into `writer`.
+pub fn encode_dither_cond_payload(
+    writer: &mut BitWriter,
+    q_perm: &[i64],
+    u_q8_perm: &[i64],
+    fg_valid: &[bool],
+    eff_shape: &[usize],
+    mask_coding: MaskCoding,
+) {
+    let n = q_perm.len();
+    let mut best_w = encode_dither_cond_with_dc_mode(
+        q_perm,
+        u_q8_perm,
+        fg_valid,
+        eff_shape,
+        mask_coding,
+        None,
+    );
+
+    // Check if slices along any heterogeneous axis (`2 <= len <= 256`, `n / len >= 32`) have
+    // materially different integer DC offsets (e.g. Matryoshka or multispectral bands).
+    if eff_shape.len() >= 2 {
+        let strides = compute_axis_strides(eff_shape);
+        let mut best_dc_ax: Option<(usize, i64)> = None;
+        for (ax, &c_len) in eff_shape.iter().enumerate() {
+            if !(2..=256).contains(&c_len) || n / c_len < 32 {
+                continue;
+            }
+            let inner = strides[ax];
+            let outer = n / (c_len * inner);
+            let mut min_m = i64::MAX;
+            let mut max_m = i64::MIN;
+            for c in 0..c_len {
+                let mut s = 0i128;
+                let mut cnt = 0i128;
+                for o in 0..outer {
+                    let base = o * c_len * inner + c * inner;
+                    for j in 0..inner {
+                        let idx = base + j;
+                        if fg_valid[idx] {
+                            s += q_perm[idx] as i128;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let m = (s / cnt).clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64;
+                    min_m = min_m.min(m);
+                    max_m = max_m.max(m);
+                }
+            }
+            if min_m < max_m {
+                let spread = max_m.saturating_sub(min_m);
+                if spread >= 3 && best_dc_ax.map_or(true, |(_, bs)| spread > bs) {
+                    best_dc_ax = Some((ax, spread));
+                }
+            }
+        }
+        if let Some((ax, _)) = best_dc_ax {
+            let cand_w = encode_dither_cond_with_dc_mode(
+                q_perm,
+                u_q8_perm,
+                fg_valid,
+                eff_shape,
+                mask_coding,
+                Some(ax),
+            );
+            if cand_w.bit_len() < best_w.bit_len() {
+                best_w = cand_w;
+            }
         }
     }
 
-    writer.write_bits(2, 2); // mode 2: dense Subexp / Rice+Esc16
-    writer.write_bit(use_rice);
-    writer.write_bits(k_dense as u64, k_hdr);
-    for (&v, &ok) in best_res.iter().zip(fg_valid.iter()) {
-        if ok {
-            if use_rice {
-                write_rice_esc(writer, v, k_dense, eff_w);
-            } else {
-                write_signed_subexp(writer, v, k_dense, eff_w);
-            }
-        }
-    }
+    writer.append_bitwriter(&best_w);
 }
 
 /// Decode `encode_dither_cond_payload`, returning reconstructed `q_perm`.
@@ -1128,7 +1373,30 @@ pub fn decode_dither_cond_payload(
     eff_shape: &[usize],
 ) -> Result<Vec<i64>, LpcodecError> {
     let n = u_q8_perm.len();
-    let q_dc = read_signed_subexp(reader, 4, 64)?;
+    let strides = compute_axis_strides(eff_shape);
+
+    let dc_is_perslice = reader.read_bit()?;
+    let (scalar_dc, dc_slice_info): (i64, Option<(usize, Vec<i64>)>) = if dc_is_perslice {
+        let ax = reader.read_bits(4)? as usize;
+        if ax >= eff_shape.len() || !(2..=256).contains(&eff_shape[ax]) {
+            return Err(LpcodecError::InvalidHeader("invalid per-slice DC axis"));
+        }
+        let c_len = eff_shape[ax];
+        let mut dcs = Vec::with_capacity(c_len);
+        let dc0 = read_signed_subexp(reader, 4, 64)?;
+        dcs.push(dc0);
+        for c in 1..c_len {
+            let dq = read_signed_subexp(reader, 2, 64)?;
+            let next_dc = dcs[c - 1]
+                .checked_add(dq)
+                .ok_or(LpcodecError::InvalidHeader("per-slice DC overflow"))?;
+            dcs.push(next_dc);
+        }
+        (0, Some((ax, dcs)))
+    } else {
+        (read_signed_subexp(reader, 4, 64)?, None)
+    };
+
     let mut coefs = Vec::with_capacity(eff_shape.len());
     for &ax_len in eff_shape {
         if ax_len >= 2 {
@@ -1197,14 +1465,66 @@ pub fn decode_dither_cond_payload(
                 }
             }
         }
-        _ => return Err(LpcodecError::InvalidHeader("unknown dither residual mode")),
+        3 => {
+            if k_hdr == 0 {
+                return Err(LpcodecError::InvalidHeader("per-slice k invalid at eff_w=2"));
+            }
+            let ax = reader.read_bits(4)? as usize;
+            if ax >= eff_shape.len() || !(2..=256).contains(&eff_shape[ax]) {
+                return Err(LpcodecError::InvalidHeader("invalid per-slice k axis"));
+            }
+            let c_len = eff_shape[ax];
+            let inner = strides[ax];
+            let is_r = reader.read_bit()?;
+            let dk_w = (k_hdr + 1).max(2);
+            let k0 = reader.read_bits(k_hdr)? as u32;
+            if k0 >= eff_w {
+                return Err(LpcodecError::InvalidHeader("per-slice k0 out of range"));
+            }
+            let mut ks = Vec::with_capacity(c_len);
+            ks.push(k0);
+            for c in 1..c_len {
+                let changed = reader.read_bit()?;
+                let kc = if !changed {
+                    ks[c - 1]
+                } else {
+                    let dk = read_signed_subexp(reader, 1, dk_w)?;
+                    let nxt = (ks[c - 1] as i64) + dk;
+                    if nxt < 0 || nxt >= (eff_w as i64) {
+                        return Err(LpcodecError::InvalidHeader("per-slice k delta out of range"));
+                    }
+                    nxt as u32
+                };
+                ks.push(kc);
+            }
+            for i in 0..n {
+                if fg_valid[i] {
+                    let kc = ks[(i / inner) % c_len];
+                    res[i] = if is_r {
+                        read_rice_esc(reader, kc, eff_w)?
+                    } else {
+                        read_signed_subexp(reader, kc, eff_w)?
+                    };
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
     let mut q_vals = inverse_dither_cond_residuals(&res, u_q8_perm, fg_valid, eff_shape, &coefs);
-    if q_dc != 0 {
+    if let Some((ax, dcs)) = dc_slice_info {
+        let c_len = eff_shape[ax];
+        let inner = strides[ax];
+        for i in 0..n {
+            if fg_valid[i] {
+                let c = (i / inner) % c_len;
+                q_vals[i] = q_vals[i].wrapping_add(dcs[c]);
+            }
+        }
+    } else if scalar_dc != 0 {
         for (q, &ok) in q_vals.iter_mut().zip(fg_valid.iter()) {
             if ok {
-                *q = q.wrapping_add(q_dc);
+                *q = q.wrapping_add(scalar_dc);
             }
         }
     }

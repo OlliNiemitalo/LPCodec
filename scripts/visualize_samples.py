@@ -970,6 +970,36 @@ def plot_4d(arr: np.ndarray, meta: Dict[str, Any], stats: Dict[str, Any], out_pa
         ax1.legend(frameon=False, loc="best", ncol=3)
         plot_dist_and_rho(ax2, arr, valid, stats)
 
+    elif name in ("tessera_v2_matryoshka_4d", "tessera_v2_matryoshka_int8_4d"):
+        # (year=4, band=128, y=64, x=64)
+        sl = arr[arr.shape[0] // 2, 0, :, :].astype(np.float64)
+        vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)
+        im = ax0.imshow(sl, aspect="auto", cmap=make_cmap("RdBu_r"), vmin=vmin, vmax=vmax)
+        fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.03)
+        ax0.set_title("Spatial map y × x (year=2023, band=0)")
+        ax0.set_xlabel("x")
+        ax0.set_ylabel("y")
+
+        ch_rms = np.sqrt(np.nanmean(np.square(arr.astype(np.float64)), axis=(0, 2, 3)))
+        ch_std = np.nanstd(arr.astype(np.float64), axis=(0, 2, 3))
+        b_idx = np.arange(arr.shape[1])
+        ax1.plot(b_idx, ch_rms, color="#1d4ed8", linewidth=1.1, label="channel RMS")
+        ax1.plot(b_idx, ch_std, color="#059669", linewidth=1.0, label="spatial std")
+        se_meta = meta.get("standard_error", {})
+        sig_rel = se_meta.get("sigma_file")
+        if sig_rel:
+            sig_path = out_path.parent.parent.parent / "tmp" / "sample_data" / sig_rel
+            if sig_path.exists():
+                sig_b = np.load(sig_path).reshape(-1)
+                ax1.plot(b_idx, 5.0 * sig_b, color="#dc2626", linewidth=1.3, linestyle="--", label="5 × σ_Matryoshka")
+        for kd in (4, 16, 32, 64):
+            ax1.axvline(kd - 0.5, color="#6b7280", linestyle=":", linewidth=0.8)
+        ax1.set_title("Matryoshka shells {4,16,32,64,128} & σ_b")
+        ax1.set_xlabel("Matryoshka band (0–127)")
+        ax1.set_ylabel("amplitude")
+        ax1.legend(frameon=False, loc="upper right", fontsize=7.5)
+        plot_dist_and_rho(ax2, arr, valid, stats)
+
     else:  # tessera_embeddings_4d: (year=9, y=64, x=128, channel=128)
         sl = arr[arr.shape[0] // 2, :, :, 0].astype(np.float64)
         vmin, vmax = robust_vmin_vmax(sl, symmetric_zero=True)

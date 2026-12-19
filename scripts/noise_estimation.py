@@ -141,6 +141,87 @@ def build_companion_standard_error(
     return attach_vq_crossover_threshold(base_se, name=name, arr=data_arr, nodata=nodata)
 
 
+def build_matryoshka_standard_error(
+    out_dir: Path,
+    *,
+    name: str,
+    data_arr: np.ndarray,
+    f32_band_first: np.ndarray,
+    nodata: Any,
+    sigma_obs: float,
+    prefix_depths: Sequence[int] = (4, 16, 32, 64, 128),
+    unit_scale: float = 1.0,
+    units_note: str = "LayerNorm(128) Matryoshka embedding units",
+) -> Dict[str, Any]:
+    """Construct an RMS-preserving Lagrangian Matryoshka-weighted per-band `sigma` map (`shape = (D, 1, 1)`).
+
+    For nested Matryoshka prefixes `K in prefix_depths` (e.g. `{4, 16, 32, 64, 128}` in TESSERA v2 /
+    `geoemb:depths`), minimizing total bitrate subject to equal-weight relative prefix squared error
+    `sum_K (1 / E_K) * sum_{b < K} Delta_b^2 / 12` yields coordinate importance
+    `mu_b = mean_{K > b}(1 / E_K)` and optimal error weights `m_b = (1 / sqrt(mu_b)) / RMS(1 / sqrt(mu))`
+    normalized so `mean_b(m_b^2) == 1.0` (preserving the exact full-128-D RMS noise budget `sigma_obs`
+    while tightening error bounds on heavily reused inner prefixes `0:4`, `4:16`, `16:32`, and `32:64`).
+    """
+    d_dim = int(f32_band_first.shape[1])
+    depths = sorted(int(k) for k in prefix_depths if 1 <= int(k) <= d_dim)
+    if not depths or depths[-1] != d_dim:
+        depths.append(d_dim)
+
+    # Empirical squared prefix norms `E_K = E[||x_{0:K}||_2^2]` across valid finite pixels (`[T, D, Y, X]`).
+    sq = np.square(f32_band_first.astype(np.float64))
+    valid_px = np.all(np.isfinite(sq), axis=1)
+    prefix_energy: Dict[int, float] = {}
+    for k in depths:
+        if np.any(valid_px):
+            ek = float(np.mean(np.sum(sq[:, :k, :, :], axis=1)[valid_px]))
+        else:
+            ek = float(k)
+        prefix_energy[k] = max(ek, 1e-12)
+
+    mu = np.zeros((d_dim,), dtype=np.float64)
+    for b in range(d_dim):
+        mu[b] = sum(1.0 / prefix_energy[k] for k in depths if k > b) / float(len(depths))
+
+    inv_sqrt_mu = 1.0 / np.sqrt(np.maximum(mu, 1e-30))
+    rms_norm = float(np.sqrt(np.mean(np.square(inv_sqrt_mu))))
+    weights = inv_sqrt_mu / rms_norm  # exact `mean(weights**2) == 1.0`
+
+    base_sigma_units = float(sigma_obs) / float(unit_scale)
+    band_sigma = (weights * base_sigma_units).astype(np.float32)
+    sig_3d = band_sigma[:, None, None]  # broadcasts onto `[time, band, y, x]`
+    saved = save_sigma_array(out_dir, name, sig_3d)
+
+    shells: List[Dict[str, Any]] = []
+    prev_k = 0
+    for k in depths:
+        w_shell = float(np.mean(weights[prev_k:k]))
+        s_shell = float(np.mean(band_sigma[prev_k:k]))
+        shells.append(
+            {
+                "channels": f"{prev_k}:{k}",
+                "prefix_k": k,
+                "prefix_mean_sq_norm": round(prefix_energy[k], 4),
+                "weight_vs_rms": round(w_shell, 4),
+                "sigma": _fmt_scalar(s_shell),
+            }
+        )
+        prev_k = k
+
+    base_se: Dict[str, Any] = {
+        "kind": "matryoshka_weighted",
+        "error_model": "additive",
+        "method": (
+            f"RMS-preserving Lagrangian Matryoshka prefix weighting across K={list(depths)} "
+            f"(mu_b = mean_{{K>b}}(1/E_K), sigma_b = m_b * sigma_obs with split-half revisit sigma_obs={sigma_obs:.4f})."
+        ),
+        "units_note": units_note,
+        "sigma_rms_unweighted": _fmt_scalar(base_sigma_units),
+        "matryoshka_shells": shells,
+        **saved,
+    }
+    return attach_vq_crossover_threshold(base_se, name=name, arr=data_arr, nodata=nodata)
+
+
 def immerkaer_patch_mad_2d(
     slice2d: np.ndarray,
     valid2d: np.ndarray,

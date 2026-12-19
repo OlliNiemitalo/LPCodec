@@ -3087,6 +3087,7 @@ fn sigma_source_label(ds: &LoadedDataset) -> String {
         Some(se) => match se.kind.as_str() {
             "companion_array" => "NativeMap".to_string(),
             "metadata_multiplicative" => "NativeMetaRel".to_string(),
+            "matryoshka_weighted" => "MatryoshkaWt".to_string(),
             "empirical_per_slice" => "EstPerBand".to_string(),
             "empirical_multiplicative" => "EstRelSpeckle".to_string(),
             "empirical_scalar" => "EstScalar".to_string(),

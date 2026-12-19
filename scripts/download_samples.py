@@ -55,6 +55,7 @@ import numpy as np
 from noise_estimation import (
     attach_vq_crossover_threshold,
     build_companion_standard_error,
+    build_matryoshka_standard_error,
     estimate_standard_error_good_practice,
     save_sigma_array,
 )
@@ -1582,6 +1583,107 @@ def build_tessera_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
             license_or_origin="TESSERA Open Data (University of Cambridge / Source Cooperative)",
             description="3D annual per-pixel float32 scale factors companion to tessera_embeddings_4d.",
             regime_tags=["3d", "float32", "positive_only", "embeddings", "time_series"],
+        ),
+    ]
+
+
+TESSERA_V2_BASE = "https://data.source.coop/tessera/tessera/npy/v2-2B-L~beta1"
+TESSERA_V2_YEARS = [2021, 2022, 2023, 2024]
+TESSERA_V2_SIGMA_OBS = 0.0912  # Split-half Sentinel-1/2 revisit uncertainty on Cambridge UK (`grid_0.15_52.25`)
+
+
+def build_tessera_v2_matryoshka_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    row_start = 400
+    n_rows = 128 if full else 64
+    col_start = 200
+    n_cols = 128 if full else 64
+
+    def fetch_v2_year(year: int) -> Tuple[np.ndarray, np.ndarray]:
+        u_emb = f"{TESSERA_V2_BASE}/{year}/{TESSERA_GRID}/{TESSERA_GRID}.npy"
+        u_scl = f"{TESSERA_V2_BASE}/{year}/{TESSERA_GRID}/{TESSERA_GRID}_scales.npy"
+        emb_slab = read_npy_row_slab(u_emb, row_start, n_rows, timeout=max(ctx.timeout, 90.0))
+        scl_slab = read_npy_row_slab(u_scl, row_start, n_rows, timeout=ctx.timeout)
+        return (
+            emb_slab[:, col_start : col_start + n_cols, :].astype(np.int8, copy=False),
+            scl_slab[:, col_start : col_start + n_cols].astype(np.float32, copy=False),
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(fetch_v2_year, TESSERA_V2_YEARS))
+
+    # Store in ADR-031 v2 Zarr v3 band-first order `[year, band, y, x]` so Matryoshka prefixes
+    # `band[0:K]` (`K in {4, 16, 32, 64, 128}`) are contiguous leading slices along axis 1.
+    emb_yxc = np.stack([r[0] for r in results], axis=0)  # (T, Y, X, 128) int8
+    scl_yx = np.stack([r[1] for r in results], axis=0)   # (T, Y, X) float32
+    valid_px = np.isfinite(scl_yx) & (scl_yx > 0.0)
+
+    emb_int8 = np.ascontiguousarray(np.transpose(emb_yxc, (0, 3, 1, 2)))  # (T, 128, Y, X) int8
+    f32_raw = emb_yxc.astype(np.float32) * scl_yx[..., None]
+    f32_raw = np.where(valid_px[..., None], f32_raw, np.float32(np.nan))
+    emb_f32 = np.ascontiguousarray(np.transpose(f32_raw, (0, 3, 1, 2)))   # (T, 128, Y, X) float32
+
+    med_scale = float(np.median(scl_yx[valid_px]))
+    se_f32 = build_matryoshka_standard_error(
+        ctx.out_dir,
+        name="tessera_v2_matryoshka_4d",
+        data_arr=emb_f32,
+        f32_band_first=emb_f32,
+        nodata="NaN",
+        sigma_obs=TESSERA_V2_SIGMA_OBS,
+        prefix_depths=(4, 16, 32, 64, 128),
+        unit_scale=1.0,
+        units_note="LayerNorm(128) float32 Matryoshka embedding units",
+    )
+    se_int8 = build_matryoshka_standard_error(
+        ctx.out_dir,
+        name="tessera_v2_matryoshka_int8_4d",
+        data_arr=emb_int8,
+        f32_band_first=emb_f32,
+        nodata=None,
+        sigma_obs=TESSERA_V2_SIGMA_OBS,
+        prefix_depths=(4, 16, 32, 64, 128),
+        unit_scale=med_scale,
+        units_note=f"quantized int8 Matryoshka codes (median scale = {med_scale:.5f})",
+    )
+
+    return [
+        save_sample_array(
+            ctx,
+            name="tessera_v2_matryoshka_4d",
+            arr=emb_f32,
+            axes=["year", "band", "y", "x"],
+            nodata="NaN",
+            source_name=(
+                f"TESSERA v2 Large (`TESSERA-V-2.0-2B-L`) Matryoshka Embeddings "
+                f"({TESSERA_GRID}, {TESSERA_V2_YEARS[0]}-{TESSERA_V2_YEARS[-1]}, Source Cooperative)"
+            ),
+            source_url=f"{TESSERA_V2_BASE}/{TESSERA_V2_YEARS[-1]}/{TESSERA_GRID}/{TESSERA_GRID}.npy",
+            license_or_origin="CC0-1.0 Public Domain (University of Cambridge / geotessera)",
+            description=(
+                "4D annual 10m TESSERA v2 Matryoshka float32 embeddings (`[year, band, y, x]`, "
+                "nested prefixes K in {4, 16, 32, 64, 128}) paired with RMS-preserving Matryoshka-weighted sigma map."
+            ),
+            regime_tags=["4d", "float32", "embeddings", "matryoshka_hierarchy", "heteroscedastic_sigma", "time_series"],
+            standard_error=se_f32,
+        ),
+        save_sample_array(
+            ctx,
+            name="tessera_v2_matryoshka_int8_4d",
+            arr=emb_int8,
+            axes=["year", "band", "y", "x"],
+            nodata=None,
+            source_name=(
+                f"TESSERA v2 Large (`TESSERA-V-2.0-2B-L`) Quantized int8 Matryoshka Codes "
+                f"({TESSERA_GRID}, {TESSERA_V2_YEARS[0]}-{TESSERA_V2_YEARS[-1]}, Source Cooperative)"
+            ),
+            source_url=f"{TESSERA_V2_BASE}/{TESSERA_V2_YEARS[-1]}/{TESSERA_GRID}/{TESSERA_GRID}.npy",
+            license_or_origin="CC0-1.0 Public Domain (University of Cambridge / geotessera)",
+            description=(
+                "4D annual 10m TESSERA v2 ADR-031 int8 Matryoshka codes (`[year, band, y, x]`) "
+                "paired with Matryoshka-weighted int8 sigma map (mixed lossless inner prefixes + graded outer shells)."
+            ),
+            regime_tags=["4d", "int8", "embeddings", "matryoshka_hierarchy", "heteroscedastic_sigma", "time_series"],
+            standard_error=se_int8,
         ),
     ]
 
@@ -3460,6 +3562,27 @@ DATASET_SPECS: List[DatasetSpec] = [
             {"name": "tessera_scales_3d", "ndim": 3, "dtype": "float32"},
         ],
         builder=build_tessera_4d,
+    ),
+    DatasetSpec(
+        group="tessera_v2",
+        domain="embeddings",
+        description="4D TESSERA v2-2B-L Matryoshka embeddings (float32 + ADR-031 int8, [year, band, y, x]) with Matryoshka-weighted sigma maps",
+        source_name="Cambridge TESSERA v2-2B-L (Source Cooperative)",
+        license_or_origin="CC0-1.0",
+        approx_download_mb=24.0,
+        recipe_inputs={
+            "base": TESSERA_V2_BASE,
+            "grid": TESSERA_GRID,
+            "years": TESSERA_V2_YEARS,
+            "crop": [400, 64, 200, 64],
+            "sigma_obs": TESSERA_V2_SIGMA_OBS,
+            "matryoshka_depths": [4, 16, 32, 64, 128],
+        },
+        outputs=[
+            {"name": "tessera_v2_matryoshka_4d", "ndim": 4, "dtype": "float32"},
+            {"name": "tessera_v2_matryoshka_int8_4d", "ndim": 4, "dtype": "int8"},
+        ],
+        builder=build_tessera_v2_matryoshka_4d,
     ),
     DatasetSpec(
         group="microscopy",
