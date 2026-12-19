@@ -35,24 +35,24 @@ LPCodec supports both **exact lossless compression** (recovering every bit of th
 
 ---
 
-## Development Dataset Corpus (`56` Arrays, `471.7 MB`, 8 Domains)
+## Development Dataset Corpus (`63` Arrays, `498.6 MB`, 8 Domains + Standard-Error Maps)
 
-All algorithm design, tuning, and speed benchmarking on `lpcodec2` use an open, checksum-verified **56-array development corpus** (`471.7 MB` / `449.9 MiB` across 1D–5D integer, real floating-point, and complex floating-point arrays) managed by [scripts/download_samples.py](scripts/download_samples.py) and documented in [docs/sample_datasets.md](docs/sample_datasets.md). This corpus combines the 40 datasets used during v1 development with all 16 datasets from `LPCodec1`'s former held-out evaluation. A brand-new, unseen held-out dataset suite will be kept strictly separate for final evaluation after the format is frozen.
+All algorithm design, tuning, and speed benchmarking on `lpcodec2` use an open, checksum-verified **63-array development corpus** (`498.6 MB` / `475.5 MiB` across 1D–5D integer, real floating-point, and complex floating-point arrays, paired with `27` per-sample or per-band standard-error arrays under `sigma/`) managed by [scripts/download_samples.py](scripts/download_samples.py) and documented in [docs/sample_datasets.md](docs/sample_datasets.md). Seventeen datasets carry official per-sample or in-file instrument standard errors ($\sigma$), forty datasets missing archive error arrays have $\sigma$ estimated via outlier-resistant statistical noise estimators ([scripts/noise_estimation.py](scripts/noise_estimation.py)), and six discrete/categorical arrays stay strictly lossless—allowing lossy modes to be benchmarked directly at native instrument error fractions such as **`±0.25σ`** (which increases total measurement root-mean-square noise by only `1.04%`, $\sqrt{1 + 1/48}$). A brand-new, unseen held-out dataset suite will be kept strictly separate for final evaluation after the format is frozen.
 
-| Domain (`--domain` flag) | Arrays | Uncompressed Size | Plain-Language Overview of Included Data |
+| Domain (`--domain` flag) | Arrays (`native σ`) | Uncompressed Size | Plain-Language Overview of Included Data |
 | :--- | ---: | ---: | :--- |
-| **Earth Observation** (`eo`) | 27 | `277.8 MB` | Satellite and ground-based measurements: radar altimetry, vertical cloud radar and laser (*lidar*) profiles, global weather/climate grids, hundreds-of-wavelength (*hyperspectral*) imagery, complex-valued radar images, and categorical land-cover maps |
-| **Medical Imaging** (`medical`) | 6 | `65.0 MB` | 3D structural and 4D functional brain magnetic resonance (*MRI*) scans, 2D medical X-rays, and raw complex-valued scanner measurements |
-| **Astrophysics** (`astrophysics`) | 7 | `47.4 MB` | Gravitational-wave detector time series, cosmic microwave background sky maps, radio-burst spectra with interference gaps, space-telescope images and 3D spectral cubes, solar magnetic fields, and radio-interferometer visibilities |
-| **Satellite Time Series** (`sits`) | 6 | `32.0 MB` | Multi-season optical and radar satellite image stacks tracking land surfaces through cloud cover and swath edges |
-| **Audio** (`audio`) | 2 | `17.3 MB` | 48 kHz 16-bit stereo (`2D`) and mono (`1D`) digital audio waveforms |
-| **Tabular Sensor Logs** (`tabular`) | 4 | `16.5 MB` | Long 1D air-quality sensor columns: event and server timestamps (`64`-bit integers) and particle-count series (`16`-bit integers) |
-| **Learned Embeddings** (`embeddings`) | 2 | `9.7 MB` | Multi-year 128-channel Earth foundation-model feature maps (`8`-bit integers) and per-pixel scale factors (`32`-bit floats) |
-| **Microscopy** (`microscopy`) | 2 | `6.0 MB` | 3D electron microscopy (`8`-bit) and 4D two-channel fluorescence cell microscopy (`16`-bit) volumes |
-| **Total (`52` real + `4` complex)** | **56** | **`471.7 MB` (`449.9 MiB`)** | **Signed/unsigned `8`–`64`-bit integers, `32`/`64`-bit floats, and `64`/`128`-bit complex numbers** |
+| **Earth Observation** (`eo`) | 31 (`11`) | `288.0 MB` | Radar altimetry, ocean profiling floats, daily sea-surface temperature, glacier ice-flow speed, vertical cloud radar and laser (*lidar*) curtains, global weather/climate grids, hyperspectral imagery, complex radar images, and categorical land-cover maps |
+| **Medical Imaging** (`medical`) | 6 (`0`) | `65.0 MB` | 3D structural and 4D functional brain magnetic resonance (*MRI*) scans, 2D medical X-rays, and raw complex-valued scanner measurements |
+| **Astrophysics** (`astrophysics`) | 9 (`5`) | `55.7 MB` | Exoplanet transit light curves, galaxy redshift spectra, gravitational-wave strain, cosmic microwave background sky maps, radio-burst spectra, space-telescope images and 3D spectral cubes, solar magnetic fields, and radio-interferometer visibilities |
+| **Satellite Time Series** (`sits`) | 6 (`0`) | `32.0 MB` | Multi-season optical and radar satellite image stacks tracking land surfaces through cloud cover and swath edges |
+| **Audio** (`audio`) | 2 (`0`) | `17.3 MB` | 48 kHz 16-bit stereo (`2D`) and mono (`1D`) digital audio waveforms |
+| **Tabular Sensor Logs** (`tabular`) | 4 (`0`) | `16.5 MB` | Long 1D air-quality sensor columns: event and server timestamps (`64`-bit integers) and particle-count series (`16`-bit integers) |
+| **Microscopy & Cryo-EM** (`microscopy`) | 3 (`1`) | `14.4 MB` | 3D cryo-electron microscopy macromolecular density maps (with half-map standard error), 3D electron microscopy (`8`-bit), and 4D fluorescence cell microscopy (`16`-bit) |
+| **Learned Embeddings** (`embeddings`) | 2 (`0`) | `9.7 MB` | Multi-year 128-channel Earth foundation-model feature maps (`8`-bit integers) and per-pixel scale factors (`32`-bit floats) |
+| **Total (`59` real + `4` complex)** | **63 (`17`)** | **`498.6 MB` (`475.5 MiB`)** | **Signed/unsigned `8`–`64`-bit integers, `32`/`64`-bit floats, and `64`/`128`-bit complex numbers** |
 
 ```sh
-# List all 32 dataset groups, download into ./tmp/sample_data/, and verify SHA-256 checksums
+# List all 38 dataset groups, download into ./tmp/sample_data/, and verify SHA-256 checksums
 python3 scripts/download_samples.py --list
 python3 scripts/download_samples.py
 python3 scripts/download_samples.py --verify
@@ -67,14 +67,14 @@ During active exploration on `lpcodec2`, **[crates/lpcodec-lab](crates/lpcodec-l
 | Path | Purpose |
 | :--- | :--- |
 | [crates/lpcodec-lab](crates/lpcodec-lab) | Living **`LPCodecD`** (`b"LPCodecD"`) research and prototype engine. |
-| [crates/lpcodec-bench](crates/lpcodec-bench) | Command-line benchmark runner comparing `LPCodecD`, `LPCodec1`, and external codecs across the 56-array corpus. |
+| [crates/lpcodec-bench](crates/lpcodec-bench) | Command-line benchmark runner comparing `LPCodecD`, `LPCodec1`, and external codecs across the 63-array corpus (lossless and `±0.25σ`/`±0.50σ`/`±1.00σ` standard-error tolerances). |
 | [crates/lpcodec](crates/lpcodec) | Zero-dependency core Rust crate (currently holding the `LPCodec1` baseline; target for verified v2 at format freeze). |
 | [crates/lpcodec-zarrs](crates/lpcodec-zarrs) | Plugin for the Rust `zarrs` Zarr v3 library, including partial tile reads. |
 | [crates/lpcodec-py](crates/lpcodec-py) | Python bindings for NumPy, Zarr v3, and `numcodecs`. |
 | [crates/lpcodec-wasm](crates/lpcodec-wasm) | WebAssembly package and JavaScript/TypeScript `zarrita.js` Zarr v3 browser plugin. |
 | [crates/lpcodec-cli](crates/lpcodec-cli) & [crates/lpcodec-capi](crates/lpcodec-capi) | Standalone `lpcodec` command-line tool and C99/C++11 shared/static library (`include/lpcodec.h`). |
 | [crates/lpcodec-micro](crates/lpcodec-micro) | Small, zero-allocation Rust and single-header C99 encoder for low-power 32-bit microcontrollers without floating-point hardware. |
-| [docs/](docs) | Design overview ([design.md](docs/design.md)), research roadmap ([lpcodec2_guidance.md](docs/lpcodec2_guidance.md)), 56-dataset visual guide ([sample_datasets.md](docs/sample_datasets.md)), and experiment reports. |
+| [docs/](docs) | Design overview ([design.md](docs/design.md)), research roadmap ([lpcodec2_guidance.md](docs/lpcodec2_guidance.md)), 63-dataset visual guide ([sample_datasets.md](docs/sample_datasets.md)), and experiment reports. |
 | [paper/](paper) | Standalone technical paper draft ([main.tex](paper/main.tex), [main.pdf](paper/main.pdf), [metadata.json](paper/metadata.json), [CHANGELOG.md](paper/CHANGELOG.md)), written from scratch for a multidisciplinary audience. |
 | [AGENTS.md](AGENTS.md) | Contributor and AI-agent guide covering naming rules, plain-language documentation standards, mathematical invariants, and verification workflow. |
 
@@ -83,9 +83,10 @@ During active exploration on `lpcodec2`, **[crates/lpcodec-lab](crates/lpcodec-l
 python3 scripts/check_release_versions.py
 cargo test --workspace --locked
 
-# Benchmark LPCodecD against LPCodec1 and external baselines on the 56-array corpus
-cargo run --release -p lpcodec-bench -- --mode prod
-cargo run --release -p lpcodec-bench -- --mode lp2
+# Benchmark LPCodecD / LPCodec1 lossless & standard-error-calibrated (±0.25σ, ±0.50σ, ±1.00σ) modes
+cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode prod
+cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode tolerance
+cargo run --release -p lpcodec-bench --bin lpcodec-bench -- --mode lp2
 
 # Build and check the standalone paper PDF
 ./scripts/build-paper
@@ -98,7 +99,7 @@ python3 scripts/check-paper
 
 - **How LPCodec Works (Accessible Overview):** [docs/design.md](docs/design.md)
 - **Research Roadmap & Design Trade-Offs:** [docs/lpcodec2_guidance.md](docs/lpcodec2_guidance.md)
-- **56-Dataset Corpus Guide & Visual Tour:** [docs/sample_datasets.md](docs/sample_datasets.md)
+- **63-Dataset Corpus Guide & Visual Tour:** [docs/sample_datasets.md](docs/sample_datasets.md)
 - **Standalone Technical Paper Draft:** [paper/main.tex](paper/main.tex) ([paper/CHANGELOG.md](paper/CHANGELOG.md)) — written from scratch on `lpcodec2` for a broad scientific and engineering readership, with zero exposition dependencies on the earlier `LPCodec1` report (`aixiv.261209.000004 v1.7`).
 
 ---

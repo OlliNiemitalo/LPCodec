@@ -1,6 +1,6 @@
-# `LPCodecD` Development Corpus: Guide & Visual Tour of the 56 Sample Datasets
+# `LPCodecD` Development Corpus: Guide & Visual Tour of the 63 Sample Datasets
 
-This document introduces the **56-array (`32`-group, `471.7 MB` / `449.9 MiB` uncompressed across 8 domains)** development corpus used on the `lpcodec2` branch (`52` real-valued integer/floating-point arrays and `4` complex-valued arrays), downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and verified against SHA-256 checksums in [scripts/sample_checksums.json](../scripts/sample_checksums.json). The corpus combines the 40 datasets from v1 development with all 16 primary datasets from `LPCodec1`'s former held-out evaluation.
+This document introduces the **63-array (`38`-group, `498.6 MB` / `475.5 MiB` uncompressed across 8 domains, plus `27` companion `sigma/` standard-error arrays totaling `80.4 MB`)** development corpus used on the `lpcodec2` branch (`59` real-valued integer/floating-point arrays and `4` complex-valued arrays), downloaded by [scripts/download_samples.py](../scripts/download_samples.py), calibrated with native or statistically estimated standard errors via [scripts/noise_estimation.py](../scripts/noise_estimation.py), and verified against SHA-256 checksums in [scripts/sample_checksums.json](../scripts/sample_checksums.json). The corpus combines the 40 datasets from v1 development, all 16 primary datasets from `LPCodec1`'s former held-out evaluation, and 7 new observational datasets selected specifically for carrying native per-sample standard-error arrays across astronomy, oceanography, glaciology, and structural biology.
 
 Because this corpus spans eight different fields — **Earth Observation (`EO`)**, **Satellite Image Time Series (`SITS`)**, **Learned Embeddings**, **Microscopy**, **Medical Imaging**, **Astrophysics**, **Tabular Sensor Logs**, and **Digital Audio** — each entry below explains what the physical measurement represents and why its structure matters for array compression, without assuming domain-specific background.
 
@@ -10,25 +10,25 @@ Because this corpus spans eight different fields — **Earth Observation (`EO`)*
 - **Right panel (top)**: Distribution of valid values (clipped to the 0.5–99.5th percentiles for readability, or plotted on a $\log_{10}$ scale when values span many orders of magnitude), noting the fraction of missing values (`nodata`), exact zeros (`Exact 0`), and shared trailing zero bits in floating-point significands (`min_tz`, which indicates data that was previously rounded to fewer binary digits).
 - **Right panel (bottom) & `Lag-1 ρ` column**: Neighbor-to-neighbor correlation ($\rho$, Pearson correlation between adjacent valid samples from `-1` to `+1`) along each array axis. Values near `1.00` indicate smooth, predictable variation along that axis; values near `0.00` indicate uncorrelated noise or unordered categories; for complex arrays, $|\rho_{\mathbb{C}}|$ measures correlation allowing a constant phase rotation angle.
 
-## Downloading & Verifying the 56-Array Development Corpus
+## Downloading & Verifying the 63-Array Development Corpus
 
-To support compression research, sub-chunking studies, and benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `int64`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](../scripts/download_samples.py) incrementally downloads all 56 development arrays into `./tmp/sample_data/` (gitignored) as little-endian C-contiguous NumPy `.npy` files plus a self-describing `manifest.json`.
+To support compression research, sub-chunking studies, and standard-error-calibrated lossy benchmarking across **1D–5D**, integer, floating-point, and complex dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `int64`, `float32`, `float64`, `complex64`, `complex128`), and diverse `nodata`/`NaN` geometries without requiring Earthdata or Copernicus logins, [scripts/download_samples.py](../scripts/download_samples.py) incrementally downloads all 63 development arrays into `./tmp/sample_data/` (gitignored) as little-endian C-contiguous NumPy `.npy` files, writes per-element or per-band standard-error maps into `./tmp/sample_data/sigma/`, and records complete provenance and noise metadata in `manifest.json`.
 
-> **Post-Freeze Held-Out Isolation (`lpcodec_heldout_v2`):** All 56 arrays in this document (including the 16 folded `LPCodec1` holdout datasets) are open for `LPCodecD` prototyping, profiling, and ablation tuning. Final evaluation after format freeze will use a **new, strictly unseen `lpcodec_heldout_v2` suite**; never inspect or tune against `lpcodec_heldout_v2` candidates during development.
+> **Post-Freeze Held-Out Isolation (`lpcodec_heldout_v2`):** All 63 arrays in this document (including the 16 folded `LPCodec1` holdout datasets and 7 native-standard-error expansion datasets) are open for `LPCodecD` prototyping, profiling, and ablation tuning. Final evaluation after format freeze will use a **new, strictly unseen `lpcodec_heldout_v2` suite**; never inspect or tune against `lpcodec_heldout_v2` candidates during development.
 
 ```sh
 # Inspect available dataset groups, domains, dimensionalities, dtypes, and download sizes
 python3 scripts/download_samples.py --list
 
-# Incrementally download and verify the full 1D-5D suite (32 groups, 56 arrays, ~450 MiB / 471.7 MB uncompressed)
+# Incrementally download and verify the full 1D-5D suite (38 groups, 63 arrays, ~475.5 MiB / 498.6 MB uncompressed)
 python3 scripts/download_samples.py
 
 # Or fetch a subset by group, domain (eo/sits/embeddings/microscopy/medical/astrophysics/tabular/audio), or dimensionality
 python3 scripts/download_samples.py --domain sits embeddings microscopy medical astrophysics tabular audio
-python3 scripts/download_samples.py --only cloudnet tropomi_co aviris_cuprite jwst alma_msv4 hsi_benchmark arco_era5 pco_air_quality xiph_audio esa_worldcover
+python3 scripts/download_samples.py --only cloudnet tropomi_co jwst tess_lightcurve argo_profiles desi_spectra noaa_oisst itslive_glacier cryoem_emdb
 python3 scripts/download_samples.py --ndim 3 4 5
 
-# Verify downloaded arrays against committed SHA-256 checksums
+# Verify all 63 primary arrays and all 27 companion sigma arrays against committed SHA-256 checksums
 python3 scripts/download_samples.py --verify
 ```
 
@@ -40,20 +40,22 @@ python3 scripts/download_samples.py --verify
 
 ---
 
-## Corpus Overview (`56` Arrays)
+## Corpus Overview (`63` Arrays)
 
 ![Corpus overview of sparsity and directional correlation](images/samples/corpus_overview.png)
 
 | Domain | Dim | Dataset | Shape | Dtype | Size | `nodata` | Exact `0` | Lag-1 $\rho$ (per axis) |
 | :--- | :---: | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | **EO** | 1D | [`jason3_altitude_1d`](#jason3_altitude_1d) | `35167` | `int32` | 141 KB | 0.0% | 0.0% | `along_track=1.00` |
-| **EO** | 1D | [`jason3_range_ocean_1d`](#jason3_range_ocean_1d) | `35167` | `int32` | 141 KB | 24.4% | 0.0% | `along_track=1.00` |
-| **EO** | 2D | [`cloudnet_lidar_beta_2d`](#cloudnet_lidar_beta_2d) | `2880 × 370` | `float32` | 4.26 MB | 74.7% | 0.0% | `time=0.88, height=0.82` |
-| **EO** | 2D | [`cloudnet_radar_z_2d`](#cloudnet_radar_z_2d) | `2880 × 370` | `float32` | 4.26 MB | 77.6% | 0.0% | `time=0.97, height=0.99` |
+| **EO** | 1D | [`jason3_range_ocean_1d`](#jason3_range_ocean_1d) | `35167` | `int32` | 141 KB | 24.4% | 0.0% | `along_track=1.00` *(native `σ`)* |
+| **EO** | 2D | [`argo_socean_psal_2d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `304 × 396` | `float32` | 482 KB | 28.0% | 0.0% | `profile=0.99, pressure_level=1.00` *(native `σ`)* |
+| **EO** | 2D | [`argo_socean_temp_2d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `304 × 396` | `float32` | 482 KB | 28.0% | 0.0% | `profile=0.99, pressure_level=1.00` *(native `σ`)* |
+| **EO** | 2D | [`cloudnet_lidar_beta_2d`](#cloudnet_lidar_beta_2d) | `2880 × 370` | `float32` | 4.26 MB | 74.7% | 0.0% | `time=0.88, height=0.82` *(native `σ`)* |
+| **EO** | 2D | [`cloudnet_radar_z_2d`](#cloudnet_radar_z_2d) | `2880 × 370` | `float32` | 4.26 MB | 77.6% | 0.0% | `time=0.97, height=0.99` *(native `σ`)* |
 | **EO** | 2D | [`esa_worldcover_2d`](#folded-v1-holdout-datasets-16-arrays) | `4096 × 4096` | `uint8` | 16.78 MB | 0.0% | 0.0% | `y=0.92, x=0.95` *(9 nominal classes)* |
 | **EO** | 2D | [`jason3_waveforms_2d`](#jason3_waveforms_2d) | `4096 × 104` | `int32` | 1.70 MB | 0.0% | 9.3% | `shot=0.61, range_gate=0.78` |
-| **EO** | 2D | [`tropomi_co_2d`](#tropomi_co_2d) | `372 × 215` | `float32` | 320 KB | 36.2% | 0.0% | `scanline=0.82, ground_pixel=0.41` |
-| **EO** | 2D | [`tropomi_co_qa_2d`](#tropomi_co_qa_2d) | `372 × 215` | `float32` | 320 KB | 50.9% | 0.0% | `scanline=0.83, ground_pixel=0.44` |
+| **EO** | 2D | [`tropomi_co_2d`](#tropomi_co_2d) | `372 × 215` | `float32` | 320 KB | 36.2% | 0.0% | `scanline=0.82, ground_pixel=0.41` *(native `σ`)* |
+| **EO** | 2D | [`tropomi_co_qa_2d`](#tropomi_co_qa_2d) | `372 × 215` | `float32` | 320 KB | 50.9% | 0.0% | `scanline=0.83, ground_pixel=0.44` *(native `σ`)* |
 | **EO** | 2D | [`umbra_sar_slc_2d`](#umbra_sar_slc_2d) | `512 × 1024` | `complex64` | 4.19 MB | 0.0% | 0.0% | `azimuth: Re=0.25, \|ρ_C\|=0.24 (-8°), \|z\|=0.60; range: Re=0.19, \|ρ_C\|=0.32 (-14°), \|z\|=0.75` |
 | **EO** | 3D | [`aviris_cuprite_3d`](#aviris_cuprite_3d) | `128 × 128 × 224` | `int16` | 7.34 MB | 8.0% | 0.0% | `y=0.85, x=0.84, wavelength=0.67` |
 | **EO** | 3D | [`era5_mslp_3d`](#folded-v1-holdout-datasets-16-arrays) | `32 × 512 × 256` | `float32` | 16.78 MB | 0.0% | 0.0% | `time=0.98, lon=1.00, lat=1.00` |
@@ -65,12 +67,14 @@ python3 scripts/download_samples.py --verify
 | **EO** | 3D | [`hsi_indian_pines_3d`](#folded-v1-holdout-datasets-16-arrays) | `200 × 145 × 145` | `uint16` | 8.41 MB | 0.0% | 0.0% | `band=0.98, y=0.99, x=0.99` |
 | **EO** | 3D | [`hsi_paviau_3d`](#folded-v1-holdout-datasets-16-arrays) | `103 × 610 × 340` | `uint16` | 42.72 MB | 0.0% | 0.0% | `band=1.00, y=0.93, x=0.93` |
 | **EO** | 3D | [`hsi_salinas_3d`](#folded-v1-holdout-datasets-16-arrays) | `204 × 512 × 217` | `int16` | 45.33 MB | 0.0% | 0.0% | `band=0.98, y=0.99, x=0.99` |
+| **EO** | 3D | [`itslive_glacier_vel_3d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `512 × 30 × 30` | `int16` | 922 KB | 6.2% | 0.3% | `observation=0.27, y=0.96, x=0.97` *(native `σ`)* |
+| **EO** | 3D | [`noaa_oisst_3d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `16 × 360 × 720` | `int16` | 8.29 MB | 33.4% | 0.0% | `day=1.00, lat=1.00, lon=1.00` *(native `σ`)* |
 | **EO** | 3D | [`noaa_ssh_sla_3d`](#noaa_ssh_sla_3d) | `61 × 65 × 129` | `float64` | 4.09 MB | 9.8% | 0.0% | `time=0.97, lat=0.93, lon=0.96` |
 | **EO** | 3D | [`tropomi_co_ak_3d`](#tropomi_co_ak_3d) | `128 × 215 × 50` | `float32` | 5.50 MB | 27.9% | 0.0% | `scanline=0.90, ground_pixel=0.85, layer=0.97` |
 | **EO** | 4D | [`cmip6_ocean_thetao_4d`](#cmip6_ocean_thetao_4d) | `36 × 40 × 32 × 48` | `float32` | 8.85 MB | 33.3% | 0.0% | `time=1.00, depth=1.00, lat=1.00, lon=1.00` |
 | **EO** | 4D | [`cmip6_ocean_thetao_bitround_4d`](#cmip6_ocean_thetao_bitround_4d) | `36 × 40 × 32 × 48` | `float32` | 8.85 MB | 33.3% | 0.0% | `time=1.00, depth=1.00, lat=1.00, lon=1.00` (`min_tz=12`) |
-| **EO** | 4D | [`cris_fs_lwir_4d`](#cris_fs_lwir_4d) | `16 × 30 × 9 × 717` | `float32` | 12.39 MB | 0.0% | 0.0% | `scan=0.98, for=0.98, fov=0.99, channel=0.94` |
-| **EO** | 4D | [`cris_fs_swir_4d`](#cris_fs_swir_4d) | `16 × 30 × 9 × 637` | `float32` | 11.01 MB | 0.0% | 0.0% | `scan=0.96, for=0.96, fov=0.98, channel=0.97` |
+| **EO** | 4D | [`cris_fs_lwir_4d`](#cris_fs_lwir_4d) | `16 × 30 × 9 × 717` | `float32` | 12.39 MB | 0.0% | 0.0% | `scan=0.98, for=0.98, fov=0.99, channel=0.94` *(native `σ`)* |
+| **EO** | 4D | [`cris_fs_swir_4d`](#cris_fs_swir_4d) | `16 × 30 × 9 × 637` | `float32` | 11.01 MB | 0.0% | 0.0% | `scan=0.96, for=0.96, fov=0.98, channel=0.97` *(native `σ`)* |
 | **EO** | 4D | [`goes18_abi_radm_4d`](#goes18_abi_radm_4d) | `48 × 4 × 128 × 128` | `int16` | 6.29 MB | 0.0% | 0.0% | `time=1.00, band=0.77, y=0.99, x=0.99` |
 | **EO** | 5D | [`wb2_ifs_ens_5d`](#wb2_ifs_ens_5d) | `4 × 8 × 32 × 64 × 32` | `float32` | 8.39 MB | 0.0% | 0.0% | `init=0.81, member=0.88, lead=0.95, lon=0.92, lat=0.64` |
 | **SITS** | 3D | [`hls_s30_fmask_3d`](#hls_s30_fmask_3d) | `32 × 128 × 128` | `uint8` | 0.52 MB | 38.6% | 0.0% | `time=-0.09, y=0.96, x=0.97` |
@@ -81,6 +85,7 @@ python3 scripts/download_samples.py --verify
 | **SITS** | 4D | [`sentinel2_l2a_4d`](#sentinel2_l2a_4d) | `32 × 4 × 128 × 128` | `uint16` | 4.19 MB | 0.0% | 0.0% | `time=0.32, band=0.93, y=1.00, x=1.00` |
 | **Embeddings** | 3D | [`tessera_scales_3d`](#tessera_scales_3d) | `9 × 64 × 128` | `float32` | 295 KB | 0.0% | 0.0% | `year=-0.02, y=0.71, x=0.73` |
 | **Embeddings** | 4D | [`tessera_embeddings_4d`](#tessera_embeddings_4d) | `9 × 64 × 128 × 128` | `int8` | 9.44 MB | 0.0% | 0.9% | `year=0.69, y=0.94, x=0.95, channel=0.03` |
+| **Microscopy** | 3D | [`emdb_cryoem_map_3d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `128 × 128 × 128` | `float32` | 8.39 MB | 0.0% | 0.0% | `z=0.88, y=0.88, x=0.87` *(native `σ`)* |
 | **Microscopy** | 3D | [`janelia_fibsem_3d`](#janelia_fibsem_3d) | `128 × 128 × 128` | `uint8` | 2.10 MB | 0.0% | 0.0% | `z=0.73, y=0.77, x=0.73` |
 | **Microscopy** | 4D | [`cells3d_confocal_4d`](#cells3d_confocal_4d) | `60 × 2 × 128 × 128` | `uint16` | 3.93 MB | 0.0% | 0.0% | `z=0.95, channel=-0.21, y=0.94, x=0.94` |
 | **Medical** | 2D | [`silesia_xray_2d`](#folded-v1-holdout-datasets-16-arrays) | `2230 × 1900` | `uint16` | 8.47 MB | 0.0% | 0.0% | `y=1.00, x=1.00` |
@@ -90,10 +95,12 @@ python3 scripts/download_samples.py --verify
 | **Medical** | 3D | [`silesia_mr_3d`](#folded-v1-holdout-datasets-16-arrays) | `19 × 512 × 512` | `uint16` | 9.96 MB | 0.0% | 28.1% | `z=0.82, y=0.99, x=0.99` |
 | **Medical** | 4D | [`openneuro_fmri_bold_4d`](#openneuro_fmri_bold_4d) | `121 × 32 × 48 × 40` | `int16` | 14.87 MB | 2.5% | 0.0% | `time=1.00, z=0.96, y=0.97, x=0.96` |
 | **Astrophysics** | 1D | [`ligo_gw150914_strain_1d`](#ligo_gw150914_strain_1d) | `524288` | `float64` | 4.19 MB | 0.0% | 0.0% | `time=1.00` |
-| **Astrophysics** | 1D | [`wmap_cmb_healpix_1d`](#wmap_cmb_healpix_1d) | `1048576` | `float32` | 4.19 MB | 0.0% | 0.0% | `healpix_nested=0.69` |
+| **Astrophysics** | 1D | [`tess_wasp18b_lc_1d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `20076` | `float32` | 80 KB | 9.0% | 0.0% | `cadence=0.50` *(native `σ`)* |
+| **Astrophysics** | 1D | [`wmap_cmb_healpix_1d`](#wmap_cmb_healpix_1d) | `1048576` | `float32` | 4.19 MB | 0.0% | 0.0% | `healpix_nested=0.69` *(native `σ`)* |
 | **Astrophysics** | 2D | [`chime_frb_waterfall_2d`](#chime_frb_waterfall_2d) | `8192 × 96` | `float64` | 6.29 MB | 55.4% | 0.1% | `frequency=-0.00, time=0.00` |
-| **Astrophysics** | 3D | [`jwst_smacs0723_nircam_3d`](#jwst_smacs0723_nircam_3d) | `3 × 512 × 512` | `float32` | 3.15 MB | 0.0% | 0.0% | `filter=0.90, y=0.90, x=0.92` |
-| **Astrophysics** | 3D | [`jwst_stephans_quintet_ifu_3d`](#jwst_stephans_quintet_ifu_3d) | `1050 × 43 × 47` | `float32` | 8.48 MB | 44.8% | 0.0% | `wavelength=1.00, y=0.80, x=0.74` |
+| **Astrophysics** | 2D | [`desi_galaxy_spectra_2d`](#8-native-standard-error-expansion--noise-estimation-protocol) | `750 × 2751` | `float32` | 8.25 MB | 19.7% | 0.0% | `target=0.01, wavelength=0.64` *(native `σ`)* |
+| **Astrophysics** | 3D | [`jwst_smacs0723_nircam_3d`](#jwst_smacs0723_nircam_3d) | `3 × 512 × 512` | `float32` | 3.15 MB | 0.0% | 0.0% | `filter=0.90, y=0.90, x=0.92` *(native `σ`)* |
+| **Astrophysics** | 3D | [`jwst_stephans_quintet_ifu_3d`](#jwst_stephans_quintet_ifu_3d) | `1050 × 43 × 47` | `float32` | 8.48 MB | 44.8% | 0.0% | `wavelength=1.00, y=0.80, x=0.74` *(native `σ`)* |
 | **Astrophysics** | 4D | [`alma_antennae_vis_4d`](#alma_antennae_vis_4d) | `70 × 86 × 96 × 2` | `complex64` | 9.25 MB | 34.9% | 0.0% | `time: \|ρ_C\|=0.54, \|z\|=0.80; baseline: \|ρ_C\|=0.55; freq: \|ρ_C\|=0.41; pol: \|ρ_C\|=0.54` |
 | **Astrophysics** | 4D | [`sdo_hmi_bvec_4d`](#sdo_hmi_bvec_4d) | `15 × 3 × 256 × 256` | `float32` | 11.80 MB | 14.3% | 0.0% | `time=0.33, component=-0.10, y=0.22, x=0.22` |
 | **Tabular** | 1D | [`pco_airq_kafkats_1d`](#folded-v1-holdout-datasets-16-arrays) | `823743` | `int64` | 6.59 MB | 0.0% | 0.0% | `row=1.00` (`GCD = 10⁶`, trimodal cadence) |
@@ -480,18 +487,56 @@ The 16 primary datasets from `LPCodec1`'s former held-out evaluation (`232.54 MB
 
 ---
 
-## 8. Upstream Provenance & License Attributions
+## 8. Native Standard-Error Expansion & Noise Estimation Protocol
+
+Every physical measurement carries random uncertainty characterized by its **standard error** $\sigma$ (the typical one-standard-deviation spread of repeated measurements). When LPCodec compresses a sample $x_i$ with subtractively dithered maximum error $|\hat{x}_i - x_i| \le c\,\sigma_i$ (using quantization step $\Delta_i = 2c\,\sigma_i$), the compression error is independent of both the true signal and the sensor noise and is uniformly distributed on $[-c\,\sigma_i, +c\,\sigma_i)$, which has variance $(c\,\sigma_i)^2 / 3$. Adding two independent noise sources adds their variances, so the combined measurement-plus-compression standard error is:
+
+$$\sigma_{\text{total},i} \;=\; \sqrt{\sigma_i^2 + \frac{(c\,\sigma_i)^2}{3}} \;=\; \sigma_i\sqrt{1 + \frac{c^2}{3}}.$$
+
+At **`±0.25σ` error tolerance** ($c = 0.25$, quantization step $\Delta_i = 0.5\,\sigma_i$), $\sqrt{1 + 1/48} \approx 1.0104$ — **just `1.04%` additional root-mean-square noise**, while stripping random noise bits that prevent lossless floating-point compression (`8.60×` weighted / `9.20×` geometric-mean compression across the 17 native-`σ` datasets, `4.65×` smaller than lossless). At `±0.50σ` ($c = 0.50$), noise rises by `+4.08%`; at `±1.00σ` ($c = 1.00$), by `+15.47%`.
+
+### 8.1 Datasets with Official Instrument or Archive Standard Errors (`17` Arrays)
+
+Seven newly added datasets and ten existing datasets include official per-sample or in-file standard-error metadata from the instrument pipeline (saved alongside the primary data under `tmp/sample_data/sigma/<name>_sigma.npy` and checksum-verified in `scripts/sample_checksums.json`):
+
+- **New native-`σ` expansion datasets (`7` arrays across `6` groups):**
+  1. **`tess_wasp18b_lc_1d`** (`astrophysics`, `1D`, `20,076` `float32` samples): NASA TESS 2-minute brightness time series (*light curve*) of the exoplanet host star WASP-18 (`PDCSAP_FLUX` in electrons/s, showing periodic planet transits and secondary eclipses), paired with the mission pipeline's per-cadence photon-and-readout uncertainty column `PDCSAP_FLUX_ERR` (median $\sigma \approx 12.6\text{ e}^-/\text{s}$).
+  2. **`argo_socean_temp_2d` & `argo_socean_psal_2d`** (`eo`, `2D`, `304 × 396` `float32` each): Delayed-mode quality-controlled vertical ocean temperature (`°C`) and salinity (`PSU`) profiles collected by autonomous profiling float `5905023` in the Southern Ocean, paired with per-sample `TEMP_ADJUSTED_ERROR` (median $\sigma = 0.002\,^\circ\text{C}$) and `PSAL_ADJUSTED_ERROR` (median $\sigma = 0.01\text{ PSU}$).
+  3. **`desi_galaxy_spectra_2d`** (`astrophysics`, `2D`, `750 × 2,751` `float32`): Blue-channel optical spectra of galaxies and quasars from the Dark Energy Spectroscopic Instrument (DESI) Early Data Release (`coadd-sv3-dark-25909`), paired with per-wavelength inverse-variance array `B_IVAR` via $\sigma = 1/\sqrt{\text{B\_IVAR}}$ (unobserved fibers with `B_IVAR == 0` are marked `NaN`).
+  4. **`noaa_oisst_3d`** (`eo`, `3D`, `16 × 360 × 720` `int16` in `0.01 °C` units): 16 consecutive days of NOAA's global Daily Optimum Interpolation Sea Surface Temperature v2.1 grid (`33.4%` land `-999`), paired with the archive's daily optimum-interpolation analysis error grid `err` (median $\sigma = 0.13\,^\circ\text{C}$).
+  5. **`itslive_glacier_vel_3d`** (`eo`, `3D`, `512 × 30 × 30` `int16` in `m/yr`): Multi-mission satellite ice-surface speed time series over Greenland's Jakobshavn Isbræ outlet glacier from NASA MEaSUREs `ITS_LIVE v2`, paired with per-observation image-matching uncertainty `v_error` (median $\sigma = 71\text{ m/yr}$).
+  6. **`emdb_cryoem_map_3d`** (`microscopy`, `3D`, `128 × 128 × 128` `float32`): Gold-standard 3D cryo-electron microscopy macromolecular density volume (`EMD-17000`, average of two independent half-set reconstructions $\frac{1}{2}(H_1 + H_2)$), paired with local voxel standard error $\sigma(\mathbf{r}) = \sqrt{\text{mean}_{5\times 5\times 5}\!\big((\frac{1}{2}(H_1 - H_2))^2\big)}$ computed directly from the deposited independent half-maps.
+- **Existing datasets upgraded with in-archive standard-error arrays (`10` arrays):**
+  `jason3_range_ocean_1d` (`range_ocean_mle3_rms`), `wmap_cmb_healpix_1d` ($6.549\,\text{mK}/\sqrt{N_{\text{obs}}}$), `cloudnet_radar_z_2d` (`Z_error`), `cloudnet_lidar_beta_2d` (in-file `beta_error = 0.5 dB` $\implies 12.2\%$ relative standard error), `tropomi_co_2d` and `tropomi_co_qa_2d` (`carbonmonoxide_total_column_precision`), `jwst_smacs0723_nircam_3d` and `jwst_stephans_quintet_ifu_3d` (FITS HDU 2 `ERR` cubes), and `cris_fs_lwir_4d` and `cris_fs_swir_4d` (per-channel radiometric noise `ES_NEdNLW` and `ES_NEdNSW`).
+
+### 8.2 Good-Practice Noise Estimation When Error Metadata Is Absent (`46` Arrays)
+
+When an archive omits explicit standard-error arrays, [scripts/noise_estimation.py](../scripts/noise_estimation.py) applies domain-appropriate, outlier-resistant statistical noise estimators (`manifest.json` field `standard_error`):
+
+1. **Quiet-patch 2D spatial second-difference filter (`empirical_scalar` / `empirical_per_slice`):** On 2D–5D images and grids, convolving with the $3\times 3$ separable second-difference stencil $[1, -2, 1]^\top [1, -2, 1]$ cancels smooth linear gradients and gentle curvature while scaling white noise by $\sqrt{36} = 6$ (Immerkaer, *Comput. Vis. Image Underst.* 1996). Taking the median absolute deviation (`MAD / 0.6745`) inside $16\times 16$ patches and selecting a low patch percentile (`10th–20th`, cf. FITS `fpack` / Pence et al. 2009) isolates background noise without upward bias from sharp coastlines, clouds, or stars. Multi-band optical, solar-magnetogram, and microscopy stacks (`sentinel2_l2a_4d`, `hls_s30_*`, `goes18_abi_radm_4d`, `sdo_hmi_bvec_4d`, `cells3d_confocal_4d`) estimate a separate noise level per channel (`sigma/<name>_sigma.npy`).
+2. **Spatial-by-wavelength cross differences on 100–224-band hyperspectral cubes (`empirical_per_slice`):** Subtracting adjacent pixels *and* adjacent wavelength bands ($\Delta_{\text{band}}\Delta_x$, cf. Roger & Arnold 1996) removes both ground edges and shared spectral curves, recovering per-band detector noise across `aviris_cuprite_3d` and `hsi_*_3d`.
+3. **Modality-specific physical estimators:**
+   - *3D structural MRI (`silesia_mr_3d`, `openneuro_mri_t1w_3d`):* Clinical MRI consoles often interpolate images to $2\times$ finer pixel grids in frequency space, artificially smoothing pixel-to-pixel differences; estimating $\sigma = \text{median}(r_{\text{air}}) / \sqrt{2\ln 2}$ from unmasked background air outside the head (Gudbjartsson & Patz, *Magn. Reson. Med.* 1995) recovers true scanner coil noise.
+   - *Raw MRI frequency space (`mri_kspace_complex_3d`) & radio interferometry (`alma_antennae_vis_4d`):* High-frequency outer corners (Henkelman 1985) and emission-line-free continuum channels yield component-wise thermal noise.
+   - *Gravitational-wave strain (`ligo_gw150914_strain_1d`):* Median-corrected Welch power spectral density integrated across the `50–400 Hz` sensitivity band (`1.50 × 10⁻²²` strain, Abbott et al. 2020) avoids upward bias from huge low-frequency ground-motion noise.
+   - *Multiplicative radar speckle & scale maps (`sentinel1_rtc_4d`, `tessera_scales_3d`):* Applying the 2D quiet-patch filter to $\ln(x)$ estimates constant fractional relative error $\sigma_{\text{rel}}$ (Oliver & Quegan 2004).
+   - *1D/time-series sequences (`openneuro_fmri_bold_4d`, `xiph_ed_audio_*`, `pco_airq_pm25_1d`, `pco_airq_p03_1d`, `jason3_altitude_1d`):* Windowed high-order temporal differences ($\Delta^2 / \sqrt{6}$ or $\Delta^3 / \sqrt{20}$) with `MAD / 0.6745` normalization (Donoho & Johnstone 1994).
+4. **Exact discrete / pre-rounded arrays (`6` arrays, `exact_discrete`):** Unordered categorical class masks (`esa_worldcover_2d`, `hls_s30_fmask_3d`), exact clock timestamps (`pco_airq_timestamp_1d`, `pco_airq_kafkats_1d`), quantized `int8` feature vectors (`tessera_embeddings_4d`), and already bit-rounded arrays (`cmip6_ocean_thetao_bitround_4d`) carry $\sigma = 0$ and remain strictly lossless at all `σ`-calibrated tolerances.
+
+---
+
+## 9. Upstream Provenance & License Attributions
 
 No dataset binaries are stored in git; [scripts/download_samples.py](../scripts/download_samples.py) fetches slices directly from public scientific open-data archives into `./tmp/sample_data/` and records `source_name`, `source_url`, and `license_or_origin` per array in `manifest.json`. Derived visualizations and published benchmarks acknowledge the following data providers and licenses:
 
-- **Copernicus Sentinel, ESA WorldCover & ECMWF / ARCO-ERA5 / WeatherBench 2 (`sentinel1_rtc_4d`, `sentinel2_l2a_4d`, `hls_s30_*`, `tropomi_co_*`, `era5_*_3d`, `wb2_ifs_ens_5d`, `esa_worldcover_2d`):** Contains modified Copernicus Sentinel and Copernicus Climate Change Service (C3S) ERA5 data processed by ESA, NASA/USGS Harmonized Landsat Sentinel-2 (HLS), KNMI, and Google ARCO-ERA5; © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium (**CC BY 4.0**); ECMWF IFS ensemble subset via WeatherBench 2 (Rasp et al., 2024, **CC BY 4.0**).
-- **NOAA / NASA Earth & Space Science & Hyperspectral Suites (`jason3_*`, `goes18_abi_*`, `noaa_ssh_sla_3d`, `cris_fs_*`, `aviris_cuprite_3d`, `hsi_*_3d`, `wmap_cmb_healpix_1d`, `jwst_smacs0723_nircam_3d`, `jwst_stephans_quintet_ifu_3d`):** U.S. Government public-domain datasets courtesy of NOAA NESDIS/NCEI/CoastWatch, CNES/EUMETSAT (Jason-3), NASA JPL AVIRIS, NASA GSFC LAMBDA (WMAP DR5), and NASA/ESA/CSA/STScI MAST (`jw02732`, `jw02736`), plus ROSIS-03 Pavia University courtesy Prof. Paolo Gamba (University of Pavia).
+- **Copernicus Sentinel, ESA WorldCover, International Argo & ECMWF / ARCO-ERA5 / WeatherBench 2 (`sentinel1_rtc_4d`, `sentinel2_l2a_4d`, `hls_s30_*`, `tropomi_co_*`, `era5_*_3d`, `wb2_ifs_ens_5d`, `esa_worldcover_2d`, `argo_socean_*_2d`):** Contains modified Copernicus Sentinel and Copernicus Climate Change Service (C3S) ERA5 data processed by ESA, NASA/USGS Harmonized Landsat Sentinel-2 (HLS), KNMI, and Google ARCO-ERA5; © ESA WorldCover project 2021 (**CC BY 4.0**); Argo float `5905023` data collected and made freely available by the International Argo Program and CSIRO (**CC BY 4.0**); ECMWF IFS ensemble subset via WeatherBench 2 (Rasp et al., 2024, **CC BY 4.0**).
+- **NOAA / NASA Earth, Cryosphere & Space Science (`jason3_*`, `goes18_abi_*`, `noaa_ssh_sla_3d`, `noaa_oisst_3d`, `itslive_glacier_vel_3d`, `cris_fs_*`, `aviris_cuprite_3d`, `hsi_*_3d`, `tess_wasp18b_lc_1d`, `wmap_cmb_healpix_1d`, `jwst_*_3d`):** U.S. Government public-domain datasets courtesy of NOAA NESDIS/NCEI/CoastWatch (including Daily OISST v2.1), CNES/EUMETSAT (Jason-3), NASA JPL AVIRIS and MEaSUREs `ITS_LIVE v2`, NASA GSFC LAMBDA (WMAP DR5), and NASA/MIT/ESA/CSA/STScI MAST (TESS Sector 1 TIC `25155310` and JWST `jw02732`/`jw02736`), plus ROSIS-03 Pavia University courtesy Prof. Paolo Gamba (University of Pavia).
 - **ACTRIS / FMI Cloudnet (`cloudnet_lidar_beta_2d`, `cloudnet_radar_z_2d`):** Finnish Meteorological Institute / ACTRIS Cloudnet data portal (Hyytiälä station, **CC BY 4.0**).
 - **WCRP CMIP6 (`cmip6_ocean_thetao_4d`, `cmip6_ocean_thetao_bitround_4d`):** NASA Goddard Institute for Space Studies (`GISS-E2-1-G` historical `r1i1p1f1`, AWS Open Data `cmip6-pds`, **CC BY 4.0**).
 - **GeoTessera (`tessera_embeddings_4d`, `tessera_scales_3d`):** University of Cambridge Conservation Research Institute / Source Cooperative (`ucam-eo/geotessera`, **CC BY 4.0**).
-- **Microscopy (`janelia_fibsem_3d`, `cells3d_confocal_4d`):** HHMI Janelia Research Campus OpenOrganelle (`jrc_hela-2` FIB-SEM, **CC BY 4.0**) and Allen Institute for Cell Science (`cells3d` via `scikit-image`, **CC0**).
+- **Microscopy & Structural Biology (`janelia_fibsem_3d`, `cells3d_confocal_4d`, `emdb_cryoem_map_3d`):** HHMI Janelia Research Campus OpenOrganelle (`jrc_hela-2` FIB-SEM, **CC BY 4.0**), Allen Institute for Cell Science (`cells3d`, **CC0**), and Electron Microscopy Data Bank / wwPDB entry `EMD-17000` half-maps (**CC0 1.0**).
 - **Medical Imaging (`openneuro_mri_t1w_3d`, `openneuro_fmri_bold_4d`, `openneuro_mri_t2star_complex_3d`, `mri_kspace_complex_3d`, `silesia_mr_3d`, `silesia_xray_2d`):** OpenNeuro public-domain neuroimaging archives (**CC0 1.0**), Zenodo `19086853` multi-coil breast MRI k-space (Isaieva et al., *Magn. Reson. Med.* 2023, **CC BY 4.0**), and the Silesia Compression Corpus (`mr`, `x-ray`, S. Deorowicz).
 - **Tabular Sensor Telemetry & Audio (`pco_airq_*_1d`, `xiph_ed_audio_*`):** Plantower PMS5003 Air Quality Parquet benchmark courtesy Devin R. Smith / PCodec (`pcodec/pcodec`, arXiv:2502.06112), and *Elephants Dream* 48 kHz 16-bit PCM soundtrack © 2006 Blender Foundation / Netherlands Media Art Institute / Xiph.org (**CC BY 2.5**).
-- **SAR & Astrophysics (`umbra_sar_slc_2d`, `ligo_gw150914_strain_1d`, `chime_frb_waterfall_2d`, `sdo_hmi_bvec_4d`, `alma_antennae_vis_4d`):** © Umbra Lab Inc. Open Data Program (**CC BY 4.0**); Gravitational Wave Open Science Center (GWOSC) LIGO/Virgo `GW150914` (`doi:10.7935/K5MW2F23`, **CC BY 4.0**); CHIME/FRB Collaboration Catalog 1 (`FRB20180911A`, CANFAR DOI `10.11570/21.0007`); NASA SDO/HMI & FDL `SDOML v2` (**CC BY 4.0**); and ALMA / NRAO `XRADIO` MeasurementSet v4 public test archive (NGC 4038/4039 Band 7).
+- **SAR & Astrophysics (`umbra_sar_slc_2d`, `ligo_gw150914_strain_1d`, `chime_frb_waterfall_2d`, `desi_galaxy_spectra_2d`, `sdo_hmi_bvec_4d`, `alma_antennae_vis_4d`):** © Umbra Lab Inc. Open Data Program (**CC BY 4.0**); Gravitational Wave Open Science Center (GWOSC) LIGO/Virgo `GW150914` (`doi:10.7935/K5MW2F23`, **CC BY 4.0**); CHIME/FRB Collaboration Catalog 1 (`FRB20180911A`, CANFAR DOI `10.11570/21.0007`); DESI Collaboration Early Data Release (`coadd-sv3-dark-25909`, **CC BY 4.0**); NASA SDO/HMI & FDL `SDOML v2` (**CC BY 4.0**); and ALMA / NRAO `XRADIO` MeasurementSet v4 public test archive (NGC 4038/4039 Band 7).
 
 

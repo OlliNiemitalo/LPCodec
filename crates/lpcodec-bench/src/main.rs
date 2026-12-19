@@ -22,6 +22,22 @@ struct Manifest {
     datasets: Vec<DatasetEntry>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct StandardErrorMeta {
+    pub(crate) kind: String,
+    pub(crate) error_model: String,
+    #[serde(default)]
+    pub(crate) sigma_scalar: Option<f64>,
+    #[serde(default)]
+    pub(crate) sigma_file: Option<String>,
+}
+
+pub(crate) struct LoadedSigmaMap {
+    pub(crate) shape: Vec<usize>,
+    pub(crate) values: Vec<f64>,
+    pub(crate) le_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct DatasetEntry {
     pub(crate) name: String,
@@ -38,6 +54,8 @@ pub(crate) struct DatasetEntry {
     pub(crate) valid_max: Option<f64>,
     #[allow(dead_code)]
     domain: String,
+    #[serde(default)]
+    pub(crate) standard_error: Option<StandardErrorMeta>,
 }
 
 impl DatasetEntry {
@@ -75,6 +93,43 @@ pub(crate) struct LoadedDataset {
     pub(crate) meta: DatasetEntry,
     pub(crate) arr: NpyArray,
     pub(crate) nodata: NodataValue,
+    pub(crate) sigma_map: Option<LoadedSigmaMap>,
+}
+
+fn load_sigma_map(data_dir: &Path, rel_file: &str) -> Result<LoadedSigmaMap, String> {
+    let npy = read_npy(&data_dir.join(rel_file))?;
+    let n_elems: usize = npy.shape.iter().product();
+    let mut values = Vec::with_capacity(n_elems);
+    let mut le_bytes = Vec::with_capacity(n_elems * 8);
+    match npy.dtype {
+        Dtype::F32 => {
+            for chunk in npy.data.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+                values.push(v);
+                le_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Dtype::F64 => {
+            for chunk in npy.data.chunks_exact(8) {
+                let v = f64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                values.push(v);
+                le_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported sigma map dtype {:?} in {}",
+                other, rel_file
+            ));
+        }
+    }
+    Ok(LoadedSigmaMap {
+        shape: npy.shape,
+        values,
+        le_bytes,
+    })
 }
 
 fn load_datasets(
@@ -106,10 +161,19 @@ fn load_datasets(
             continue;
         }
         let nodata = entry.nodata_value(arr.dtype);
+        let sigma_map = match entry
+            .standard_error
+            .as_ref()
+            .and_then(|se| se.sigma_file.as_deref())
+        {
+            Some(rel) => Some(load_sigma_map(data_dir, rel)?),
+            None => None,
+        };
         out.push(LoadedDataset {
             meta: entry,
             arr,
             nodata,
+            sigma_map,
         });
     }
     Ok(out)
@@ -2915,138 +2979,437 @@ pub(crate) fn physical_noise_tolerances(name: &str) -> (&'static str, lpcodec::T
             Tolerance::Relative { keepbits: 10 },
             Tolerance::Relative { keepbits: 7 },
         ),
+        // Native-sigma expansion datasets (scalar fallback for dither / boundary studies)
+        "tess_wasp18b_lc_1d" => (
+            "Nat(12.6e-/s)",
+            Tolerance::from_noise_sigma(12.63, 0.5),
+            Tolerance::from_noise_sigma(12.63, 1.0),
+        ),
+        "argo_socean_temp_2d" => (
+            "Nat(0.002C)",
+            Tolerance::from_noise_sigma(0.002, 0.5),
+            Tolerance::from_noise_sigma(0.002, 1.0),
+        ),
+        "argo_socean_psal_2d" => (
+            "Nat(0.01PSU)",
+            Tolerance::from_noise_sigma(0.01, 0.5),
+            Tolerance::from_noise_sigma(0.01, 1.0),
+        ),
+        "desi_galaxy_spectra_2d" => (
+            "Nat(IVAR)",
+            Tolerance::from_noise_sigma(0.52, 0.5),
+            Tolerance::from_noise_sigma(0.52, 1.0),
+        ),
+        "noaa_oisst_3d" => (
+            "Nat(0.13C)",
+            Tolerance::from_noise_sigma(13.0, 0.5),
+            Tolerance::from_noise_sigma(13.0, 1.0),
+        ),
+        "itslive_glacier_vel_3d" => (
+            "Nat(71m/yr)",
+            Tolerance::from_noise_sigma(71.0, 0.5),
+            Tolerance::from_noise_sigma(71.0, 1.0),
+        ),
+        "emdb_cryoem_map_3d" => (
+            "Nat(halfmap)",
+            Tolerance::from_noise_sigma(0.0052, 0.5),
+            Tolerance::from_noise_sigma(0.0052, 1.0),
+        ),
         _ => ("Lossless", Tolerance::Lossless, Tolerance::Lossless),
     }
 }
 
+fn sigma_source_label(ds: &LoadedDataset) -> String {
+    match ds.meta.standard_error.as_ref() {
+        Some(se) => match se.kind.as_str() {
+            "companion_array" => "NativeMap".to_string(),
+            "metadata_multiplicative" => "NativeMetaRel".to_string(),
+            "empirical_per_slice" => "EstPerBand".to_string(),
+            "empirical_multiplicative" => "EstRelSpeckle".to_string(),
+            "empirical_scalar" => "EstScalar".to_string(),
+            "exact_discrete" => "ExactDiscrete".to_string(),
+            other => other.to_string(),
+        },
+        None => "Fallback".to_string(),
+    }
+}
+
+fn is_native_sigma_dataset(ds: &LoadedDataset) -> bool {
+    matches!(
+        ds.meta.standard_error.as_ref().map(|s| s.kind.as_str()),
+        Some("companion_array" | "metadata_multiplicative")
+    )
+}
+
+/// Encode, decode, and exhaustively verify element-wise error bounds at `|x_hat - x| <= tol_sigma * sigma_i`
+/// (`step_over_sigma = 2.0 * tol_sigma`). Returns `(enc_bytes, enc_s, dec_s, norm_rmse_over_sigma)`.
+fn verify_and_time_sigma_tolerance(
+    ds: &LoadedDataset,
+    tol_sigma: f64,
+) -> (usize, f64, f64, f64) {
+    let pd = to_prod_dtype(ds.arr.dtype);
+    let nd = to_prod_nodata(ds.nodata);
+
+    if tol_sigma <= 0.0 {
+        let (b, e, d, _, _) = verify_and_time_tolerance(ds, lpcodec::Tolerance::Lossless);
+        return (b, e, d, 0.0);
+    }
+
+    let Some(se) = ds.meta.standard_error.as_ref() else {
+        let (_, t025, t050) = physical_noise_tolerances(&ds.meta.name);
+        let fallback_tol = if tol_sigma <= 0.25 { t025 } else { t050 };
+        let (b, e, d, _, _) = verify_and_time_tolerance(ds, fallback_tol);
+        return (b, e, d, 0.0);
+    };
+
+    if se.kind == "exact_discrete" || se.error_model == "exact" {
+        let (b, e, d, _, _) = verify_and_time_tolerance(ds, lpcodec::Tolerance::Lossless);
+        return (b, e, d, 0.0);
+    }
+
+    if let Some(map) = ds.sigma_map.as_ref() {
+        let step_over_sigma = 2.0 * tol_sigma;
+        let cfg = lpcodec::EncodeConfig {
+            nodata: nd,
+            ..lpcodec::EncodeConfig::default()
+        };
+        let t0 = Instant::now();
+        let (enc, _st) = lpcodec::encode_array_noise_sigma_map_with_policy(
+            &ds.arr.data,
+            pd,
+            &ds.arr.shape,
+            &cfg,
+            &map.le_bytes,
+            &map.shape,
+            step_over_sigma,
+            lpcodec::InvalidMapEntryPolicy::Lossless,
+        )
+        .unwrap_or_else(|e| panic!("sigma-map encode failed on {}: {:?}", ds.meta.name, e));
+        let enc_s = t0.elapsed().as_secs_f64();
+
+        let n_elems: usize = ds.arr.shape.iter().product();
+        let t1 = Instant::now();
+        let dec = lpcodec::decode_array(&enc, n_elems).expect("sigma-map decode failed");
+        let dec_s = t1.elapsed().as_secs_f64();
+
+        assert_eq!(dec.dtype, pd);
+        assert_eq!(dec.shape, ds.arr.shape);
+
+        let same_shape = map.shape == ds.arr.shape;
+        let d_rank = ds.arr.shape.len();
+        let m_rank = map.shape.len();
+        let mut data_strides = vec![1usize; d_rank];
+        for ax in (0..d_rank.saturating_sub(1)).rev() {
+            data_strides[ax] = data_strides[ax + 1] * ds.arr.shape[ax + 1];
+        }
+        let mut map_strides = vec![1usize; m_rank];
+        for ax in (0..m_rank.saturating_sub(1)).rev() {
+            map_strides[ax] = map_strides[ax + 1] * map.shape[ax + 1];
+        }
+        let offset_rank = d_rank - m_rank;
+
+        let mut sum_norm_sq = 0.0f64;
+        let mut n_norm = 0u64;
+
+        for i in 0..n_elems {
+            let r0 = lpcodec::read_raw_element_checked(&ds.arr.data, pd, i).unwrap();
+            let r1 = lpcodec::read_raw_element_checked(&dec.data, pd, i).unwrap();
+            if nd.is_nodata_raw(pd, r0) {
+                assert_eq!(r1, r0, "nodata mismatch on {} idx={}", ds.meta.name, i);
+                continue;
+            }
+            let sig_i = if same_shape {
+                map.values[i]
+            } else {
+                let mut rem = i;
+                let mut m_idx = 0usize;
+                for ax in 0..d_rank {
+                    let coord = rem / data_strides[ax];
+                    rem %= data_strides[ax];
+                    if ax >= offset_rank {
+                        let m_ax = ax - offset_rank;
+                        if map.shape[m_ax] > 1 {
+                            m_idx += coord * map_strides[m_ax];
+                        }
+                    }
+                }
+                map.values[m_idx]
+            };
+
+            if !sig_i.is_finite() || sig_i <= 0.0 {
+                assert_eq!(
+                    r1, r0,
+                    "invalid/zero sigma pixel not preserved losslessly on {} idx={}",
+                    ds.meta.name, i
+                );
+                continue;
+            }
+
+            let bound = tol_sigma * sig_i;
+            if pd.is_float() {
+                let v0 = match pd {
+                    lpcodec::Dtype::F32 => f32::from_bits(r0 as u32) as f64,
+                    lpcodec::Dtype::F64 => f64::from_bits(r0),
+                    _ => 0.0,
+                };
+                let v1 = match pd {
+                    lpcodec::Dtype::F32 => f32::from_bits(r1 as u32) as f64,
+                    lpcodec::Dtype::F64 => f64::from_bits(r1),
+                    _ => 0.0,
+                };
+                if !v0.is_finite() {
+                    assert_eq!(r1, r0, "non-finite mismatch on {} idx={}", ds.meta.name, i);
+                    continue;
+                }
+                let err = (v1 - v0).abs();
+                assert!(
+                    err <= bound * (1.0 + 1e-12),
+                    "{} idx={}: abs err {} exceeded {}*sigma bound {}",
+                    ds.meta.name,
+                    i,
+                    err,
+                    tol_sigma,
+                    bound
+                );
+                let norm = err / sig_i;
+                sum_norm_sq += norm * norm;
+                n_norm += 1;
+            } else {
+                let err = if pd.is_unsigned_int() {
+                    r1.abs_diff(r0) as f64
+                } else {
+                    let v0 = lpcodec::int_raw_to_signed(pd, r0) as i128;
+                    let v1 = lpcodec::int_raw_to_signed(pd, r1) as i128;
+                    (v1 - v0).abs() as f64
+                };
+                assert!(
+                    err <= bound * (1.0 + 1e-12),
+                    "{} idx={}: int err {} exceeded {}*sigma bound {}",
+                    ds.meta.name,
+                    i,
+                    err,
+                    tol_sigma,
+                    bound
+                );
+                let norm = err / sig_i;
+                sum_norm_sq += norm * norm;
+                n_norm += 1;
+            }
+        }
+        let norm_rmse = if n_norm > 0 {
+            (sum_norm_sq / (n_norm as f64)).sqrt()
+        } else {
+            0.0
+        };
+        return (enc.len(), enc_s, dec_s, norm_rmse);
+    }
+
+    let sigma_scalar = se.sigma_scalar.unwrap_or(0.0);
+    if sigma_scalar <= 0.0 || !sigma_scalar.is_finite() {
+        let (b, e, d, _, _) = verify_and_time_tolerance(ds, lpcodec::Tolerance::Lossless);
+        return (b, e, d, 0.0);
+    }
+
+    if se.error_model == "multiplicative" {
+        let tol = lpcodec::Tolerance::relative_max_error(tol_sigma * sigma_scalar);
+        let (b, e, d, _, _) = verify_and_time_tolerance(ds, tol);
+        return (b, e, d, 0.0);
+    }
+
+    let tol = lpcodec::Tolerance::from_noise_sigma(sigma_scalar, 2.0 * tol_sigma);
+    let (b, e, d, _, rmse) = verify_and_time_tolerance(ds, tol);
+    (b, e, d, rmse / sigma_scalar)
+}
+
 fn run_tolerance_benchmark(datasets: &[LoadedDataset]) {
     let raw_mb_hdr = datasets.iter().map(|d| d.arr.data.len()).sum::<usize>() as f64 / 1e6;
+    let n_native = datasets.iter().filter(|d| is_native_sigma_dataset(d)).count();
     println!(
-        "\n=== NOISE-FLOOR CALIBRATED TOLERANCE BENCHMARK (LPCodec1, {} datasets, {:.1} MB) ===",
+        "\n=== STANDARD-ERROR CALIBRATED TOLERANCE BENCHMARK (LPCodec1, {} scalar datasets / {} native-σ, {:.1} MB) ===",
         datasets.len(),
+        n_native,
         raw_mb_hdr
     );
     println!(
-        "Every element verified: exact nodata/NaN/Inf + strict |x_hat - x| <= bound\n"
+        "Pointwise error tolerances: ±0.25σ (Δ=0.5σ, +1.0% RMS noise), ±0.50σ (Δ=1.0σ, +4.1% RMS), ±1.00σ (Δ=2.0σ, +15.5% RMS)"
     );
     println!(
-        "{:28} {:7} {:14} | {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>6}",
+        "Every element verified: exact nodata/NaN/Inf + strict |x_hat - x| <= c * sigma_i\n"
+    );
+    println!(
+        "{:32} {:7} {:13} | {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>8}",
         "Dataset",
         "Dtype",
-        "NoiseRegime",
+        "SigmaSource",
         "Lossls",
-        "0.5σ",
-        "1.0σ",
-        "BR(7)",
-        "0.5Enc",
-        "0.5Dec",
-        "0.5RMSE"
+        "±0.25σ",
+        "±0.50σ",
+        "±1.00σ",
+        ".25Enc",
+        ".25Dec",
+        "RMSE/σ"
     );
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(124));
 
     let mut sum_raw = 0usize;
     let mut sum_ll = 0usize;
-    let mut sum_c = 0usize;
-    let mut sum_m = 0usize;
+    let mut sum_025 = 0usize;
+    let mut sum_050 = 0usize;
+    let mut sum_100 = 0usize;
     let mut geo_ll = 0.0f64;
-    let mut geo_c = 0.0f64;
-    let mut geo_m = 0.0f64;
+    let mut geo_025 = 0.0f64;
+    let mut geo_050 = 0.0f64;
+    let mut geo_100 = 0.0f64;
+
+    let mut nat_raw = 0usize;
+    let mut nat_ll = 0usize;
+    let mut nat_025 = 0usize;
+    let mut nat_050 = 0usize;
+    let mut nat_100 = 0usize;
+    let mut nat_geo_ll = 0.0f64;
+    let mut nat_geo_025 = 0.0f64;
+    let mut nat_geo_050 = 0.0f64;
+    let mut nat_geo_100 = 0.0f64;
+    let mut nat_cnt = 0usize;
+
     let mut enc_ll_s = 0.0f64;
     let mut dec_ll_s = 0.0f64;
-    let mut enc_c_s = 0.0f64;
-    let mut dec_c_s = 0.0f64;
-    let mut enc_m_s = 0.0f64;
-    let mut dec_m_s = 0.0f64;
+    let mut enc_025_s = 0.0f64;
+    let mut dec_025_s = 0.0f64;
+    let mut enc_050_s = 0.0f64;
+    let mut dec_050_s = 0.0f64;
+    let mut enc_100_s = 0.0f64;
+    let mut dec_100_s = 0.0f64;
 
     for ds in datasets {
         let raw_len = ds.arr.data.len();
-        let (regime, tol_c, tol_m) = physical_noise_tolerances(&ds.meta.name);
+        let src_lbl = sigma_source_label(ds);
 
-        let (b_ll, e_ll, d_ll, _, _) = verify_and_time_tolerance(ds, lpcodec::Tolerance::Lossless);
-        let (b_c, e_c, d_c, _, rmse_c) = verify_and_time_tolerance(ds, tol_c);
-        let (b_m, e_m, d_m, _, _) = verify_and_time_tolerance(ds, tol_m);
-
-        let br7_str = if ds.arr.dtype.is_float() {
-            let (b_br, _, _, _, _) =
-                verify_and_time_tolerance(ds, lpcodec::Tolerance::Relative { keepbits: 7 });
-            format!("{:5.2}x", ratio(raw_len, b_br))
-        } else {
-            "   n/a".into()
-        };
+        let (b_ll, e_ll, d_ll, _) = verify_and_time_sigma_tolerance(ds, 0.0);
+        let (b_025, e_025, d_025, norm_rmse_025) = verify_and_time_sigma_tolerance(ds, 0.25);
+        let (b_050, e_050, d_050, _) = verify_and_time_sigma_tolerance(ds, 0.50);
+        let (b_100, e_100, d_100, _) = verify_and_time_sigma_tolerance(ds, 1.00);
 
         let r_ll = ratio(raw_len, b_ll);
-        let r_c = ratio(raw_len, b_c);
-        let r_m = ratio(raw_len, b_m);
+        let r_025 = ratio(raw_len, b_025);
+        let r_050 = ratio(raw_len, b_050);
+        let r_100 = ratio(raw_len, b_100);
 
         sum_raw += raw_len;
         sum_ll += b_ll;
-        sum_c += b_c;
-        sum_m += b_m;
+        sum_025 += b_025;
+        sum_050 += b_050;
+        sum_100 += b_100;
         geo_ll += r_ll.ln();
-        geo_c += r_c.ln();
-        geo_m += r_m.ln();
+        geo_025 += r_025.ln();
+        geo_050 += r_050.ln();
+        geo_100 += r_100.ln();
+
+        if is_native_sigma_dataset(ds) {
+            nat_raw += raw_len;
+            nat_ll += b_ll;
+            nat_025 += b_025;
+            nat_050 += b_050;
+            nat_100 += b_100;
+            nat_geo_ll += r_ll.ln();
+            nat_geo_025 += r_025.ln();
+            nat_geo_050 += r_050.ln();
+            nat_geo_100 += r_100.ln();
+            nat_cnt += 1;
+        }
+
         enc_ll_s += e_ll;
         dec_ll_s += d_ll;
-        enc_c_s += e_c;
-        dec_c_s += d_c;
-        enc_m_s += e_m;
-        dec_m_s += d_m;
+        enc_025_s += e_025;
+        dec_025_s += d_025;
+        enc_050_s += e_050;
+        dec_050_s += d_050;
+        enc_100_s += e_100;
+        dec_100_s += d_100;
 
         println!(
-            "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>6} | {:>6.1} {:>6.1} | {:>8.2e}",
+            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>6.1} {:>6.1} | {:>8.4}",
             ds.meta.name,
             ds.arr.dtype.name(),
-            regime,
+            src_lbl,
             r_ll,
-            r_c,
-            r_m,
-            br7_str,
-            (raw_len as f64 / 1e6) / e_c.max(1e-9),
-            (raw_len as f64 / 1e6) / d_c.max(1e-9),
-            rmse_c,
+            r_025,
+            r_050,
+            r_100,
+            (raw_len as f64 / 1e6) / e_025.max(1e-9),
+            (raw_len as f64 / 1e6) / d_025.max(1e-9),
+            norm_rmse_025,
         );
     }
 
     let n = datasets.len().max(1) as f64;
     let mb = sum_raw as f64 / 1e6;
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(124));
     println!(
-        "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>6} | {:>6.1} {:>6.1} |",
-        "TOTAL (weighted)",
+        "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x | {:>6.1} {:>6.1} |",
+        "ALL SCALAR (weighted)",
         "",
         "",
         ratio(sum_raw, sum_ll),
-        ratio(sum_raw, sum_c),
-        ratio(sum_raw, sum_m),
-        "",
-        mb / enc_c_s.max(1e-9),
-        mb / dec_c_s.max(1e-9),
+        ratio(sum_raw, sum_025),
+        ratio(sum_raw, sum_050),
+        ratio(sum_raw, sum_100),
+        mb / enc_025_s.max(1e-9),
+        mb / dec_025_s.max(1e-9),
     );
     println!(
-        "{:28} {:7} {:14} | {:>5.2}x | {:>5.2}x {:>5.2}x |",
-        "GEOMEAN ratio",
+        "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+        "ALL SCALAR (geomean)",
         "",
         "",
         (geo_ll / n).exp(),
-        (geo_c / n).exp(),
-        (geo_m / n).exp(),
+        (geo_025 / n).exp(),
+        (geo_050 / n).exp(),
+        (geo_100 / n).exp(),
     );
+    if nat_cnt > 0 {
+        let nf = nat_cnt as f64;
+        println!(
+            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+            format!("NATIVE-σ SUBSET ({} arrays, wt)", nat_cnt),
+            "",
+            "",
+            ratio(nat_raw, nat_ll),
+            ratio(nat_raw, nat_025),
+            ratio(nat_raw, nat_050),
+            ratio(nat_raw, nat_100),
+        );
+        println!(
+            "{:32} {:7} {:13} | {:>5.2}x | {:>5.2}x {:>5.2}x {:>5.2}x |",
+            format!("NATIVE-σ SUBSET ({} arrays, gm)", nat_cnt),
+            "",
+            "",
+            (nat_geo_ll / nf).exp(),
+            (nat_geo_025 / nf).exp(),
+            (nat_geo_050 / nf).exp(),
+            (nat_geo_100 / nf).exp(),
+        );
+    }
     println!(
-        "\nThroughput summary (MB/s): Lossless {:.1} enc / {:.1} dec | 0.5σ {:.1} enc / {:.1} dec | 1.0σ {:.1} enc / {:.1} dec",
+        "\nThroughput (MB/s): Lossless {:.1} enc / {:.1} dec | ±0.25σ {:.1} enc / {:.1} dec | ±0.50σ {:.1} enc / {:.1} dec | ±1.00σ {:.1} enc / {:.1} dec",
         mb / enc_ll_s.max(1e-9),
         mb / dec_ll_s.max(1e-9),
-        mb / enc_c_s.max(1e-9),
-        mb / dec_c_s.max(1e-9),
-        mb / enc_m_s.max(1e-9),
-        mb / dec_m_s.max(1e-9),
+        mb / enc_025_s.max(1e-9),
+        mb / dec_025_s.max(1e-9),
+        mb / enc_050_s.max(1e-9),
+        mb / dec_050_s.max(1e-9),
+        mb / enc_100_s.max(1e-9),
+        mb / dec_100_s.max(1e-9),
     );
     println!(
-        "Total compressed size: Lossless {:.1} MB -> 0.5σ {:.1} MB ({:.2}x smaller!) -> 1.0σ {:.1} MB ({:.2}x smaller!)",
+        "Compressed size: Lossless {:.1} MB -> ±0.25σ {:.1} MB ({:.2}x smaller) -> ±0.50σ {:.1} MB ({:.2}x smaller) -> ±1.00σ {:.1} MB ({:.2}x smaller)",
         sum_ll as f64 / 1e6,
-        sum_c as f64 / 1e6,
-        sum_ll as f64 / sum_c as f64,
-        sum_m as f64 / 1e6,
-        sum_ll as f64 / sum_m as f64,
+        sum_025 as f64 / 1e6,
+        sum_ll as f64 / sum_025.max(1) as f64,
+        sum_050 as f64 / 1e6,
+        sum_ll as f64 / sum_050.max(1) as f64,
+        sum_100 as f64 / 1e6,
+        sum_ll as f64 / sum_100.max(1) as f64,
     );
 }
 

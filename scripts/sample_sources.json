@@ -531,5 +531,33 @@
     "xiph_ed_flac_num_samples": 2880000,
     "esa_worldcover_url": "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_N60E024_Map.tif",
     "esa_worldcover_window": [24576, 8192, 4096, 4096]
+  },
+  "native_sigma_expansion": {
+    "wmap_w_sigma0_mk": 6.549,
+    "tess_wasp18b_lc_url": "https://stpubdata.s3.amazonaws.com/tess/public/tid/s0001/0000/0000/2515/5310/tess2018206045859-s0001-0000000025155310-0120-s_lc.fits",
+    "tess_hdu1_data_offset": 20160,
+    "tess_nrows": 20076,
+    "tess_row_bytes": 100,
+    "argo_5905023_prof_url": "https://argo-gdac-sandbox.s3-eu-west-3.amazonaws.com/pub/dac/csiro/5905023/5905023_prof.nc",
+    "desi_edr_25909_url": "https://data.desi.lbl.gov/public/edr/spectro/redux/fuji/healpix/sv3/dark/259/25909/coadd-sv3-dark-25909.fits",
+    "desi_edr_25909_shape": [750, 2751],
+    "desi_edr_25909_flux_offset": 576000,
+    "desi_edr_25909_ivar_offset": 8832960,
+    "noaa_oisst_base": "https://noaa-cdr-sea-surface-temp-optimum-interpolation-pds.s3.amazonaws.com/data/v2.1/avhrr/202407",
+    "noaa_oisst_dates": [
+      "20240701", "20240702", "20240703", "20240704",
+      "20240705", "20240706", "20240707", "20240708",
+      "20240709", "20240710", "20240711", "20240712",
+      "20240713", "20240714", "20240715", "20240716"
+    ],
+    "noaa_oisst_spatial_stride": 2,
+    "itslive_jakobshavn_base": "https://its-live-data.s3.amazonaws.com/datacubes/v2/N60W050/ITS_LIVE_vel_EPSG3413_G0120_X-250000_Y-2250000.zarr",
+    "itslive_chunk_y": [39, 40, 41],
+    "itslive_chunk_x": [74, 75, 76],
+    "itslive_chunk_shape": [20000, 10, 10],
+    "itslive_time_steps": 512,
+    "emdb_17000_half1_url": "https://files.wwpdb.org/pub/emdb/structures/EMD-17000/other/emd_17000_half_map_1.map.gz",
+    "emdb_17000_half2_url": "https://files.wwpdb.org/pub/emdb/structures/EMD-17000/other/emd_17000_half_map_2.map.gz",
+    "emdb_17000_crop": [26, 154]
   }
 }

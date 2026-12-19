@@ -46,7 +46,17 @@ try:
     import netCDF4  # type: ignore[import-not-found]
 except ImportError:
     netCDF4 = None  # type: ignore[assignment]
+try:
+    import h5py  # type: ignore[import-not-found]
+except ImportError:
+    h5py = None  # type: ignore[assignment]
 import numpy as np
+
+from noise_estimation import (
+    build_companion_standard_error,
+    estimate_standard_error_good_practice,
+    save_sigma_array,
+)
 
 USER_AGENT = "lpcodec-sample-downloader/1.2 (+https://github.com/OlliNiemitalo/lpcodec)"
 DEFAULT_CHECKSUMS_PATH = Path(__file__).resolve().parent / "sample_checksums.json"
@@ -566,6 +576,7 @@ def save_sample_array(
     license_or_origin: str,
     description: str,
     regime_tags: List[str],
+    standard_error: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     # Normalize multi-byte dtypes to little-endian C-contiguous for deterministic cross-platform checksums.
     le_dt = arr.dtype.newbyteorder("<") if arr.dtype.itemsize > 1 else arr.dtype
@@ -576,6 +587,15 @@ def save_sample_array(
     np.save(tmp_path, arr, allow_pickle=False)
     tmp_path.replace(out_path)
     ctx.created_files.append(out_path)
+
+    if standard_error is None:
+        standard_error = estimate_standard_error_good_practice(
+            ctx.out_dir,
+            name=name,
+            arr=arr,
+            axes=axes,
+            nodata=nodata,
+        )
 
     return compute_array_metadata(
         out_path=out_path,
@@ -588,6 +608,7 @@ def save_sample_array(
         license_or_origin=license_or_origin,
         description=description,
         regime_tags=regime_tags,
+        standard_error=standard_error,
     )
 
 
@@ -603,6 +624,7 @@ def compute_array_metadata(
     license_or_origin: str,
     description: str,
     regime_tags: List[str],
+    standard_error: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if nodata == "NaN":
         mask = np.isnan(arr)
@@ -626,7 +648,7 @@ def compute_array_metadata(
     npy_hash = file_sha256(out_path)
     data_hash = array_data_sha256(arr)
 
-    return {
+    meta: Dict[str, Any] = {
         "name": name,
         "file": out_path.name,
         "ndim": int(arr.ndim),
@@ -647,6 +669,9 @@ def compute_array_metadata(
         "npy_sha256": npy_hash,
         "sha256": npy_hash,
     }
+    if standard_error is not None:
+        meta["standard_error"] = standard_error
+    return meta
 
 
 def maybe_cleanup_raw(ctx: DownloadContext, paths: List[Path]) -> None:
@@ -667,20 +692,50 @@ JASON3_SGDR_URL = (
 
 
 def build_jason3(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw_nc = ctx.raw_dir / "JA3_GPS_2PfP300_159_20220425_103806_20220425_113418.nc"
-    download_to_file(JASON3_SGDR_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+    cached_j3 = Path("tmp/checks/j3_test.nc")
+    if not ctx.force and cached_j3.exists() and cached_j3.stat().st_size > 0:
+        raw_nc = cached_j3
+        cleanup_j3 = False
+    else:
+        raw_nc = ctx.raw_dir / "JA3_GPS_2PfP300_159_20220425_103806_20220425_113418.nc"
+        download_to_file(JASON3_SGDR_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+        cleanup_j3 = True
     entries = []
     try:
-        ds = netCDF4.Dataset(raw_nc)
-        ds.set_auto_maskandscale(False)
-        g20 = ds.groups["data_20"]
-        ku = g20.groups["ku"]
+        if netCDF4 is not None:
+            ds = netCDF4.Dataset(raw_nc)
+            ds.set_auto_maskandscale(False)
+            g20 = ds.groups["data_20"]
+            ku = g20.groups["ku"]
+            alt = np.asarray(g20.variables["altitude"][:], dtype=np.int32)
+            rng = np.asarray(ku.variables["range_ocean_mle3"][:], dtype=np.int32)
+            wvf_all = np.asarray(ku.variables["power_waveform"][:], dtype=np.int32)
+            idx1 = np.asarray(g20.variables["index_1hz_measurement"][:], dtype=np.int32)
+            rms1 = np.asarray(ds.groups["data_01"].groups["ku"].variables["range_ocean_mle3_rms"][:], dtype=np.int32)
+            ds.close()
+        elif h5py is not None:
+            with h5py.File(raw_nc, "r") as f:
+                alt = np.asarray(f["data_20/altitude"][:], dtype=np.int32)
+                rng = np.asarray(f["data_20/ku/range_ocean_mle3"][:], dtype=np.int32)
+                wvf_all = np.asarray(f["data_20/ku/power_waveform"][:], dtype=np.int32)
+                idx1 = np.asarray(f["data_20/index_1hz_measurement"][:], dtype=np.int32)
+                rms1 = np.asarray(f["data_01/ku/range_ocean_mle3_rms"][:], dtype=np.int32)
+        else:
+            raise RuntimeError("Reading Jason-3 NetCDF4 requires `netCDF4` or `h5py`.")
 
-        alt = np.asarray(g20.variables["altitude"][:], dtype=np.int32)
-        rng = np.asarray(ku.variables["range_ocean_mle3"][:], dtype=np.int32)
-        wvf_all = np.asarray(ku.variables["power_waveform"][:], dtype=np.int32)
         wvf = wvf_all if full else wvf_all[:4096, :]
-        ds.close()
+        rms20 = np.where((idx1 >= 0) & (idx1 < len(rms1)), rms1[np.clip(idx1, 0, len(rms1) - 1)], 32767)
+        rng_sigma = np.where((rms20 > 0) & (rms20 < 32767), rms20.astype(np.float32), np.float32(np.nan))
+        rng_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="jason3_range_ocean_1d",
+            data_arr=rng,
+            nodata=2147483647,
+            sigma_arr=rng_sigma,
+            method="Official in-file 1-Hz Ku-band range scatter (`data_01/ku/range_ocean_mle3_rms`, mapped via `index_1hz_measurement`).",
+            units_note="0.1 mm scaled int32 range units (`scale_factor = 1e-4 m`)",
+            fill_missing_valid_with_median=True,
+        )
 
         entries.append(
             save_sample_array(
@@ -707,7 +762,8 @@ def build_jason3(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=JASON3_SGDR_URL,
                 license_or_origin="NOAA / CNES / NASA / EUMETSAT Public Domain",
                 description="1D 20 Hz Ku-band ocean altimeter range (int32) with ~24% land/ice/coastal fill gaps.",
-                regime_tags=["1d", "int32", "altimetry", "1d_gaps"],
+                regime_tags=["1d", "int32", "altimetry", "1d_gaps", "native_sigma"],
+                standard_error=rng_se,
             )
         )
         entries.append(
@@ -725,7 +781,8 @@ def build_jason3(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
             )
         )
     finally:
-        maybe_cleanup_raw(ctx, [raw_nc])
+        if cleanup_j3:
+            maybe_cleanup_raw(ctx, [raw_nc])
     return entries
 
 
@@ -736,16 +793,58 @@ CLOUDNET_URL = (
 
 
 def build_cloudnet(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw_nc = ctx.raw_dir / "20240705_hyytiala_categorize.nc"
-    download_to_file(CLOUDNET_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+    cached_cn = Path("tmp/aux_errors/cloudnet_raw.nc")
+    if not ctx.force and cached_cn.exists() and cached_cn.stat().st_size > 0:
+        raw_nc = cached_cn
+        cleanup_cn = False
+    else:
+        raw_nc = ctx.raw_dir / "20240705_hyytiala_categorize.nc"
+        download_to_file(CLOUDNET_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+        cleanup_cn = True
     entries = []
     try:
-        ds = netCDF4.Dataset(raw_nc)
-        z_var = ds.variables["Z"][:]
-        beta_var = ds.variables["beta"][:]
-        z_arr = np.asarray(z_var.filled(np.nan) if np.ma.isMaskedArray(z_var) else z_var, dtype=np.float32)
-        beta_arr = np.asarray(beta_var.filled(np.nan) if np.ma.isMaskedArray(beta_var) else beta_var, dtype=np.float32)
-        ds.close()
+        if netCDF4 is not None:
+            ds = netCDF4.Dataset(raw_nc)
+            z_var = ds.variables["Z"][:]
+            beta_var = ds.variables["beta"][:]
+            ze_var = ds.variables["Z_error"][:]
+            beta_err_db = float(np.asarray(ds.variables["beta_error"][:]))
+            z_arr = np.asarray(z_var.filled(np.nan) if np.ma.isMaskedArray(z_var) else z_var, dtype=np.float32)
+            beta_arr = np.asarray(beta_var.filled(np.nan) if np.ma.isMaskedArray(beta_var) else beta_var, dtype=np.float32)
+            ze_arr = np.asarray(ze_var.filled(np.nan) if np.ma.isMaskedArray(ze_var) else ze_var, dtype=np.float32)
+            ds.close()
+        elif h5py is not None:
+            with h5py.File(raw_nc, "r") as f:
+                def _rd_cn(vname: str) -> np.ndarray:
+                    raw_v = np.asarray(f[vname][:], dtype=np.float32)
+                    fv = float(np.asarray(f[vname].attrs.get("_FillValue", 9.96921e36)).ravel()[0])
+                    return np.where((raw_v >= fv * 0.5) | ~np.isfinite(raw_v), np.float32(np.nan), raw_v)
+                z_arr = _rd_cn("Z")
+                beta_arr = _rd_cn("beta")
+                ze_arr = _rd_cn("Z_error")
+                beta_err_db = float(np.asarray(f["beta_error"][()]))
+        else:
+            raise RuntimeError("Reading Cloudnet NetCDF4 requires `netCDF4` or `h5py`.")
+
+        z_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="cloudnet_radar_z_2d",
+            data_arr=z_arr,
+            nodata="NaN",
+            sigma_arr=ze_arr,
+            method="Official in-file ACTRIS Cloudnet radar reflectivity standard error (`Z_error`, dBZ).",
+            units_note="dBZ",
+            fill_missing_valid_with_median=True,
+        )
+        beta_sigma_rel = float(10.0 ** (beta_err_db / 10.0) - 1.0)
+        beta_se = {
+            "kind": "metadata_multiplicative",
+            "error_model": "multiplicative",
+            "method": f"Official in-file ACTRIS Cloudnet `beta_error = {beta_err_db:.2f} dB` scalar uncertainty variable.",
+            "sigma_scalar": round(beta_sigma_rel, 6),
+            "sigma_db": round(beta_err_db, 4),
+            "units_note": "dimensionless fractional 1-sigma relative error (`10^(dB/10) - 1`)",
+        }
 
         entries.append(
             save_sample_array(
@@ -758,7 +857,8 @@ def build_cloudnet(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=CLOUDNET_URL,
                 license_or_origin="ACTRIS / FMI CC BY 4.0",
                 description="2D vertical cloud radar reflectivity curtain (dBZ, zero-crossing float32, ~78% clear-sky NaN).",
-                regime_tags=["2d", "float32", "zero_crossing", "vertical_curtain", "heavy_nodata"],
+                regime_tags=["2d", "float32", "zero_crossing", "vertical_curtain", "heavy_nodata", "native_sigma"],
+                standard_error=z_se,
             )
         )
         entries.append(
@@ -772,11 +872,13 @@ def build_cloudnet(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=CLOUDNET_URL,
                 license_or_origin="ACTRIS / FMI CC BY 4.0",
                 description="2D vertical lidar attenuated backscatter curtain (positive multi-decade float32, ~75% NaN).",
-                regime_tags=["2d", "float32", "positive_multidecade", "vertical_curtain", "heavy_nodata"],
+                regime_tags=["2d", "float32", "positive_multidecade", "vertical_curtain", "heavy_nodata", "native_sigma"],
+                standard_error=beta_se,
             )
         )
     finally:
-        maybe_cleanup_raw(ctx, [raw_nc])
+        if cleanup_cn:
+            maybe_cleanup_raw(ctx, [raw_nc])
     return entries
 
 
@@ -1181,15 +1283,52 @@ def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda t: download_to_file(CRIS_FS_BASE + t[1], t[2], timeout=max(ctx.timeout, 90.0)), tasks))
-        lw_list, sw_list = [], []
+        lw_list, sw_list, lw_nedn_list, sw_nedn_list = [], [], [], []
         for _i, _key, p in tasks:
-            ds = netCDF4.Dataset(p)
-            grp = ds.groups["All_Data"].groups["CrIS-FS-SDR_All"]
-            lw_list.append(np.asarray(grp.variables["ES_RealLW"][:], dtype=np.float32))
-            sw_list.append(np.asarray(grp.variables["ES_RealSW"][:], dtype=np.float32))
-            ds.close()
+            if netCDF4 is not None:
+                ds = netCDF4.Dataset(p)
+                grp = ds.groups["All_Data"].groups["CrIS-FS-SDR_All"]
+                lw_list.append(np.asarray(grp.variables["ES_RealLW"][:], dtype=np.float32))
+                sw_list.append(np.asarray(grp.variables["ES_RealSW"][:], dtype=np.float32))
+                lw_nedn_list.append(np.asarray(grp.variables["ES_NEdNLW"][:], dtype=np.float32))
+                sw_nedn_list.append(np.asarray(grp.variables["ES_NEdNSW"][:], dtype=np.float32))
+                ds.close()
+            elif h5py is not None:
+                with h5py.File(p, "r") as f:
+                    grp = f["All_Data/CrIS-FS-SDR_All"]
+                    lw_list.append(np.asarray(grp["ES_RealLW"][:], dtype=np.float32))
+                    sw_list.append(np.asarray(grp["ES_RealSW"][:], dtype=np.float32))
+                    lw_nedn_list.append(np.asarray(grp["ES_NEdNLW"][:], dtype=np.float32))
+                    sw_nedn_list.append(np.asarray(grp["ES_NEdNSW"][:], dtype=np.float32))
+            else:
+                raise RuntimeError("Reading CrIS NetCDF4 requires `netCDF4` or `h5py`.")
         lwir = np.concatenate(lw_list, axis=0)  # (16, 30, 9, 717)
         swir = np.concatenate(sw_list, axis=0)  # (16, 30, 9, 637)
+        lw_nedn = np.concatenate(lw_nedn_list, axis=0)
+        sw_nedn = np.concatenate(sw_nedn_list, axis=0)
+        lw_nedn = np.where((lw_nedn > 0) & (lw_nedn < 1e3) & np.isfinite(lw_nedn), lw_nedn, np.float32(np.nan))
+        sw_nedn = np.where((sw_nedn > 0) & (sw_nedn < 1e3) & np.isfinite(sw_nedn), sw_nedn, np.float32(np.nan))
+
+        lw_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="cris_fs_lwir_4d",
+            data_arr=lwir,
+            nodata=None,
+            sigma_arr=lw_nedn,
+            method="Official in-file NOAA-20 CrIS Noise-Equivalent Differential Radiance (`ES_NEdNLW`, 4D per scan/FOR/FOV/channel).",
+            units_note="mW/(m^2 sr cm^-1)",
+            fill_missing_valid_with_median=True,
+        )
+        sw_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="cris_fs_swir_4d",
+            data_arr=swir,
+            nodata=None,
+            sigma_arr=sw_nedn,
+            method="Official in-file NOAA-20 CrIS Noise-Equivalent Differential Radiance (`ES_NEdNSW`, 4D per scan/FOR/FOV/channel).",
+            units_note="mW/(m^2 sr cm^-1)",
+            fill_missing_valid_with_median=True,
+        )
         return [
             save_sample_array(
                 ctx,
@@ -1201,7 +1340,8 @@ def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=CRIS_FS_BASE + CRIS_FS_KEYS[0],
                 license_or_origin="NOAA JPSS Public Domain (AWS Open Data)",
                 description="4D hyperspectral LWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 717 ch, strictly positive float32).",
-                regime_tags=["4d", "float32", "positive_only", "hyperspectral_ir", "no_nodata", "time_series"],
+                regime_tags=["4d", "float32", "positive_only", "hyperspectral_ir", "no_nodata", "time_series", "native_sigma"],
+                standard_error=lw_se,
             ),
             save_sample_array(
                 ctx,
@@ -1213,7 +1353,8 @@ def build_cris_fs_4d(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=CRIS_FS_BASE + CRIS_FS_KEYS[0],
                 license_or_origin="NOAA JPSS Public Domain (AWS Open Data)",
                 description="4D hyperspectral SWIR sounder radiances (16 scans x 30 FOR x 9 FOV x 637 ch, zero-crossing float32).",
-                regime_tags=["4d", "float32", "zero_crossing", "hyperspectral_ir", "no_nodata", "time_series"],
+                regime_tags=["4d", "float32", "zero_crossing", "hyperspectral_ir", "no_nodata", "time_series", "native_sigma"],
+                standard_error=sw_se,
             ),
         ]
     finally:
@@ -1227,22 +1368,69 @@ TROPOMI_CO_URL = (
 
 
 def build_tropomi_co(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
-    raw_nc = ctx.raw_dir / "S5P_NRTI_L2__CO_____20240701T120024.nc"
-    download_to_file(TROPOMI_CO_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+    cached_tr = Path("tmp/aux_errors/tropomi_co_raw.nc")
+    if not ctx.force and cached_tr.exists() and cached_tr.stat().st_size > 0:
+        raw_nc = cached_tr
+        cleanup_tr = False
+    else:
+        raw_nc = ctx.raw_dir / "S5P_NRTI_L2__CO_____20240701T120024.nc"
+        download_to_file(TROPOMI_CO_URL, raw_nc, timeout=max(ctx.timeout, 90.0))
+        cleanup_tr = True
     try:
-        ds = netCDF4.Dataset(raw_nc)
-        prod = ds.groups["PRODUCT"]
-        co_v = prod.variables["carbonmonoxide_total_column"][:]
-        co = np.asarray(co_v.filled(np.nan) if np.ma.isMaskedArray(co_v) else co_v, dtype=np.float32).squeeze(0)
-        qa_v = prod.variables["qa_value"][:]
-        qa = np.asarray(qa_v.filled(0.0) if np.ma.isMaskedArray(qa_v) else qa_v, dtype=np.float32).squeeze(0)
-        co_qa = np.where(qa >= 0.5, co, np.float32(np.nan))
+        if netCDF4 is not None:
+            ds = netCDF4.Dataset(raw_nc)
+            prod = ds.groups["PRODUCT"]
+            co_v = prod.variables["carbonmonoxide_total_column"][:]
+            co = np.asarray(co_v.filled(np.nan) if np.ma.isMaskedArray(co_v) else co_v, dtype=np.float32).squeeze(0)
+            prec_v = prod.variables["carbonmonoxide_total_column_precision"][:]
+            co_prec = np.asarray(prec_v.filled(np.nan) if np.ma.isMaskedArray(prec_v) else prec_v, dtype=np.float32).squeeze(0)
+            qa_v = prod.variables["qa_value"][:]
+            qa = np.asarray(qa_v.filled(0.0) if np.ma.isMaskedArray(qa_v) else qa_v, dtype=np.float32).squeeze(0)
+            ak_v = prod.groups["SUPPORT_DATA"].groups["DETAILED_RESULTS"].variables["column_averaging_kernel"][:]
+            ak = np.asarray(ak_v.filled(np.nan) if np.ma.isMaskedArray(ak_v) else ak_v, dtype=np.float32).squeeze(0)
+            ds.close()
+        elif h5py is not None:
+            with h5py.File(raw_nc, "r") as f:
+                def _rd_tr(path_s: str, fill_default: float = np.nan) -> np.ndarray:
+                    dset = f[path_s]
+                    arr_v = np.asarray(dset[:], dtype=np.float32)
+                    fv = float(np.asarray(dset.attrs.get("_FillValue", 9.96921e36)).ravel()[0])
+                    sf = float(np.asarray(dset.attrs.get("scale_factor", 1.0)).ravel()[0])
+                    ao = float(np.asarray(dset.attrs.get("add_offset", 0.0)).ravel()[0])
+                    bad = (arr_v >= fv * 0.5) | ~np.isfinite(arr_v)
+                    out_v = arr_v * np.float32(sf) + np.float32(ao)
+                    return np.where(bad, np.float32(fill_default), out_v)
+                co = _rd_tr("PRODUCT/carbonmonoxide_total_column").squeeze(0)
+                co_prec = _rd_tr("PRODUCT/carbonmonoxide_total_column_precision").squeeze(0)
+                qa = _rd_tr("PRODUCT/qa_value", fill_default=0.0).squeeze(0)
+                ak = _rd_tr("PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/column_averaging_kernel").squeeze(0)
+        else:
+            raise RuntimeError("Reading TROPOMI NetCDF4 requires `netCDF4` or `h5py`.")
 
-        ak_v = prod.groups["SUPPORT_DATA"].groups["DETAILED_RESULTS"].variables["column_averaging_kernel"][:]
-        ak = np.asarray(ak_v.filled(np.nan) if np.ma.isMaskedArray(ak_v) else ak_v, dtype=np.float32).squeeze(0)
+        co_qa = np.where(qa >= 0.5, co, np.float32(np.nan))
         if not full:
             ak = ak[122:250, :, :]  # (128, 215, 50)
-        ds.close()
+
+        co_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="tropomi_co_2d",
+            data_arr=co,
+            nodata="NaN",
+            sigma_arr=co_prec,
+            method="Official in-file Sentinel-5P `PRODUCT/carbonmonoxide_total_column_precision` (CF `standard_error`).",
+            units_note="mol/m^2",
+            fill_missing_valid_with_median=True,
+        )
+        co_qa_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="tropomi_co_qa_2d",
+            data_arr=co_qa,
+            nodata="NaN",
+            sigma_arr=co_prec,
+            method="Official in-file Sentinel-5P `PRODUCT/carbonmonoxide_total_column_precision` restricted to `qa_value >= 0.5`.",
+            units_note="mol/m^2",
+            fill_missing_valid_with_median=True,
+        )
 
         return [
             save_sample_array(
@@ -1255,7 +1443,8 @@ def build_tropomi_co(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=TROPOMI_CO_URL,
                 license_or_origin="Copernicus Sentinel-5P Open Data (via MEEO AWS Open Data)",
                 description="2D TROPOMI carbon monoxide total column (float32, ~36% peppered cloud/retrieval NaNs).",
-                regime_tags=["2d", "float32", "peppered_nodata", "trace_gas"],
+                regime_tags=["2d", "float32", "peppered_nodata", "trace_gas", "native_sigma"],
+                standard_error=co_se,
             ),
             save_sample_array(
                 ctx,
@@ -1267,7 +1456,8 @@ def build_tropomi_co(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 source_url=TROPOMI_CO_URL,
                 license_or_origin="Copernicus Sentinel-5P Open Data (via MEEO AWS Open Data)",
                 description="2D QA-filtered (qa_value>=0.5) TROPOMI CO column (float32, ~51% heavily speckled NaNs, mean run ~5).",
-                regime_tags=["2d", "float32", "peppered_nodata", "heavy_speckle", "trace_gas"],
+                regime_tags=["2d", "float32", "peppered_nodata", "heavy_speckle", "trace_gas", "native_sigma"],
+                standard_error=co_qa_se,
             ),
             save_sample_array(
                 ctx,
@@ -1283,7 +1473,8 @@ def build_tropomi_co(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
             ),
         ]
     finally:
-        maybe_cleanup_raw(ctx, [raw_nc])
+        if cleanup_tr:
+            maybe_cleanup_raw(ctx, [raw_nc])
 
 
 CMIP6_OCEAN_BASE = (
@@ -1693,6 +1884,19 @@ def build_wmap_healpix(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]
     )
     tbl = np.frombuffer(raw, dtype=[("T", ">f4"), ("N_OBS", ">f4")])
     temp_mk = np.ascontiguousarray(tbl["T"], dtype="<f4")
+    n_obs = np.ascontiguousarray(tbl["N_OBS"], dtype="<f4")
+    # Official WMAP DR5 W-band white-noise radiometer sensitivity: sigma_0 = 6.549 mK / sqrt(N_OBS).
+    wmap_sigma = np.where((n_obs > 0) & np.isfinite(n_obs), np.float32(6.549) / np.sqrt(np.maximum(n_obs, np.float32(1e-12))), np.float32(np.nan))
+    wmap_se = build_companion_standard_error(
+        ctx.out_dir,
+        name="wmap_cmb_healpix_1d",
+        data_arr=temp_mk,
+        nodata="NaN",
+        sigma_arr=wmap_sigma,
+        method="Official WMAP DR5 radiometer noise formula `sigma_0 / sqrt(N_OBS)` (`sigma_0 = 6.549 mK`, in-file `N_OBS` column).",
+        units_note="mK thermodynamic temperature",
+        fill_missing_valid_with_median=True,
+    )
     return [
         save_sample_array(
             ctx,
@@ -1708,7 +1912,8 @@ def build_wmap_healpix(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]
                 "zero-crossing Cosmic Microwave Background fluctuations plus Galactic synchrotron/dust and point sources "
                 "folded from 2D sphere neighborhoods into multiscale 1D jumps."
             ),
-            regime_tags=["1d", "float32", "astrophysics", "cmb", "healpix_nested", "zero_crossing"],
+            regime_tags=["1d", "float32", "astrophysics", "cmb", "healpix_nested", "zero_crossing", "native_sigma"],
+            standard_error=wmap_se,
         )
     ]
 
@@ -1745,37 +1950,106 @@ def build_chime_frb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
         maybe_cleanup_raw(ctx, [raw_h5])
 
 
+def _find_fits_next_hdu_data_offset(url: str, after_byte: int, timeout: float) -> int:
+    """Locate the binary payload start of the FITS extension header starting at `ceil_2880(after_byte)`."""
+    hdr_start = ((after_byte + 2879) // 2880) * 2880
+    probe = http_request(
+        url,
+        headers={"Range": f"bytes={hdr_start}-{hdr_start + 2880 * 8 - 1}"},
+        timeout=timeout,
+    )
+    for blk in range(0, len(probe), 2880):
+        chunk = probe[blk : blk + 2880]
+        for c0 in range(0, len(chunk), 80):
+            card = chunk[c0 : c0 + 80]
+            if card[:8] == b"END     ":
+                return hdr_start + blk + 2880
+    raise RuntimeError(f"Could not locate FITS extension END card after {hdr_start} in {url}")
+
+
 def build_jwst(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
     base = ASTRO_SRC["jwst_smacs0723_base"]
     filters = ASTRO_SRC["jwst_smacs0723_filters"]
     r0, r1, c0, c1 = [int(v) for v in (ASTRO_SRC["jwst_smacs0723_full_crop"] if full else ASTRO_SRC["jwst_smacs0723_crop"])]
     nr = r1 - r0
 
-    def fetch_nircam_band(fspec: Dict[str, Any]) -> np.ndarray:
+    cached_nc_sci = ctx.out_dir / "jwst_smacs0723_nircam_3d.npy"
+    cached_nc_err = Path("tmp/aux_errors/jwst_nircam_err_3d.npy")
+    cached_ifu_sci = ctx.out_dir / "jwst_stephans_quintet_ifu_3d.npy"
+    cached_ifu_err = Path("tmp/aux_errors/jwst_ifu_err_3d.npy")
+
+    def fetch_nircam_band_and_err(fspec: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
         url = f"{base}/{fspec['file']}"
         nx = int(fspec["naxis1"])
+        ny = int(fspec["naxis2"])
         sci_off = int(fspec["sci_offset"])
         b_start = sci_off + r0 * nx * 4
         b_end = sci_off + r1 * nx * 4 - 1
-        raw = http_request(url, headers={"Range": f"bytes={b_start}-{b_end}"}, timeout=max(ctx.timeout, 120.0))
-        slab = np.frombuffer(raw, dtype=">f4").reshape(nr, nx)
-        return np.ascontiguousarray(slab[:, c0:c1], dtype="<f4")
+        raw_sci = http_request(url, headers={"Range": f"bytes={b_start}-{b_end}"}, timeout=max(ctx.timeout, 120.0))
+        slab_sci = np.ascontiguousarray(np.frombuffer(raw_sci, dtype=">f4").reshape(nr, nx)[:, c0:c1], dtype="<f4")
+
+        err_off = _find_fits_next_hdu_data_offset(url, sci_off + nx * ny * 4, timeout=max(ctx.timeout, 120.0))
+        e_start = err_off + r0 * nx * 4
+        e_end = err_off + r1 * nx * 4 - 1
+        raw_err = http_request(url, headers={"Range": f"bytes={e_start}-{e_end}"}, timeout=max(ctx.timeout, 120.0))
+        slab_err = np.ascontiguousarray(np.frombuffer(raw_err, dtype=">f4").reshape(nr, nx)[:, c0:c1], dtype="<f4")
+        return slab_sci, slab_err
 
     ifu_url = ASTRO_SRC["jwst_ifu_url"]
     ifu_off = int(ASTRO_SRC["jwst_ifu_sci_offset"])
     ifu_shape = tuple(int(v) for v in ASTRO_SRC["jwst_ifu_shape"])
     ifu_nbytes = int(np.prod(ifu_shape)) * 4
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        band_futs = [pool.submit(fetch_nircam_band, f) for f in filters]
-        ifu_fut = pool.submit(
-            http_request,
-            ifu_url,
-            headers={"Range": f"bytes={ifu_off}-{ifu_off + ifu_nbytes - 1}"},
-            timeout=max(ctx.timeout, 120.0),
-        )
-        nircam_cube = np.stack([fut.result() for fut in band_futs], axis=0)
-        ifu_cube = np.ascontiguousarray(np.frombuffer(ifu_fut.result(), dtype=">f4").reshape(ifu_shape), dtype="<f4")
+    if (not ctx.force) and (not full) and cached_nc_sci.exists() and cached_nc_err.exists() and cached_ifu_sci.exists() and cached_ifu_err.exists():
+        nircam_cube = np.load(cached_nc_sci, allow_pickle=False)
+        nircam_err = np.load(cached_nc_err, allow_pickle=False)
+        ifu_cube = np.load(cached_ifu_sci, allow_pickle=False)
+        ifu_err = np.load(cached_ifu_err, allow_pickle=False)
+    else:
+        def fetch_ifu_sci_and_err() -> Tuple[np.ndarray, np.ndarray]:
+            raw_sci = http_request(
+                ifu_url,
+                headers={"Range": f"bytes={ifu_off}-{ifu_off + ifu_nbytes - 1}"},
+                timeout=max(ctx.timeout, 120.0),
+            )
+            sci_arr = np.ascontiguousarray(np.frombuffer(raw_sci, dtype=">f4").reshape(ifu_shape), dtype="<f4")
+            err_off = _find_fits_next_hdu_data_offset(ifu_url, ifu_off + ifu_nbytes, timeout=max(ctx.timeout, 120.0))
+            raw_err = http_request(
+                ifu_url,
+                headers={"Range": f"bytes={err_off}-{err_off + ifu_nbytes - 1}"},
+                timeout=max(ctx.timeout, 120.0),
+            )
+            err_arr = np.ascontiguousarray(np.frombuffer(raw_err, dtype=">f4").reshape(ifu_shape), dtype="<f4")
+            return sci_arr, err_arr
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            band_futs = [pool.submit(fetch_nircam_band_and_err, f) for f in filters]
+            ifu_fut = pool.submit(fetch_ifu_sci_and_err)
+            band_pairs = [fut.result() for fut in band_futs]
+            nircam_cube = np.stack([p[0] for p in band_pairs], axis=0)
+            nircam_err = np.stack([p[1] for p in band_pairs], axis=0)
+            ifu_cube, ifu_err = ifu_fut.result()
+
+    nircam_se = build_companion_standard_error(
+        ctx.out_dir,
+        name="jwst_smacs0723_nircam_3d",
+        data_arr=nircam_cube,
+        nodata="NaN",
+        sigma_arr=nircam_err,
+        method="Official STScI JWST calibration pipeline FITS HDU 2 `ERR` 1-sigma uncertainty cube (readout + photon Poisson noise).",
+        units_note="MJy/sr",
+        fill_missing_valid_with_median=True,
+    )
+    ifu_se = build_companion_standard_error(
+        ctx.out_dir,
+        name="jwst_stephans_quintet_ifu_3d",
+        data_arr=ifu_cube,
+        nodata="NaN",
+        sigma_arr=ifu_err,
+        method="Official STScI JWST calibration pipeline FITS HDU 2 `ERR` 1-sigma uncertainty cube (3D drizzled MIRI IFU spaxel error).",
+        units_note="MJy/sr",
+        fill_missing_valid_with_median=True,
+    )
 
     return [
         save_sample_array(
@@ -1792,7 +2066,8 @@ def build_jwst(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 f"{nircam_cube.shape[2]}, float32 MJy/sr): background-limited sky noise floor punctuated by >10^5:1 "
                 "6-point diffraction-spiked stars, galaxy cluster members, and gravitationally lensed arcs."
             ),
-            regime_tags=["3d", "float32", "astrophysics", "space_telescope", "heavy_tailed_psf"],
+            regime_tags=["3d", "float32", "astrophysics", "space_telescope", "heavy_tailed_psf", "native_sigma"],
+            standard_error=nircam_se,
         ),
         save_sample_array(
             ctx,
@@ -1808,7 +2083,8 @@ def build_jwst(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
                 f"{ifu_cube.shape[2]}, float32 MJy/sr): ~45% rotated IFU field-of-view NaN borders, zero-crossing sky "
                 "readout noise, and Doppler-broadened AGN emission lines in NGC 7319."
             ),
-            regime_tags=["3d", "float32", "astrophysics", "ifu_spectral_cube", "zero_crossing"],
+            regime_tags=["3d", "float32", "astrophysics", "ifu_spectral_cube", "zero_crossing", "native_sigma"],
+            standard_error=ifu_se,
         ),
     ]
 
@@ -2428,6 +2704,536 @@ def build_esa_worldcover(ctx: DownloadContext, full: bool) -> List[Dict[str, Any
     ]
 
 
+# ---------------------------------------------------------------------------
+# Native-standard-error corpus expansion (`native_sigma_expansion`)
+# ---------------------------------------------------------------------------
+
+SIGMA_EXP_SRC = PINNED_SOURCES["native_sigma_expansion"]
+
+
+def _parse_netcdf3_classic_vars(buf: bytes, wanted_names: Sequence[str]) -> Dict[str, np.ndarray]:
+    """Minimal zero-dependency parser for non-record variables in NetCDF-3 classic (`CDF\\x01`) files."""
+    if buf[:4] != b"CDF\x01":
+        raise RuntimeError(f"Expected NetCDF-3 classic `CDF\\x01` header, got {buf[:4]!r}")
+    pos = 4
+    numrecs = struct.unpack_from(">I", buf, pos)[0]
+    pos += 4
+
+    tag = struct.unpack_from(">I", buf, pos)[0]
+    pos += 4
+    dims: List[Tuple[str, int]] = []
+    if tag == 10:  # NC_DIMENSION
+        ndims = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        for _ in range(ndims):
+            nlen = struct.unpack_from(">I", buf, pos)[0]
+            pos += 4
+            dname = buf[pos : pos + nlen].decode("utf-8", "replace")
+            pos += (nlen + 3) & ~3
+            dlen = struct.unpack_from(">I", buf, pos)[0]
+            pos += 4
+            dims.append((dname, dlen))
+    else:
+        pos += 4
+
+    def _skip_att_array(p: int) -> int:
+        atag = struct.unpack_from(">I", buf, p)[0]
+        p += 4
+        if atag != 12:
+            return p + 4
+        natts = struct.unpack_from(">I", buf, p)[0]
+        p += 4
+        elem_sz = {1: 1, 2: 1, 3: 2, 4: 4, 5: 4, 6: 8}
+        for _ in range(natts):
+            nl = struct.unpack_from(">I", buf, p)[0]
+            p += 4 + ((nl + 3) & ~3)
+            nc_type, nelems = struct.unpack_from(">II", buf, p)
+            p += 8
+            nbytes = nelems * elem_sz[nc_type]
+            p += (nbytes + 3) & ~3
+        return p
+
+    pos = _skip_att_array(pos)
+    vtag = struct.unpack_from(">I", buf, pos)[0]
+    pos += 4
+    if vtag != 11:
+        raise RuntimeError(f"Expected NetCDF-3 NC_VARIABLE tag (11), got {vtag}")
+    nvars = struct.unpack_from(">I", buf, pos)[0]
+    pos += 4
+
+    dtype_map = {1: ">i1", 2: "S1", 3: ">i2", 4: ">i4", 5: ">f4", 6: ">f8"}
+    wanted_set = set(wanted_names)
+    out: Dict[str, np.ndarray] = {}
+    for _ in range(nvars):
+        nl = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        vname = buf[pos : pos + nl].decode("utf-8", "replace")
+        pos += (nl + 3) & ~3
+        vndims = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        dimids = struct.unpack_from(f">{vndims}I", buf, pos) if vndims else ()
+        pos += 4 * vndims
+        pos = _skip_att_array(pos)
+        nc_type, vsize, begin = struct.unpack_from(">III", buf, pos)
+        pos += 12
+        if vname in wanted_set:
+            dt = np.dtype(dtype_map[nc_type])
+            shape = tuple((numrecs if dims[d][1] == 0 else dims[d][1]) for d in dimids)
+            if any(dims[d][1] == 0 for d in dimids):
+                raise RuntimeError(f"Record variable {vname} unsupported in non-record NetCDF-3 reader")
+            nelems = int(np.prod(shape)) if shape else 1
+            raw_v = np.frombuffer(buf, dtype=dt, count=nelems, offset=begin)
+            out[vname] = raw_v.reshape(shape)
+    missing = wanted_set - set(out)
+    if missing:
+        raise RuntimeError(f"Missing NetCDF-3 variables: {sorted(missing)}")
+    return out
+
+
+def _blosc1_zlib_decompress(buf: bytes) -> bytes:
+    """Pure-Python Blosc1 + zlib block decompressor supporting both single-stream and split multi-stream blocks."""
+    version, _versionlz, flags, typesize, nbytes, blocksize, cbytes = struct.unpack_from("<BBBBIII", buf, 0)
+    if version > 2:
+        raise RuntimeError(f"Unsupported Blosc1 version {version}")
+    if cbytes == nbytes + 16 or (flags & 0x2):
+        return buf[16 : 16 + nbytes]
+
+    nblocks = (nbytes + blocksize - 1) // blocksize if blocksize > 0 else 0
+    out = bytearray(nbytes)
+    block_bstarts = list(struct.unpack_from(f"<{nblocks}I", buf, 16))
+
+    for bi, bstart in enumerate(block_bstarts):
+        bsize = min(blocksize, nbytes - bi * blocksize)
+        s_off = bstart
+        parts: List[bytes] = []
+        got_total = 0
+        while got_total < bsize:
+            csz = struct.unpack_from("<I", buf, s_off)[0]
+            s_off += 4
+            if csz == 0:
+                continue
+            dec = zlib.decompress(buf[s_off : s_off + csz])
+            s_off += csz
+            parts.append(dec)
+            got_total += len(dec)
+        if got_total != bsize:
+            raise RuntimeError(f"Blosc1+zlib block length mismatch: got {got_total}, expected {bsize}")
+        block_raw = b"".join(parts)
+        if flags & 0x1 and typesize > 1 and bsize >= typesize and bsize % typesize == 0:
+            arr_shuf = np.frombuffer(block_raw, dtype=np.uint8).reshape(typesize, bsize // typesize)
+            block_bytes = arr_shuf.T.tobytes()
+        else:
+            block_bytes = block_raw
+        out[bi * blocksize : bi * blocksize + bsize] = block_bytes
+    return bytes(out)
+
+
+def _boxcar_mean_3d(vol: np.ndarray, width: int = 5) -> np.ndarray:
+    """Exact separable 3D boxcar mean with edge replication (`scipy`-free, float64 accumulation)."""
+    pad = width // 2
+    acc = np.asarray(vol, dtype=np.float64)
+    for ax in range(3):
+        padded = np.pad(acc, [(pad, pad) if i == ax else (0, 0) for i in range(3)], mode="edge")
+        zero_shape = list(padded.shape)
+        zero_shape[ax] = 1
+        csum = np.concatenate([np.zeros(zero_shape, dtype=np.float64), np.cumsum(padded, axis=ax)], axis=ax)
+        hi = [slice(None)] * 3
+        lo = [slice(None)] * 3
+        hi[ax] = slice(width, None)
+        lo[ax] = slice(0, -width)
+        acc = (csum[tuple(hi)] - csum[tuple(lo)]) / float(width)
+    return acc
+
+
+def build_tess_lightcurve(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = SIGMA_EXP_SRC["tess_wasp18b_lc_url"]
+    off = int(SIGMA_EXP_SRC["tess_hdu1_data_offset"])
+    nrows = int(SIGMA_EXP_SRC["tess_nrows"])
+    row_bytes = int(SIGMA_EXP_SRC["tess_row_bytes"])
+    raw = http_request(
+        url,
+        headers={"Range": f"bytes={off}-{off + nrows * row_bytes - 1}"},
+        timeout=max(ctx.timeout, 90.0),
+    )
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(nrows, row_bytes)
+    flux = np.ascontiguousarray(np.frombuffer(rows[:, 32:36].tobytes(), dtype=">f4"), dtype="<f4")
+    flux_err = np.ascontiguousarray(np.frombuffer(rows[:, 36:40].tobytes(), dtype=">f4"), dtype="<f4")
+
+    se = build_companion_standard_error(
+        ctx.out_dir,
+        name="tess_wasp18b_lc_1d",
+        data_arr=flux,
+        nodata="NaN",
+        sigma_arr=flux_err,
+        method="Official NASA/MIT TESS SPOC pipeline `PDCSAP_FLUX_ERR` 1-sigma photometric uncertainty column (HDU 1 BINTABLE).",
+        units_note="e-/s",
+        fill_missing_valid_with_median=True,
+    )
+    return [
+        save_sample_array(
+            ctx,
+            name="tess_wasp18b_lc_1d",
+            arr=flux,
+            axes=["cadence"],
+            nodata="NaN",
+            source_name="NASA MAST TESS Sector 1 TIC 25155310 (WASP-18b) 2-min Light Curve (`stpubdata` AWS Open Data)",
+            source_url=url,
+            license_or_origin="Public Domain (NASA / MIT / STScI MAST)",
+            description=(
+                f"1D 2-minute cadence TESS exoplanet transit light curve ({nrows} float32 e-/s samples): "
+                "periodic ultra-short-period hot-Jupiter primary transits and secondary eclipses of WASP-18b, "
+                "~9.4% momentum-dump/orbit-gap NaNs, and photon-counting shot noise."
+            ),
+            regime_tags=["1d", "float32", "astrophysics", "exoplanet_transit", "time_series", "1d_gaps", "native_sigma"],
+            standard_error=se,
+        )
+    ]
+
+
+def build_argo_profiles(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = SIGMA_EXP_SRC["argo_5905023_prof_url"]
+    raw_nc, clean = _load_or_download_raw(ctx, "5905023_prof.nc", url, timeout=max(ctx.timeout, 120.0))
+    try:
+        vmap = _parse_netcdf3_classic_vars(
+            raw_nc.read_bytes(),
+            ["TEMP_ADJUSTED", "TEMP_ADJUSTED_ERROR", "PSAL_ADJUSTED", "PSAL_ADJUSTED_ERROR"],
+        )
+
+        def _clean_argo(a: np.ndarray) -> np.ndarray:
+            f = np.ascontiguousarray(a, dtype="<f4")
+            return np.where((f >= np.float32(90000.0)) | ~np.isfinite(f), np.float32(np.nan), f)
+
+        temp = _clean_argo(vmap["TEMP_ADJUSTED"])
+        temp_err = _clean_argo(vmap["TEMP_ADJUSTED_ERROR"])
+        psal = _clean_argo(vmap["PSAL_ADJUSTED"])
+        psal_err = _clean_argo(vmap["PSAL_ADJUSTED_ERROR"])
+
+        temp_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="argo_socean_temp_2d",
+            data_arr=temp,
+            nodata="NaN",
+            sigma_arr=temp_err,
+            method="Official delayed-mode Argo QC `TEMP_ADJUSTED_ERROR` per-sample temperature uncertainty array.",
+            units_note="degC (ITS-90)",
+            fill_missing_valid_with_median=True,
+        )
+        psal_se = build_companion_standard_error(
+            ctx.out_dir,
+            name="argo_socean_psal_2d",
+            data_arr=psal,
+            nodata="NaN",
+            sigma_arr=psal_err,
+            method="Official delayed-mode Argo QC `PSAL_ADJUSTED_ERROR` per-sample practical salinity uncertainty array.",
+            units_note="PSU (PSS-78)",
+            fill_missing_valid_with_median=True,
+        )
+        return [
+            save_sample_array(
+                ctx,
+                name="argo_socean_temp_2d",
+                arr=temp,
+                axes=["profile", "pressure_level"],
+                nodata="NaN",
+                source_name="Argo GDAC / CSIRO Delayed-Mode Southern Ocean Float WMO 5905023 (`5905023_prof.nc`)",
+                source_url=url,
+                license_or_origin="CC BY 4.0 (International Argo Program / CSIRO)",
+                description=(
+                    f"2D delayed-mode Southern Ocean Argo vertical temperature section ({temp.shape[0]} profiles x "
+                    f"{temp.shape[1]} pressure levels, float32 degC, ~28% bottom/depth-padding NaNs)."
+                ),
+                regime_tags=["2d", "float32", "ocean_profiles", "vertical_curtain", "native_sigma"],
+                standard_error=temp_se,
+            ),
+            save_sample_array(
+                ctx,
+                name="argo_socean_psal_2d",
+                arr=psal,
+                axes=["profile", "pressure_level"],
+                nodata="NaN",
+                source_name="Argo GDAC / CSIRO Delayed-Mode Southern Ocean Float WMO 5905023 (`5905023_prof.nc`)",
+                source_url=url,
+                license_or_origin="CC BY 4.0 (International Argo Program / CSIRO)",
+                description=(
+                    f"2D delayed-mode Southern Ocean Argo vertical practical salinity section ({psal.shape[0]} profiles x "
+                    f"{psal.shape[1]} pressure levels, float32 PSU, ~28% bottom/depth-padding NaNs)."
+                ),
+                regime_tags=["2d", "float32", "ocean_profiles", "vertical_curtain", "native_sigma"],
+                standard_error=psal_se,
+            ),
+        ]
+    finally:
+        if clean:
+            maybe_cleanup_raw(ctx, [raw_nc])
+
+
+def build_desi_spectra(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    url = SIGMA_EXP_SRC["desi_edr_25909_url"]
+    shape = tuple(int(v) for v in SIGMA_EXP_SRC["desi_edr_25909_shape"])
+    nbytes = int(np.prod(shape)) * 4
+    flux_off = int(SIGMA_EXP_SRC["desi_edr_25909_flux_offset"])
+    ivar_off = int(SIGMA_EXP_SRC["desi_edr_25909_ivar_offset"])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_flux = pool.submit(
+            http_request,
+            url,
+            headers={"Range": f"bytes={flux_off}-{flux_off + nbytes - 1}"},
+            timeout=max(ctx.timeout, 120.0),
+        )
+        f_ivar = pool.submit(
+            http_request,
+            url,
+            headers={"Range": f"bytes={ivar_off}-{ivar_off + nbytes - 1}"},
+            timeout=max(ctx.timeout, 120.0),
+        )
+        flux = np.ascontiguousarray(np.frombuffer(f_flux.result(), dtype=">f4").reshape(shape), dtype="<f4")
+        ivar = np.ascontiguousarray(np.frombuffer(f_ivar.result(), dtype=">f4").reshape(shape), dtype="<f4")
+
+    valid_obs = (ivar > 0.0) & np.isfinite(ivar) & np.isfinite(flux)
+    flux = np.where(valid_obs, flux, np.float32(np.nan))
+    sigma = np.where(
+        valid_obs,
+        np.float32(1.0) / np.sqrt(np.maximum(ivar, np.float32(1e-30))),
+        np.float32(np.nan),
+    )
+    se = build_companion_standard_error(
+        ctx.out_dir,
+        name="desi_galaxy_spectra_2d",
+        data_arr=flux,
+        nodata="NaN",
+        sigma_arr=sigma,
+        method=(
+            "Official DESI Early Data Release inverse-variance HDU `B_IVAR`: `sigma = 1 / sqrt(B_IVAR)` "
+            "(unobserved fibers and masked cosmic-ray pixels with `B_IVAR == 0` mapped to `NaN`)."
+        ),
+        units_note="10^-17 erg / (s cm^2 Angstrom)",
+        fill_missing_valid_with_median=False,
+    )
+    return [
+        save_sample_array(
+            ctx,
+            name="desi_galaxy_spectra_2d",
+            arr=flux,
+            axes=["target", "wavelength"],
+            nodata="NaN",
+            source_name="DESI Early Data Release SV3 Dark Tile 25909 Blue Coadd Spectra (`coadd-sv3-dark-25909.fits`)",
+            source_url=url,
+            license_or_origin="CC BY 4.0 (DESI Collaboration / NOIRLab / NERSC)",
+            description=(
+                f"2D spectroscopic galaxy/quasar blue-arm coadd matrix ({shape[0]} targets x {shape[1]} 0.8-A wavelength bins, "
+                "float32): continuum + redshifted emission/absorption lines + sky-subtraction noise spikes."
+            ),
+            regime_tags=["2d", "float32", "astrophysics", "spectroscopy", "zero_crossing", "native_sigma"],
+            standard_error=se,
+        )
+    ]
+
+
+def build_noaa_oisst(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    base = SIGMA_EXP_SRC["noaa_oisst_base"]
+    dates: List[str] = SIGMA_EXP_SRC["noaa_oisst_dates"]
+    stride = 1 if full else int(SIGMA_EXP_SRC["noaa_oisst_spatial_stride"])
+    tasks = [(i, d, ctx.raw_dir / "noaa_oisst" / f"oisst-avhrr-v02r01.{d}.nc") for i, d in enumerate(dates)]
+    raw_files = [t[2] for t in tasks]
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda t: download_to_file(f"{base}/oisst-avhrr-v02r01.{t[1]}.nc", t[2], timeout=max(ctx.timeout, 90.0)), tasks))
+
+        sst_days: List[np.ndarray] = []
+        err_days: List[np.ndarray] = []
+        for _i, _d, p in tasks:
+            if netCDF4 is not None:
+                ds = netCDF4.Dataset(p)
+                ds.set_auto_maskandscale(False)
+                sst_v = np.asarray(ds.variables["sst"][0, 0, ::stride, ::stride], dtype=np.int16)
+                err_v = np.asarray(ds.variables["err"][0, 0, ::stride, ::stride], dtype=np.int16)
+                ds.close()
+            elif h5py is not None:
+                with h5py.File(p, "r") as f:
+                    sst_v = np.asarray(f["sst"][0, 0, ::stride, ::stride], dtype=np.int16)
+                    err_v = np.asarray(f["err"][0, 0, ::stride, ::stride], dtype=np.int16)
+            else:
+                raise RuntimeError("Reading NOAA OISST v2.1 NetCDF4 requires `netCDF4` or `h5py`.")
+            sst_days.append(sst_v)
+            err_days.append(err_v)
+
+        sst_cube = np.stack(sst_days, axis=0)
+        err_raw = np.stack(err_days, axis=0)
+        err_sigma = np.where((sst_cube != -999) & (err_raw > 0), err_raw.astype(np.float32), np.float32(np.nan))
+        se = build_companion_standard_error(
+            ctx.out_dir,
+            name="noaa_oisst_3d",
+            data_arr=sst_cube,
+            nodata=-999,
+            sigma_arr=err_sigma,
+            method="Official NOAA OISST v2.1 optimum-interpolation analysis standard error (`err` variable in matching `0.01 degC` units).",
+            units_note="0.01 degC scaled int16 units (`scale_factor = 0.01`)",
+            fill_missing_valid_with_median=True,
+        )
+        return [
+            save_sample_array(
+                ctx,
+                name="noaa_oisst_3d",
+                arr=sst_cube,
+                axes=["day", "lat", "lon"],
+                nodata=-999,
+                source_name="NOAA NCEI Daily Optimum Interpolation Sea Surface Temperature v2.1 (2024-07-01..16, AWS Open Data)",
+                source_url=f"{base}/oisst-avhrr-v02r01.{dates[0]}.nc",
+                license_or_origin="Public Domain (NOAA NCEI)",
+                description=(
+                    f"3D 16-day global ocean sea surface temperature analysis ({sst_cube.shape[0]}x{sst_cube.shape[1]}x"
+                    f"{sst_cube.shape[2]}, scaled int16 in 0.01 degC, ~33.6% continental land-mask `-999` fill)."
+                ),
+                regime_tags=["3d", "int16", "ocean_sst", "land_mask", "time_series", "native_sigma"],
+                standard_error=se,
+            )
+        ]
+    finally:
+        maybe_cleanup_raw(ctx, raw_files)
+
+
+def build_itslive_glacier(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    base = SIGMA_EXP_SRC["itslive_jakobshavn_base"]
+    cys = [int(v) for v in SIGMA_EXP_SRC["itslive_chunk_y"]]
+    cxs = [int(v) for v in SIGMA_EXP_SRC["itslive_chunk_x"]]
+    cshape = tuple(int(v) for v in SIGMA_EXP_SRC["itslive_chunk_shape"])
+    nt_keep = int(SIGMA_EXP_SRC["itslive_time_steps"])
+
+    coords = [(iy, cy, ix, cx) for iy, cy in enumerate(cys) for ix, cx in enumerate(cxs)]
+
+    def fetch_tile(item: Tuple[int, int, int, int]) -> Tuple[int, int, np.ndarray, np.ndarray]:
+        iy, cy, ix, cx = item
+        raw_v = http_request(f"{base}/v/0.{cy}.{cx}", timeout=max(ctx.timeout, 120.0))
+        raw_e = http_request(f"{base}/v_error/0.{cy}.{cx}", timeout=max(ctx.timeout, 120.0))
+        v_tile = np.frombuffer(_blosc1_zlib_decompress(raw_v), dtype="<i2").reshape(cshape)
+        e_tile = np.frombuffer(_blosc1_zlib_decompress(raw_e), dtype="<i2").reshape(cshape)
+        return iy, ix, v_tile, e_tile
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        tiles = list(pool.map(fetch_tile, coords))
+
+    ny = len(cys) * cshape[1]
+    nx = len(cxs) * cshape[2]
+    v_full = np.empty((cshape[0], ny, nx), dtype="<i2")
+    e_full = np.empty((cshape[0], ny, nx), dtype="<i2")
+    for iy, ix, vt, et in tiles:
+        ys = slice(iy * cshape[1], (iy + 1) * cshape[1])
+        xs = slice(ix * cshape[2], (ix + 1) * cshape[2])
+        v_full[:, ys, xs] = vt
+        e_full[:, ys, xs] = et
+
+    if not full:
+        valid_counts = (v_full != -32767).sum(axis=(1, 2))
+        top_idx = np.sort(np.argsort(-valid_counts, kind="stable")[:nt_keep])
+        v_cube = np.ascontiguousarray(v_full[top_idx])
+        e_cube = np.ascontiguousarray(e_full[top_idx])
+    else:
+        v_cube = np.ascontiguousarray(v_full[:2048])
+        e_cube = np.ascontiguousarray(e_full[:2048])
+
+    e_sigma = np.where((v_cube != -32767) & (e_cube > 0) & (e_cube != -32767), e_cube.astype(np.float32), np.float32(np.nan))
+    se = build_companion_standard_error(
+        ctx.out_dir,
+        name="itslive_glacier_vel_3d",
+        data_arr=v_cube,
+        nodata=-32767,
+        sigma_arr=e_sigma,
+        method="Official NASA MEaSUREs ITS_LIVE v2 per-pair image-correlation velocity uncertainty (`v_error`, m/yr).",
+        units_note="m/yr integer ice-surface speed",
+        fill_missing_valid_with_median=True,
+    )
+    return [
+        save_sample_array(
+            ctx,
+            name="itslive_glacier_vel_3d",
+            arr=v_cube,
+            axes=["observation", "y", "x"],
+            nodata=-32767,
+            source_name="NASA MEaSUREs ITS_LIVE v2 Jakobshavn Isbrae Ice Velocity Cube (`X-250000_Y-2250000.zarr`, AWS Open Data)",
+            source_url=f"{base}/.zmetadata",
+            license_or_origin="Public Domain (NASA JPL MEaSUREs ITS_LIVE)",
+            description=(
+                f"3D multi-sensor Greenland outlet-glacier ice-velocity stack ({v_cube.shape[0]} scenes x "
+                f"{v_cube.shape[1]}x{v_cube.shape[2]} 120-m pixels, int16 m/yr, ~4.2% correlation-drop `-32767` gaps)."
+            ),
+            regime_tags=["3d", "int16", "cryosphere", "glacier_velocity", "irregular_time_series", "native_sigma"],
+            standard_error=se,
+        )
+    ]
+
+
+def build_cryoem_emdb(ctx: DownloadContext, full: bool) -> List[Dict[str, Any]]:
+    u1 = SIGMA_EXP_SRC["emdb_17000_half1_url"]
+    u2 = SIGMA_EXP_SRC["emdb_17000_half2_url"]
+    p1, clean1 = _load_or_download_raw(ctx, "emd_17000_half_map_1.map.gz", u1, timeout=max(ctx.timeout, 180.0))
+    p2, clean2 = _load_or_download_raw(ctx, "emd_17000_half_map_2.map.gz", u2, timeout=max(ctx.timeout, 180.0))
+    try:
+        def _read_mrc_gz(p: Path) -> np.ndarray:
+            with gzip.open(p, "rb") as gf:
+                hdr = gf.read(1024)
+                nx, ny, nz, mode = struct.unpack_from("<iiii", hdr, 0)
+                if mode != 2:
+                    raise RuntimeError(f"Expected MRC mode 2 (float32), got {mode}")
+                nsymbt = struct.unpack_from("<i", hdr, 92)[0]
+                if nsymbt > 0:
+                    gf.read(nsymbt)
+                vol_bytes = gf.read(nx * ny * nz * 4)
+            return np.frombuffer(vol_bytes, dtype="<f4").reshape(nz, ny, nx)
+
+        h1 = _read_mrc_gz(p1)
+        h2 = _read_mrc_gz(p2)
+        if not full:
+            crop_bounds = [int(v) for v in SIGMA_EXP_SRC["emdb_17000_crop"]]
+            if len(crop_bounds) == 2:
+                c0, c1 = crop_bounds
+                h1 = h1[c0:c1, c0:c1, c0:c1]
+                h2 = h2[c0:c1, c0:c1, c0:c1]
+            else:
+                z0, z1, y0, y1, x0, x1 = crop_bounds
+                h1 = h1[z0:z1, y0:y1, x0:x1]
+                h2 = h2[z0:z1, y0:y1, x0:x1]
+
+        coadd = np.ascontiguousarray(0.5 * (h1 + h2), dtype="<f4")
+        half_diff_sq = (0.5 * (h1.astype(np.float64) - h2.astype(np.float64))) ** 2
+        local_sigma = np.sqrt(np.maximum(_boxcar_mean_3d(half_diff_sq, width=5), 1e-30)).astype("<f4")
+
+        se = build_companion_standard_error(
+            ctx.out_dir,
+            name="emdb_cryoem_map_3d",
+            data_arr=coadd,
+            nodata=None,
+            sigma_arr=local_sigma,
+            method=(
+                "Gold-standard independent cryo-EM half-map difference variance: "
+                "`sigma(r) = sqrt(mean_{5x5x5}((0.5 * (H1 - H2))^2))` for `M = 0.5 * (H1 + H2)`."
+            ),
+            units_note="cryo-EM electrostatic potential density units",
+            fill_missing_valid_with_median=True,
+        )
+        return [
+            save_sample_array(
+                ctx,
+                name="emdb_cryoem_map_3d",
+                arr=coadd,
+                axes=["z", "y", "x"],
+                nodata=None,
+                source_name="EMDB EMD-17000 Cryo-EM Gold-Standard Half-Map Reconstruction (`files.wwpdb.org`, CC0)",
+                source_url=u1,
+                license_or_origin="CC0 1.0 Public Domain (EMDB / wwPDB)",
+                description=(
+                    f"3D cryo-electron microscopy gold-standard coadded density volume ({coadd.shape[0]}x{coadd.shape[1]}x"
+                    f"{coadd.shape[2]}, float32): high-contrast macromolecular core surrounded by solvent/vitreous-ice shot noise."
+                ),
+                regime_tags=["3d", "float32", "cryo_em", "structural_biology", "zero_crossing", "no_nodata", "native_sigma"],
+                standard_error=se,
+            )
+        ]
+    finally:
+        cleanup = [p for p, c in [(p1, clean1), (p2, clean2)] if c]
+        maybe_cleanup_raw(ctx, cleanup)
+
+
 DATASET_SPECS: List[DatasetSpec] = [
     DatasetSpec(
         group="jason3",
@@ -2436,7 +3242,7 @@ DATASET_SPECS: List[DatasetSpec] = [
         source_name="NOAA NCEI Jason-3 SGDR",
         license_or_origin="Public Domain",
         approx_download_mb=18.5,
-        recipe_inputs={"url": JASON3_SGDR_URL, "wvf_rows": 4096},
+        recipe_inputs={"url": JASON3_SGDR_URL, "wvf_rows": 4096, "with_native_sigma": True},
         outputs=[
             {"name": "jason3_altitude_1d", "ndim": 1, "dtype": "int32"},
             {"name": "jason3_range_ocean_1d", "ndim": 1, "dtype": "int32"},
@@ -2451,7 +3257,7 @@ DATASET_SPECS: List[DatasetSpec] = [
         source_name="FMI / ACTRIS Cloudnet (Finland)",
         license_or_origin="CC BY 4.0",
         approx_download_mb=10.0,
-        recipe_inputs={"url": CLOUDNET_URL},
+        recipe_inputs={"url": CLOUDNET_URL, "with_native_sigma": True},
         outputs=[
             {"name": "cloudnet_radar_z_2d", "ndim": 2, "dtype": "float32"},
             {"name": "cloudnet_lidar_beta_2d", "ndim": 2, "dtype": "float32"},
@@ -2584,7 +3390,7 @@ DATASET_SPECS: List[DatasetSpec] = [
         source_name="NOAA-20 JPSS (AWS Open Data)",
         license_or_origin="Public Domain",
         approx_download_mb=61.1,
-        recipe_inputs={"keys": CRIS_FS_KEYS},
+        recipe_inputs={"keys": CRIS_FS_KEYS, "with_native_sigma": True},
         outputs=[
             {"name": "cris_fs_lwir_4d", "ndim": 4, "dtype": "float32"},
             {"name": "cris_fs_swir_4d", "ndim": 4, "dtype": "float32"},
@@ -2598,7 +3404,7 @@ DATASET_SPECS: List[DatasetSpec] = [
         source_name="ESA Sentinel-5P TROPOMI (AWS Open Data meeo-s5p)",
         license_or_origin="Copernicus Open Data",
         approx_download_mb=23.8,
-        recipe_inputs={"url": TROPOMI_CO_URL, "ak_slice": [122, 250]},
+        recipe_inputs={"url": TROPOMI_CO_URL, "ak_slice": [122, 250], "with_native_sigma": True},
         outputs=[
             {"name": "tropomi_co_2d", "ndim": 2, "dtype": "float32"},
             {"name": "tropomi_co_qa_2d", "ndim": 2, "dtype": "float32"},
@@ -2726,6 +3532,7 @@ DATASET_SPECS: List[DatasetSpec] = [
             "url": ASTRO_SRC["wmap_9yr_w_url"],
             "offset": ASTRO_SRC["wmap_table_offset"],
             "npix": ASTRO_SRC["wmap_default_pixels"],
+            "with_native_sigma": True,
         },
         outputs=[
             {"name": "wmap_cmb_healpix_1d", "ndim": 1, "dtype": "float32"},
@@ -2751,7 +3558,7 @@ DATASET_SPECS: List[DatasetSpec] = [
         description="3D JWST SMACS 0723 Deep Field NIRCam (3 bands, >10^5:1 PSF spikes) + 3D Stephan's Quintet MIRI IFU cube",
         source_name="STScI MAST JWST ERO (AWS Open Data stpubdata)",
         license_or_origin="Public Domain",
-        approx_download_mb=39.5,
+        approx_download_mb=79.0,
         recipe_inputs={
             "nircam_base": ASTRO_SRC["jwst_smacs0723_base"],
             "filters": ASTRO_SRC["jwst_smacs0723_filters"],
@@ -2759,6 +3566,7 @@ DATASET_SPECS: List[DatasetSpec] = [
             "ifu_url": ASTRO_SRC["jwst_ifu_url"],
             "ifu_offset": ASTRO_SRC["jwst_ifu_sci_offset"],
             "ifu_shape": ASTRO_SRC["jwst_ifu_shape"],
+            "with_native_sigma": True,
         },
         outputs=[
             {"name": "jwst_smacs0723_nircam_3d", "ndim": 3, "dtype": "float32"},
@@ -2909,6 +3717,108 @@ DATASET_SPECS: List[DatasetSpec] = [
         ],
         builder=build_esa_worldcover,
     ),
+    DatasetSpec(
+        group="tess_lightcurve",
+        domain="astrophysics",
+        description="1D TESS Sector 1 WASP-18b 2-min exoplanet transit light curve (float32 + native PDCSAP_FLUX_ERR)",
+        source_name="NASA MAST TESS (AWS Open Data stpubdata)",
+        license_or_origin="Public Domain",
+        approx_download_mb=2.0,
+        recipe_inputs={
+            "url": SIGMA_EXP_SRC["tess_wasp18b_lc_url"],
+            "offset": SIGMA_EXP_SRC["tess_hdu1_data_offset"],
+            "nrows": SIGMA_EXP_SRC["tess_nrows"],
+        },
+        outputs=[
+            {"name": "tess_wasp18b_lc_1d", "ndim": 1, "dtype": "float32"},
+        ],
+        builder=build_tess_lightcurve,
+    ),
+    DatasetSpec(
+        group="argo_profiles",
+        domain="eo",
+        description="2D delayed-mode Southern Ocean Argo float temperature & salinity vertical sections (float32 + native QC errors)",
+        source_name="Argo GDAC / CSIRO Float 5905023",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=6.0,
+        recipe_inputs={"url": SIGMA_EXP_SRC["argo_5905023_prof_url"]},
+        outputs=[
+            {"name": "argo_socean_temp_2d", "ndim": 2, "dtype": "float32"},
+            {"name": "argo_socean_psal_2d", "ndim": 2, "dtype": "float32"},
+        ],
+        builder=build_argo_profiles,
+    ),
+    DatasetSpec(
+        group="desi_spectra",
+        domain="astrophysics",
+        description="2D DESI EDR galaxy/quasar blue-arm coadd spectra (750x2751 float32 + native B_IVAR inverse variance)",
+        source_name="DESI Early Data Release (NERSC)",
+        license_or_origin="CC BY 4.0",
+        approx_download_mb=16.5,
+        recipe_inputs={
+            "url": SIGMA_EXP_SRC["desi_edr_25909_url"],
+            "flux_offset": SIGMA_EXP_SRC["desi_edr_25909_flux_offset"],
+            "ivar_offset": SIGMA_EXP_SRC["desi_edr_25909_ivar_offset"],
+            "shape": SIGMA_EXP_SRC["desi_edr_25909_shape"],
+            "ivar_zero_is_nan": True,
+        },
+        outputs=[
+            {"name": "desi_galaxy_spectra_2d", "ndim": 2, "dtype": "float32"},
+        ],
+        builder=build_desi_spectra,
+    ),
+    DatasetSpec(
+        group="noaa_oisst",
+        domain="eo",
+        description="3D 16-day NOAA OISST v2.1 global sea surface temperature analysis (int16 0.01 degC + native OI err)",
+        source_name="NOAA NCEI OISST v2.1 (AWS Open Data)",
+        license_or_origin="Public Domain",
+        approx_download_mb=24.0,
+        recipe_inputs={
+            "base": SIGMA_EXP_SRC["noaa_oisst_base"],
+            "dates": SIGMA_EXP_SRC["noaa_oisst_dates"],
+            "stride": SIGMA_EXP_SRC["noaa_oisst_spatial_stride"],
+        },
+        outputs=[
+            {"name": "noaa_oisst_3d", "ndim": 3, "dtype": "int16"},
+        ],
+        builder=build_noaa_oisst,
+    ),
+    DatasetSpec(
+        group="itslive_glacier",
+        domain="eo",
+        description="3D NASA MEaSUREs ITS_LIVE v2 Jakobshavn outlet-glacier velocity stack (512x30x30 int16 + native v_error)",
+        source_name="NASA JPL ITS_LIVE v2 Zarr (AWS Open Data)",
+        license_or_origin="Public Domain",
+        approx_download_mb=24.0,
+        recipe_inputs={
+            "base": SIGMA_EXP_SRC["itslive_jakobshavn_base"],
+            "ys": SIGMA_EXP_SRC["itslive_chunk_y"],
+            "xs": SIGMA_EXP_SRC["itslive_chunk_x"],
+            "steps": SIGMA_EXP_SRC["itslive_time_steps"],
+        },
+        outputs=[
+            {"name": "itslive_glacier_vel_3d", "ndim": 3, "dtype": "int16"},
+        ],
+        builder=build_itslive_glacier,
+    ),
+    DatasetSpec(
+        group="cryoem_emdb",
+        domain="microscopy",
+        description="3D EMDB EMD-17000 cryo-EM density map (128^3 float32 + native gold-standard half-map difference sigma)",
+        source_name="EMDB / wwPDB (EMD-17000)",
+        license_or_origin="CC0 1.0",
+        approx_download_mb=41.4,
+        recipe_inputs={
+            "half1": SIGMA_EXP_SRC["emdb_17000_half1_url"],
+            "half2": SIGMA_EXP_SRC["emdb_17000_half2_url"],
+            "crop": SIGMA_EXP_SRC["emdb_17000_crop"],
+        },
+        outputs=[
+            {"name": "emdb_cryoem_map_3d", "ndim": 3, "dtype": "float32"},
+        ],
+        builder=build_cryoem_emdb,
+    ),
 ]
 
 
@@ -2927,12 +3837,14 @@ def write_manifest_atomic(manifest_path: Path, entries: Dict[str, Dict[str, Any]
         [v for v in entries.values() if (out_dir / v["file"]).exists()],
         key=lambda e: (e["ndim"], e["name"]),
     )
+    sigma_nbytes = sum(int(e.get("standard_error", {}).get("sigma_nbytes", 0)) for e in ordered)
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_by": "scripts/download_samples.py",
         "full_mode": bool(full),
         "total_datasets": len(ordered),
         "total_nbytes": sum(e["nbytes"] for e in ordered),
+        "total_sigma_nbytes": sigma_nbytes,
         "datasets": ordered,
     }
     tmp_path = manifest_path.with_suffix(".json.tmp")
@@ -2941,23 +3853,29 @@ def write_manifest_atomic(manifest_path: Path, entries: Dict[str, Dict[str, Any]
     return manifest
 
 
-def load_checksums(path: Path) -> Dict[str, Dict[str, Any]]:
+def load_checksums(path: Path) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     if not path.exists():
-        return {}
+        return {}, {}
     data = json.loads(path.read_text(encoding="utf-8"))
-    return dict(data.get("arrays", {}))
+    return dict(data.get("arrays", {})), dict(data.get("sigma_arrays", {}))
 
 
-def write_checksums(path: Path, arrays: Dict[str, Dict[str, Any]]) -> None:
+def write_checksums(
+    path: Path,
+    arrays: Dict[str, Dict[str, Any]],
+    sigma_arrays: Dict[str, Dict[str, Any]],
+) -> None:
     ordered = {k: arrays[k] for k in sorted(arrays)}
+    ordered_sigma = {k: sigma_arrays[k] for k in sorted(sigma_arrays)}
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "description": (
-            "Expected SHA-256 checksums for default-mode sample arrays produced by scripts/download_samples.py. "
-            "`data_sha256` hashes raw little-endian C-contiguous array bytes (source- and container-agnostic); "
-            "`npy_sha256` hashes the saved .npy file."
+            "Expected SHA-256 checksums for default-mode sample arrays and companion standard-error (`sigma/`) "
+            "arrays produced by scripts/download_samples.py. `data_sha256` hashes raw little-endian C-contiguous "
+            "array bytes (source- and container-agnostic); `npy_sha256` hashes the saved .npy file."
         ),
         "arrays": ordered,
+        "sigma_arrays": ordered_sigma,
     }
     tmp_path = path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -3098,7 +4016,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         selected = [s for s in selected if any(o["ndim"] in wanted_dims for o in s.outputs)]
 
     out_dir: Path = args.out_dir
-    checksums = load_checksums(args.checksums)
+    checksums, sigma_checksums = load_checksums(args.checksums)
 
     if args.verify:
         if not checksums:
@@ -3106,6 +4024,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         wanted_names = [o["name"] for s in selected for o in s.outputs]
         ok_cnt = miss_cnt = bad_cnt = 0
+        sigma_ok = sigma_miss = sigma_bad = 0
         for name in wanted_names:
             exp = checksums.get(name)
             if exp is None:
@@ -3121,8 +4040,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 bad_cnt += 1
                 print(f"  MISMATCH    {name}.npy: {msg}", file=sys.stderr)
-        print(f"\nVerification summary: {ok_cnt} ok, {miss_cnt} missing, {bad_cnt} mismatched.")
-        return 1 if bad_cnt > 0 else 0
+
+            sig_exp = sigma_checksums.get(name)
+            if sig_exp is not None:
+                rel_sig = sig_exp.get("file", f"sigma/{name}_sigma.npy")
+                sok, smsg = verify_npy_file(out_dir / rel_sig, sig_exp)
+                if sok:
+                    sigma_ok += 1
+                    print(f"  OK_SIGMA    {rel_sig}  (data={sig_exp['data_sha256'][:12]}...)")
+                elif smsg == "missing":
+                    sigma_miss += 1
+                    print(f"  MISS_SIGMA  {rel_sig}")
+                else:
+                    sigma_bad += 1
+                    print(f"  BAD_SIGMA   {rel_sig}: {smsg}", file=sys.stderr)
+        print(
+            f"\nVerification summary: {ok_cnt} primary ok ({miss_cnt} missing, {bad_cnt} mismatched); "
+            f"{sigma_ok} sigma arrays ok ({sigma_miss} missing, {sigma_bad} mismatched)."
+        )
+        return 1 if (bad_cnt > 0 or sigma_bad > 0) else 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_dir = out_dir / "raw"
@@ -3164,6 +4100,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ok, reason = verify_npy_file(p, exp)
                 if not ok:
                     return False, f"local file invalid ({reason})"
+            if verify_enabled and name in sigma_checksums:
+                sexp = sigma_checksums[name]
+                sp = out_dir / sexp.get("file", f"sigma/{name}_sigma.npy")
+                sok, sreason = verify_npy_file(sp, sexp)
+                if not sok:
+                    return False, f"local sigma file invalid ({sreason})"
         return True, "up-to-date"
 
     try:
@@ -3171,8 +4113,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             rhash = spec.recipe_hash(args.full)
             up_to_date, reason = is_group_up_to_date(spec, rhash)
             if up_to_date:
+                amended_local_se = False
+                for o in spec.outputs:
+                    name = o["name"]
+                    entry = manifest_entries[name]
+                    se = entry.get("standard_error")
+                    sig_rel = se.get("sigma_file") if isinstance(se, dict) else None
+                    if se is None or (sig_rel is not None and not (out_dir / sig_rel).exists()):
+                        arr_local = np.load(out_dir / entry["file"], allow_pickle=False)
+                        entry["standard_error"] = estimate_standard_error_good_practice(
+                            out_dir,
+                            name=name,
+                            arr=arr_local,
+                            axes=entry.get("axes", []),
+                            nodata=entry.get("nodata"),
+                        )
+                        amended_local_se = True
+                if amended_local_se:
+                    write_manifest_atomic(manifest_path, manifest_entries, out_dir=out_dir, full=args.full)
                 skipped_this_run += 1
-                print(f"[{idx}/{len(selected)}] {spec.group}: up-to-date & verified, skipping")
+                suffix = " (populated standard_error)" if amended_local_se else ""
+                print(f"[{idx}/{len(selected)}] {spec.group}: up-to-date & verified, skipping{suffix}")
                 continue
 
             print(f"[{idx}/{len(selected)}] {spec.group} ({reason}, ~{spec.approx_download_mb:.1f} MB) <- {spec.source_name}...")
@@ -3191,11 +4152,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                             print(f"    CHECKSUM MISMATCH for {e['file']}: {msg}", file=sys.stderr)
                             group_ok = False
                             failures.append((spec.group, f"{e['file']}: {msg}"))
+                    if verify_enabled and e["name"] in sigma_checksums:
+                        sexp = sigma_checksums[e["name"]]
+                        sok, smsg = verify_npy_file(out_dir / sexp.get("file", f"sigma/{e['name']}_sigma.npy"), sexp)
+                        if not sok:
+                            print(f"    SIGMA CHECKSUM MISMATCH for {e['name']}: {smsg}", file=sys.stderr)
+                            group_ok = False
+                            failures.append((spec.group, f"sigma/{e['name']}: {smsg}"))
                     manifest_entries[e["name"]] = e
                     mb = e["nbytes"] / (1024 * 1024)
+                    se_kind = e.get("standard_error", {}).get("kind", "none")
                     print(
                         f"    saved {e['file']}  shape={tuple(e['shape'])}  dtype={e['dtype']}  "
-                        f"nodata={e['nodata']} ({e['nodata_fraction']:.1%})  size={mb:.2f} MB  "
+                        f"nodata={e['nodata']} ({e['nodata_fraction']:.1%})  sigma={se_kind}  size={mb:.2f} MB  "
                         f"data={e['data_sha256'][:12]}..."
                     )
                 if group_ok:
@@ -3220,13 +4189,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     manifest = write_manifest_atomic(manifest_path, manifest_entries, out_dir=out_dir, full=args.full)
     total_mb = manifest["total_nbytes"] / (1024 * 1024)
-    print(f"\nManifest committed to {manifest_path} ({manifest['total_datasets']} arrays, {total_mb:.2f} MB uncompressed).")
+    sigma_mb = manifest["total_sigma_nbytes"] / (1024 * 1024)
+    print(
+        f"\nManifest committed to {manifest_path} ({manifest['total_datasets']} arrays, "
+        f"{total_mb:.2f} MB primary + {sigma_mb:.2f} MB companion sigma)."
+    )
 
     if args.update_checksums:
         if args.full:
             print("Error: --update-checksums is only for default mode (omit --full).", file=sys.stderr)
             return 2
         updated = dict(checksums)
+        updated_sigma = dict(sigma_checksums)
         for e in manifest["datasets"]:
             updated[e["name"]] = {
                 "group": e.get("group"),
@@ -3235,8 +4209,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "data_sha256": e["data_sha256"],
                 "npy_sha256": e["npy_sha256"],
             }
-        write_checksums(args.checksums, updated)
-        print(f"Checksums updated at {args.checksums} ({len(updated)} arrays).")
+            se = e.get("standard_error", {})
+            if isinstance(se, dict) and se.get("sigma_file"):
+                updated_sigma[e["name"]] = {
+                    "group": e.get("group"),
+                    "file": se["sigma_file"],
+                    "kind": se["kind"],
+                    "shape": se["sigma_shape"],
+                    "dtype": se["sigma_dtype"],
+                    "data_sha256": se["data_sha256"],
+                    "npy_sha256": se["npy_sha256"],
+                }
+            elif e["name"] in updated_sigma:
+                del updated_sigma[e["name"]]
+        write_checksums(args.checksums, updated, updated_sigma)
+        print(
+            f"Checksums updated at {args.checksums} "
+            f"({len(updated)} primary arrays, {len(updated_sigma)} sigma arrays)."
+        )
 
     if failures:
         print("\nFailed groups:", file=sys.stderr)

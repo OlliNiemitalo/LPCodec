@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "description": "Expected SHA-256 checksums for default-mode sample arrays produced by scripts/download_samples.py. `data_sha256` hashes raw little-endian C-contiguous array bytes (source- and container-agnostic); `npy_sha256` hashes the saved .npy file.",
+  "schema_version": 2,
+  "description": "Expected SHA-256 checksums for default-mode sample arrays and companion standard-error (`sigma/`) arrays produced by scripts/download_samples.py. `data_sha256` hashes raw little-endian C-contiguous array bytes (source- and container-agnostic); `npy_sha256` hashes the saved .npy file.",
   "arrays": {
     "alma_antennae_vis_4d": {
       "group": "alma_msv4",
@@ -13,6 +13,26 @@
       "dtype": "complex64",
       "data_sha256": "67300cdb2344c8e322a2cbba78db8a52d1825881bb21ceec523fe4932c43dde5",
       "npy_sha256": "788754a2b382cf82c0cc57bcbdbb4340f312b5715ad33afae6beae34eb496a21"
+    },
+    "argo_socean_psal_2d": {
+      "group": "argo_profiles",
+      "shape": [
+        304,
+        396
+      ],
+      "dtype": "float32",
+      "data_sha256": "bba3dde6650eafc93fd10afcf5b7469a3f840b8c54e0d6dbad5979ece6b3ff34",
+      "npy_sha256": "79c6b2e6b0efe94faa8c594cd2805b902983693fb3c269c548fc9b94e3948870"
+    },
+    "argo_socean_temp_2d": {
+      "group": "argo_profiles",
+      "shape": [
+        304,
+        396
+      ],
+      "dtype": "float32",
+      "data_sha256": "057e173e46c50442d3090302b11580aedbf4cafaae89a20e18a80e00a9ef63bd",
+      "npy_sha256": "f550747bb84b142353edb05dc73c7b9605e9f6190c565a36b34f7c8da9a81ef1"
     },
     "aviris_cuprite_3d": {
       "group": "aviris_cuprite",
@@ -114,6 +134,27 @@
       "dtype": "float32",
       "data_sha256": "c3285256c11fbed840281a903f0761a70a8ad9e59b90b621c8bc770850f6c542",
       "npy_sha256": "db898652d58d2c86b57cc0f34d31327a462b297961c7a9ee9dc6344d3405c819"
+    },
+    "desi_galaxy_spectra_2d": {
+      "group": "desi_spectra",
+      "shape": [
+        750,
+        2751
+      ],
+      "dtype": "float32",
+      "data_sha256": "53312f6278ba1a9a5ca9a3962ee457fcbfe5d4d50ff8da82ef1c7a279a3286da",
+      "npy_sha256": "3155bd01d948870225319bb2f5c0b25d8dbf7dfe1a9e0929728a5d4161e2ab9e"
+    },
+    "emdb_cryoem_map_3d": {
+      "group": "cryoem_emdb",
+      "shape": [
+        128,
+        128,
+        128
+      ],
+      "dtype": "float32",
+      "data_sha256": "2e26d7d23387ad27481f797747cdc5349f5b834e4bb45c0a9b0387367982944f",
+      "npy_sha256": "3bc2a6041b468be83423d4263606fd29e8335c4adf3f35500da7dbf7982eb6f5"
     },
     "era5_mslp_3d": {
       "group": "arco_era5",
@@ -283,6 +324,17 @@
       "data_sha256": "46f4a80be6b712a2f319c78d24a1c262a22d67f9e6526487723c8d84f7c0f0e0",
       "npy_sha256": "d83de1f18403d377ee1bb7af800af20ea92b2dfdae468d6a55f7f26efbbe095d"
     },
+    "itslive_glacier_vel_3d": {
+      "group": "itslive_glacier",
+      "shape": [
+        512,
+        30,
+        30
+      ],
+      "dtype": "int16",
+      "data_sha256": "da0c8730389b7e0cd2e160ba0b145f5fb0327516c89f32907b22b56b906e5cdd",
+      "npy_sha256": "5234a009dd7e451f337861a916f063b7d0b7d086dd55f0af738985eaf5c3c0d5"
+    },
     "janelia_fibsem_3d": {
       "group": "microscopy",
       "shape": [
@@ -363,6 +415,17 @@
       "dtype": "complex128",
       "data_sha256": "a4989dc65918e58a40b103dd583cc5e28d988d62af7a4fe0dc8f70fe8d21147d",
       "npy_sha256": "da482a6df6351072438a28b2201f64f63a1668756b08a16052cf4dd3d6491153"
+    },
+    "noaa_oisst_3d": {
+      "group": "noaa_oisst",
+      "shape": [
+        16,
+        360,
+        720
+      ],
+      "dtype": "int16",
+      "data_sha256": "befbf6c8fe8c02d634aaea7b34693701eabc2e48bce614b248512c58d8c6f3b5",
+      "npy_sha256": "06b82b0961e5b2e9fc90e3e60a2598fe8abe60f2af13049a98c1f8c9bc10ac67"
     },
     "noaa_ssh_sla_3d": {
       "group": "noaa_ssh",
@@ -502,6 +565,15 @@
       "data_sha256": "9faffb20f5f9970095cfe389b0373fdbec4704cce8ec9a2d490c8fb8b6ef7e2a",
       "npy_sha256": "c091f6cf49ae419082bb114257c95cda9a50fdc0f0bc56de58117b6cb56f4219"
     },
+    "tess_wasp18b_lc_1d": {
+      "group": "tess_lightcurve",
+      "shape": [
+        20076
+      ],
+      "dtype": "float32",
+      "data_sha256": "cafbef9d40fe0a8fcafcdd407f0c77d9a041216904ae295f5704c691231db1e3",
+      "npy_sha256": "17408f0227a5a114390fcbbe2e42d0773b1228879d1153063e06599c0f7bd659"
+    },
     "tessera_embeddings_4d": {
       "group": "tessera",
       "shape": [
@@ -606,6 +678,356 @@
       "dtype": "int16",
       "data_sha256": "89cfb7eb7e291bddd1c6df1c79802db2ea11762e20d459d2c29d9aaa486349db",
       "npy_sha256": "c33dba2511b119d92173d9f4e5228355266487ba88e7fabe4755093ea19d906c"
+    }
+  },
+  "sigma_arrays": {
+    "argo_socean_psal_2d": {
+      "group": "argo_profiles",
+      "file": "sigma/argo_socean_psal_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        304,
+        396
+      ],
+      "dtype": "float32",
+      "data_sha256": "e99f5ba816b0ddcbad7d060a0afae37572b4a3763001eab4d0779780d1959473",
+      "npy_sha256": "b4a2d008a0a973fd8832abf44eea63332df368d84993f32fe9c080cc981fff6e"
+    },
+    "argo_socean_temp_2d": {
+      "group": "argo_profiles",
+      "file": "sigma/argo_socean_temp_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        304,
+        396
+      ],
+      "dtype": "float32",
+      "data_sha256": "926a115ef64fdf52884b6ffad9270f8f375870b52cb65eb53dabb7371cb7c25a",
+      "npy_sha256": "052a6e76638c759d93d661e5ff2c0290b2e8d32f55d88accc8f96f8568b30fc3"
+    },
+    "aviris_cuprite_3d": {
+      "group": "aviris_cuprite",
+      "file": "sigma/aviris_cuprite_3d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        1,
+        224
+      ],
+      "dtype": "float32",
+      "data_sha256": "1d141e0603e6fd9ba3ecf9a1570b31dec4240af15e3b1b557344501bc782cfa1",
+      "npy_sha256": "33c0c2904ed6ed9c530377c583c697e2aac7d02abdd81ff1146c35b6e07ac265"
+    },
+    "cells3d_confocal_4d": {
+      "group": "microscopy",
+      "file": "sigma/cells3d_confocal_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        2,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "66e12290bb7739da9625dfc6a3adce3aa9de0c6291f6ccbca91ab0378398ad02",
+      "npy_sha256": "4d10ab0786ed83f275186f17e919440e7b1bf35f5e6b8fae565fde510387954f"
+    },
+    "cloudnet_radar_z_2d": {
+      "group": "cloudnet",
+      "file": "sigma/cloudnet_radar_z_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        2880,
+        370
+      ],
+      "dtype": "float32",
+      "data_sha256": "977cc6a40aa5b0de3a8717ecaa83ea8aab4598e1614db6b9f68d8bdd1431a129",
+      "npy_sha256": "cd7b0f41ac64ec6de4fc4d9234c78637aab44052165f6f924facfd0fb9bbb921"
+    },
+    "cris_fs_lwir_4d": {
+      "group": "cris_fs",
+      "file": "sigma/cris_fs_lwir_4d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        16,
+        30,
+        9,
+        717
+      ],
+      "dtype": "float32",
+      "data_sha256": "dea4771eb387be4ce3d8f45337bc5725ff629e3f5cd60f3e15155d634ce22a6f",
+      "npy_sha256": "2c9d18df7db9040c2e34240ce1121c88b7d35fef9e1d50e9922fa530c1d8c2fd"
+    },
+    "cris_fs_swir_4d": {
+      "group": "cris_fs",
+      "file": "sigma/cris_fs_swir_4d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        16,
+        30,
+        9,
+        637
+      ],
+      "dtype": "float32",
+      "data_sha256": "5281fddf2f2b096edb7df7a1ec892d69d199e0761f9181fe44fe4ae5ace7ec3d",
+      "npy_sha256": "b5cd12733175cedfa045bf3f7b3222d7cf8d65e598fe840754514ebc36f9d53f"
+    },
+    "desi_galaxy_spectra_2d": {
+      "group": "desi_spectra",
+      "file": "sigma/desi_galaxy_spectra_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        750,
+        2751
+      ],
+      "dtype": "float32",
+      "data_sha256": "b1525af6548a1f7404c4e45abd3610c891c9beb3ea0c4acbc7ffd6450ea5204b",
+      "npy_sha256": "2fb7dc542dd0c46c075be109d60eb2d921df9113285f5359f9a6070f0ad678b2"
+    },
+    "emdb_cryoem_map_3d": {
+      "group": "cryoem_emdb",
+      "file": "sigma/emdb_cryoem_map_3d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        128,
+        128,
+        128
+      ],
+      "dtype": "float32",
+      "data_sha256": "fd2383648ce18b35a74dd92054999b46a647ccf26cbe4bf7500f64bbbc2108c6",
+      "npy_sha256": "f0c64cacc9bca69110c5c10730eb07f990eb22aed59a879c14319b43883e0823"
+    },
+    "goes18_abi_radm_4d": {
+      "group": "goes18_radm",
+      "file": "sigma/goes18_abi_radm_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "0ab6e7d160152dc207a57eb7a233f595429d501de66bc1892cf91f340a052db8",
+      "npy_sha256": "154a3d0d0a2a63f9ec7289a6bd021c78eb8e27e05cc7773ccd0822521f61bba7"
+    },
+    "hls_s30_ard_4d": {
+      "group": "hls_s30",
+      "file": "sigma/hls_s30_ard_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        6,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "ccbb730152845f2fb468fef276c98750c50f2707f39bbef8960b39a3aa4aa4c6",
+      "npy_sha256": "a26000854dd570e671d04d5d8d8476ef64d2a0f49cbe96abb635f3486600c519"
+    },
+    "hls_s30_sits_4d": {
+      "group": "hls_s30_sits",
+      "file": "sigma/hls_s30_sits_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "21e49dfa164cc1a23056c1002d1c0b31cceb95c742ba93b3a10b6615e50ef5cc",
+      "npy_sha256": "e0f4832cae1d45dddbe8644494ca01172b6a2677ae65968bc2f7fcae76fdd5c5"
+    },
+    "hls_s30_sits_clear_4d": {
+      "group": "hls_s30_sits",
+      "file": "sigma/hls_s30_sits_clear_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "f06807066986dc0ca9cd324b6f6743cee09ae6e8df2d1e7a3a17b91752f5a1d8",
+      "npy_sha256": "53a6e9fcff984b855a4272e157f2cc65863a20807e70122027a31fb933e3b548"
+    },
+    "hsi_indian_pines_3d": {
+      "group": "hsi_benchmark",
+      "file": "sigma/hsi_indian_pines_3d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        200,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "e9bfc27b99cd7fbbced5a254bd498655bc8081b29fa93b798ca170e18794c3e9",
+      "npy_sha256": "f391f8da3486e579068522f5960fc79d3bf20281feca32f7a54073e3083fff90"
+    },
+    "hsi_paviau_3d": {
+      "group": "hsi_benchmark",
+      "file": "sigma/hsi_paviau_3d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        103,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "30355ab26de769f9c4b6cc90aa2f3254a80bbdac98b41c0320682a0cf0df726a",
+      "npy_sha256": "7356ab3bbdde96daeea18e98a16a6ec70224827b8049e968c6da5a588705339f"
+    },
+    "hsi_salinas_3d": {
+      "group": "hsi_benchmark",
+      "file": "sigma/hsi_salinas_3d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        204,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "f53a3301995fdba23137746abdb2e28bfbc0daeb636d394a5150ccddfcc89a96",
+      "npy_sha256": "03f868188a72dca17814b036994e037998d67018ef6550fe35d0dcb9aee2e7a4"
+    },
+    "itslive_glacier_vel_3d": {
+      "group": "itslive_glacier",
+      "file": "sigma/itslive_glacier_vel_3d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        512,
+        30,
+        30
+      ],
+      "dtype": "float32",
+      "data_sha256": "d8ccaff4dd2e2cd835a3795f090e5361c33f7e925ee6db797c5cfe62c0f459b0",
+      "npy_sha256": "156b4bd13375d7814d2eea8e953862b079410805a0926ecdfff8aa597c5c70c4"
+    },
+    "jason3_range_ocean_1d": {
+      "group": "jason3",
+      "file": "sigma/jason3_range_ocean_1d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        35167
+      ],
+      "dtype": "float32",
+      "data_sha256": "88e70eb3f487aa34bd8abbecc1e36c8fc1bc87f368ca146ba40e3840215215fb",
+      "npy_sha256": "34cce80cae377a81ea87913c0bf48f008a845ce735e85f43a099786ed1301a75"
+    },
+    "jwst_smacs0723_nircam_3d": {
+      "group": "jwst",
+      "file": "sigma/jwst_smacs0723_nircam_3d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        3,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "data_sha256": "5686f6c597c61371dfb1282b6978a1377bc4629217c833e82bd19c37593eb1ef",
+      "npy_sha256": "4462eda39670f728d0ac4fb0df259dbaa52a973b441c98ddf778b4b820063ad1"
+    },
+    "jwst_stephans_quintet_ifu_3d": {
+      "group": "jwst",
+      "file": "sigma/jwst_stephans_quintet_ifu_3d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        1050,
+        43,
+        47
+      ],
+      "dtype": "float32",
+      "data_sha256": "5d8cc667ea5c55ab12c36f48d8d4bab5890aa75cfae4f638b9a9323560833b58",
+      "npy_sha256": "6228e735c4d7c9aa79b20222f0f4aaf5d812c9bc530db676d1e7f02613eea90b"
+    },
+    "noaa_oisst_3d": {
+      "group": "noaa_oisst",
+      "file": "sigma/noaa_oisst_3d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        16,
+        360,
+        720
+      ],
+      "dtype": "float32",
+      "data_sha256": "375462b58c041914113795c5aaca4ecef2d5b144af80960b52fda5a2ca0c26f9",
+      "npy_sha256": "8479e7cf71847b05b44d93a2498e77648172ec66e7c507c355a35b4840b565d9"
+    },
+    "sdo_hmi_bvec_4d": {
+      "group": "sdo_hmi",
+      "file": "sigma/sdo_hmi_bvec_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        3,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "d58d8d69999c0749172fd6dac0fa9a065871734380b935e7bc979e9a03bccf40",
+      "npy_sha256": "65a99f70aaf016ea9fc8af73aa99253a4e349ebbcd75500bbaab1f8fcb7f512a"
+    },
+    "sentinel2_l2a_4d": {
+      "group": "sentinel2",
+      "file": "sigma/sentinel2_l2a_4d_sigma.npy",
+      "kind": "empirical_per_slice",
+      "shape": [
+        1,
+        4,
+        1,
+        1
+      ],
+      "dtype": "float32",
+      "data_sha256": "dcc5d4184e709a88d33d315a9a0f5141aafabbf4506081a28e46edabbc1b69bf",
+      "npy_sha256": "30969e46f86bc5cf925e6142047a0e9d621c7d195f10f9be0414d488d41ed487"
+    },
+    "tess_wasp18b_lc_1d": {
+      "group": "tess_lightcurve",
+      "file": "sigma/tess_wasp18b_lc_1d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        20076
+      ],
+      "dtype": "float32",
+      "data_sha256": "6c6963708def652b96d00fe8c38266ea9b4e04c6938d057b1263f6ba57a3d330",
+      "npy_sha256": "133d47b41f4e76cf41a0c5164690bad74ef9bb0af27c4e45c7ae67e95a7f7e49"
+    },
+    "tropomi_co_2d": {
+      "group": "tropomi_co",
+      "file": "sigma/tropomi_co_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "data_sha256": "fe299ab818fd7964456aa6bb0f25bfb32f6b27fb9f87461c256db9c1a59cf760",
+      "npy_sha256": "1c7dddf21c62af96fb2edaac7afea599b6a72aef463539f09dcca5cebc6b365c"
+    },
+    "tropomi_co_qa_2d": {
+      "group": "tropomi_co",
+      "file": "sigma/tropomi_co_qa_2d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        372,
+        215
+      ],
+      "dtype": "float32",
+      "data_sha256": "360a9c01036907c6f0fe122fbc2b51d65563cb67e78b25ca67b36568932e6496",
+      "npy_sha256": "5f425a744c85ea4aba84ffeba04747d6bc66716987eb38d74c5eaf728f305991"
+    },
+    "wmap_cmb_healpix_1d": {
+      "group": "wmap_healpix",
+      "file": "sigma/wmap_cmb_healpix_1d_sigma.npy",
+      "kind": "companion_array",
+      "shape": [
+        1048576
+      ],
+      "dtype": "float32",
+      "data_sha256": "3992aaa951e666fd0d4d8c1615fb19369b063bb7a48e16cd86795d0b900c4fe3",
+      "npy_sha256": "38f37d6d4c5e293b4f1c67998039cdca0116ee8a507a9216954eb3166cde1365"
     }
   }
 }
