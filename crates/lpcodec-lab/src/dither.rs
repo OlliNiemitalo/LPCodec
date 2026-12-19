@@ -402,12 +402,7 @@ pub fn int_dither_recon_wide(dtype: Dtype, q: i64, step: u64, d: i64) -> i128 {
     let w = dtype.bit_width();
     let s = step as i128;
     if dtype.is_unsigned_int() {
-        let max_u: u128 = match w {
-            8 => 0xFF,
-            16 => 0xFFFF,
-            32 => 0xFFFF_FFFF,
-            _ => 0xFFFF_FFFF_FFFF_FFFF,
-        };
+        let max_u = dtype.width_mask() as u128;
         let max_qu = (max_u + (step as u128) / 2) / (step as u128);
         let mid = (max_qu / 2) as i128;
         let qu = ((q as i128) + mid).clamp(-2, (max_qu as i128) + 2);
@@ -420,7 +415,7 @@ pub fn int_dither_recon_wide(dtype: Dtype, q: i64, step: u64, d: i64) -> i128 {
     }
 }
 
-/// Clamped native-`dtype` integer odd-step subtractive dither reconstruction.
+/// Clamped native-`dtype` integer odd-step subtractive dither reconstruction (`1 <= W <= 64`).
 #[inline]
 pub fn int_dither_recon(dtype: Dtype, q: i64, step: u64, d: i64) -> u64 {
     if step <= 1 {
@@ -429,12 +424,7 @@ pub fn int_dither_recon(dtype: Dtype, q: i64, step: u64, d: i64) -> u64 {
     let w = dtype.bit_width();
     let v = int_dither_recon_wide(dtype, q, step, d);
     if dtype.is_unsigned_int() {
-        let max_u: i128 = match w {
-            8 => 0xFF,
-            16 => 0xFFFF,
-            32 => 0xFFFF_FFFF,
-            _ => 0xFFFF_FFFF_FFFF_FFFF,
-        };
+        let max_u = dtype.width_mask() as i128;
         v.clamp(0, max_u) as u64
     } else {
         let half: i128 = 1i128 << (w - 1);
@@ -453,16 +443,10 @@ pub fn quantize_int_odd_step(dtype: Dtype, raw: u64, step: u64, d: i64) -> i64 {
     }
     let s = step as i128;
     if dtype.is_unsigned_int() {
-        let w = dtype.bit_width();
-        let max_u: u128 = match w {
-            8 => 0xFF,
-            16 => 0xFFFF,
-            32 => 0xFFFF_FFFF,
-            _ => 0xFFFF_FFFF_FFFF_FFFF,
-        };
+        let max_u = dtype.width_mask() as u128;
         let max_qu = (max_u + (step as u128) / 2) / (step as u128);
         let mid = (max_qu / 2) as i128;
-        let shifted = (raw as i128) + (d as i128);
+        let shifted = ((raw & dtype.width_mask()) as i128) + (d as i128);
         let qu = round_div_odd_i128(shifted, s);
         (qu - mid) as i64
     } else {

@@ -43,6 +43,9 @@ pub fn detect_int_gcd_scale(
     valid: &[bool],
     eff_width: u32,
 ) -> Option<(i64, u64, Vec<i64>, u32)> {
+    if eff_width < 2 {
+        return None;
+    }
     let mut first_base: Option<i64> = None;
     let mut gcd: u128 = 0;
     let mut n_valid = 0usize;

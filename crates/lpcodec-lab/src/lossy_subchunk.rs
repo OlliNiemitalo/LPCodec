@@ -19,8 +19,8 @@ use crate::float_map::{
 use crate::mask::{MaskCoding, decode_mask, encode_mask};
 use crate::order::permute_slice;
 use crate::quant::{
-    Tolerance, canonicalize_float_zero_raw, float_abs_elem_within_bound,
-    int_odd_step_for_max_error,
+    ResolvedValidRange, Tolerance, canonicalize_float_zero_raw, clamp_raw_to_valid_range,
+    float_abs_elem_within_bound, int_odd_step_for_max_error,
 };
 use crate::subexp::{read_signed_subexp, signed_bit_depth, write_signed_subexp};
 
@@ -267,12 +267,14 @@ fn read_lossy_masks_and_pt(
     ))
 }
 
-/// Assemble reconstructed permuted raw words respecting `nodata_valid`, `bg_raw`, and `outlier_mask`.
+/// Assemble reconstructed permuted raw words respecting `nodata_valid`, `bg_raw`, `outlier_mask`,
+/// and chunk-level `valid_range`.
 #[allow(clippy::too_many_arguments)]
 fn assemble_lossy_output(
     n: usize,
     dtype: Dtype,
     nodata: NodataValue,
+    valid_range: ResolvedValidRange,
     nodata_valid: &[bool],
     all_canon: bool,
     nan_payloads: &[u64],
@@ -287,6 +289,7 @@ fn assemble_lossy_output(
         NodataValue::FloatNaN => canonical_nan_bits(dtype),
         NodataValue::None => 0,
     };
+    let bg_clamped = bg_raw.map(|b| clamp_raw_to_valid_range(dtype, b, valid_range));
     let mut out = Vec::with_capacity(n);
     let mut nan_i = 0usize;
     let mut pt_i = 0usize;
@@ -299,15 +302,70 @@ fn assemble_lossy_output(
                 out.push(default_nd);
             }
         } else if !fg_non_bg[i] {
-            out.push(bg_raw.unwrap_or(default_nd));
+            out.push(bg_clamped.unwrap_or(default_nd));
         } else if outlier_mask[i] {
-            out.push(*pt_words.get(pt_i).ok_or(LpcodecError::TruncatedInput)?);
+            let pt = *pt_words.get(pt_i).ok_or(LpcodecError::TruncatedInput)?;
             pt_i += 1;
+            out.push(clamp_raw_to_valid_range(dtype, pt, valid_range));
         } else {
-            out.push(recon_fg(i) & dtype.width_mask());
+            let rh = recon_fg(i) & dtype.width_mask();
+            out.push(clamp_raw_to_valid_range(dtype, rh, valid_range));
         }
     }
     Ok(out)
+}
+
+/// Select optimal float lattice index `cq in [q0, q0 - 1, q0 + 1]`:
+/// - When `valid_range` does not touch `q0`'s reconstruction, selects the first valid candidate
+///   in `[q0, q0 - 1, q0 + 1]` (preserving exact uniform interior white error).
+/// - When `valid_range` clamps a boundary excursion, chooses the valid candidate minimizing
+///   post-clamp error `|val(clamp(recon(cq))) - x|` (preserving `reencode_preserving_dither` idempotence).
+#[inline]
+fn choose_float_lattice_q(
+    dtype: Dtype,
+    r0: u64,
+    x: f64,
+    q0: i64,
+    bound_i: f64,
+    valid_range: ResolvedValidRange,
+    mut recon_unclamped: impl FnMut(i64) -> u64,
+) -> Option<i64> {
+    if valid_range.is_none() {
+        for cq in [q0, q0 - 1, q0 + 1] {
+            if cq.abs() <= MAX_FLOAT_ABS_Q - 2 {
+                let rh = recon_unclamped(cq);
+                if float_abs_elem_within_bound(dtype, r0, rh, bound_i) {
+                    return Some(cq);
+                }
+            }
+        }
+        return None;
+    }
+
+    if q0.abs() <= MAX_FLOAT_ABS_Q - 2 {
+        let rh0_raw = recon_unclamped(q0) & dtype.width_mask();
+        let rh0_clamped = clamp_raw_to_valid_range(dtype, rh0_raw, valid_range);
+        if rh0_clamped == rh0_raw && float_abs_elem_within_bound(dtype, r0, rh0_raw, bound_i) {
+            return Some(q0);
+        }
+    }
+
+    let mut best_q: Option<i64> = None;
+    let mut best_err = f64::INFINITY;
+    for cq in [q0, q0 - 1, q0 + 1] {
+        if cq.abs() <= MAX_FLOAT_ABS_Q - 2 {
+            let rh_raw = recon_unclamped(cq);
+            let rh = clamp_raw_to_valid_range(dtype, rh_raw, valid_range);
+            if float_abs_elem_within_bound(dtype, r0, rh, bound_i) {
+                let err = (raw_float_to_f64(dtype, rh) - x).abs();
+                if err < best_err {
+                    best_err = err;
+                    best_q = Some(cq);
+                }
+            }
+        }
+    }
+    best_q
 }
 
 /// Encode `q_perm` via the smaller of:
@@ -463,6 +521,7 @@ pub fn try_encode_lossy_subchunk(
     dtype: Dtype,
     nodata: NodataValue,
     tol: Tolerance,
+    valid_range: ResolvedValidRange,
     elem_max_err_perm: Option<&[f64]>,
     mask_coding: MaskCoding,
     dominant_bg: bool,
@@ -595,14 +654,18 @@ pub fn try_encode_lossy_subchunk(
             if rel_factor * x.abs() >= max_abs_error && keepbits < m {
                 let rh = if let Some(r64s) = r64_perm {
                     let w_cand = quantize_float_rel_dither(dtype, nodata, r0, keepbits, false, r64s[i]);
-                    let d_hat = float_rel_dither_recon(dtype, nodata, w_cand, drop_rel, r64s[i]);
+                    let d_hat = clamp_raw_to_valid_range(
+                        dtype,
+                        float_rel_dither_recon(dtype, nodata, w_cand, drop_rel, r64s[i]),
+                        valid_range,
+                    );
                     if float_abs_elem_within_bound(dtype, r0, d_hat, rel_factor * x.abs()) {
                         d_hat
                     } else {
-                        bitround_raw(dtype, r0, keepbits)
+                        clamp_raw_to_valid_range(dtype, bitround_raw(dtype, r0, keepbits), valid_range)
                     }
                 } else {
-                    bitround_raw(dtype, r0, keepbits)
+                    clamp_raw_to_valid_range(dtype, bitround_raw(dtype, r0, keepbits), valid_range)
                 };
                 companded_recon[i] = rh;
             } else if max_abs_error > 0.0 {
@@ -619,6 +682,7 @@ pub fn try_encode_lossy_subchunk(
                 dtype,
                 nodata,
                 Tolerance::Relative { keepbits },
+                valid_range,
                 None,
                 mask_coding,
                 dominant_bg,
@@ -658,26 +722,19 @@ pub fn try_encode_lossy_subchunk(
                     0
                 };
                 let q0 = (x / step + (u_odd as f64) / (2.0 * two_b_f64)).round() as i64;
-                let mut ok_q = None;
-                for cq in [q0, q0 - 1, q0 + 1] {
-                    if cq.abs() <= MAX_FLOAT_ABS_Q - 2 {
-                        let rh = if r64_perm.is_some() {
-                            float_abs_dither_recon(dtype, cq, scale_sub_bits, b_bits, r64)
-                        } else {
-                            soft_ieee_mul_i64(cq << (b_bits + 1), scale_sub_bits, dtype)
-                        };
-                        if float_abs_elem_within_bound(dtype, r0, rh, bound_i) {
-                            ok_q = Some(cq);
-                            break;
-                        }
+                let ok_q = choose_float_lattice_q(dtype, r0, x, q0, bound_i, valid_range, |cq| {
+                    if r64_perm.is_some() {
+                        float_abs_dither_recon(dtype, cq, scale_sub_bits, b_bits, r64)
+                    } else {
+                        soft_ieee_mul_i64(cq << (b_bits + 1), scale_sub_bits, dtype)
                     }
-                }
+                });
                 if let Some(cq) = ok_q {
                     q_perm[i] = cq;
                     u_q8_perm[i] = (u_odd * 128) >> b_bits;
                 } else {
                     is_shot_tail[i] = true;
-                    shot_words.push(r0);
+                    shot_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
                 }
             }
             let fg_valid: Vec<bool> = (0..n)
@@ -859,24 +916,27 @@ pub fn try_encode_lossy_subchunk(
                             continue;
                         }
                         let q0 = qf as i64;
-                        let mut chosen = None;
-                        for cq in [q0, q0 - 1, q0 + 1] {
-                            let rh = if r64_perm.is_some() {
-                                float_abs_dither_recon(dtype, cq, sbits, b_bits, r64)
-                            } else {
-                                soft_ieee_mul_i64(cq << (b_bits + 1), sbits, dtype)
-                            };
-                            if float_abs_elem_within_bound(dtype, r0, rh, slice_errs[c]) {
-                                chosen = Some(cq);
-                                break;
-                            }
-                        }
+                        let chosen = choose_float_lattice_q(
+                            dtype,
+                            r0,
+                            x,
+                            q0,
+                            slice_errs[c],
+                            valid_range,
+                            |cq| {
+                                if r64_perm.is_some() {
+                                    float_abs_dither_recon(dtype, cq, sbits, b_bits, r64)
+                                } else {
+                                    soft_ieee_mul_i64(cq << (b_bits + 1), sbits, dtype)
+                                }
+                            },
+                        );
                         if let Some(cq) = chosen {
                             q_perm[i] = cq;
                             u_q8_perm[i] = (u_odd * 128) >> b_bits;
                         } else {
                             outlier_mask[i] = true;
-                            pt_words.push(r0);
+                            pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
                         }
                     }
                     let fg_valid: Vec<bool> = (0..n)
@@ -980,7 +1040,11 @@ pub fn try_encode_lossy_subchunk(
                     }
                     let d = r64_perm.map_or(0, |a| dither_int_mulhi64(a[i], step));
                     let qi = quantize_int_odd_step(dtype, r0, step, d);
-                    let r_hat = int_dither_recon(dtype, qi, step, d);
+                    let r_hat = clamp_raw_to_valid_range(
+                        dtype,
+                        int_dither_recon(dtype, qi, step, d),
+                        valid_range,
+                    );
                     let err_abs = if dtype.is_unsigned_int() {
                         r_hat.abs_diff(r0) as f64
                     } else {
@@ -993,7 +1057,7 @@ pub fn try_encode_lossy_subchunk(
                         u_q8_perm[i] = (((d as i128) * 256) / (step as i128)) as i64;
                     } else {
                         outlier_mask[i] = true;
-                        pt_words.push(r0);
+                        pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
                     }
                 }
                 let fg_valid: Vec<bool> = (0..n)
@@ -1083,24 +1147,27 @@ pub fn try_encode_lossy_subchunk(
                         continue;
                     }
                     let q0 = qf as i64;
-                    let mut chosen = None;
-                    for cq in [q0, q0 - 1, q0 + 1] {
-                        let rh = if r64_perm.is_some() {
-                            float_abs_dither_recon(dtype, cq, scale_sub_bits, b_bits, r64)
-                        } else {
-                            soft_ieee_mul_i64(cq << (b_bits + 1), scale_sub_bits, dtype)
-                        };
-                        if float_abs_elem_within_bound(dtype, r0, rh, elem_e) {
-                            chosen = Some(cq);
-                            break;
-                        }
-                    }
+                    let chosen = choose_float_lattice_q(
+                        dtype,
+                        r0,
+                        x,
+                        q0,
+                        elem_e,
+                        valid_range,
+                        |cq| {
+                            if r64_perm.is_some() {
+                                float_abs_dither_recon(dtype, cq, scale_sub_bits, b_bits, r64)
+                            } else {
+                                soft_ieee_mul_i64(cq << (b_bits + 1), scale_sub_bits, dtype)
+                            }
+                        },
+                    );
                     if let Some(cq) = chosen {
                         q_perm[i] = cq;
                         u_q8_perm[i] = (u_odd * 128) >> b_bits;
                     } else {
                         outlier_mask[i] = true;
-                        pt_words.push(r0);
+                        pt_words.push(clamp_raw_to_valid_range(dtype, r0, valid_range));
                     }
                 }
                 let fg_valid: Vec<bool> = (0..n)
@@ -1155,6 +1222,7 @@ pub fn decode_lossy_subchunk(
     eff_shape: &[usize],
     dtype: Dtype,
     nodata: NodataValue,
+    valid_range: ResolvedValidRange,
     r64_perm: Option<&[u64]>,
     decode_cascade_q_fn: &dyn Fn(&mut BitReader<'_>, &[bool], u32) -> Result<Vec<i64>, LpcodecError>,
 ) -> Result<Vec<u64>, LpcodecError> {
@@ -1182,6 +1250,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,
@@ -1240,6 +1309,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,
@@ -1300,6 +1370,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,
@@ -1375,6 +1446,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,
@@ -1426,6 +1498,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,
@@ -1498,6 +1571,7 @@ pub fn decode_lossy_subchunk(
                 n,
                 dtype,
                 nodata,
+                valid_range,
                 &nodata_valid,
                 all_canon,
                 &nan_payloads,

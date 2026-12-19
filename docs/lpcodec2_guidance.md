@@ -109,10 +109,11 @@ Suppose most samples in a sub-chunk only need a coarse step $2^P \delta$ (`botto
 
 ### 3.3 Coverage Across Ints, Floats & Combined Error Models
 
-- **Integers (`i8`–`u64`) + `Absolute`:** Base unit $\delta$ (`int_step` or `1`); when $\delta = 1$, exact `0`-error lossless samples coexist with lossy samples inside the same sub-chunk without dropping the whole tile to lossless.
+- **Integers (`1`–`64` bits: `i8`–`u64` plus packed `int1..int63` / `uint1..uint63` such as ML `int4`/`uint4`/`int2` and sensor `uint12`/`int24`) + `Absolute`:** Base unit $\delta$ (`int_step` or `1`); when $\delta = 1$, exact `0`-error lossless samples coexist with lossy samples inside the same sub-chunk without dropping the whole tile to lossless.
 - **Floats (`f16`, `bf16`, `f32`, `f64`) + `Absolute`:** FPU-free `DecimalScale` (`soft_ieee_mul_i64`) maps finite floats onto the same integer lattice $\tilde{X}_i$.
 - **Floats + `Relative` (`keepbits`):** In `TotalOrderTzSqueeze` and `SignSplitCenteredMag`, low bits *are* the IEEE 754 significand bits, so each step in $s_i$ corresponds directly to `keepbits ± 1` (`6.02 dB`).
 - **Pointwise absolute-plus-relative bound (`max(abs_err, rel_err * |x|)` for read + shot noise):** Clamping the exponent dead-zone floor at $E_{\text{floor}} \approx \log_2(\text{abs\_err} / \varepsilon_{\text{rel}})$ (and adding integer piecewise-dyadic companding) avoids `Relative`'s 32-bit zero-crossing cliff near zero while tracking constant-SNR shot noise at bright peaks.
+- **Optional chunk-header physical domain rail (`ValidRange`: `NonNegative`, `StrictlyPositive`, `[min, max]`):** A 1-bit lossy chunk-header flag optionally stores `[min_raw, max_raw]` compared in exact integer or IEEE 754 total order (`0` FPU ops, `0` per-pixel bits, single-pass), contractive on all inputs $x_i \in [x_{\min}, x_{\max}]$, preserving exact uniform white error on interior pixels and bit-exact zero-additional-error `reencode_preserving_dither` idempotence on clamped boundary pixels.
 
 ---
 

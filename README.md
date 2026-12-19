@@ -2,7 +2,7 @@
 
 **LPCodec** is a compressor and decompressor (codec) for multi-dimensional numerical arrays — from 1D sensor time series and 2D images up to 3D, 4D, and 5D scientific data cubes stored in chunked formats such as [Zarr v3](https://zarr.dev/) or NumPy. It is designed for multidisciplinary scientific and engineering data across Earth observation, weather and climate modeling, oceanography, astronomy, medical and biological imaging, audio/telemetry streams, and machine-learning representations.
 
-LPCodec supports both **exact lossless compression** (recovering every bit of the original integers or IEEE 754 floating-point numbers) and **error-bounded lossy compression**, where every reconstructed value is guaranteed to stay within a user-specified accuracy tolerance while the compression error behaves like clean, independent measurement noise rather than artificial smoothing or blocky artifacts.
+LPCodec supports both **exact lossless compression** (recovering every bit of the original `1`–`64`-bit integers—including sub-byte machine-learning formats such as `int4`/`uint4`/`int2` and `10`–`24`-bit sensor integers—or `16`/`32`/`64`-bit IEEE 754 floating-point numbers) and **error-bounded lossy compression**, where every reconstructed value is guaranteed to stay within a user-specified accuracy tolerance (and optional physical `[min, max]`, non-negative `≥ 0`, or strictly positive `> 0` bounds) while the compression error behaves like clean, independent measurement noise rather than artificial smoothing or blocky artifacts.
 
 > [!IMPORTANT]
 > **Active Development Status (`"LPCodecD"`):**

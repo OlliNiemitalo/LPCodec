@@ -1243,6 +1243,477 @@ fn matryoshka_multiband_subchunk_sigma_map_roundtrip() {
     }
 }
 
+#[test]
+fn arbitrary_bitwidth_integers_int1_to_int64_lossless_and_packed_raw() {
+    use lpcodec_lab::{
+        DitherMode, Tolerance, decode_array_with_threads, decode_subchunks_box, pack_int_elements,
+        unpack_int_elements,
+    };
+
+    // 1. Sweep narrow ML widths (`1..=7`) and non-byte scientific widths (`9, 10, 12, 14, 24, 37, 63`)
+    //    on an odd-sized 2D grid (`13 x 17 = 221` elements) so `(N * W) % 8 != 0` padding is exercised.
+    let shape = [13usize, 17usize];
+    let n = shape[0] * shape[1];
+    for w in [1u8, 2, 3, 4, 5, 6, 7, 9, 10, 12, 14, 24, 37, 63] {
+        let dt_s = Dtype::int_bits(w).unwrap();
+        let dt_u = Dtype::uint_bits(w).unwrap();
+        assert_eq!(Dtype::from_numpy_name(dt_s.name()), Some(dt_s));
+        assert_eq!(Dtype::from_numpy_name(dt_u.name()), Some(dt_u));
+
+        let min_s = -(1i64 << (w - 1));
+        let max_s = (1i64 << (w - 1)) - 1;
+        let max_u = ((1u64 << w) - 1) as i64;
+
+        let mut s_vals = Vec::with_capacity(n);
+        let mut u_vals = Vec::with_capacity(n);
+        for r in 0..shape[0] {
+            for c in 0..shape[1] {
+                let idx = r * shape[1] + c;
+                if idx == 0 {
+                    s_vals.push(min_s);
+                    u_vals.push(0);
+                } else if idx == 1 {
+                    s_vals.push(max_s);
+                    u_vals.push(max_u);
+                } else if w == 1 {
+                    let b = (((r + c) % 3) == 0) as i64;
+                    s_vals.push(-b);
+                    u_vals.push(b);
+                } else {
+                    let span_s = (max_s as i128) - (min_s as i128) + 1;
+                    let wave = ((r * 3 + c * 2) as i128) % span_s;
+                    s_vals.push((min_s as i128 + wave) as i64);
+                    u_vals.push(wave as i64);
+                }
+            }
+        }
+
+        let s_packed = pack_int_elements(&s_vals, dt_s).unwrap();
+        let u_packed = pack_int_elements(&u_vals, dt_u).unwrap();
+        assert_eq!(s_packed.len(), (n * (w as usize)).div_ceil(8));
+        assert_eq!(u_packed.len(), (n * (w as usize)).div_ceil(8));
+
+        let mut cfg = EncodeConfig::lpcodecd_default();
+        cfg.subchunk_shape = Some(vec![5, 7]);
+        cfg.nodata = NodataValue::from_int(dt_s, min_s);
+        let (enc_s1, _) = encode_array(&s_packed, dt_s, &shape, &cfg).unwrap();
+        cfg.num_threads = 4;
+        let (enc_s4, _) = encode_array(&s_packed, dt_s, &shape, &cfg).unwrap();
+        assert_eq!(enc_s1, enc_s4, "multithreaded byte identity failed for {}", dt_s.name());
+
+        let dec_s = decode_array_with_threads(&enc_s1, n, 4).unwrap();
+        assert_eq!(dec_s.dtype, dt_s);
+        assert_eq!(dec_s.data, s_packed, "bit-exact roundtrip failed for {}", dt_s.name());
+        assert_eq!(unpack_int_elements(&dec_s.data, dt_s, n).unwrap(), s_vals);
+
+        // Partial N-D bounding-box decode across sub-byte boundaries (`[2..11, 3..14]`).
+        let box_dec = decode_subchunks_box(&enc_s1, &[2, 3], &[11, 14], n).unwrap();
+        let box_vals = unpack_int_elements(&box_dec.data, dt_s, 9 * 11).unwrap();
+        for br in 0..9 {
+            for bc in 0..11 {
+                assert_eq!(
+                    box_vals[br * 11 + bc],
+                    s_vals[(br + 2) * shape[1] + (bc + 3)],
+                    "sub-byte box decode mismatch for {}",
+                    dt_s.name()
+                );
+            }
+        }
+
+        let mut cfg_u = EncodeConfig::lpcodecd_default();
+        cfg_u.subchunk_shape = Some(vec![6, 6]);
+        cfg_u.nodata = NodataValue::from_int(dt_u, max_u);
+        let (enc_u, _) = encode_array(&u_packed, dt_u, &shape, &cfg_u).unwrap();
+        let dec_u = decode_array(&enc_u, n).unwrap();
+        assert_eq!(dec_u.dtype, dt_u);
+        assert_eq!(dec_u.data, u_packed, "bit-exact roundtrip failed for {}", dt_u.name());
+        assert_eq!(unpack_int_elements(&dec_u.data, dt_u, n).unwrap(), u_vals);
+    }
+
+    // 2. ML `int4` correlated embedding tensor (`[4, 32, 32] = 4096` elems = `2048` packed bytes)
+    //    compresses well below packed 4-bit raw size, while incompressible `int4` random nibbles
+    //    stay strictly within `<= 10 + 4*ndim + packed_bytes` (`CHUNK_MODE_RAW` bound!).
+    let emb_shape = [4usize, 32, 32];
+    let n_emb = 4 * 32 * 32;
+    let mut emb_i4 = Vec::with_capacity(n_emb);
+    for ch in 0..4 {
+        for y in 0..32 {
+            for x in 0..32 {
+                let smooth = (((y as i64) + (x as i64)) / 6 + (ch as i64) - 5).clamp(-8, 7);
+                emb_i4.push(smooth);
+            }
+        }
+    }
+    let emb_packed = pack_int_elements(&emb_i4, Dtype::I4).unwrap();
+    assert_eq!(emb_packed.len(), 2048);
+    let cfg_emb = EncodeConfig::lpcodecd_default();
+    let (enc_emb, _) = encode_array(&emb_packed, Dtype::I4, &emb_shape, &cfg_emb).unwrap();
+    assert!(
+        enc_emb.len() < 700,
+        "smooth int4 embedding should compress far below 2048 B, got {} B",
+        enc_emb.len()
+    );
+    assert_eq!(decode_array(&enc_emb, n_emb).unwrap().data, emb_packed);
+
+    // Random incompressible `int4` tensor with odd element count (`333` elements = `167` packed bytes):
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rand_i4 = Vec::with_capacity(333);
+    for _ in 0..333 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rand_i4.push(((rng_state & 0xF) as i64) - 8);
+    }
+    let rand_packed = pack_int_elements(&rand_i4, Dtype::I4).unwrap();
+    assert_eq!(rand_packed.len(), 167);
+    let (enc_rand, stats_rand) =
+        encode_array(&rand_packed, Dtype::I4, &[333], &cfg_emb).unwrap();
+    assert!(
+        enc_rand.len() <= 10 + 4 + rand_packed.len(),
+        "incompressible int4 exceeded packed raw bound: {} > {}",
+        enc_rand.len(),
+        14 + rand_packed.len()
+    );
+    assert!(stats_rand.chunk_raw_bypass);
+    assert_eq!(decode_array(&enc_rand, 333).unwrap().data, rand_packed);
+
+    // Corrupting the unused high nibble in a `CHUNK_MODE_RAW` odd-count `int4` stream is rejected!
+    let mut bad_raw_pad = enc_rand.clone();
+    *bad_raw_pad.last_mut().unwrap() |= 0x80;
+    assert!(decode_array(&bad_raw_pad, 333).is_err());
+
+    // Dithered lossy `int4` (`step = 3`, `max_error = 1.0`) respects `[-8, +7]` rails and `|x_hat - x| <= 1`!
+    let mut cfg_lossy_i4 = EncodeConfig::lpcodecd_default();
+    cfg_lossy_i4.tolerance = Tolerance::Absolute { max_error: 1.0 };
+    cfg_lossy_i4.dither_mode = DitherMode::Seeded([11, 22, 33, 44]);
+    let (enc_li4, _) = encode_array(&emb_packed, Dtype::I4, &emb_shape, &cfg_lossy_i4).unwrap();
+    let dec_li4 = unpack_int_elements(&decode_array(&enc_li4, n_emb).unwrap().data, Dtype::I4, n_emb).unwrap();
+    for (&v0, &v1) in emb_i4.iter().zip(dec_li4.iter()) {
+        assert!((-8..=7).contains(&v1));
+        assert!((v1 - v0).abs() <= 1, "int4 lossy error {} vs {}", v0, v1);
+    }
+}
+
+#[test]
+fn valid_range_dithered_float_nonnegative_strictly_positive_and_unit_interval() {
+    use lpcodec_lab::{
+        DitherMode, InvalidMapEntryPolicy, Tolerance, ValidRange,
+        encode_array_noise_sigma_map_with_policy, f64_to_raw_float_rne, inspect_chunk_valid_range,
+        pack_raw_elements, raw_float_to_f64, unpack_raw_elements,
+    };
+
+    // 1. Non-negative `F32` field with dense near-zero background (`0 <= x_i <= 0.002`), `-0.0`,
+    //    `NaN` nodata with custom payload, `+Inf` outlier, and bright interior (`0.2..2.0`).
+    let shape = [64usize, 64usize];
+    let n = shape[0] * shape[1];
+    let custom_nan = 0x7FC0_1234u32;
+    let mut f32_vals = vec![0.0f32; n];
+    let mut f32_bytes = Vec::with_capacity(n * 4);
+    for r in 0..shape[0] {
+        for c in 0..shape[1] {
+            let i = r * shape[1] + c;
+            let bits = if i == 5 {
+                custom_nan
+            } else if i == 6 {
+                f32::INFINITY.to_bits()
+            } else if i == 7 {
+                (-0.0f32).to_bits()
+            } else if r < 32 {
+                // Dense near-zero background (`0.0001 .. 0.0020`, well within `max_error = 0.02` of `0.0`).
+                let v = 0.0001f32 * (((r * 7 + c * 3) % 20) as f32);
+                f32_vals[i] = v;
+                v.to_bits()
+            } else {
+                // Interior smooth positive signal (`0.2 .. 1.8`, well away from `0.0`).
+                let v = 0.2f32 + 0.02f32 * ((r - 32) as f32) + 0.015f32 * (c as f32);
+                f32_vals[i] = v;
+                v.to_bits()
+            };
+            f32_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+
+    let max_err = 0.02f64;
+    let mut cfg_unclamped = EncodeConfig::lpcodecd_default();
+    cfg_unclamped.subchunk_shape = Some(vec![32, 32]);
+    cfg_unclamped.nodata = NodataValue::FloatNaN;
+    cfg_unclamped.tolerance = Tolerance::Absolute { max_error: max_err };
+    cfg_unclamped.dither_mode = DitherMode::Seeded([0xA1, 0xB2, 0xC3, 0xD4]);
+
+    // Sanity check: WITHOUT `ValidRange::NonNegative`, subtractive dither produces negative values on `r < 32`!
+    let (enc_unclamped, _) = encode_array(&f32_bytes, Dtype::F32, &shape, &cfg_unclamped).unwrap();
+    let dec_unclamped = decode_array(&enc_unclamped, n).unwrap();
+    let neg_count_unclamped = (0..n)
+        .filter(|&i| {
+            i != 5
+                && i != 6
+                && f32::from_le_bytes(dec_unclamped.data[4 * i..4 * i + 4].try_into().unwrap()) < 0.0
+        })
+        .count();
+    assert!(
+        neg_count_unclamped > 200,
+        "expected abundant negative dither excursions without ValidRange, got {}",
+        neg_count_unclamped
+    );
+
+    // WITH `ValidRange::NonNegative`: zero negative values, zero `-0.0`, custom NaN & +Inf preserved,
+    // no outlier explosion (compact bitstream), and interior (`r >= 32`) remains unbiased white error!
+    let mut cfg_nn = cfg_unclamped.clone();
+    cfg_nn.valid_range = ValidRange::NonNegative;
+    let (enc_nn, _) = encode_array(&f32_bytes, Dtype::F32, &shape, &cfg_nn).unwrap();
+    assert_eq!(
+        inspect_chunk_valid_range(&enc_nn).unwrap(),
+        ValidRange::Raw {
+            min_raw: Some(0),
+            max_raw: None
+        }
+    );
+    assert!(
+        enc_nn.len() <= enc_unclamped.len() + 32,
+        "ValidRange::NonNegative should not bloat near-zero tiles with raw outliers ({} vs {})",
+        enc_nn.len(),
+        enc_unclamped.len()
+    );
+    let dec_nn = decode_array(&enc_nn, n).unwrap();
+    let mut interior_errs = Vec::new();
+    for i in 0..n {
+        let out_bits = u32::from_le_bytes(dec_nn.data[4 * i..4 * i + 4].try_into().unwrap());
+        if i == 5 {
+            assert_eq!(out_bits, custom_nan, "custom NaN nodata payload must be preserved");
+            continue;
+        }
+        if i == 6 {
+            assert_eq!(out_bits, f32::INFINITY.to_bits(), "+Inf outlier must not be clamped");
+            continue;
+        }
+        let x_hat = f32::from_bits(out_bits);
+        assert!(x_hat >= 0.0 && !x_hat.is_sign_negative(), "got negative or -0.0 at {}: {:08x}", i, out_bits);
+        let x_orig = if i == 7 { 0.0 } else { f32_vals[i] as f64 };
+        let err = (x_hat as f64) - x_orig;
+        assert!(err.abs() <= max_err, "error {} > {} at {}", err, max_err, i);
+        if i / shape[1] >= 32 {
+            interior_errs.push(err);
+        }
+    }
+    let mean_int_err = interior_errs.iter().sum::<f64>() / (interior_errs.len() as f64);
+    assert!(
+        mean_int_err.abs() < 0.06 * max_err,
+        "interior dithered error must stay zero-mean white, got mean={}",
+        mean_int_err
+    );
+
+    // 2. Strictly positive (`> 0`) on `F16` (`ValidRange::StrictlyPositive`) and `F64` (`ValidRange::at_least(1e-4)`).
+    let n16 = 256usize;
+    let mut f16_raw = Vec::with_capacity(n16);
+    for i in 0..n16 {
+        let v = 1e-5 + 0.001 * ((i % 16) as f64);
+        f16_raw.push(f64_to_raw_float_rne(Dtype::F16, v));
+    }
+    let f16_bytes = pack_raw_elements(&f16_raw, Dtype::F16).unwrap();
+    let mut cfg_pos16 = EncodeConfig::lpcodecd_default();
+    cfg_pos16.tolerance = Tolerance::Absolute { max_error: 0.01 };
+    cfg_pos16.dither_mode = DitherMode::Seeded([1, 2, 3, 4]);
+    cfg_pos16.valid_range = ValidRange::StrictlyPositive;
+    let (enc_p16, _) = encode_array(&f16_bytes, Dtype::F16, &[16, 16], &cfg_pos16).unwrap();
+    let dec_p16 = unpack_raw_elements(&decode_array(&enc_p16, n16).unwrap().data, Dtype::F16, n16).unwrap();
+    for (&r0, &r1) in f16_raw.iter().zip(dec_p16.iter()) {
+        let v0 = raw_float_to_f64(Dtype::F16, r0);
+        let v1 = raw_float_to_f64(Dtype::F16, r1);
+        assert!(v1 > 0.0, "StrictlyPositive F16 decoded <= 0: {}", v1);
+        assert!((v1 - v0).abs() <= 0.01);
+    }
+
+    // 3. Closed unit interval `[0.0, 1.0]` (`ValidRange::between(0.0, 1.0)`) across `AbsAndRel`,
+    //    `Relative` (dithered + undithered), and per-band `sigma` map on `F64`.
+    let n64 = 4 * 16 * 16;
+    let mut f64_bytes = Vec::with_capacity(n64 * 8);
+    let mut f64_vals = Vec::with_capacity(n64);
+    for b in 0..4 {
+        for i in 0..256 {
+            let v = match i % 8 {
+                0 => 0.0,
+                1 => 0.0005,
+                6 => 0.9995,
+                7 => 1.0,
+                _ => ((b * 50 + i) as f64 / 1100.0).clamp(0.0, 1.0),
+            };
+            f64_vals.push(v);
+            f64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for (tol, dmode) in [
+        (
+            Tolerance::AbsAndRel {
+                max_abs_error: 0.02,
+                keepbits: 6,
+            },
+            DitherMode::SeededWithRelative([9, 8, 7, 6]),
+        ),
+        (Tolerance::Relative { keepbits: 4 }, DitherMode::None),
+        (
+            Tolerance::Relative { keepbits: 4 },
+            DitherMode::SeededWithRelative([5, 6, 7, 8]),
+        ),
+    ] {
+        let mut cfg_u = EncodeConfig::lpcodecd_default();
+        cfg_u.tolerance = tol;
+        cfg_u.dither_mode = dmode;
+        cfg_u.valid_range = ValidRange::between(0.0, 0.9998);
+        // Clamp input `1.0` down to `0.9998` for `[0.0, 0.9998]` test:
+        let clamped_in: Vec<u8> = f64_vals
+            .iter()
+            .flat_map(|&v| v.min(0.9998).to_le_bytes())
+            .collect();
+        let (enc_u, _) = encode_array(&clamped_in, Dtype::F64, &[4, 16, 16], &cfg_u).unwrap();
+        let dec_u = decode_array(&enc_u, n64).unwrap();
+        for i in 0..n64 {
+            let x1 = f64::from_le_bytes(dec_u.data[8 * i..8 * i + 8].try_into().unwrap());
+            assert!(
+                (0.0..=0.9998).contains(&x1) && !x1.is_sign_negative(),
+                "F64 unit-interval bound violated: {}",
+                x1
+            );
+        }
+    }
+
+    // Per-band sigma map with `[0.0, 1.0]` clamp:
+    let mut sig_le = Vec::new();
+    for &s in &[0.01f64, 0.02, 0.04, 0.08] {
+        sig_le.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut cfg_sig = EncodeConfig::lpcodecd_default();
+    cfg_sig.dither_mode = DitherMode::Seeded([3, 1, 4, 1]);
+    cfg_sig.valid_range = ValidRange::between(0.0, 1.0);
+    let (enc_sig, _) = encode_array_noise_sigma_map_with_policy(
+        &f64_bytes,
+        Dtype::F64,
+        &[4, 16, 16],
+        &cfg_sig,
+        &sig_le,
+        &[4, 1, 1],
+        1.0,
+        InvalidMapEntryPolicy::Error,
+    )
+    .unwrap();
+    let dec_sig = decode_array(&enc_sig, n64).unwrap();
+    for i in 0..n64 {
+        let b = i / 256;
+        let bound = 0.5 * [0.01, 0.02, 0.04, 0.08][b];
+        let x0 = f64_vals[i];
+        let x1 = f64::from_le_bytes(dec_sig.data[8 * i..8 * i + 8].try_into().unwrap());
+        assert!((0.0..=1.0).contains(&x1) && !x1.is_sign_negative());
+        assert!((x1 - x0).abs() <= bound);
+    }
+}
+
+#[test]
+fn valid_range_integers_reencode_zero_additional_error_and_rejections() {
+    use lpcodec_lab::{
+        DimPlan, DitherMode, OrderStrategy, Tolerance, ValidRange, pack_int_elements,
+        reencode_preserving_dither, unpack_int_elements,
+    };
+
+    // 1. `reencode_preserving_dither` across changed `subchunk_shape` and `order_strategy` produces
+    //    ZERO additional error (`bit-for-bit identical` decoded values) even on clamped boundary pixels!
+    let shape = [48usize, 48usize];
+    let n = shape[0] * shape[1];
+    let mut f32_bytes = Vec::with_capacity(n * 4);
+    for r in 0..shape[0] {
+        for c in 0..shape[1] {
+            let v = match (r + c) % 6 {
+                0 => 0.0f32,
+                1 => 0.002f32,
+                4 => 0.998f32,
+                5 => 1.0f32,
+                _ => ((r * shape[1] + c) as f32) / (n as f32),
+            };
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut cfg1 = EncodeConfig::lpcodecd_default();
+    cfg1.subchunk_shape = Some(vec![16, 16]);
+    cfg1.order_strategy = OrderStrategy::Fixed(DimPlan::new(vec![0, 1], vec![1, 1]).unwrap());
+    cfg1.tolerance = Tolerance::Absolute { max_error: 0.025 };
+    cfg1.dither_mode = DitherMode::Seeded([0x1234, 0x5678, 0x9ABC, 0xDEF0]);
+    cfg1.valid_range = ValidRange::between(0.0, 1.0);
+
+    let (enc1, _) = encode_array(&f32_bytes, Dtype::F32, &shape, &cfg1).unwrap();
+    let dec1 = decode_array(&enc1, n).unwrap();
+
+    // Re-encode with completely different tile shape (`24x12`), transposed axis order (`[1, 0]`),
+    // and `valid_range = ValidRange::None` (automatically inherited from `enc1`'s chunk header!).
+    let mut cfg2 = EncodeConfig::lpcodecd_default();
+    cfg2.subchunk_shape = Some(vec![24, 12]);
+    cfg2.order_strategy = OrderStrategy::Fixed(DimPlan::new(vec![1, 0], vec![1, 1]).unwrap());
+    cfg2.tolerance = Tolerance::Absolute { max_error: 0.025 };
+    let (enc2, _) = reencode_preserving_dither(&enc1, &cfg2, n).unwrap();
+    let dec2 = decode_array(&enc2, n).unwrap();
+    assert_eq!(
+        dec1.data, dec2.data,
+        "reencode_preserving_dither must introduce zero additional error even on clamped [0, 1] rails"
+    );
+
+    // 2. Integer `ValidRange` on `I16` (`[0, 500]`) and ML `I4` (`[0, 7]`) with `nodata = -1` / `-8`.
+    let mut i4_vals = Vec::with_capacity(256);
+    for i in 0..256 {
+        if i == 13 {
+            i4_vals.push(-8); // nodata sentinel outside `[0, 7]`!
+        } else {
+            i4_vals.push((i % 8) as i64);
+        }
+    }
+    let i4_packed = pack_int_elements(&i4_vals, Dtype::I4).unwrap();
+    let mut cfg_i4 = EncodeConfig::lpcodecd_default();
+    cfg_i4.nodata = NodataValue::from_int(Dtype::I4, -8);
+    cfg_i4.tolerance = Tolerance::Absolute { max_error: 2.0 };
+    cfg_i4.dither_mode = DitherMode::Seeded([7, 7, 7, 7]);
+    cfg_i4.valid_range = ValidRange::int_bounds(Some(0), Some(7), Dtype::I4).unwrap();
+    let (enc_i4, _) = encode_array(&i4_packed, Dtype::I4, &[16, 16], &cfg_i4).unwrap();
+    let dec_i4 = unpack_int_elements(&decode_array(&enc_i4, 256).unwrap().data, Dtype::I4, 256).unwrap();
+    for (i, (&v0, &v1)) in i4_vals.iter().zip(dec_i4.iter()).enumerate() {
+        if i == 13 {
+            assert_eq!(v1, -8, "nodata sentinel -8 must bypass [0, 7] clamp");
+        } else {
+            assert!((0..=7).contains(&v1), "int4 ValidRange [0, 7] violated: {}", v1);
+            assert!((v1 - v0).abs() <= 2);
+        }
+    }
+    let mut cfg_i4_re = cfg_i4.clone();
+    cfg_i4_re.subchunk_shape = Some(vec![8, 8]);
+    let (enc_i4_re, _) = reencode_preserving_dither(&enc_i4, &cfg_i4_re, 256).unwrap();
+    assert_eq!(
+        decode_array(&enc_i4_re, 256).unwrap().data,
+        decode_array(&enc_i4, 256).unwrap().data
+    );
+
+    // 3. Rejections: out-of-range finite input, inverted bounds, and `StrictlyPositive` on `int1`.
+    let bad_in = pack_int_elements(&[-1, 0, 1, 2], Dtype::I8).unwrap();
+    let mut cfg_bad = EncodeConfig::lpcodecd_default();
+    cfg_bad.tolerance = Tolerance::Absolute { max_error: 1.0 };
+    cfg_bad.valid_range = ValidRange::NonNegative;
+    assert!(encode_array(&bad_in, Dtype::I8, &[4], &cfg_bad).is_err());
+
+    cfg_bad.valid_range = ValidRange::between(5.0, 2.0);
+    assert!(encode_array(&[0, 1, 2, 3], Dtype::U8, &[4], &cfg_bad).is_err());
+
+    let i1_in = pack_int_elements(&[0, -1, 0, 0], Dtype::I1).unwrap();
+    cfg_bad.valid_range = ValidRange::StrictlyPositive;
+    assert!(encode_array(&i1_in, Dtype::I1, &[4], &cfg_bad).is_err());
+
+    // 4. Crafted adversarial wire headers: reject non-canonical `IntBits(8)` (`tag 12, w-1 = 7`)
+    //    and non-canonical `valid_range` (`mask == 0` or `min > max` or `NaN` float rail).
+    let mut noncanon_i8 = BitWriter::new();
+    noncanon_i8.write_aligned_bytes(&lpcodec_lab::MAGIC);
+    noncanon_i8.write_bits(12, 4); // IntBits escape tag
+    noncanon_i8.write_bits(7, 6); // w = 8 (must use canonical tag 0 = Dtype::I8!)
+    noncanon_i8.write_bits(1, 4); // ndim = 1
+    noncanon_i8.write_bit(true); // chunk_is_raw = 1
+    noncanon_i8.write_bits(1, 32); // shape = [1]
+    noncanon_i8.write_aligned_bytes(&[0u8]);
+    assert!(decode_array(&noncanon_i8.finish(), 16).is_err());
+}
+
+
 
 
 

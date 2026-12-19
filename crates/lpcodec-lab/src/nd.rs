@@ -2,7 +2,8 @@ use crate::bitstream::{BitReader, BitWriter};
 use crate::dither::{DitherMode, fill_subchunk_global_r64};
 use crate::dtype::{
     Dtype, NodataValue, checked_num_elements, int_raw_to_signed, int_signed_to_raw,
-    raw_float_is_finite, read_raw_element, write_raw_element,
+    raw_float_is_finite, read_raw_element, verify_packed_padding_zero, write_raw_element,
+    zero_packed_padding,
 };
 use crate::entropy_eval::{EntropyTotals, EvalAcc, PairTotals, PartitionTotals};
 use crate::error::LpcodecError;
@@ -28,7 +29,10 @@ use crate::pretransform::{
     decode_palette_subchunk, detect_int_gcd_scale, find_sub50_float_zero_bg, invert_int_gcd_scale,
     try_encode_palette_subchunk,
 };
-use crate::quant::{InvalidMapEntryPolicy, Tolerance, canonicalize_float_zero_raw};
+use crate::quant::{
+    InvalidMapEntryPolicy, ResolvedValidRange, Tolerance, ValidRange, canonicalize_float_zero_raw,
+    clamp_raw_to_valid_range, input_elem_in_valid_range,
+};
 use crate::subexp::{
     DualEntropyHist, best_signed_subexp_k, k_header_bits, read_rice_esc, read_signed_subexp,
     sign_extend, signed_bit_depth, wrap_add, wrap_sub, write_rice_esc, write_signed_subexp,
@@ -167,6 +171,8 @@ pub struct EncodeConfig {
     pub dither_cond: bool,
     /// Preserve exact `0` / `+0.0` values losslessly via the decoupled background mask in bounded-error modes.
     pub preserve_zero_in_lossy: bool,
+    /// Optional physical or domain range `[min, max]` enforced on every valid finite output in lossy modes.
+    pub valid_range: ValidRange,
     /// Number of worker threads (`1` = single-threaded; `> 1` = deterministic scoped thread pool, byte-identical to `1`).
     pub num_threads: usize,
 }
@@ -205,6 +211,7 @@ impl Default for EncodeConfig {
             dither_mode: DitherMode::Auto,
             dither_cond: true,
             preserve_zero_in_lossy: false,
+            valid_range: ValidRange::None,
             num_threads: 1,
         }
     }
@@ -3766,17 +3773,23 @@ fn encode_one_subchunk(
     config: &EncodeConfig,
     chunk_key: Option<[u32; 4]>,
     lossy_enabled: bool,
+    valid_range: ResolvedValidRange,
     err_map: Option<ErrorMapSpec<'_>>,
     mut entropy_acc: Option<&mut EvalAcc>,
 ) -> (Vec<u8>, SubchunkModeStat, bool, BitBreakdown) {
-    let mut writer = BitWriter::with_capacity_bytes(raw_orig.len() * dtype.byte_width() + 32);
+    let raw_payload_bytes = dtype
+        .packed_byte_len(raw_orig.len())
+        .unwrap_or_else(|| raw_orig.len().saturating_mul(dtype.byte_width()));
+    let mut writer = BitWriter::with_capacity_bytes(raw_payload_bytes + 32);
     let mut bd = BitBreakdown::default();
     let n = raw_orig.len();
     let eff_shape = plan.effective_shape(sc_shape);
     let mut raw_perm = permute_slice(raw_orig, sc_shape, &plan.perm);
 
-    // Canonicalize `-0.0` -> `+0.0` and/or pre-apply deterministic `BitRound` when undithered `Relative*` is requested.
+    // Canonicalize `-0.0` -> `+0.0` (when unsigned-zero or `valid_range` lower-bounds at `+0.0`)
+    // and/or pre-apply deterministic `BitRound` (+ `valid_range` clamp) when undithered `Relative*` is requested.
     if dtype.is_float() {
+        let canon_neg_zero_for_vr = lossy_enabled && valid_range.min_raw == Some(0);
         match config.tolerance {
             Tolerance::LosslessUnsignedZero => {
                 for r in &mut raw_perm {
@@ -3788,7 +3801,8 @@ fn encode_one_subchunk(
             Tolerance::Relative { keepbits } | Tolerance::RelativeUnsignedZero { keepbits }
                 if chunk_key.is_none() && err_map.is_none() =>
             {
-                let uz = matches!(config.tolerance, Tolerance::RelativeUnsignedZero { .. });
+                let uz = matches!(config.tolerance, Tolerance::RelativeUnsignedZero { .. })
+                    || canon_neg_zero_for_vr;
                 for r in &mut raw_perm {
                     if !config.nodata.is_nodata_raw(dtype, *r) {
                         let rc = if uz {
@@ -3796,7 +3810,14 @@ fn encode_one_subchunk(
                         } else {
                             *r & dtype.width_mask()
                         };
-                        *r = bitround_raw(dtype, rc, keepbits);
+                        *r = clamp_raw_to_valid_range(dtype, bitround_raw(dtype, rc, keepbits), valid_range);
+                    }
+                }
+            }
+            _ if canon_neg_zero_for_vr => {
+                for r in &mut raw_perm {
+                    if !config.nodata.is_nodata_raw(dtype, *r) {
+                        *r = canonicalize_float_zero_raw(dtype, *r);
                     }
                 }
             }
@@ -3809,25 +3830,32 @@ fn encode_one_subchunk(
 
     let num_valid = valid.iter().filter(|&&v| v).count();
     let has_nodata = num_valid < n;
-    let raw_bytes_cost = 1 + n * dtype.byte_width();
+    let raw_bytes_cost = 1 + raw_payload_bytes;
     let raw_bits_cost = raw_bytes_cost * 8;
 
     let emit_raw_fallback = |raw_o: &[u64]| -> (Vec<u8>, SubchunkModeStat, bool, BitBreakdown) {
         let mut rw = BitWriter::with_capacity_bytes(raw_bytes_cost);
         rw.write_bits(SC_MODE_RAW, 2);
-        let bw = dtype.byte_width();
-        let mut raw_bytes = vec![0u8; n * bw];
+        let mut raw_bytes = vec![0u8; raw_payload_bytes];
+        let canon_zero = dtype.is_float()
+            && (matches!(
+                config.tolerance,
+                Tolerance::LosslessUnsignedZero | Tolerance::RelativeUnsignedZero { .. }
+            ) || (lossy_enabled && valid_range.min_raw == Some(0)));
         for (i, &r) in raw_o.iter().enumerate() {
-            let rc = if dtype.is_float()
-                && matches!(
-                    config.tolerance,
-                    Tolerance::LosslessUnsignedZero | Tolerance::RelativeUnsignedZero { .. }
-                )
-                && !config.nodata.is_nodata_raw(dtype, r)
-            {
-                canonicalize_float_zero_raw(dtype, r)
-            } else {
+            let rc = if config.nodata.is_nodata_raw(dtype, r) {
                 r
+            } else {
+                let r1 = if canon_zero {
+                    canonicalize_float_zero_raw(dtype, r)
+                } else {
+                    r
+                };
+                if lossy_enabled {
+                    clamp_raw_to_valid_range(dtype, r1, valid_range)
+                } else {
+                    r1
+                }
             };
             write_raw_element(&mut raw_bytes, dtype, i, rc);
         }
@@ -3964,6 +3992,7 @@ fn encode_one_subchunk(
             dtype,
             config.nodata,
             config.tolerance,
+            valid_range,
             err_perm.as_deref(),
             config.mask_coding,
             config.dominant_bg,
@@ -3987,7 +4016,7 @@ fn encode_one_subchunk(
 
     // 4. Lossless LP mode (plus AdaptiveSignMag, >50% dominant_bg, sub-50% `+0.0f` bg, and Palette).
     let lp_prefix_bits = if lossy_enabled { 3usize } else { 2usize };
-    let mut best_lp = BitWriter::with_capacity_bytes(n * dtype.byte_width() + 32);
+    let mut best_lp = BitWriter::with_capacity_bytes(raw_payload_bytes + 32);
     let mut best_bd = BitBreakdown::default();
     let mut best_ent = entropy_acc.as_deref().map(EvalAcc::empty_like);
     let mut best_is_sign_mag =
@@ -4500,6 +4529,7 @@ fn select_order_greedy_forward(
                     config,
                     None,
                     false,
+                    ResolvedValidRange::default(),
                     None,
                     None,
                 );
@@ -4515,6 +4545,7 @@ fn select_order_greedy_forward(
                     config,
                     None,
                     false,
+                    ResolvedValidRange::default(),
                     None,
                     None,
                 );
@@ -4596,6 +4627,7 @@ fn select_order_exhaustive(
                 config,
                 None,
                 false,
+                ResolvedValidRange::default(),
                 None,
                 None,
             );
@@ -4714,16 +4746,17 @@ fn validate_broadcast_error_map(
     let expected_map_bytes = map_elems
         .checked_mul(8)
         .ok_or(LpcodecError::InvalidConfig("map byte count overflow"))?;
+    let num_elems = checked_num_elements(shape)?;
+    let dtype = dtype.canonicalize()?;
+    let expected_data_bytes = dtype
+        .packed_byte_len(num_elems)
+        .ok_or(LpcodecError::InvalidConfig("data byte length overflow"))?;
     if map_le.len() != expected_map_bytes {
         return Err(LpcodecError::ShapeMismatch {
             expected: expected_map_bytes,
             actual: map_le.len(),
         });
     }
-    let num_elems = checked_num_elements(shape)?;
-    let expected_data_bytes = num_elems
-        .checked_mul(dtype.byte_width())
-        .ok_or(LpcodecError::InvalidConfig("data byte length overflow"))?;
     if data.len() != expected_data_bytes {
         return Err(LpcodecError::ShapeMismatch {
             expected: expected_data_bytes,
@@ -4830,46 +4863,55 @@ pub fn evaluate_partition_coders(
     }
 }
 
-/// Build the minimal `CHUNK_MODE_RAW` bypass packet (`9 + 4 * ndim + data.len()` bytes total).
+/// Build the minimal `CHUNK_MODE_RAW` bypass packet (`10 + 4 * ndim + data.len()` bytes total).
 fn build_chunk_raw_packet(
     data: &[u8],
     dtype: Dtype,
     shape: &[usize],
+    num_elems: usize,
     nodata: NodataValue,
     tol: Tolerance,
-) -> Vec<u8> {
-    let hdr_bytes = 9 + 4 * shape.len();
+    valid_range: ResolvedValidRange,
+) -> Result<Vec<u8>, LpcodecError> {
+    let hdr_bytes = 10 + 4 * shape.len();
     let mut w = BitWriter::with_capacity_bytes(hdr_bytes + data.len());
     w.write_aligned_bytes(&MAGIC);
-    w.write_bits(dtype.to_id() as u64, 4);
+    dtype.write_header(&mut w)?;
     w.write_bits(shape.len() as u64, 4);
     w.write_bit(true); // chunk_is_raw = 1
     for &d in shape {
         w.write_bits(d as u64, 32);
     }
-    if dtype.is_float()
-        && matches!(
+    let canon_zero = dtype.is_float()
+        && (matches!(
             tol,
             Tolerance::LosslessUnsignedZero | Tolerance::RelativeUnsignedZero { .. }
-        )
-    {
-        let bw = dtype.byte_width();
-        let n = data.len() / bw;
+        ) || valid_range.min_raw == Some(0));
+    if canon_zero || !valid_range.is_none() {
         let mut norm = vec![0u8; data.len()];
-        for i in 0..n {
+        for i in 0..num_elems {
             let r = read_raw_element(data, dtype, i);
             let rc = if nodata.is_nodata_raw(dtype, r) {
                 r
             } else {
-                canonicalize_float_zero_raw(dtype, r)
+                let r1 = if canon_zero {
+                    canonicalize_float_zero_raw(dtype, r)
+                } else {
+                    r
+                };
+                clamp_raw_to_valid_range(dtype, r1, valid_range)
             };
             write_raw_element(&mut norm, dtype, i, rc);
         }
         w.write_aligned_bytes(&norm);
+    } else if dtype.is_sub_byte_or_non_byte_aligned() {
+        let mut norm = data.to_vec();
+        zero_packed_padding(&mut norm, dtype, num_elems);
+        w.write_aligned_bytes(&norm);
     } else {
         w.write_aligned_bytes(data);
     }
-    w.finish()
+    Ok(w.finish())
 }
 
 fn encode_array_inner(
@@ -4880,6 +4922,7 @@ fn encode_array_inner(
     err_map: Option<ErrorMapSpec<'_>>,
     mut entropy_acc: Option<&mut EvalAcc>,
 ) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
+    let dtype = dtype.canonicalize()?;
     if !(1..=12).contains(&config.coef_shift) {
         return Err(LpcodecError::InvalidConfig("coef_shift must be in 1..=12"));
     }
@@ -4902,14 +4945,28 @@ fn encode_array_inner(
     }
 
     let num_elems = checked_num_elements(shape)?;
-    let expected_bytes = num_elems
-        .checked_mul(dtype.byte_width())
+    let expected_bytes = dtype
+        .packed_byte_len(num_elems)
         .ok_or(LpcodecError::InvalidConfig("byte length overflow"))?;
     if data.len() != expected_bytes {
         return Err(LpcodecError::ShapeMismatch {
             expected: expected_bytes,
             actual: data.len(),
         });
+    }
+
+    let resolved_valid_range = config.valid_range.resolve(dtype)?;
+    if !resolved_valid_range.is_none() {
+        for i in 0..num_elems {
+            let r = read_raw_element(data, dtype, i);
+            if !config.nodata.is_nodata_raw(dtype, r)
+                && !input_elem_in_valid_range(dtype, r, resolved_valid_range)
+            {
+                return Err(LpcodecError::InvalidConfig(
+                    "valid finite input element lies outside config.valid_range",
+                ));
+            }
+        }
     }
 
     let ndim = shape.len();
@@ -5030,6 +5087,7 @@ fn encode_array_inner(
                 config,
                 chunk_key,
                 lossy_enabled,
+                resolved_valid_range,
                 err_map,
                 entropy_acc.as_deref_mut(),
             ));
@@ -5072,6 +5130,7 @@ fn encode_array_inner(
                             config,
                             chunk_key,
                             lossy_enabled,
+                            resolved_valid_range,
                             err_map,
                             None,
                         ));
@@ -5097,7 +5156,7 @@ fn encode_array_inner(
 
     let mut hdr = BitWriter::with_capacity_bytes(64 + dir_bytes + payload_bytes);
     hdr.write_aligned_bytes(&MAGIC);
-    hdr.write_bits(dtype.to_id() as u64, 4);
+    dtype.write_header(&mut hdr)?;
     hdr.write_bits(ndim as u64, 4);
     hdr.write_bit(false); // chunk_is_raw = 0
 
@@ -5148,6 +5207,9 @@ fn encode_array_inner(
     } else {
         hdr.write_bit(false);
     }
+    if lossy_enabled {
+        resolved_valid_range.write(&mut hdr, dtype);
+    }
 
     for &d in shape {
         hdr.write_bits(d as u64, 32);
@@ -5186,8 +5248,20 @@ fn encode_array_inner(
 
     // Chunk-level `CHUNK_MODE_RAW` worst-case expansion guard (`<= 10 + 4*ndim + data.len()` bytes)!
     let raw_bypass_len = 10 + 4 * ndim + data.len();
-    if num_elems > 0 && chunk_key.is_none() && out_bytes.len() > raw_bypass_len {
-        let raw_pkt = build_chunk_raw_packet(data, dtype, shape, config.nodata, config.tolerance);
+    if num_elems > 0
+        && chunk_key.is_none()
+        && (!lossy_enabled || resolved_valid_range.is_none())
+        && out_bytes.len() > raw_bypass_len
+    {
+        let raw_pkt = build_chunk_raw_packet(
+            data,
+            dtype,
+            shape,
+            num_elems,
+            config.nodata,
+            config.tolerance,
+            resolved_valid_range,
+        )?;
         let stats = EncodeStats {
             chosen_plan,
             subchunk_shape: sc_shape,
@@ -5269,6 +5343,7 @@ struct ParsedChunkHeader {
     allow_rice: bool,
     lossy_enabled: bool,
     chunk_key: Option<[u32; 4]>,
+    valid_range: ResolvedValidRange,
     shape: Vec<usize>,
     num_elems: usize,
     sc_shape: Vec<usize>,
@@ -5286,8 +5361,7 @@ fn parse_chunk_header(
     if magic != MAGIC {
         return Err(LpcodecError::InvalidHeader("bad magic"));
     }
-    let dtype_id = reader.read_bits(4)? as u8;
-    let dtype = Dtype::from_id(dtype_id).ok_or(LpcodecError::UnsupportedDtype)?;
+    let dtype = Dtype::read_header(&mut reader)?;
     let ndim = reader.read_bits(4)? as usize;
     let chunk_is_raw = reader.read_bit()?;
 
@@ -5324,6 +5398,7 @@ fn parse_chunk_header(
             allow_rice: false,
             lossy_enabled: false,
             chunk_key: None,
+            valid_range: ResolvedValidRange::default(),
             shape: shape.clone(),
             num_elems,
             sc_shape: shape,
@@ -5390,6 +5465,11 @@ fn parse_chunk_header(
     } else {
         None
     };
+    let valid_range = if lossy_enabled {
+        ResolvedValidRange::read(&mut reader, dtype)?
+    } else {
+        ResolvedValidRange::default()
+    };
 
     let mut shape = Vec::with_capacity(ndim);
     for _ in 0..ndim {
@@ -5450,6 +5530,7 @@ fn parse_chunk_header(
         allow_rice,
         lossy_enabled,
         chunk_key,
+        valid_range,
         shape,
         num_elems,
         sc_shape,
@@ -5594,8 +5675,9 @@ fn decode_one_subchunk_slice(
             }
         }
         SC_MODE_RAW => {
-            let bw = dtype.byte_width();
-            let req = n.checked_mul(bw).ok_or(LpcodecError::InvalidHeader("raw subchunk overflow"))?;
+            let req = dtype
+                .packed_byte_len(n)
+                .ok_or(LpcodecError::InvalidHeader("raw subchunk overflow"))?;
             let off = reader.align_zero_padded()?;
             if off + req != sc_bytes.len() {
                 return Err(if off + req > sc_bytes.len() {
@@ -5605,9 +5687,14 @@ fn decode_one_subchunk_slice(
                 });
             }
             let slice = &sc_bytes[off..off + req];
+            verify_packed_padding_zero(slice, dtype, n)?;
             let mut orig = Vec::with_capacity(n);
             for i in 0..n {
-                orig.push(read_raw_element(slice, dtype, i));
+                let mut r = read_raw_element(slice, dtype, i);
+                if !hdr.valid_range.is_none() && !nodata.is_nodata_raw(dtype, r) {
+                    r = clamp_raw_to_valid_range(dtype, r, hdr.valid_range);
+                }
+                orig.push(r);
             }
             return Ok(orig);
         }
@@ -5657,6 +5744,7 @@ fn decode_one_subchunk_slice(
                     &eff_shape,
                     dtype,
                     nodata,
+                    hdr.valid_range,
                     r64_perm.as_deref(),
                     &decode_cascade_fn,
                 )?
@@ -5687,6 +5775,14 @@ fn decode_one_subchunk_slice(
     };
 
     reader.finish_exact()?;
+    let mut out_orig = out_orig;
+    if !hdr.valid_range.is_none() {
+        for r in &mut out_orig {
+            if !nodata.is_nodata_raw(dtype, *r) {
+                *r = clamp_raw_to_valid_range(dtype, *r, hdr.valid_range);
+            }
+        }
+    }
     Ok(out_orig)
 }
 
@@ -5703,8 +5799,8 @@ pub fn decode_array_with_threads(
 ) -> Result<DecodedArray, LpcodecError> {
     let hdr = parse_chunk_header(encoded, max_elements)?;
     let total_bytes = hdr
-        .num_elems
-        .checked_mul(hdr.dtype.byte_width())
+        .dtype
+        .packed_byte_len(hdr.num_elems)
         .ok_or(LpcodecError::InvalidHeader("output byte count overflow"))?;
 
     if hdr.chunk_is_raw {
@@ -5719,10 +5815,12 @@ pub fn decode_array_with_threads(
                 LpcodecError::InvalidHeader("trailing bytes in raw chunk")
             });
         }
+        let raw_payload = &encoded[hdr.payload_offset..end];
+        verify_packed_padding_zero(raw_payload, hdr.dtype, hdr.num_elems)?;
         return Ok(DecodedArray {
             dtype: hdr.dtype,
             shape: hdr.shape,
-            data: encoded[hdr.payload_offset..end].to_vec(),
+            data: raw_payload.to_vec(),
         });
     }
 
@@ -5844,9 +5942,9 @@ pub fn decode_subchunks_box(
             limit: max_elements,
         });
     }
-    let bw = hdr.dtype.byte_width();
-    let box_bytes = box_elems
-        .checked_mul(bw)
+    let box_bytes = hdr
+        .dtype
+        .packed_byte_len(box_elems)
         .ok_or(LpcodecError::InvalidHeader("box byte count overflow"))?;
     if box_elems == 0 {
         return Ok(DecodedArray {
@@ -5862,8 +5960,8 @@ pub fn decode_subchunks_box(
 
     if hdr.chunk_is_raw {
         let total_bytes = hdr
-            .num_elems
-            .checked_mul(bw)
+            .dtype
+            .packed_byte_len(hdr.num_elems)
             .ok_or(LpcodecError::InvalidHeader("raw byte count overflow"))?;
         let end = hdr
             .payload_offset
@@ -5873,6 +5971,7 @@ pub fn decode_subchunks_box(
             return Err(LpcodecError::TruncatedInput);
         }
         let raw_payload = &encoded[hdr.payload_offset..end];
+        verify_packed_padding_zero(raw_payload, hdr.dtype, hdr.num_elems)?;
         let mut coord = vec![0usize; hdr.ndim];
         for dst_i in 0..box_elems {
             let mut src_i = 0usize;
@@ -5959,24 +6058,34 @@ pub fn inspect_chunk_dither_key(encoded: &[u8]) -> Result<Option<[u32; 4]>, Lpco
     Ok(hdr.chunk_key)
 }
 
+/// Read the `ValidRange` stored in an `LPCodecD` chunk header (`ValidRange::None` when unbounded).
+pub fn inspect_chunk_valid_range(encoded: &[u8]) -> Result<ValidRange, LpcodecError> {
+    let hdr = parse_chunk_header(encoded, usize::MAX)?;
+    Ok(hdr.valid_range.to_valid_range())
+}
+
 /// Re-encode an existing `LPCodecD` chunk under `new_config` (including **arbitrary changes in
-/// `subchunk_shape` and `order_strategy`**), replaying the original chunk's 128-bit `chunk_key` so
-/// chunk-global `Threefry-4x32-12` coordinates yield **zero additional quantization error**.
+/// `subchunk_shape` and `order_strategy`**), replaying the original chunk's 128-bit `chunk_key`
+/// (and inheriting its `valid_range` if `new_config.valid_range` is `None`) so chunk-global
+/// `Threefry-4x32-12` coordinates yield **zero additional quantization error**.
 pub fn reencode_preserving_dither(
     encoded: &[u8],
     new_config: &EncodeConfig,
     max_elements: usize,
 ) -> Result<(Vec<u8>, EncodeStats), LpcodecError> {
-    let orig_key = inspect_chunk_dither_key(encoded)?;
+    let orig_hdr = parse_chunk_header(encoded, max_elements)?;
     let dec = decode_array_with_threads(encoded, max_elements, new_config.num_threads)?;
     let mut cfg = new_config.clone();
-    if let Some(ck) = orig_key {
+    if let Some(ck) = orig_hdr.chunk_key {
         cfg.dither_mode = match new_config.dither_mode {
             DitherMode::AutoWithRelative | DitherMode::SeededWithRelative(_) => {
                 DitherMode::SeededWithRelative(ck)
             }
             _ => DitherMode::Seeded(ck),
         };
+    }
+    if cfg.valid_range.is_none() && !orig_hdr.valid_range.is_none() {
+        cfg.valid_range = orig_hdr.valid_range.to_valid_range();
     }
     encode_array(&dec.data, dec.dtype, &dec.shape, &cfg)
 }
