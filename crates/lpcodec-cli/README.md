@@ -2,7 +2,8 @@
 
 Zero-`unsafe`, zero-external-dependency command-line interface (`lpcodec`) for encoding, decoding, partial-box slicing, inspecting, and verifying **`LPCodec1`** multi-dimensional array chunks.
 
-> **Warning — Evaluation Only (Upcoming Format Deprecation):** The `LPCodec1` format (`b"LPCodec1"`) will be **deprecated in a future implementation version** due to projected significant lossy-mode improvements in a near-term **`LPCodec2`** format. `LPCodec1` can be used in **evaluation and benchmarking**, but **should not be used in production**.
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`crates/lpcodec-cli/README.md`](https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-cli/README.md)
 
 ## Installation
 

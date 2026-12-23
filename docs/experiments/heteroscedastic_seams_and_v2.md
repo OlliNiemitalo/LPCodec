@@ -1,5 +1,8 @@
 # Per-(Sub-)Chunk Error Seams & `LPCodec2` Decode-Blind Per-Element Tolerance Study
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/heteroscedastic_seams_and_v2.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/heteroscedastic_seams_and_v2.md)
+
 Empirical and mathematical investigation of:
 1. **Boundary seams induced by spatially varying per-(sub-)chunk tolerances** (`encode_array_heteroscedastic` / `encode_array_noise_sigma_map` in frozen `LPCodec1`), both **without** and **with** `Threefry-4x32-12` subtractive RPDF dithering, and how this governs practitioner recommendations;
 2. **`LPCodec2` format candidates for decode-blind per-element error tolerances** — utilizing auxiliary per-pixel standard-error data (e.g. Sentinel-5P TROPOMI `carbonmonoxide_total_column_precision`, ACTRIS Cloudnet `Z_error`, STScI JWST `ERR` extensions) **known only at encode time** (`0` auxiliary inputs at decode time) to simultaneously **reduce compressed size** and **eliminate rectangular sub-chunk variance seams**.

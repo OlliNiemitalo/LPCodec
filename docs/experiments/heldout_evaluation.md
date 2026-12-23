@@ -1,5 +1,8 @@
 # Final Held-Out Evaluation Report: Frozen `LPCodec1` vs. Zstd, Blosc2-Zstd, PCodec, FLAC & CCSDS 123.0-B-2
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/heldout_evaluation.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/heldout_evaluation.md)
+
 ## 1. Evaluation Protocol & Anti-Overfitting Guarantee
 
 To evaluate **`LPCodec1`** without development-corpus overfitting, all 16 benchmark arrays in this report (`232.54 MB` uncompressed, 1D–3D, `uint8`/`int16`/`uint16`/`int64`/`float32`) were kept **strictly unseen during development** and are **100% disjoint** from LPCodec's 40-array development corpus ([docs/sample_datasets.md](../sample_datasets.md)). Five groups are drawn directly from the repositories or canonical benchmark suites of the five compared codecs, plus a sixth unordered categorical land-cover classification map to test a modality outside LPCodec's ordinal-signal design target:

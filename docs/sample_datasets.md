@@ -1,5 +1,8 @@
 # LPCodec Evaluation Corpus: Visual Tour of the 40 Sample Datasets
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/sample_datasets.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/sample_datasets.md)
+
 This document provides a visual reference for every array in LPCodec's 1D–5D evaluation corpus (40 arrays — 36 real-valued and 4 complex-valued SAR/MRI/ALMA arrays — ~228 MB uncompressed across 6 scientific domains, downloaded by [scripts/download_samples.py](../scripts/download_samples.py) and checksum-verified against [scripts/sample_checksums.json](../scripts/sample_checksums.json)).
 
 Each figure is designed so readers can directly inspect the underlying data geometry — spatial/spectral/temporal structure, `nodata`/`NaN` masks, exact-zero sparsity, trends, cycles, outliers, and directional correlation — without artificial highlighting:

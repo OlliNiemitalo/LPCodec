@@ -1,5 +1,8 @@
 # Subtractive Dithering in Bounded-Error (`Tolerance`) Mode: Theory, Empirical Study & `LPCodec1` Blueprint
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/subtractive_dithering.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/subtractive_dithering.md)
+
 Archived theoretical and empirical investigation of pseudorandom subtractive dithering for `LPCodecD` bounded-error (`Tolerance::Absolute` and `Tolerance::Relative`) compression across synthetic analytical benchmarks and all **36 scalar development datasets (`200.6 MB` uncompressed, 6 domains, 1D–5D, `int8`–`float64`)** pinned in [scripts/sample_checksums.json](../../scripts/sample_checksums.json).
 
 Reproduce all tables and element-level bound checks with:

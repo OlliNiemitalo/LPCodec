@@ -1,5 +1,8 @@
 # `LPCodec2` Architectural & Research Guidance
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/lpcodec2_guidance.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/lpcodec2_guidance.md)
+
 This document synthesizes the design principles, mathematical derivations, candidate mechanisms, research methodology, and ruled-out negative results toward **`LPCodec2`**. While `main` continues to ship the frozen, Verus-verified **`LPCodec1`** format ([lpcodec1_spec.md](./lpcodec1_spec.md), magic `b"LPCodec1"`), **`LPCodec2` begins with a disciplined empirical research phase** before any v2 wire format is frozen—using this document both as an architectural map and as practical guidance on **what and how to research** on a dedicated development branch.
 
 ---

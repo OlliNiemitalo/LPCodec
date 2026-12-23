@@ -1,5 +1,8 @@
 # `LPCodec1` Compression Design & Mathematical Notes
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/design.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/design.md)
+
 This document summarizes the compression pipeline of frozen **`LPCodec1`** ([crates/lpcodec](../crates/lpcodec), wire specification in [docs/lpcodec1_spec.md](./lpcodec1_spec.md)), derives the exact $O(W)$ bit-optimal subexponential parameter selection algorithm, and explains the workspace crate architecture.
 
 ---

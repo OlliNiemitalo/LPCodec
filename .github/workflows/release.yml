@@ -1,9 +1,8 @@
-name: Release
+name: Release (Disabled — Repository Archived)
 
+# Disabled: OlliNiemitalo/LPCodec is archived (LPCodec1 v0.5.0 retired).
+# All v2.0.0+ releases publish from https://github.com/hamk-uas/LPCodec; only docs.yml remains active here.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -17,6 +16,7 @@ env:
 jobs:
   verify-gate:
     name: Verus Proof, Tests & Packaging Gate
+    if: false
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -395,7 +395,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: false
     needs: assemble-release
     runs-on: ubuntu-latest
     permissions:
@@ -422,7 +422,7 @@ jobs:
 
   publish-crates-io:
     name: Publish lpcodec & lpcodec-zarrs to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: false
     needs: github-release
     runs-on: ubuntu-latest
     steps:
@@ -448,7 +448,7 @@ jobs:
 
   publish-pypi:
     name: Publish Wheels & sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    if: false
     needs: github-release
     runs-on: ubuntu-latest
     permissions:
@@ -467,7 +467,7 @@ jobs:
 
   publish-npm:
     name: Publish lpcodec-wasm to npm
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
+    if: false
     needs: github-release
     runs-on: ubuntu-latest
     permissions:

@@ -62,6 +62,9 @@ SHARED_CSS = """
   --code-bg: #f6f8fa;
   --badge-ok-bg: #dafbe1;
   --badge-ok-fg: #1a7f37;
+  --badge-warn-bg: #fff8c5;
+  --badge-warn-fg: #9a6700;
+  --badge-warn-border: #d4a72c;
   --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
 }
 @media (prefers-color-scheme: dark) {
@@ -77,6 +80,9 @@ SHARED_CSS = """
     --code-bg: #161b22;
     --badge-ok-bg: rgba(46, 160, 67, 0.18);
     --badge-ok-fg: #3fb950;
+    --badge-warn-bg: rgba(187, 128, 9, 0.16);
+    --badge-warn-fg: #e3b341;
+    --badge-warn-border: rgba(210, 153, 34, 0.55);
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
   }
 }
@@ -149,6 +155,35 @@ pre code {
   background: var(--badge-ok-bg);
   color: var(--badge-ok-fg);
 }
+.badge-warn {
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-fg);
+  border: 1px solid var(--badge-warn-border);
+}
+.retirement-banner {
+  background: var(--badge-warn-bg);
+  border-bottom: 1px solid var(--badge-warn-border);
+  padding: 0.85rem 1.5rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+.retirement-banner-inner {
+  max-width: 1200px;
+  margin: 0 auto;
+}
+.retirement-banner strong.banner-lead {
+  color: var(--badge-warn-fg);
+}
+.gh-alert {
+  margin: 1rem 0 1.25rem;
+  padding: 0.85rem 1.05rem;
+  border-radius: 8px;
+  border-left: 4px solid var(--badge-warn-border);
+  background: var(--badge-warn-bg);
+  font-size: 0.93rem;
+}
+.gh-alert > p:first-child { margin-top: 0; }
+.gh-alert > :last-child { margin-bottom: 0; }
 .topnav {
   display: flex;
   flex-wrap: wrap;
@@ -512,6 +547,69 @@ def read_workspace_version() -> str:
     return str(cargo_toml["workspace"]["package"]["version"])
 
 
+NEW_DOCS_LINKS: dict[str, tuple[str, str, str, str]] = {
+    "overview": (
+        "https://hamk-uas.github.io/LPCodec/",
+        "Current LPCodec API Documentation (v2.0.0+)",
+        "https://github.com/hamk-uas/LPCodec/blob/main/README.md",
+        "README.md",
+    ),
+    "rust": (
+        "https://hamk-uas.github.io/LPCodec/rust/index.html",
+        "Current Rust Crates API Reference",
+        "https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec/README.md",
+        "crates/lpcodec/README.md",
+    ),
+    "python": (
+        "https://hamk-uas.github.io/LPCodec/python/lpcodec.html",
+        "Current Python API Reference",
+        "https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-py/README.md",
+        "crates/lpcodec-py/README.md",
+    ),
+    "c": (
+        "https://hamk-uas.github.io/LPCodec/c/index.html",
+        "Current C99 / C++11 & Embedded Reference",
+        "https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-capi/README.md",
+        "crates/lpcodec-capi/README.md",
+    ),
+    "wasm": (
+        "https://hamk-uas.github.io/LPCodec/wasm/index.html",
+        "Current WebAssembly & zarrita.js Reference",
+        "https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-wasm/README.md",
+        "crates/lpcodec-wasm/README.md",
+    ),
+    "cli": (
+        "https://hamk-uas.github.io/LPCodec/cli/index.html",
+        "Current CLI Reference",
+        "https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-cli/README.md",
+        "crates/lpcodec-cli/README.md",
+    ),
+    "spec": (
+        "https://hamk-uas.github.io/LPCodec/spec/index.html",
+        "LPCodec2 Wire Format Specification",
+        "https://github.com/hamk-uas/LPCodec/blob/main/docs/format_spec.md",
+        "docs/format_spec.md",
+    ),
+    "verification": (
+        "https://hamk-uas.github.io/LPCodec/verification/index.html",
+        "Current Formal Verification & Trust Model",
+        "https://github.com/hamk-uas/LPCodec/blob/main/docs/verification.md",
+        "docs/verification.md",
+    ),
+}
+
+
+def render_retirement_banner(active: str) -> str:
+    pages_url, pages_label, gh_url, gh_label = NEW_DOCS_LINKS.get(active, NEW_DOCS_LINKS["overview"])
+    return f"""<div class="retirement-banner" role="region" aria-label="LPCodec1 retirement and repository migration notice">
+  <div class="retirement-banner-inner">
+    <strong class="banner-lead">Warning — Repository Archived &amp; <code>LPCodec1</code> Retired — Active Development Moved to <a href="https://github.com/hamk-uas/LPCodec"><code>hamk-uas/LPCodec</code></a> (<code>v2.0.0+</code> / <code>LPCodec2</code>).</strong>
+    Current version: <a href="{pages_url}"><strong>{html.escape(pages_label)} ↗</strong></a>
+    (<a href="{gh_url}"><code>{html.escape(gh_label)}</code></a>)
+  </div>
+</div>"""
+
+
 def render_topbar(root_rel: str, version: str, active: str) -> str:
     r = root_rel.rstrip("/")
     prefix = f"{r}/" if r else ""
@@ -525,7 +623,8 @@ def render_topbar(root_rel: str, version: str, active: str) -> str:
         ("spec", "LPCodec1 Spec", f"{prefix}spec/index.html"),
         ("verification", "Verification", f"{prefix}verification/index.html"),
         ("paper", "Paper (PDF)", f"{prefix}paper/main.pdf"),
-        ("github", "GitHub ↗", "https://github.com/OlliNiemitalo/LPCodec"),
+        ("lpcodec2", "Current Docs (v2.0.0+) ↗", "https://hamk-uas.github.io/LPCodec/"),
+        ("github", "Archived GitHub ↗", "https://github.com/OlliNiemitalo/LPCodec"),
     ]
     nav_html = "".join(
         f'<a href="{href}" class="{"active" if key == active else ""}">{label}</a>'
@@ -535,7 +634,7 @@ def render_topbar(root_rel: str, version: str, active: str) -> str:
   <a class="topbar-brand" href="{prefix}index.html">
     <span>LPCodec Docs</span>
     <span class="badge">v{html.escape(version)}</span>
-    <span class="badge badge-ok">LPCodec1 · Verus Verified</span>
+    <span class="badge badge-warn">LPCodec1 · Retired</span>
   </a>
   <nav class="topnav">{nav_html}</nav>
 </header>"""
@@ -551,16 +650,19 @@ def page_shell(title: str, root_rel: str, version: str, active: str, body: str, 
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>{html.escape(title)} — LPCodec v{html.escape(version)}</title>
+  <title>{html.escape(title)} — LPCodec v{html.escape(version)} (Retired LPCodec1 Archive)</title>
   <style>{SHARED_CSS}</style>
 </head>
 <body>
   {render_topbar(root_rel, version, active)}
+  {render_retirement_banner(active)}
   {body}
   <footer>
-    LPCodec v{html.escape(version)} · Wire format <code>LPCodec1</code> ·
-    <a href="https://github.com/OlliNiemitalo/LPCodec">OlliNiemitalo/LPCodec</a> ·
-    Licensed under MIT OR Apache-2.0 (<code>lpcodec_micro.h</code> CC0-1.0)
+    Archived LPCodec v{html.escape(version)} · Retired wire format <code>LPCodec1</code> ·
+    <a href="https://github.com/OlliNiemitalo/LPCodec">OlliNiemitalo/LPCodec</a> (no further development) ·
+    Active development &amp; frozen <code>LPCodec2</code> (<code>v2.0.0+</code>):
+    <a href="https://github.com/hamk-uas/LPCodec">hamk-uas/LPCodec</a> &amp;
+    <a href="https://hamk-uas.github.io/LPCodec/">hamk-uas.github.io/LPCodec</a>
   </footer>
   {scripts}
 </body>
@@ -824,10 +926,20 @@ def restore_stashed_math(html_body: str, stash: list[str]) -> str:
     return re.sub(r"@@M[BI](\d+)@@", lambda m: stash[int(m.group(1))], html_body)
 
 
+def convert_gh_alerts(html_body: str) -> str:
+    """Convert GitHub-style `> [!WARNING]` blockquotes into styled `.gh-alert` boxes."""
+    return re.sub(
+        r"<blockquote>\s*<p>\[!(?:WARNING|IMPORTANT|NOTE|TIP|CAUTION)\]\s*(.*?)</p>((?:(?!<blockquote>).)*?)</blockquote>",
+        lambda m: f'<div class="gh-alert"><p>{m.group(1)}</p>{m.group(2)}</div>',
+        html_body,
+        flags=re.DOTALL,
+    )
+
+
 def render_markdown(md_text: str, md_path: Path | None = None) -> tuple[str, str]:
     prepared, math_stash = prepare_math_markdown(md_text)
     md = markdown.Markdown(extensions=["tables", "fenced_code", "toc"])
-    html_body = restore_stashed_math(md.convert(prepared), math_stash)
+    html_body = convert_gh_alerts(restore_stashed_math(md.convert(prepared), math_stash))
     if md_path is not None:
         html_body = rewrite_repo_links(html_body, md_path)
     toc_html = getattr(md, "toc", "")
@@ -921,6 +1033,43 @@ def build_rust_docs(out_dir: Path, version: str, skip_cargo_doc: bool) -> None:
         shutil.rmtree(rust_dst)
     shutil.copytree(rust_src, rust_dst)
 
+    mod_to_pkg = {mod_dir: pkg for pkg, mod_dir, _ in RUST_CRATES}
+    for html_file in rust_dst.rglob("*.html"):
+        rel_parts = html_file.relative_to(rust_dst).parts
+        if not rel_parts or rel_parts == ("index.html",):
+            continue
+        txt = html_file.read_text(encoding="utf-8", errors="ignore")
+        m_main = re.search(r'<section id="main-content"[^>]*>', txt)
+        if not m_main:
+            continue
+        mod_dir = rel_parts[0] if rel_parts[0] in mod_to_pkg else None
+        if mod_dir is not None:
+            pkg = mod_to_pkg[mod_dir]
+            new_rust_url = f"https://hamk-uas.github.io/LPCodec/rust/{mod_dir}/index.html"
+            new_gh_url = f"https://github.com/hamk-uas/LPCodec/blob/main/crates/{pkg}/README.md"
+            deep_label = f"Current {mod_dir} rustdoc ↗"
+            gh_label = f"crates/{pkg}/README.md"
+        else:
+            new_rust_url = "https://hamk-uas.github.io/LPCodec/rust/index.html"
+            new_gh_url = "https://github.com/hamk-uas/LPCodec/blob/main/README.md"
+            deep_label = "Current Rust API Reference ↗"
+            gh_label = "README.md"
+        rel_portal = os.path.relpath(out_dir / "index.html", html_file.parent).replace("\\", "/")
+        rust_banner = (
+            f'<div style="margin:0 0 1.1rem;padding:0.75rem 1rem;border-radius:8px;'
+            f'border:1px solid rgba(210,153,34,0.65);background:rgba(210,153,34,0.14);font-size:0.9rem;line-height:1.5;">'
+            f'<strong>Warning — Repository Archived &amp; <code>LPCodec1</code> Retired — Active Development Moved to '
+            f'<a href="https://github.com/hamk-uas/LPCodec"><code>hamk-uas/LPCodec</code></a> '
+            f'(<code>v2.0.0+</code> / <code>LPCodec2</code>).</strong> '
+            f'Current docs: <a href="{new_rust_url}"><strong>{html.escape(deep_label)}</strong></a> '
+            f'(<a href="{new_gh_url}"><code>{html.escape(gh_label)}</code></a>) · '
+            f'<a href="{rel_portal}">← Archived v{html.escape(version)} Portal</a>'
+            f"</div>"
+        )
+        insert_at = m_main.end()
+        txt = txt[:insert_at] + rust_banner + txt[insert_at:]
+        html_file.write_text(txt, encoding="utf-8")
+
     cards_html = []
     for pkg, mod_dir, desc in RUST_CRATES:
         cards_html.append(
@@ -969,20 +1118,38 @@ def build_python_docs(out_dir: Path, version: str, python_exe: str) -> None:
     print("[docs] Running:", " ".join(cmd))
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
-    # Inject dark-mode theme overrides and a top-left return banner into pdoc's HTML pages.
+    # Inject dark-mode theme overrides, return link, and LPCodec1 retirement / LPCodec2 deep-link banner into pdoc's HTML pages.
     for html_file in py_dst.rglob("*.html"):
         rel_root = os.path.relpath(out_dir / "index.html", html_file.parent).replace("\\", "/")
+        rel_py = html_file.relative_to(py_dst).as_posix()
+        new_py_url = f"https://hamk-uas.github.io/LPCodec/python/{rel_py}"
         txt = html_file.read_text(encoding="utf-8")
         if "</head>" in txt:
             txt = txt.replace("</head>", f"{PDOC_DARK_CSS}</head>", 1)
-        banner = (
+        nav_banner = (
+            f'<div style="padding:0.55rem 0.75rem;margin-bottom:0.55rem;border-radius:6px;'
+            f'background:rgba(56,139,253,0.15);font-size:0.84rem;font-weight:600;">'
+            f'<a href="{rel_root}" style="text-decoration:none;color:var(--link);">← Archived v{html.escape(version)} Portal</a>'
+            f"</div>"
             f'<div style="padding:0.55rem 0.75rem;margin-bottom:0.75rem;border-radius:6px;'
-            f'background:rgba(56,139,253,0.15);font-size:0.85rem;font-weight:600;">'
-            f'<a href="{rel_root}" style="text-decoration:none;color:var(--link);">← All LPCodec Docs (v{html.escape(version)})</a>'
+            f'border:1px solid rgba(210,153,34,0.55);background:rgba(210,153,34,0.15);font-size:0.82rem;line-height:1.45;">'
+            f'<strong>LPCodec1 Retired:</strong> See <a href="{new_py_url}"><strong>Current Docs (v2.0.0+) ↗</strong></a>'
             f"</div>"
         )
         if '<nav class="pdoc">' in txt:
-            txt = txt.replace('<nav class="pdoc">', f'<nav class="pdoc">{banner}', 1)
+            txt = txt.replace('<nav class="pdoc">', f'<nav class="pdoc">{nav_banner}', 1)
+        main_banner = (
+            f'<div class="alert warning" style="margin:0 0 1.2rem;padding:0.75rem 1rem;border-radius:8px;'
+            f'border:1px solid rgba(210,153,34,0.6);background:rgba(210,153,34,0.14);font-size:0.92rem;line-height:1.5;">'
+            f'<strong>Warning — Repository Archived &amp; <code>LPCodec1</code> Retired — Active Development Moved to '
+            f'<a href="https://github.com/hamk-uas/LPCodec"><code>hamk-uas/LPCodec</code></a> '
+            f'(<code>v2.0.0+</code> / <code>LPCodec2</code>).</strong> '
+            f'Current version: <a href="{new_py_url}"><strong><code>python/{html.escape(rel_py)}</code> ↗</strong></a> '
+            f'(<a href="https://github.com/hamk-uas/LPCodec/blob/main/crates/lpcodec-py/README.md"><code>crates/lpcodec-py/README.md</code></a>)'
+            f"</div>"
+        )
+        if '<main class="pdoc">' in txt:
+            txt = txt.replace('<main class="pdoc">', f'<main class="pdoc">{main_banner}', 1)
         html_file.write_text(txt, encoding="utf-8")
 
 
@@ -1052,20 +1219,14 @@ def build_wasm_docs(out_dir: Path, version: str) -> None:
 def build_portal_index(out_dir: Path, version: str) -> None:
     body = f"""<div class="container">
   <section class="hero">
-    <h1>LPCodec API Documentation</h1>
+    <h1>LPCodec API Documentation <span class="badge badge-warn" style="vertical-align:middle;font-size:0.9rem;">Archived v{html.escape(version)} · LPCodec1 Retired</span></h1>
     <p>Unified multi-language API reference and wire-format documentation for <strong>LPCodec v{html.escape(version)}</strong>
-       (<code>LPCodec1</code>) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
+       (retired <code>LPCodec1</code> format) — a formally verified multi-dimensional lossless and error-bounded array codec for Zarr v3,
        scientific computing, browsers, and embedded sensors.</p>
-    <div style="margin:0.9rem 0 1.1rem;padding:0.8rem 1rem;border-radius:8px;border:1px solid #d4a72c;background:rgba(212,167,44,0.12);font-size:0.93rem;">
-      <strong>Warning — Evaluation Only (Upcoming Format Deprecation):</strong>
-      The <code>LPCodec1</code> format (<code>b&quot;LPCodec1&quot;</code>) will be deprecated in a future implementation
-      version due to projected significant lossy-mode improvements in a near-term <strong>LPCodec2</strong> format.
-      <code>LPCodec1</code> can be used in evaluation and benchmarking, but <strong>should not be used in production</strong>.
-    </div>
     <div class="pill-row">
+      <span class="badge badge-warn">LPCodec1 Retired · Moved to hamk-uas/LPCodec (v2.0.0+ / LPCodec2)</span>
       <span class="badge badge-ok">3,243 Verus Verified Items · 0 Errors</span>
       <span class="badge">0D–15D Arrays · Int8–Int64, F16, BF16, F32, F64, Complex64/128</span>
-      <span class="badge">Lossless · Absolute · Relative · Subtractive Dithering</span>
       <span class="badge">HTTP Range Partial Sub-Chunk Decoding</span>
     </div>
   </section>
@@ -1179,20 +1340,20 @@ def build_portal_index(out_dir: Path, version: str) -> None:
     </div>
   </section>
 
-  <h2>Quick Installation</h2>
+  <h2>Historical <code>v0.5.0</code> (<code>LPCodec1</code>) Pinning</h2>
+  <p style="color:var(--fg-muted);margin-top:-0.4rem;">For current <code>v2.0.0+</code> installation and migration guidance, see <a href="https://github.com/hamk-uas/LPCodec"><code>hamk-uas/LPCodec</code></a>.</p>
   <div class="grid">
     <div>
-      <h3>Rust</h3>
-      <pre><code>cargo add lpcodec lpcodec-zarrs</code></pre>
+      <h3>Rust (Historical <code>v0.5.0</code>)</h3>
+      <pre><code>cargo add lpcodec@=0.5.0 lpcodec-zarrs@=0.5.0</code></pre>
     </div>
     <div>
-      <h3>Python (NumPy, Zarr v3 &amp; NumCodecs)</h3>
-      <pre><code>pip install lpcodec</code></pre>
+      <h3>Python (Historical <code>v0.5.0</code>)</h3>
+      <pre><code>pip install "lpcodec==0.5.0"</code></pre>
     </div>
     <div>
-      <h3>C / CLI / WebAssembly</h3>
-      <pre><code># Prebuilt CLI, liblpcodec + lpcodec.h, and lpcodec-wasm .tgz:
-# https://github.com/OlliNiemitalo/LPCodec/releases/latest</code></pre>
+      <h3>C / CLI / WebAssembly (Historical <code>v0.5.0</code>)</h3>
+      <pre><code># https://github.com/OlliNiemitalo/LPCodec/releases/tag/v0.5.0</code></pre>
     </div>
   </div>
 </div>"""

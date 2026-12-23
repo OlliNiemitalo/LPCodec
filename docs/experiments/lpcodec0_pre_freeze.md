@@ -1,5 +1,8 @@
 # `LPCodec0` Pre-Freeze Benchmark & Ablation Summary
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/lpcodec0_pre_freeze.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/lpcodec0_pre_freeze.md)
+
 Archived empirical baseline of the experimental `LPCodec0` Rust codec ([crates/lpcodec](../../crates/lpcodec)) across all **30 datasets (162.5 MB uncompressed, 1D–5D, `int8`–`float64`, 100% bit-exact round-trip verified)** pinned in [scripts/sample_checksums.json](../../scripts/sample_checksums.json).
 
 Reproduce with:

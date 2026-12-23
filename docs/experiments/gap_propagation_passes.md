@@ -1,5 +1,8 @@
 # Pass-Decoupled Predictor Gap Propagation: Differenced (`DeltaAr2State`) vs. Non-Differenced (`Ar2State`) Axes
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/gap_propagation_passes.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/gap_propagation_passes.md)
+
 Reproducible via:
 
 ```sh

@@ -1,5 +1,8 @@
 # Complex SAR, MRI & Radio Interferometry Adapter-Based Compression Baselines
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/complex_adapter_baselines.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/complex_adapter_baselines.md)
+
 This report records empirical compression ratio, throughput, and prediction-model diagnostics on the four complex-valued datasets in LPCodec's evaluation corpus (`36.82 MiB` / `38.61 MB` uncompressed across `complex64` and `complex128`, 2D–4D, SAR SLC + MRI raw k-space + spatial 7T MRI + ALMA `XRADIO` MSv4 visibilities), guiding how `LPCodec1` and its Zarr v3 adapters handle complex data types (`complex64`, `complex128`).
 
 All LPCodecD, `lpcodec-lab` prototype, and external baseline numbers are reproducible via:

@@ -1,5 +1,8 @@
 # `LPCodec2` Predictor Startup, Division-Free AR(2)$\to$AR(1) Step-Down LUTs & Candidate Study
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/lp2_startup_and_candidates.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/lp2_startup_and_candidates.md)
+
 Reproducible via:
 
 ```sh

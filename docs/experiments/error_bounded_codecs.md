@@ -1,5 +1,8 @@
 # Comparison Against ZFP, SZ3, SZ (SZ2) & MGARD: Lossless, Error-Bounded Rate–Distortion, Autocorrelation & `NaN` Safety
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/error_bounded_codecs.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/error_bounded_codecs.md)
+
 Reproducible evaluation of frozen **`LPCodec1`** (`crates/lpcodec` `0.1.0`) against four canonical scientific array compressors:
 - **`ZFP 1.0.1`** (`LLNL/zfp` via `imagecodecs`: `REVERSIBLE` lossless, `FIXED_ACCURACY`, and `FIXED_PRECISION`),
 - **`SZ3 3.4.0`** (`szcompressor/SZ3` `libSZ3c.so`: cubic-spline / Lorenzo interpolation + uniform quantization + Huffman + Zstd; `ABS` and `VR_REL`),

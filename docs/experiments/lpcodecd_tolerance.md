@@ -1,5 +1,8 @@
 # `LPCodecD` Noise-Floor Calibrated `Tolerance` Benchmark Summary
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/lpcodecd_tolerance.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/lpcodecd_tolerance.md)
+
 Archived bounded-error evaluation of draft **`LPCodecD`** ([crates/lpcodec](../../crates/lpcodec), commit `e3af401`) across all **30 development datasets (162.5 MB uncompressed, ~60M elements, 1D–5D, `int8`–`float64`)** pinned in [scripts/sample_checksums.json](../../scripts/sample_checksums.json).
 
 Reproduce with:

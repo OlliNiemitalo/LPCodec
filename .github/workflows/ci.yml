@@ -1,9 +1,9 @@
-name: CI
+name: CI (Disabled — Repository Archived)
 
+# Disabled: OlliNiemitalo/LPCodec is archived (LPCodec1 v0.5.0 retired).
+# Active CI runs in https://github.com/hamk-uas/LPCodec; only docs.yml remains active here.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,6 +13,7 @@ env:
 jobs:
   verify-and-test:
     name: Verus Proof, TCB Audit, Golden Wire & Tests
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +60,7 @@ jobs:
 
   python-zarr-interop:
     name: Python, numcodecs, Zarr v3 & Rust zarrs Interop
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

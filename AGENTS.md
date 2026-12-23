@@ -1,5 +1,8 @@
 # Research & Architectural Notes for Agents
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`AGENTS.md`](https://github.com/hamk-uas/LPCodec/blob/main/AGENTS.md)
+
 This document captures mathematical derivations, literature connections, invariants, and architectural trade-offs to inform agents working on LPCodec (see [README.md](./README.md)).
 
 **How to use this document:** Treat this as shared research context and a map of mathematical properties and pitfalls — **not** a rigid specification. Prefer simple, clean designs and validate choices empirically on representative data.

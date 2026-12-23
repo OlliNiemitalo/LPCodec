@@ -1,5 +1,8 @@
 # Paper Changelog (`aixiv.261209.000004`)
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`paper/CHANGELOG.md`](https://github.com/hamk-uas/LPCodec/blob/main/paper/CHANGELOG.md)
+
 Live aiXiv page: <https://aixiv.science/abs/aixiv.261209.000004>
 
 `paper/main.tex` and `paper/main.pdf` are maintained continuously in-repository as the working draft for the next aiXiv version; minor additions accumulate under **Unreleased** below until a batch release is submitted via `scripts/submit-aixiv --version aixiv.261209.000004`.

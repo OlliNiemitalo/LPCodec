@@ -1,5 +1,8 @@
 # Multi-Generation Lossy Recompression & `LPCodec-Micro` Gateway Study
 
+> [!WARNING]
+> **Repository Archived & `LPCodec1` Retired — Active Development Moved to [`hamk-uas/LPCodec`](https://github.com/hamk-uas/LPCodec) (`v2.0.0+` / `LPCodec2`).** Current version: [`docs/experiments/multigen_recompression.md`](https://github.com/hamk-uas/LPCodec/blob/main/docs/experiments/multigen_recompression.md)
+
 - **Git base commit:** `c55adb4`
 - **Scope:** Curated development corpus only (`tmp/sample_data/*`, zero held-out arrays).
 
